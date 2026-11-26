@@ -237,6 +237,31 @@ int main() {
     assert(reinterpret_cast<Release>(vtable[1])(computer) == 0);
     printf("PASS boot XGSuggestSwizzleMode -> %#x\n", chosen);
 
+    // Depth/stencil (title: 2560x1440 D32_FLOAT_S8X24, DSV|UAV): depth plane plus
+    // a separate 8-bit stencil plane, so larger than the 32-bit depth plane alone.
+    D3D12_RESOURCE_DESC ds = boot;
+    ds.Width = 2560;
+    ds.Height = 1440;
+    ds.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    ds.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    using Size = uint64_t(WINAPI *)(const VispotXGComputer *);
+    for (DXGI_FORMAT f : {DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT}) {
+        ds.Format = f;
+        VispotXGComputer *dc = nullptr;
+        assert(create(&ds, &dc) == S_OK);
+        void **dvt = *reinterpret_cast<void ***>(dc);
+        const uint64_t with_stencil = reinterpret_cast<Size>(dvt[3])(dc);
+        reinterpret_cast<Release>(dvt[1])(dc);
+        ds.Format = DXGI_FORMAT_R32_FLOAT;
+        assert(create(&ds, &dc) == S_OK);
+        dvt = *reinterpret_cast<void ***>(dc);
+        const uint64_t depth_only = reinterpret_cast<Size>(dvt[3])(dc);
+        reinterpret_cast<Release>(dvt[1])(dc);
+        assert(with_stencil > depth_only && with_stencil <= depth_only * 2);
+        printf("PASS depth-stencil format %u: %llu bytes (depth plane %llu)\n", f,
+               static_cast<unsigned long long>(with_stencil), static_cast<unsigned long long>(depth_only));
+    }
+
     assert(AddrDestroy(co.hLib) == ADDR_OK);
     FreeLibrary(dll);
 }

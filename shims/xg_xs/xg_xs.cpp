@@ -45,6 +45,7 @@ BOOL CALLBACK init_addr(PINIT_ONCE, PVOID, PVOID *) {
 struct Format {
     AddrFormat addr_format;
     UINT bytes, block_width, block_height;
+    bool stencil; // depth formats with a separate 8-bit stencil plane (GFX10)
 };
 
 Format get_format(DXGI_FORMAT format) {
@@ -52,6 +53,10 @@ Format get_format(DXGI_FORMAT format) {
     // pixel-to-block conversion for BC and packed 4:2:2.
     const UINT f = format;
     if (f >= DXGI_FORMAT_R32G32B32A32_TYPELESS && f <= DXGI_FORMAT_R32G32B32A32_SINT) return {ADDR_FMT_32_32_32_32, 16, 1, 1};
+    // Depth/stencil: GFX10 stores depth as a 32-bit plane and stencil as its own
+    // 8-bit plane (plane 0 described here; the stencil plane adds to the size).
+    if (f >= DXGI_FORMAT_R32G8X24_TYPELESS && f <= DXGI_FORMAT_X32_TYPELESS_G8X24_UINT) return {ADDR_FMT_32, 4, 1, 1, true};
+    if (f >= DXGI_FORMAT_R24G8_TYPELESS && f <= DXGI_FORMAT_X24_TYPELESS_G8_UINT) return {ADDR_FMT_32, 4, 1, 1, true};
     if (f >= DXGI_FORMAT_R32G32B32_TYPELESS && f <= DXGI_FORMAT_R32G32B32_SINT) return {ADDR_FMT_32_32_32, 12, 1, 1};
     if (f >= DXGI_FORMAT_R16G16B16A16_TYPELESS && f <= DXGI_FORMAT_R32G32_SINT) return {ADDR_FMT_32_32, 8, 1, 1};
     if ((f >= DXGI_FORMAT_R10G10B10A2_TYPELESS && f <= DXGI_FORMAT_R32_SINT) ||
@@ -186,6 +191,7 @@ HRESULT select_swizzle(const D3D12_RESOURCE_DESC &desc, const ADDR2_COMPUTE_SURF
 struct VispotXGComputer {
     const void *const *vtbl;
     volatile LONG refs;
+    uint64_t stencil_offset, stencil_size; // separate stencil plane (0 if none)
     ADDR2_COMPUTE_SURFACE_INFO_INPUT input;
     ADDR2_COMPUTE_SURFACE_INFO_OUTPUT surface;
     ADDR2_MIP_INFO mip[XG_MAX_MIPS];
@@ -268,7 +274,9 @@ HRESULT get_layout(const VispotXGComputer *c, XgResourceLayout *out) {
     return S_OK;
 }
 
-uint64_t resource_size(const VispotXGComputer *c) { return c->surface.surfSize; }
+uint64_t resource_size(const VispotXGComputer *c) {
+    return c->stencil_size ? c->stencil_offset + c->stencil_size : c->surface.surfSize;
+}
 
 uint64_t resource_alignment(const VispotXGComputer *c) { return c->surface.baseAlign; }
 
@@ -501,6 +509,19 @@ extern "C" __declspec(dllexport) HRESULT XGCreateTextureComputer(const D3D12_RES
         release(computer);
         return report_failure(failures, "XGCreateTextureComputer", E_INVALIDARG, *desc,
                               __builtin_return_address(0));
+    }
+    if (format.stencil) {
+        ADDR2_COMPUTE_SURFACE_INFO_INPUT st = input;
+        st.format = ADDR_FMT_8;
+        st.flags.depth = 0;
+        st.flags.stencil = 1;
+        ADDR2_COMPUTE_SURFACE_INFO_OUTPUT so = {};
+        so.size = sizeof so;
+        if (Addr2ComputeSurfaceInfo(addr, &st, &so) == ADDR_OK) {
+            const uint64_t a = so.baseAlign ? so.baseAlign : 256;
+            computer->stencil_offset = (computer->surface.surfSize + a - 1) / a * a;
+            computer->stencil_size = so.surfSize;
+        }
     }
     log_layout(*desc, XG_LAYOUT_SWIZZLED | input.swizzleMode);
     *out = computer;
