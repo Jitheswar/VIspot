@@ -12,12 +12,13 @@ java_home="${VISPOT_JAVA_HOME:-$HOME/.local/share/mise/installs/java/27.0.1.1+4}
 proj="$root/target/rea/project"; home="$root/target/rea/ghidra-home"; tmp="$root/target/rea/tmp"
 mkdir -p "$proj" "$home" "$tmp"
 avail_kib=$(awk '/MemAvailable/ {print $2}' /proc/meminfo)
-heap_mib=$(( avail_kib * 5 / 10 / 1024 )); [ "$heap_mib" -lt 4096 ] && heap_mib=4096
+heap_mib=$(( avail_kib * 7 / 10 / 1024 )); [ "$heap_mib" -lt 4096 ] && heap_mib=4096
 export JAVA_HOME="$java_home" MAXMEM="${heap_mib}M"
 export _JAVA_OPTIONS="-Duser.home=$home -Djava.io.tmpdir=$tmp"
 # Ghidra also derives cache/config dirs from $HOME / XDG vars (not user.home).
 export HOME="$home" XDG_CACHE_HOME="$home/.cache" XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share"
 exec "$ghidra/support/analyzeHeadless" "$proj" vispot-title \
   -import "$game/game_scarlett_master.exe" -overwrite \
+  -scriptPath "$root/scripts/ghidra" -preScript VispotLeanAnalysis.java \
   -analysisTimeoutPerFile "${VISPOT_GHIDRA_TIMEOUT_S:-21600}" \
   -log "$root/.cache/logs/ghidra-project.log"
