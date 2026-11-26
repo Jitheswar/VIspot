@@ -30,8 +30,8 @@ Because Xbox Series X|S uses an AMD Zen 2 x86-64 CPU, **no CPU translation or re
 5. **Audio, Input & Guaranteed Offline Operation**:
    - `AcpHal.dll`, `chad.dll`, `xapu.dll` -> PipeWire / `FAudio` (`XAudio2_9.dll`); `GameInput.dll` (`Ordinal#1`) -> Wine `XInput`/RawInput or Linux `evdev`.
    - Stub `libHttpClient.GDK.dll`, `XCurl.dll`, `WINHTTP.dll`, `WS2_32.dll`, and PSM/Xbox Live/Store calls to fail closed offline with zero outbound sockets. **Never contact Microsoft or game servers.**
-6. **Target Quality & Performance (`1080p @ 30+ FPS In-Game, Full Shaders`)**:
-   - Configurable output (default `1920x1080`) sustaining **`>= 30.0 FPS` median frame rate** (`<= 33.3 ms` median frame time) in active in-world gameplay (not menus/cutscenes), with full world streaming, all encountered shaders translated and semantically validated, warm shader caching eliminating repeat compile stutter on revisited areas, and zero `VK_EXT_memory_budget` thrashing/OOM.
+6. **Target Quality & Performance (`1080p @ 60 FPS Desired / 30 FPS Minimum In-Game, Full Shaders`)**:
+   - Configurable output (default `1920x1080`) targeting **`>= 60.0 FPS` desired (`<= 16.7 ms` median)** and **`>= 30.0 FPS` minimum (`<= 33.3 ms` median)** in active in-world gameplay (not menus/cutscenes), with full world streaming, all encountered shaders translated and semantically validated, warm shader caching eliminating repeat compile stutter on revisited areas, and zero `VK_EXT_memory_budget` thrashing/OOM.
 
 ---
 
@@ -122,7 +122,7 @@ Advance only when the prerequisite exit gate passes. Adapt or reorder steps if e
 10. **Audio & Video (`AcpHal`, `chad`, `xapu`, `XAudio2_9`, `Bink2Scarlett`, `MFPlat`)** *(depends on #6)*
     - *Gate*: PipeWire audio output + Bink/MF video playback verified without A/V desync or thread starvation.
 11. **Input (`GameInput.dll`) & Hardware-Adaptive Acceptance Profiling** *(depends on #8, #9, #10)*
-    - *Gate*: Active in-world gameplay verified at `1920x1080` with `MangoHud` CSV telemetry confirming `>= 30.0 FPS` median frame rate (`<= 33.3 ms`), warm shader caching eliminating repeat compile stutter on revisited areas, zero silently skipped shaders, and stable VRAM within `VK_EXT_memory_budget`.
+    - *Gate*: Active in-world gameplay verified at `1920x1080` with `MangoHud` CSV telemetry confirming **`>= 30.0 FPS` minimum (`<= 33.3 ms`)** and profiling toward **`60.0 FPS` desired (`<= 16.7 ms`)**, warm shader caching eliminating repeat compile stutter on revisited areas, zero silently skipped shaders, and stable VRAM within `VK_EXT_memory_budget`.
 
 ---
 

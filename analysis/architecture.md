@@ -25,7 +25,7 @@
 | Equated `spirv-val` pass with shader correctness | Added mandatory headless Vulkan compute/graphics reference parity tests alongside `spirv-val`. |
 | Unverified `xmem.dll` `MapViewOfFile3` aliasing & `gamescope` NVIDIA sync | Isolated behind `PhysicalMemoryBackend` (with `memfd`/`mmap` Unixlib fallback) and `--display-mode=gamescope\|wayland` toggle. |
 | Mixed C++ `sirit` + Rust + LLVM sprawl | Preferred pure-Rust `rspirv` for SPIR-V emission; LLVM `AMDGPU` restricted strictly to offline/test validation. |
-| Unrealistic `100%` cache hit / zero-stall / rigid P99 metrics | Replaced with realistic sustained gameplay targets: `>= 30 FPS` median at `1080p`, warm cache eliminating repeat shader compile on revisited scenes, zero dropped shaders, and zero VRAM thrashing/OOM. |
+| Unrealistic `100%` cache hit / zero-stall / rigid P99 metrics | Replaced with realistic sustained gameplay targets: `1080p` with **`>= 60.0 FPS` desired (`<= 16.7 ms`) and `>= 30.0 FPS` minimum (`<= 33.3 ms`)** median in-world gameplay, warm cache eliminating repeat shader compile on revisited scenes, zero dropped shaders, and zero VRAM thrashing/OOM. |
 
 ---
 
@@ -84,7 +84,7 @@
 - **Acceptance Criteria**:
   1. **Correctness**: `cargo test` green; all translated shaders pass `spirv-val --target-env vulkan1.3` and headless Vulkan compute/graphics reference tests; zero silently dropped shaders.
   2. **Stability & Isolation**: Hyprland/Xwayland remain unaffected on synthetic `SIGSEGV`/`SIGKILL` of the game; zero outbound network sockets.
-  3. **Playable Performance**: `1920x1080` configurable output sustaining **`>= 30.0 FPS` median frame rate** (`<= 33.3 ms` median frame time) in **active in-world gameplay** (with full world streaming and all encountered shaders compiled), warm shader cache eliminating repeat compilation on revisited areas, and zero VRAM budget thrashing/OOM under `VK_EXT_memory_budget` (verified via `MangoHud` CSV telemetry).
+  3. **Playable Performance**: `1920x1080` configurable output targeting **`>= 60.0 FPS` desired (`<= 16.7 ms` median) and `>= 30.0 FPS` minimum (`<= 33.3 ms` median)** in **active in-world gameplay** (with full world streaming and all encountered shaders compiled), warm shader cache eliminating repeat compilation on revisited areas, and zero VRAM budget thrashing/OOM under `VK_EXT_memory_budget` (verified via `MangoHud` CSV telemetry).
 - **Reproducible Builds**: Pinned `Cargo.lock` and exact commit SHAs for any external C/C++ submodules; all artifacts isolated inside `target/` and `.cache/`.
 
 ---
