@@ -17,6 +17,7 @@ void *xobj_real(void *obj);
 void mem_init(void *real_device);
 uint64_t mem_translate_va(uint64_t va);
 #ifdef __d3d12_h__
+ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base);
 /* descriptors.c */
 void desc_init(void *real_device);
 HRESULT desc_create_heap(const D3D12_DESCRIPTOR_HEAP_DESC *desc, void **out);

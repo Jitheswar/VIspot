@@ -235,12 +235,18 @@ static void frame_name(DWORD64 pc, char *out, size_t n) {
 
 static LONG CALLBACK fault_report(EXCEPTION_POINTERS *ep) {
     EXCEPTION_RECORD *er = ep->ExceptionRecord;
-    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    int cxx = er->ExceptionCode == 0xe06d7363u; /* MSVC C++ throw */
+    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && !cxx) return EXCEPTION_CONTINUE_SEARCH;
     static volatile LONG reported;
     if (InterlockedIncrement(&reported) > 8) return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT c = *ep->ContextRecord;
     char name[160];
     frame_name(c.Rip, name, sizeof name);
+    if (cxx) {
+        vs_log("fault: C++ exception thrown (object %#llx, throwinfo rva %#llx, image %#llx)",
+               (unsigned long long)er->ExceptionInformation[1], (unsigned long long)er->ExceptionInformation[2],
+               (unsigned long long)er->ExceptionInformation[3]);
+    } else
     vs_log("fault: AV %s %#llx at %p (%s) rax=%#llx rbx=%#llx rcx=%#llx rdx=%#llx rsi=%#llx "
            "rdi=%#llx r8=%#llx r9=%#llx rsp=%#llx",
            er->ExceptionInformation[0] ? "write" : "read",

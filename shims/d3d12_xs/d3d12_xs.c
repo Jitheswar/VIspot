@@ -111,6 +111,11 @@ static HRESULT WINAPI dev_query_interface(void *obj, const GUID *iid, void **out
 #define LIST_BODY 0x4000
 
 static void WINAPI list_set_descriptor_heaps(void *, UINT, void *const *);
+static void WINAPI list_draw(void *, UINT, UINT, UINT, UINT);
+static void WINAPI list_draw_indexed(void *, UINT, UINT, UINT, INT, UINT);
+static void WINAPI list_dispatch(void *, UINT, UINT, UINT);
+static void WINAPI list_set_pso(void *, void *);
+static void WINAPI list_execute_indirect(void *, void *, UINT, void *, UINT64, void *, UINT64);
 static void WINAPI list_om_set_render_targets(void *, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE *, BOOL,
                                               const D3D12_CPU_DESCRIPTOR_HANDLE *);
 static void WINAPI list_clear_dsv(void *, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS, FLOAT, UINT8, UINT,
@@ -165,6 +170,11 @@ static void *wrap_list(void *real, int type) {
     if (l) {
         vs_xmeta *m = vs_meta(l);
         m->user = (void *)list_type_name; /* tag for is_xlist */
+        m->slots[12] = (void *)list_draw;
+        m->slots[13] = (void *)list_draw_indexed;
+        m->slots[14] = (void *)list_dispatch;
+        m->slots[25] = (void *)list_set_pso;
+        m->slots[59] = (void *)list_execute_indirect;
         m->slots[28] = (void *)list_set_descriptor_heaps;
         m->slots[46] = (void *)list_om_set_render_targets;
         m->slots[47] = (void *)list_clear_dsv;
@@ -265,6 +275,184 @@ static HRESULT WINAPI dev_schedule_frame_event_x(void *obj, UINT type, UINT offs
     vs_log("d3d12_xs: ScheduleFrameEventX(type=%u, offset=%u us, flags=%#x, %p)", type, offset_us,
            flags, extra);
     return S_OK;
+}
+
+/* ---- Unidentified Xbox device methods: dump arguments ------------------- */
+/* Device +0x230 (slot 70): CreateShaderResourceViewX(resourceDesc, srvDescX, handle).
+ * srvDescX = desktop D3D12_SHADER_RESOURCE_VIEW_DESC (40 B) + u64 GPU VA at +40
+ * (observed: raw R32_TYPELESS buffer view over the 182 MB title buffer).
+ * The VA is resolved to the backend resource created at that address. */
+static void WINAPI dev_create_srv_x(void *obj, const D3D12_RESOURCE_DESC *rdesc, const uint8_t *srvx,
+                                    D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC d;
+    uint64_t va;
+    memcpy(&d, srvx, sizeof d);
+    memcpy(&va, srvx + sizeof d, sizeof va);
+    uint64_t base = 0;
+    ID3D12Resource *res = mem_resource_at(va, &base);
+    if (!res) {
+        static volatile LONG n;
+        if (InterlockedIncrement(&n) <= 8)
+            vs_log("d3d12_xs: CreateShaderResourceViewX: no resource at va %#llx (dim %d)", (unsigned long long)va,
+                   d.ViewDimension);
+        return;
+    }
+    if (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && va > base) {
+        UINT stride = d.Buffer.StructureByteStride ? d.Buffer.StructureByteStride
+                      : (d.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4 : 0;
+        if (!stride) stride = 4; /* typed: TODO derive from format */
+        d.Buffer.FirstElement += (va - base) / stride;
+    }
+    desc_create_srv(res, &d, h.ptr);
+}
+
+/* ---- Pipelines -------------------------------------------------------------
+ * Titles ship native RDNA2 shaders (ACCC / stripped DXIL), which the backend
+ * cannot compile. Until vispot-rdna2 emits SPIR-V, such pipelines become
+ * explicit UNTRANSLATED placeholders: binding one on a list makes the list skip
+ * (and count) its draws/dispatches. Shader bytes are never written to disk;
+ * only a hash and size are logged. */
+#define LIST_FLAG_UNTRANSLATED_PSO 1ull
+static volatile LONG skipped_work;
+
+static uint64_t fnv1a(const uint8_t *p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+static HRESULT WINAPI ph_qi(void *o, const GUID *iid, void **out) { *out = o; return S_OK; }
+static ULONG WINAPI ph_addref(void *o) { return (ULONG)InterlockedIncrement(&vs_meta(o)->refs); }
+static ULONG WINAPI ph_release(void *o) { LONG r = InterlockedDecrement(&vs_meta(o)->refs); return r > 0 ? (ULONG)r : 0; }
+static const char untranslated_tag[] = "untranslated-pso";
+
+static int is_placeholder_pso(void *o) {
+    if (!o) return 0;
+    vs_xmeta *m = vs_meta(o);
+    return *(void ***)o == m->slots && m->user == (void *)untranslated_tag;
+}
+
+static void *placeholder_pso(const char *kind, const void *code, size_t len) {
+    void *p = vs_xobj_new("d3d12_xs.dll", "ID3D12PipelineStateX(untranslated)", NULL, 0, 0x100);
+    if (!p) return NULL;
+    vs_xmeta *m = vs_meta(p);
+    m->user = (void *)untranslated_tag;
+    m->slots[0] = (void *)ph_qi;
+    m->slots[1] = (void *)ph_addref;
+    m->slots[2] = (void *)ph_release;
+    m->def_ret = S_OK;
+    static volatile LONG n;
+    LONG k = InterlockedIncrement(&n);
+    if (vs_should_log(k))
+        vs_log("d3d12_xs: UNTRANSLATED %s pipeline #%ld (shader %zu B, fnv %016llx): work using it is skipped",
+               kind, k, len, (unsigned long long)(code && len ? fnv1a(code, len) : 0));
+    return p;
+}
+
+/* Device +0x1f0 (slot 62): Xbox compute PSO creation, observed in
+ * XboxBvhBuilder.dll as (desc, 0, 0, riid, out) with desc laid out like
+ * D3D12_COMPUTE_PIPELINE_STATE_DESC (root signature, CS bytecode ptr/len).
+ * Real DXIL (BVH builder) compiles in the backend; native RDNA2 shaders get
+ * a placeholder until vispot-rdna2 emits SPIR-V. */
+static HRESULT WINAPI dev_create_compute_pso_x(void *obj, const D3D12_COMPUTE_PIPELINE_STATE_DESC *d, void *a,
+                                               void *b, const GUID *iid, void **out) {
+    if (!out || !d) return E_INVALIDARG;
+    if (a || b) vs_log("d3d12_xs: CreateComputePipelineStateX extra args %p %p", a, b);
+    /* XboxBvhBuilder's SM 6.5 DXIL contains instructions dxil-spirv rejects
+     * ("Unhandled instruction"), and a later one crashes inside the backend
+     * compiler, so the backend is not attempted here (VISPOT_XPSO_BACKEND=1
+     * re-enables it for investigation). Native RDNA2 shaders need vispot-rdna2. */
+    HRESULT hr = E_NOTIMPL;
+    char v[4];
+    if (GetEnvironmentVariableA("VISPOT_XPSO_BACKEND", v, sizeof v) == 1 && v[0] == '1') {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC c = *d;
+        c.NodeMask = 0;
+        hr = ID3D12Device_CreateComputePipelineState((ID3D12Device *)vs_real(obj), &c,
+                                                     iid ? iid : &IID_ID3D12PipelineState, out);
+    }
+    static volatile LONG n;
+    if (InterlockedIncrement(&n) <= 4 || FAILED(hr))
+        vs_log("d3d12_xs: CreateComputePipelineStateX(cs %zu B) backend -> %#lx", (size_t)d->CS.BytecodeLength,
+               (unsigned long)hr);
+    if (SUCCEEDED(hr)) return hr;
+    *out = placeholder_pso("compute(+0x1f0)", d->CS.pShaderBytecode, d->CS.BytecodeLength);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+static HRESULT WINAPI dev_create_compute_pso(void *obj, const D3D12_COMPUTE_PIPELINE_STATE_DESC *d, const GUID *iid,
+                                             void **out) {
+    HRESULT hr = ID3D12Device_CreateComputePipelineState((ID3D12Device *)vs_real(obj), d, iid, out);
+    if (SUCCEEDED(hr) || !out) return hr;
+    *out = placeholder_pso("compute", d->CS.pShaderBytecode, d->CS.BytecodeLength);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+static HRESULT WINAPI dev_create_graphics_pso(void *obj, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,
+                                              const GUID *iid, void **out) {
+    HRESULT hr = ID3D12Device_CreateGraphicsPipelineState((ID3D12Device *)vs_real(obj), d, iid, out);
+    if (SUCCEEDED(hr) || !out) return hr;
+    *out = placeholder_pso("graphics", d->VS.pShaderBytecode, d->VS.BytecodeLength);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+/* List: SetPipelineState (25) and the work it gates (12 Draw, 13 DrawIndexed,
+ * 14 Dispatch, 59 ExecuteIndirect). */
+static void WINAPI list_set_pso(void *obj, void *pso) {
+    vs_xmeta *m = vs_meta(obj);
+    if (is_placeholder_pso(pso)) { m->flags |= LIST_FLAG_UNTRANSLATED_PSO; return; }
+    m->flags &= ~LIST_FLAG_UNTRANSLATED_PSO;
+    ID3D12GraphicsCommandList_SetPipelineState((ID3D12GraphicsCommandList *)m->real, pso);
+}
+static int skip_work(void *obj) {
+    if (!(vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO)) return 0;
+    LONG n = InterlockedIncrement(&skipped_work);
+    if (vs_should_log(n)) vs_log("d3d12_xs: skipped %ld draws/dispatches with untranslated pipelines", n);
+    return 1;
+}
+static void WINAPI list_draw(void *obj, UINT a, UINT b, UINT c, UINT d) {
+    if (!skip_work(obj)) ID3D12GraphicsCommandList_DrawInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d);
+}
+static void WINAPI list_draw_indexed(void *obj, UINT a, UINT b, UINT c, INT d, UINT e) {
+    if (!skip_work(obj))
+        ID3D12GraphicsCommandList_DrawIndexedInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d, e);
+}
+static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
+    if (!skip_work(obj)) ID3D12GraphicsCommandList_Dispatch((ID3D12GraphicsCommandList *)vs_real(obj), x, y, z);
+}
+static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *args, UINT64 off, void *cnt, UINT64 coff) {
+    if (!skip_work(obj))
+        ID3D12GraphicsCommandList_ExecuteIndirect((ID3D12GraphicsCommandList *)vs_real(obj), sig, n, args, off, cnt, coff);
+}
+
+/* Device +0x3f8 (slot 127): matches desktop ID3D12Device10::CreateCommittedResource3
+ * (heapProps, heapFlags, desc1, initialLayout, clear, protectedSession,
+ * numCastable, castable, riid, out); observed with HEAP_FLAG_ALLOW_DISPLAY (8). */
+#define DEVICE10_CREATE_COMMITTED_RESOURCE3 76
+static const GUID IID_Device10_ = {0x517f8718, 0xaa66, 0x49f9, {0xb0, 0x2b, 0xa7, 0xab, 0x89, 0xc0, 0x60, 0x31}};
+typedef HRESULT(STDMETHODCALLTYPE *PFN_CCR3)(void *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS, const void *,
+                                             UINT, const D3D12_CLEAR_VALUE *, void *, UINT, const void *,
+                                             const GUID *, void **);
+static HRESULT WINAPI dev_create_committed_resource3(void *obj, const D3D12_HEAP_PROPERTIES *hp, D3D12_HEAP_FLAGS flags,
+                                                     const void *desc1, UINT layout, const D3D12_CLEAR_VALUE *clear,
+                                                     void *session, UINT ncast, const void *cast, const GUID *iid,
+                                                     void **out) {
+    void *real = vs_real(obj), *d10 = NULL;
+    D3D12_HEAP_PROPERTIES h = *hp;
+    h.CreationNodeMask = h.VisibleNodeMask = 0;
+    D3D12_HEAP_FLAGS f = flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES |
+                                  D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES | D3D12_HEAP_FLAG_ALLOW_DISPLAY);
+    HRESULT hr = ID3D12Device_QueryInterface((ID3D12Device *)real, &IID_Device10_, &d10);
+    if (SUCCEEDED(hr)) {
+        PFN_CCR3 fn = (PFN_CCR3)(*(void ***)d10)[DEVICE10_CREATE_COMMITTED_RESOURCE3];
+        hr = fn(d10, &h, f, desc1, layout, clear, NULL, ncast, cast, iid, out);
+        if (FAILED(hr) && (f & D3D12_HEAP_FLAG_ALLOW_DISPLAY))
+            hr = fn(d10, &h, f & ~D3D12_HEAP_FLAG_ALLOW_DISPLAY, desc1, layout, clear, NULL, ncast, cast, iid, out);
+        ((ID3D12Device *)d10)->lpVtbl->Release((ID3D12Device *)d10);
+    }
+    const D3D12_RESOURCE_DESC *d = desc1;
+    static volatile LONG n;
+    if (InterlockedIncrement(&n) <= 8 || FAILED(hr))
+        vs_log("d3d12_xs: CreateCommittedResource3(heap=%d flags=%#x dim=%d %llux%u fmt=%d flags=%#x layout=%u) -> %#lx",
+               hp->Type, flags, d->Dimension, (unsigned long long)d->Width, d->Height, d->Format, d->Flags, layout,
+               (unsigned long)hr);
+    return hr;
 }
 
 /* ---- Descriptors (descriptors.c) ---------------------------------------
@@ -426,6 +614,11 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
     vs_meta(dev)->slots[22] = (void *)dev_create_sampler;
     vs_meta(dev)->slots[23] = (void *)dev_copy_descriptors;
     vs_meta(dev)->slots[24] = (void *)dev_copy_descriptors_simple;
+    vs_meta(dev)->slots[70] = (void *)dev_create_srv_x; /* +0x230 */
+    vs_meta(dev)->slots[62] = (void *)dev_create_compute_pso_x; /* +0x1f0 */
+    vs_meta(dev)->slots[10] = (void *)dev_create_graphics_pso;
+    vs_meta(dev)->slots[11] = (void *)dev_create_compute_pso;
+    vs_meta(dev)->slots[127] = (void *)dev_create_committed_resource3; /* +0x3f8 */
     vs_meta(dev)->slots[8] = (void *)dev_create_queue;
     vs_meta(dev)->slots[12] = (void *)dev_create_list;
     vs_log("d3d12_xs: device %p wraps backend device %p", dev, real);

@@ -161,3 +161,20 @@ out:
     }
     return hr;
 }
+
+/* Backend resource whose title VA range contains va (buffers and textures). */
+ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base) {
+    AcquireSRWLockShared(&lock);
+    ID3D12Resource *res = NULL;
+    unsigned lo = 0, hi = nranges;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        if (ranges[mid].va <= va) lo = mid + 1; else hi = mid;
+    }
+    if (lo > 0) {
+        range_ent *r = &ranges[lo - 1];
+        if (va == r->va || va < r->va + r->size) { res = r->res; *base = r->va; }
+    }
+    ReleaseSRWLockShared(&lock);
+    return res;
+}
