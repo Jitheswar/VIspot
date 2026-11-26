@@ -331,6 +331,21 @@ static LONG CALLBACK fault_report(EXCEPTION_POINTERS *ep) {
         vs_log("fault:   rax in %s, rcx in %s", ra, rc);
     }
     log_backtrace("fault", c, 24);
+    /* Diagnostics: VISPOT_FAULT_PEEK=addr[,addr...] (hex) logs the qword at each. */
+    char peek[512];
+    DWORD pn = GetEnvironmentVariableA("VISPOT_FAULT_PEEK", peek, sizeof peek);
+    if (pn && pn < sizeof peek) {
+        for (char *t = strtok(peek, ","); t; t = strtok(NULL, ",")) {
+            uint64_t a = strtoull(t, NULL, 16);
+            MEMORY_BASIC_INFORMATION mbi;
+            if (a && VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
+                !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+                vs_log("fault:   peek [%#llx] = %#llx", (unsigned long long)a,
+                       (unsigned long long)*(volatile uint64_t *)(uintptr_t)a);
+            else
+                vs_log("fault:   peek [%#llx] unreadable", (unsigned long long)a);
+        }
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

@@ -255,6 +255,24 @@ static HRESULT WINAPI dev_create_allocator(void *obj, int type, const GUID *iid,
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
+/* Device slot 16: CreateRootSignature. The title derives root signatures from
+ * each shader's PRIV chunk; a failure discards the whole graphics program. */
+static HRESULT WINAPI dev_create_root_signature(void *obj, UINT mask, const void *blob, SIZE_T len, const GUID *iid,
+                                                void **out) {
+    HRESULT hr = ID3D12Device_CreateRootSignature((ID3D12Device *)vs_real(obj), 0, blob, len, iid, out);
+    static volatile LONG n, bad;
+    LONG k = InterlockedIncrement(&n);
+    if (FAILED(hr)) {
+        LONG b = InterlockedIncrement(&bad);
+        if (vs_should_log(b))
+            vs_log("d3d12_xs: CreateRootSignature(%zu B, magic %.4s) failed %#lx [%ld of %ld failed]", (size_t)len,
+                   blob && len >= 4 ? (const char *)blob : "?", (unsigned long)hr, b, k);
+    } else if (vs_should_log(k)) {
+        vs_log("d3d12_xs: CreateRootSignature #%ld ok (%zu B)", k, (size_t)len);
+    }
+    return hr;
+}
+
 static HRESULT WINAPI dev_create_fence(void *obj, UINT64 init, D3D12_FENCE_FLAGS flags, const GUID *iid, void **out) {
     ID3D12Fence *f = NULL;
     HRESULT hr = ID3D12Device_CreateFence((ID3D12Device *)vs_real(obj), init, flags, &IID_ID3D12Fence, (void **)&f);
@@ -981,6 +999,7 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
     vs_meta(dev)->slots[8] = (void *)dev_create_queue;
     vs_meta(dev)->slots[9] = (void *)dev_create_allocator;
     vs_meta(dev)->slots[36] = (void *)dev_create_fence;
+    vs_meta(dev)->slots[16] = (void *)dev_create_root_signature;
     vs_meta(dev)->slots[12] = (void *)dev_create_list;
     vs_log("d3d12_xs: device %p wraps backend device %p", dev, real);
     *out = dev;
