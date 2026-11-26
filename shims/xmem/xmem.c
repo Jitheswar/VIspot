@@ -147,12 +147,61 @@ static LONG CALLBACK skip_int3(EXCEPTION_POINTERS *ep) {
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+/* ---- Fault reporter ---------------------------------------------------------
+ * First-chance logger for access violations: registers, fault address and an
+ * unwound backtrace with module+offset. Logs the first VISPOT_FAULT_LOG (8)
+ * faults only; never handles the exception. */
+static void frame_name(DWORD64 pc, char *out, size_t n) {
+    HMODULE m = NULL;
+    char path[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)(uintptr_t)pc, &m) && m) {
+        GetModuleFileNameA(m, path, sizeof path);
+        const char *b = strrchr(path, '\\');
+        snprintf(out, n, "%s+%#llx", b ? b + 1 : path, (unsigned long long)(pc - (DWORD64)(uintptr_t)m));
+    } else {
+        snprintf(out, n, "?");
+    }
+}
+
+static LONG CALLBACK fault_report(EXCEPTION_POINTERS *ep) {
+    EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    static volatile LONG reported;
+    if (InterlockedIncrement(&reported) > 8) return EXCEPTION_CONTINUE_SEARCH;
+    CONTEXT c = *ep->ContextRecord;
+    char name[160];
+    frame_name(c.Rip, name, sizeof name);
+    vs_log("fault: AV %s %#llx at %p (%s) rax=%#llx rbx=%#llx rcx=%#llx rdx=%#llx rsi=%#llx "
+           "rdi=%#llx r8=%#llx r9=%#llx rsp=%#llx",
+           er->ExceptionInformation[0] ? "write" : "read",
+           (unsigned long long)er->ExceptionInformation[1], er->ExceptionAddress, name,
+           c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.R8, c.R9, c.Rsp);
+    for (int i = 0; i < 24 && c.Rip; i++) {
+        DWORD64 base = 0;
+        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c.Rip, &base, NULL);
+        if (!fn) { /* leaf function: return address at [rsp] */
+            c.Rip = *(DWORD64 *)(uintptr_t)c.Rsp;
+            c.Rsp += 8;
+        } else {
+            void *hd; DWORD64 ef;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, fn, &c, &hd, &ef, NULL);
+        }
+        if (!c.Rip) break;
+        frame_name(c.Rip, name, sizeof name);
+        vs_log("fault:   #%d %p %s", i + 1, (void *)(uintptr_t)c.Rip, name);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(inst);
         char v[4];
         DWORD n = GetEnvironmentVariableA("VISPOT_SKIP_INT3", v, sizeof v);
         if (!(n == 1 && v[0] == '0')) AddVectoredExceptionHandler(1, skip_int3);
+        AddVectoredExceptionHandler(1, fault_report);
     }
     return TRUE;
 }
