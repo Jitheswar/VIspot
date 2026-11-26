@@ -47,6 +47,10 @@ Reproduce: `shims/build.sh && scripts/run.sh --timeout 150 2>&1 | grep vispot` (
 | 22 | Xbox list vtable (`analysis/d3d12x-command-list.md`): 30..54 = desktop 26..50, 61 ExecuteIndirect, 71 Write32BitValueBottomOfPipeX, 131/132 cache ops, 139 ResetX | explicit slot map; root/IA VAs translated; tests call Xbox slots (`shims/include/vs_xbox_list.h`) | done |
 | 23 | depth targets with UAV flag (Xbox-legal) -> desktop size `UINT64_MAX`; placed buffers at 4 KiB title offsets -> E_INVALIDARG (desktop needs 64 KiB) | UAV dropped on depth descs; buffers placed `delta` early, copies shifted | done |
 | 24 | Device slot 80 `WaitFrameEventX`, queue slot 35 extended list submission, queue slot 32 `PresentX` | Token 1 and one successful DXGI present of the 3840×2160 RGBA8 display plane. Window screenshot shows a black client area. | **Next:** fence slot 12 CPU completion address at `0x144fb0aef` asserts inside vkd3d-proton. Watchdog still fires at `0x142215c35`. See [presentation trace](present.md). |
+| 25 | Xbox fence slot 12 `UINT64 *GetCompletedValueAddress()`; title spins on it with MONITORX/MWAITX (Zen-only) | fences wrapped (`shims/d3d12_xs/fence.c`): watcher mirrors the completed value via SetEventOnCompletion; MONITORX/MWAITX emulated | done |
+| 26 | queue slot 16 = `Signal(fence, value)` (title evidence) -> Xbox-only 11/12, desktop 11..18 at 13..20 | queue map corrected; tests use Xbox slots | done |
+| 27 | list 72 `(va,0,0,1)` timestamp, 74 `(va,7,value,1)` 64-bit write, 71 32-bit marker into CPU memory | recorded per list, applied when the submission's internal fence completes | done |
+| 28 | first PresentX (black: draws are placeholders); then NULL program pointer in pipeline-key hash `0x140b5a5d0` from `0x140032764` | | **next** |
 
 **Rendering status:** One black frame reached the display path. Most title graphics
 pipelines remain untranslated placeholders. Sustained title presentation and visible
