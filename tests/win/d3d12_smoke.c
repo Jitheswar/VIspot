@@ -52,6 +52,31 @@ int main(int argc, char **argv) {
         ID3D12Device *again = NULL;
         CHECK(ID3D12Device_QueryInterface(dev, &IID_ID3D12Device, (void **)&again));
         if (again != dev) { printf("FAIL QI did not return wrapper\n"); return 1; }
+        /* Title (Xbox C-style) struct-return convention: ret buffer in RCX, object in RDX;
+         * aggregates <= 8 bytes come back in RAX with only `this` passed. */
+        typedef void *(*PFN_RetThis2)(void *ret, void *self, UINT a, UINT b);
+        typedef void *(*PFN_RetThis)(void *ret, void *self);
+        typedef UINT64 (*PFN_Rax)(void *self);
+        D3D12_HEAP_PROPERTIES hp = {0};
+        ((PFN_RetThis2)(*(void ***)dev)[26])(&hp, dev, 1, D3D12_HEAP_TYPE_UPLOAD);
+        /* Custom heap properties report Type=CUSTOM with a CPU-visible page property for UPLOAD. */
+        if (hp.Type != D3D12_HEAP_TYPE_CUSTOM || hp.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_UNKNOWN ||
+            hp.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE) {
+            printf("FAIL title GetCustomHeapProperties type=%d cpu=%d\n", hp.Type, hp.CPUPageProperty); return 1; }
+        D3D12_DESCRIPTOR_HEAP_DESC dd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+        ID3D12DescriptorHeap *dh = NULL;
+        CHECK(ID3D12Device_CreateDescriptorHeap(dev, &dd, &IID_ID3D12DescriptorHeap, (void **)&dh));
+        D3D12_DESCRIPTOR_HEAP_DESC got = {0};
+        ((PFN_RetThis)(*(void ***)dh)[8])(&got, dh);
+        UINT64 cpu = ((PFN_Rax)(*(void ***)dh)[9])(dh), gpu = ((PFN_Rax)(*(void ***)dh)[10])(dh);
+        if (got.NumDescriptors != 8 || !cpu || !gpu) {
+            printf("FAIL title descriptor heap getters (n=%u cpu=%llx gpu=%llx)\n", got.NumDescriptors,
+                   (unsigned long long)cpu, (unsigned long long)gpu); return 1; }
+        /* Desktop convention must keep working on the patched (non ret8) slot. */
+        D3D12_DESCRIPTOR_HEAP_DESC got2 = {0};
+        ((void *(*)(void *, void *))(*(void ***)dh)[8])(dh, &got2); /* desktop: this, ret */
+        if (got2.NumDescriptors != 8) { printf("FAIL desktop GetDesc after patch\n"); return 1; }
+        printf("PASS title-ABI struct returns (heap props, desc heap desc/cpu/gpu handles)\n");
     } else {
         CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_12_0, &IID_ID3D12Device, (void **)&dev));
     }

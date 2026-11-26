@@ -14,8 +14,14 @@
  * Phase 1 (this file): real vkd3d-proton device wrapped in an Xbox-layout
  * object; desktop-compatible slots forward, Xbox-specific slots trace.
  */
+#define COBJMACROS
 #include "vispot_shim.h"
+#include <d3d12.h>
 #include "vs_xobj.h"
+#include "d3d12_xs_internal.h"
+
+/* Struct-returning slots: Xbox titles pass (ret, this, ...); see abi.c. */
+VS_FWDSWAP(18) VS_FWDSWAP(25) VS_FWDSWAP(26) VS_FWDRET8(43)
 
 typedef HRESULT(WINAPI *PFN_CreateDevice)(void *adapter, int fl, const GUID *riid, void **out);
 typedef HRESULT(WINAPI *PFN_Serialize)(const void *desc, void **blob, void **err);
@@ -135,7 +141,10 @@ static void WINAPI queue_execute(void *obj, UINT n, void *const *lists) {
 
 static void *wrap_queue(void *real) {
     void *q = vs_xobj_new("d3d12_xs.dll", "ID3D12CommandQueueX", real, QUEUE_FORWARD_SLOTS, 0x1000);
-    if (q) vs_meta(q)->slots[10] = (void *)queue_execute;
+    if (q) {
+        vs_meta(q)->slots[10] = (void *)queue_execute;
+        vs_meta(q)->slots[18] = (void *)vs_fwdswap_18; /* GetDesc */
+    }
     return q;
 }
 
@@ -167,6 +176,37 @@ static HRESULT WINAPI dev_create_list(void *obj, UINT mask, int type, void *allo
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
+/* Creates one object of each backend type the title receives unwrapped and
+ * patches the struct-returning slots of their vtables (abi.c). */
+static void patch_backend_abi(void *real) {
+    ID3D12Device *d = (ID3D12Device *)real;
+    D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 0x10000,
+                              .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
+                              .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    D3D12_HEAP_DESC hd = {.SizeInBytes = 0x10000, .Properties = hp};
+    D3D12_DESCRIPTOR_HEAP_DESC dd = {.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                                     .NumDescriptors = 16,
+                                     .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    void *res = NULL, *heap = NULL, *dheap = NULL;
+    ID3D12Device_CreateCommittedResource(d, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                         D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, &res);
+    ID3D12Device_CreateHeap(d, &hd, &IID_ID3D12Heap, &heap);
+    ID3D12Device_CreateDescriptorHeap(d, &dd, &IID_ID3D12DescriptorHeap, &dheap);
+    static const abi_slot res_slots[] = {{10, 0} /* GetDesc */};
+    static const abi_slot heap_slots[] = {{8, 0} /* GetDesc */};
+    static const abi_slot dheap_slots[] = {{8, 0} /* GetDesc (16 B) */,
+                                           {9, 1} /* GetCPUDescriptorHandleForHeapStart (8 B) */,
+                                           {10, 1} /* GetGPUDescriptorHandleForHeapStart (8 B) */};
+    if (res) abi_patch_object(res, res_slots, 1, "ID3D12Resource");
+    else vs_log("d3d12_xs: ABI probe resource creation failed");
+    if (heap) abi_patch_object(heap, heap_slots, 1, "ID3D12Heap");
+    else vs_log("d3d12_xs: ABI probe heap creation failed");
+    if (dheap) abi_patch_object(dheap, dheap_slots, 3, "ID3D12DescriptorHeap");
+    else vs_log("d3d12_xs: ABI probe descriptor heap creation failed");
+    /* Probe objects are kept: their vtables stay patched for the process lifetime. */
+}
+
 /* Device slots that are layout-identical to desktop ID3D12Device (0..41). */
 #define DEVICE_FORWARD_SLOTS 42
 #define XOBJ_BODY 0x2000
@@ -192,6 +232,10 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
     void *dev = vs_xobj_new("d3d12_xs.dll", "ID3D12DeviceX", real, DEVICE_FORWARD_SLOTS, XOBJ_BODY);
     if (!dev) return E_OUTOFMEMORY;
     vs_meta(dev)->slots[0] = (void *)dev_query_interface;
+    vs_meta(dev)->slots[25] = (void *)vs_fwdswap_25; /* GetResourceAllocationInfo */
+    vs_meta(dev)->slots[26] = (void *)vs_fwdswap_26; /* GetCustomHeapProperties */
+    vs_meta(dev)->slots[43] = (void *)vs_fwdret8_43; /* GetAdapterLuid (LUID, 8 B in RAX) */
+    patch_backend_abi(real);
     vs_meta(dev)->slots[8] = (void *)dev_create_queue;
     vs_meta(dev)->slots[12] = (void *)dev_create_list;
     vs_log("d3d12_xs: device %p wraps backend device %p", dev, real);
@@ -214,8 +258,8 @@ __declspec(dllexport) HRESULT D3D12ConfigureVirtualMemoryX(const uint32_t *cfg) 
  * desktop D3D12 before forwarding. */
 #define DESKTOP_ROOT_FLAGS_MASK 0x0000ffffu
 
-__declspec(dllexport) HRESULT D3D12SerializeVersionedRootSignature(const void *desc, void **blob,
-                                                                   void **err) {
+__declspec(dllexport) HRESULT WINAPI D3D12SerializeVersionedRootSignature(
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc, ID3DBlob **blob, ID3DBlob **err) {
     if (!load_backend() || !p_serialize_versioned) return E_FAIL;
     if (!desc) return E_INVALIDARG;
     uint8_t copy[0x30];
@@ -229,11 +273,11 @@ __declspec(dllexport) HRESULT D3D12SerializeVersionedRootSignature(const void *d
         flags &= DESKTOP_ROOT_FLAGS_MASK;
         memcpy(copy + 0x28, &flags, 4);
     }
-    return p_serialize_versioned(copy, blob, err);
+    return p_serialize_versioned(copy, (void **)blob, (void **)err);
 }
 
-__declspec(dllexport) HRESULT D3D12CreateRootSignatureDeserializer(const void *data, SIZE_T size,
-                                                                   const GUID *riid, void **out) {
+__declspec(dllexport) HRESULT WINAPI D3D12CreateRootSignatureDeserializer(const void *data, SIZE_T size,
+                                                                         REFIID riid, void **out) {
     if (!load_backend() || !p_create_deserializer) return E_FAIL;
     return p_create_deserializer(data, size, riid, out);
 }

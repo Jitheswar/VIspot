@@ -77,6 +77,28 @@ __attribute__((used)) static void vs_xobj_log_first(void *obj, uint32_t slot, vo
             "  movq (%rcx), %rax\n  jmpq *(8*" #K ")(%rax)\n");                      \
     extern char vs_fwd_##K[];
 
+/* Swap-forward thunk for struct-returning slot K. Xbox titles declare D3D12
+ * struct returns C-style (ret = f(this, ...)): hidden return pointer in RCX,
+ * object in RDX. Desktop implementations expect this=RCX, ret=RDX. Swap,
+ * replace the wrapper with the real object and tail-jump (RAX = ret in both). */
+#define VS_FWDSWAP(K)                                                                \
+    __asm__(".text\n.p2align 4\nvs_fwdswap_" #K ":\n"                              \
+            "  xchgq %rcx, %rdx\n"                                                  \
+            "  movq -" VS_STR(VS_XMETA_SIZE) "(%rcx), %rcx\n"                        \
+            "  movq (%rcx), %rax\n  jmpq *(8*" #K ")(%rax)\n");                     \
+    extern char vs_fwdswap_##K[];
+
+/* Forward thunk for a slot returning an aggregate <= 8 bytes: the title's
+ * C-style call passes only `this` and reads RAX; the desktop implementation
+ * wants a hidden return pointer in RDX. */
+#define VS_FWDRET8(K)                                                                \
+    __asm__(".text\n.p2align 4\nvs_fwdret8_" #K ":\n"                              \
+            "  subq $0x38, %rsp\n  leaq 0x28(%rsp), %rdx\n"                          \
+            "  movq -" VS_STR(VS_XMETA_SIZE) "(%rcx), %rcx\n"                        \
+            "  movq (%rcx), %rax\n  callq *(8*" #K ")(%rax)\n"                      \
+            "  movq 0x28(%rsp), %rax\n  addq $0x38, %rsp\n  ret\n");                \
+    extern char vs_fwdret8_##K[];
+
 /* Trace slot K. */
 #define VS_XTR(K)                                                                    \
     static uint64_t vs_xtr_##K(void *obj, uint64_t a, uint64_t b, uint64_t c) {       \
