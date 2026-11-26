@@ -8,6 +8,9 @@
  */
 #include "vispot_shim.h"
 #include <malloc.h>
+#include "physmem.h"
+
+#define MEM_PHYSICAL_ 0x00400000u
 
 #define SMALL_LIMIT (64u * 1024u)
 #define SMALL_ALIGN 256u /* conservative over-alignment until encoding is confirmed */
@@ -100,6 +103,25 @@ __declspec(dllexport) void *XMemVirtualAlloc(void *addr, uint64_t size, uint32_t
     static volatile LONG calls;
     /* MEM_PHYSICAL (0x400000) / MEM_LARGE_PAGES / Xbox-only bits: plain reservation
      * for now; physical pages are mapped into it by XMemMapPhysicalPages. */
+    if (type & MEM_PHYSICAL_) {
+        void *p = phys_reserve(addr, size);
+        /* MEM_PHYSICAL | MEM_COMMIT: the title writes immediately, so back the
+         * whole range with freshly allocated (zeroed) pages. */
+        if (p && (type & MEM_COMMIT)) {
+            uint64_t n = (size + 0xffff) >> 16, got = n;
+            uint64_t *pfns = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)(n * sizeof(uint64_t)));
+            if (!pfns || !phys_alloc_pages(&got, pfns) || !phys_map(p, n, pfns)) {
+                vs_log("xmem: committing MEM_PHYSICAL range %p (%llu pages) failed", p,
+                       (unsigned long long)n);
+                p = NULL;
+            }
+            if (pfns) HeapFree(GetProcessHeap(), 0, pfns);
+        }
+        VS_INFO("xmem: XMemVirtualAlloc(%p, %#llx, type=%#x, attrs=%#llx, prot=%#x) -> %p "
+                "(MEM_PHYSICAL placeholder)", addr, (unsigned long long)size, type,
+                (unsigned long long)attrs, protect, p);
+        return p;
+    }
     uint32_t t = type & (MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN);
     if (!(t & (MEM_COMMIT | MEM_RESERVE))) t |= MEM_RESERVE;
     uint32_t pr = (t & MEM_COMMIT) ? sanitize_protect(protect) : PAGE_NOACCESS;
@@ -114,10 +136,46 @@ __declspec(dllexport) SIZE_T XMemVirtualQuery(const void *addr, MEMORY_BASIC_INF
     return VirtualQuery(addr, mbi, len);
 }
 
-VS_STUB("xmem.dll", XMemAllocatePhysicalPages, VS_E_NOTIMPL)
-VS_STUB("xmem.dll", XMemFreePhysicalPages, VS_E_NOTIMPL)
-VS_STUB("xmem.dll", XMemMapPhysicalPages, 0)
-VS_STUB("xmem.dll", XMemMapPhysicalPagesScatter, 0)
+/* Physical pages (64 KiB). Observed call (title @0x145eb2780):
+ *   XMemAllocatePhysicalPages(0x280, &pageCount, pageArray) == TRUE and
+ *   pageCount unchanged -> success. Shape mirrors Win32 AWE
+ *   AllocateUserPhysicalPages(handle, PULONG_PTR count, PULONG_PTR array) with
+ *   an attributes value in place of the process handle. Free/Map/MapScatter
+ *   mirror FreeUserPhysicalPages / MapUserPhysicalPages(Scatter); their first
+ *   calls are logged with arguments until confirmed at their call sites. */
+#define LOG_FIRST(name, ...) do { static volatile LONG n_; \
+    if (InterlockedIncrement(&n_) <= 4) vs_log("xmem: " name __VA_ARGS__); } while (0)
+
+__declspec(dllexport) BOOL XMemAllocatePhysicalPages(uint64_t attrs, uint64_t *count, uint64_t *pfns) {
+    uint64_t want = count ? *count : 0;
+    BOOL ok = phys_alloc_pages(count, pfns);
+    LOG_FIRST("XMemAllocatePhysicalPages", "(attrs=%#llx, count=%llu) -> %d (got %llu, in use %llu)",
+              (unsigned long long)attrs, (unsigned long long)want, ok,
+              (unsigned long long)(count ? *count : 0), (unsigned long long)phys_pages_in_use());
+    return ok;
+}
+
+__declspec(dllexport) BOOL XMemFreePhysicalPages(uint64_t attrs, uint64_t *count, const uint64_t *pfns) {
+    LOG_FIRST("XMemFreePhysicalPages", "(attrs=%#llx, count=%llu, pfns=%p) caller=%p",
+              (unsigned long long)attrs, (unsigned long long)(count ? *count : 0), (const void *)pfns,
+              __builtin_return_address(0));
+    return phys_free_pages(count, pfns);
+}
+
+__declspec(dllexport) BOOL XMemMapPhysicalPages(void *va, uint64_t count, const uint64_t *pfns) {
+    BOOL ok = phys_map(va, count, pfns);
+    LOG_FIRST("XMemMapPhysicalPages", "(%p, %llu, %p) -> %d caller=%p", va, (unsigned long long)count,
+              (const void *)pfns, ok, __builtin_return_address(0));
+    return ok;
+}
+
+__declspec(dllexport) BOOL XMemMapPhysicalPagesScatter(void *const *vas, uint64_t count,
+                                                       const uint64_t *pfns) {
+    BOOL ok = phys_map_scatter(vas, count, pfns);
+    LOG_FIRST("XMemMapPhysicalPagesScatter", "(%p, %llu, %p) -> %d caller=%p", (const void *)vas,
+              (unsigned long long)count, (const void *)pfns, ok, __builtin_return_address(0));
+    return ok;
+}
 VS_STUB("xmem.dll", XMemTransferMemory, VS_E_NOTIMPL)
 VS_STUB("xmem.dll", XMemGetWorkingSetStatistics, VS_E_NOTIMPL)
 VS_STUB("xmem.dll", XMemIsToolsMemAvailable, 0)
