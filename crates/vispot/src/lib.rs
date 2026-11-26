@@ -98,7 +98,9 @@ pub fn verify_pe32plus_x64(exe_path: &Path) -> Result<(), ConfigError> {
     }
     let lfanew = u32::from_le_bytes(header[0x3C..0x40].try_into().unwrap()) as usize;
     if lfanew + 26 > n || &header[lfanew..lfanew + 4] != b"PE\0\0" {
-        return Err(ConfigError::InvalidFormat("missing PE signature".to_string()));
+        return Err(ConfigError::InvalidFormat(
+            "missing PE signature".to_string(),
+        ));
     }
     let machine = u16::from_le_bytes(header[lfanew + 4..lfanew + 6].try_into().unwrap());
     let magic = u16::from_le_bytes(header[lfanew + 24..lfanew + 26].try_into().unwrap());

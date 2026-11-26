@@ -65,7 +65,11 @@ pub struct IatSlot {
 /// Lists every IAT slot (by VA relative to the preferred image base).
 pub fn iat_slots(data: &[u8]) -> Result<Vec<IatSlot>, object::Error> {
     let pe = PeFile64::parse(data)?;
-    let base = pe.nt_headers().optional_header.image_base.get(object::LittleEndian);
+    let base = pe
+        .nt_headers()
+        .optional_header
+        .image_base
+        .get(object::LittleEndian);
     let mut out = Vec::new();
     let Some(table) = pe.import_table()? else {
         return Ok(out);
@@ -88,7 +92,11 @@ pub fn iat_slots(data: &[u8]) -> Result<Vec<IatSlot>, object::Error> {
                     ImportSym::Name(String::from_utf8_lossy(n).into_owned())
                 }
             };
-            out.push(IatSlot { va: base + u64::from(iat) + i * 8, dll: dll.clone(), sym });
+            out.push(IatSlot {
+                va: base + u64::from(iat) + i * 8,
+                dll: dll.clone(),
+                sym,
+            });
             i += 1;
         }
     }
