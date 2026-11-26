@@ -22,5 +22,17 @@ cleanup() {
   done
 }
 trap cleanup EXIT
+# Analyzed programs are checkpointed so the (slow) first import of a large
+# binary happens once; later queries reuse it. Dot-free path, gitignored.
+export REA_GHIDRA_CHECKPOINT_DIR="${REA_GHIDRA_CHECKPOINT_DIR:-$root/target/rea/checkpoints}"
+mkdir -p "$REA_GHIDRA_CHECKPOINT_DIR"
+# Ghidra heap from currently available memory (40%, at least 2 GiB); no fixed size.
+if [ -z "${GHIDRA_HEADLESS_MAXMEM:-}" ]; then
+  avail_kib=$(awk '/MemAvailable/ {print $2}' /proc/meminfo)
+  heap_mib=$(( avail_kib * 4 / 10 / 1024 )); [ "$heap_mib" -lt 2048 ] && heap_mib=2048
+  export GHIDRA_HEADLESS_MAXMEM="${heap_mib}M"
+fi
+# First analysis of the ~115 MB title exe exceeds REA's 330 s default.
+export REA_GHIDRA_STARTUP_TIMEOUT_MS="${REA_GHIDRA_STARTUP_TIMEOUT_MS:-14400000}"
 PATH="$node_bin:$PATH" TMPDIR="$tmp" XDG_CACHE_HOME="$r/xdg-cache" XDG_DATA_HOME="$r/xdg-data" \
   rea "$@"

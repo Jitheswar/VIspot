@@ -6,4 +6,7 @@ out="$root/target/win-tests"; mkdir -p "$out"
 cc="${VISPOT_MINGW_CC:-x86_64-w64-mingw32-gcc}"
 "$cc" -O2 -Wall -Werror -o "$out/d3d12_smoke.exe" "$root/tests/win/d3d12_smoke.c" -ld3d12 -ldxgi -ldxguid
 "$cc" -O2 -Wall -Werror -o "$out/placeholder_probe.exe" "$root/tests/win/placeholder_probe.c"
-echo "built $out/{d3d12_smoke,placeholder_probe}.exe"
+"$cc" -O2 -Wall -Werror -o "$out/xmem_phys.exe" "$root/tests/win/xmem_phys.c"
+"$cc" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter -I"$root/shims/include" \
+  -o "$out/xgameruntime_smoke.exe" "$root/shims/xgameruntime/tests/smoke.c"
+echo "built $out/{d3d12_smoke,placeholder_probe,xmem_phys,xgameruntime_smoke}.exe"

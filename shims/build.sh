@@ -29,6 +29,6 @@ for n in "${dlls[@]}"; do
   "$cc" -shared -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -std=gnu11 -fno-strict-aliasing -I"$root/shims/include" \
     -o "$out/$name" "${srcs[@]}" "${defs[@]}" \
-    -static-libgcc -Wl,--enable-stdcall-fixup -Wl,--kill-at
+    -static-libgcc -Wl,--enable-stdcall-fixup -Wl,--kill-at -ldxguid
   echo "built $name"
 done

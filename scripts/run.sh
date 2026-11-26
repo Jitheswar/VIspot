@@ -29,11 +29,14 @@ export WINEPREFIX="$c/wineprefix"
 sys32="$WINEPREFIX/drive_c/windows/system32"
 # Xbox titles see their package at G:. Map it to the game dir, which bwrap
 # mounts read-only (a symlink inside the private prefix; nothing is copied).
-if [ ! -f "$WINEPREFIX/.vispot-init" ]; then
-  WINEDEBUG=-all wineboot -i >/dev/null 2>&1
+prefix_version=2
+if [ "$(cat "$WINEPREFIX/.vispot-init" 2>/dev/null)" != "$prefix_version" ]; then
+  [ -d "$sys32" ] || WINEDEBUG=-all wineboot -i >/dev/null 2>&1
+  # The title's device-type probe reads OEM\ConsoleMode; 0x64 = Xbox Series X.
+  WINEDEBUG=-all wine reg add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM' /v ConsoleMode /t REG_DWORD /d 0x64 /f >/dev/null 2>&1
   # Crashes print a text backtrace instead of opening winedbg's dialog.
   WINEDEBUG=-all wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1
-  touch "$WINEPREFIX/.vispot-init"
+  echo "$prefix_version" > "$WINEPREFIX/.vispot-init"
 fi
 ln -sfn "$game" "$WINEPREFIX/dosdevices/g:"
 shim_overrides=""
@@ -64,8 +67,19 @@ export MESA_SHADER_CACHE_DIR="$c/driver"
 unset DISPLAY
 if [ "$headless" = 1 ]; then unset WAYLAND_DISPLAY; fi
 
+# Windowed runs: place the game on the first free Hyprland workspace (>= 3).
+export VISPOT_RUN_ID="vispot-$$-$RANDOM"
+if [ "$headless" = 0 ]; then
+  ws=$("$root/scripts/hypr-place.sh" pick || true)
+  if [ -n "$ws" ]; then
+    echo "run.sh: game window -> Hyprland workspace $ws" >&2
+    "$root/scripts/hypr-place.sh" watch "$ws" "$VISPOT_RUN_ID" "${timeout_s/#0/3600}" &
+    trap 'kill $! 2>/dev/null' EXIT
+  fi
+fi
+
 ulimit -c 0
 cmd=(bwrap --dev-bind / / --ro-bind "$game" "$game" --unshare-net --die-with-parent
      --chdir "$c/run" wine "$@")
 if [ "$timeout_s" != 0 ]; then cmd=(timeout -k 5 "$timeout_s" "${cmd[@]}"); fi
-exec "${cmd[@]}"
+"${cmd[@]}"

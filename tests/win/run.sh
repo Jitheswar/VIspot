@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Runs every Windows-side test under the sandboxed launcher (local only:
+# needs Wine, and the GPU for d3d12_smoke). Exit status != 0 on any failure.
+set -uo pipefail
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+"$root/shims/build.sh" >/dev/null && "$root/tests/win/build.sh" >/dev/null || exit 1
+t="$root/target/win-tests"; fail=0
+run() { # name expected-pass-regex cmd...
+  local name="$1" re="$2"; shift 2
+  local out; out="$("$@" 2>&1)"; local rc=$?
+  if [ $rc -eq 0 ] && grep -qE "$re" <<<"$out" && ! grep -q '^FAIL' <<<"$out"; then
+    echo "ok   $name"
+  else
+    echo "FAIL $name (rc=$rc)"; grep -E 'FAIL|Assertion|fault:' <<<"$out" | head -5; fail=1
+  fi
+}
+R="$root/scripts/run.sh --headless --timeout 90 --"
+run placeholder_probe 'PASS placeholder probe' $R "$t/placeholder_probe.exe"
+run xmem_phys 'PASS xmem physical pages' $R "$t/xmem_phys.exe"
+run d3d12_smoke 'PASS d3d12 smoke' $R "$t/d3d12_smoke.exe"
+run d3d12_smoke_xbox 'PASS title-ABI' $R "$t/d3d12_smoke.exe" --xbox
+scratch="$(mktemp -d "$root/.cache/saves/xgr-test.XXXXXXXX")"
+run xgameruntime_smoke 'passed' env VISPOT_SAVE_DIR="$scratch" $R "$t/xgameruntime_smoke.exe"
+rm -rf -- "$scratch"
+exit $fail
