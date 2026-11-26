@@ -9,6 +9,7 @@
 #include <dxgi1_4.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 
 #define CHECK(x) do { HRESULT hr_ = (x); if (FAILED(hr_)) { \
     printf("FAIL %s -> %#lx (line %d)\n", #x, (unsigned long)hr_, __LINE__); return 1; } } while (0)
@@ -26,7 +27,10 @@ static ID3D12Resource *make_buffer(ID3D12Device *dev, D3D12_HEAP_TYPE type, UINT
     return r;
 }
 
-int main(void) {
+typedef HRESULT(WINAPI *PFN_XboxCreate)(void *, const void *, REFIID, void **);
+
+int main(int argc, char **argv) {
+    int xbox = argc > 1 && !strcmp(argv[1], "--xbox");
     IDXGIFactory4 *fac = NULL;
     CHECK(CreateDXGIFactory2(0, &IID_IDXGIFactory4, (void **)&fac));
     IDXGIAdapter1 *ad = NULL;
@@ -38,7 +42,19 @@ int main(void) {
         IDXGIAdapter1_Release(ad);
     }
     ID3D12Device *dev = NULL;
-    CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_12_0, &IID_ID3D12Device, (void **)&dev));
+    if (xbox) {
+        /* Exercise d3d12_xs: Xbox wrapper device whose desktop-compatible slots forward. */
+        HMODULE x = LoadLibraryA("d3d12_xs.dll");
+        PFN_XboxCreate create = x ? (PFN_XboxCreate)(void *)GetProcAddress(x, "D3D12XboxCreateDevice") : NULL;
+        if (!create) { printf("FAIL load d3d12_xs\n"); return 1; }
+        uint32_t params[20] = { 0x00020004, 0, 0x00100000 };
+        CHECK(create(NULL, params, &IID_ID3D12Device, (void **)&dev));
+        ID3D12Device *again = NULL;
+        CHECK(ID3D12Device_QueryInterface(dev, &IID_ID3D12Device, (void **)&again));
+        if (again != dev) { printf("FAIL QI did not return wrapper\n"); return 1; }
+    } else {
+        CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_12_0, &IID_ID3D12Device, (void **)&dev));
+    }
     D3D12_COMMAND_QUEUE_DESC qd = { .Type = D3D12_COMMAND_LIST_TYPE_DIRECT };
     ID3D12CommandQueue *q; ID3D12CommandAllocator *al; ID3D12GraphicsCommandList *cl; ID3D12Fence *f;
     CHECK(ID3D12Device_CreateCommandQueue(dev, &qd, &IID_ID3D12CommandQueue, (void **)&q));
@@ -72,6 +88,7 @@ int main(void) {
     CHECK(ID3D12Resource_Map(rb, 0, &all, (void **)&p));
     for (UINT32 i = 0; i < N / 4; i++)
         if (p[i] != i * 2654435761u) { printf("FAIL mismatch at %u\n", i); return 1; }
-    printf("PASS d3d12 smoke: device+queue+fence+copy/readback of %llu bytes\n", (unsigned long long)N);
+    printf("PASS d3d12 smoke%s: ", xbox ? " (d3d12_xs wrapper)" : "");
+    printf("device+queue+fence+copy/readback of %llu bytes\n", (unsigned long long)N);
     return 0;
 }
