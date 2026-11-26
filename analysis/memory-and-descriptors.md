@@ -72,7 +72,11 @@ call-site disassembly. Status labels: **[V]** verified at runtime, **[D]** desig
    handle → record → staging handle directly.
 6. Translated RDNA2 shaders load descriptors from table pointers, which are GPU handles.
    They map `(gpu_handle − heap_gpu_base) / 32` to the shadow heap's bindless index, the
-   same index space vkd3d-proton uses.
+   same index space vkd3d-proton uses. vkd3d's own descriptor bytes are not AMD words, so each
+   shader-visible CBV/SRV/UAV heap also gets an *AMD-slot mirror* (`vkexec.c`, fed from
+   `create_view` and `shadow_update`). Buffer views become raw V#s over the backend VA, and
+   2D image views go into a bindless Vulkan set at the same index
+   ([rdna2-translator.md](rdna2-translator.md) §8).
 7. Open questions:
    - Whether the title also composes raw AMD T#/V#/S# words itself, which would need
      decoding. No evidence so far.

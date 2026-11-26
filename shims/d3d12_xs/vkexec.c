@@ -1,0 +1,838 @@
+/* d3d12_xs RDNA2 compute executor (MIT OR Apache-2.0), clean-room.
+ * See vkexec.h and analysis/rdna2-translator.md ("In-title execution").
+ *
+ * - Interop: vkd3d-proton's ID3D12DXVKInteropDevice1 (QueryInterface on the
+ *   backend device). Only the interface IDs and vtable order are used (no
+ *   vkd3d-proton header is included). Vulkan is called through vulkan-1.dll
+ *   (Wine's winevulkan) on vkd3d-proton's own VkDevice.
+ * - Translation: vispot_rdna2.dll (cache-first, .cache/shaders). Shader bytes
+ *   are only passed in memory; nothing but the derived SPIR-V cache is written.
+ * - Descriptors: every shader-visible CBV_SRV_UAV shadow heap gets an "AMD
+ *   slot" mirror (32 B per slot, same index): buffer views hold a raw V# whose
+ *   base is the backend GPU VA (vkd3d-proton VAs are Vulkan buffer device
+ *   addresses; verified at first use), and image views are written into a
+ *   bindless descriptor set (abi.rs set 0) at the slot index. Mirrors are
+ *   materialised on the first translated dispatch that references the heap.
+ * - Dispatch: recorded into the backend list's VkCommandBuffer between
+ *   BeginVkCommandBufferInterop / EndVkCommandBufferInterop, which make
+ *   vkd3d-proton end any render pass and re-emit its own state afterwards.
+ */
+#define COBJMACROS
+#define VK_NO_PROTOTYPES
+#include "vispot_shim.h"
+#include <d3d12.h>
+#include <vulkan/vulkan.h>
+#include "vs_xobj.h"
+#include "d3d12_xs_internal.h"
+#include "vkexec.h"
+
+#define SLOT 32u
+#define MAX_ROOT 64u
+#define MAX_BINDINGS 32u
+
+/* ---- vispot_rdna2.dll C ABI (crates/vispot-rdna2-capi) ------------------ */
+#define VR2_ABI 1u
+enum { VR2_OK = 0, VR2_NOT_ACCC = 1, VR2_PARSE_ERROR = 2, VR2_UNSUPPORTED = 3 };
+enum { VR2_BIND_SRV_TABLE, VR2_BIND_UAV_TABLE, VR2_BIND_ROOT_CBV, VR2_BIND_STATIC_SAMPLER, VR2_BIND_OTHER };
+typedef struct vr2_module vr2_module;
+typedef struct {
+    uint32_t local_size[3], subgroup_size, wave_size, lanes_per_invocation, lds_bytes, user_sgprs, nbindings,
+        nsamplers, from_cache, fourcc[8];
+} vr2_info;
+typedef struct {
+    uint32_t kind, user_sgpr, root_param, reg, table_byte_offset, dimension;
+} vr2_binding;
+static struct {
+    uint32_t (*abi_version)(void);
+    const char *(*last_error)(void);
+    int (*translate)(const void *, size_t, int, const char *, vr2_module **);
+    void (*info)(const vr2_module *, vr2_info *);
+    const uint32_t *(*words)(const vr2_module *, size_t *);
+    int (*binding)(const vr2_module *, uint32_t, vr2_binding *);
+    void (*free)(vr2_module *);
+} vr2;
+
+/* ---- vkd3d-proton interop (interface IDs + vtable order only) ----------- */
+static const GUID IID_DXVKInteropDevice1 = {0x902d8115, 0x59eb, 0x4406, {0x95, 0x18, 0xfe, 0x00, 0xf9, 0x91, 0xee, 0x65}};
+enum { IOP_GET_DEVICE_FEATURES = 6, IOP_GET_VULKAN_HANDLES = 7, IOP_GET_IMAGE_LAYOUT = 9,
+       IOP_GET_RESOURCE_INFO1 = 13, IOP_BEGIN_CB = 16, IOP_END_CB = 17 };
+typedef HRESULT(WINAPI *PFN_IopFeatures)(void *, const VkPhysicalDeviceFeatures2 **);
+typedef HRESULT(WINAPI *PFN_IopHandles)(void *, VkInstance *, VkPhysicalDevice *, VkDevice *);
+typedef void(WINAPI *PFN_IopLayout)(void *, ID3D12Resource *, D3D12_RESOURCE_STATES, VkImageLayout *);
+typedef HRESULT(WINAPI *PFN_IopResInfo1)(void *, ID3D12Resource *, UINT64 *, UINT64 *, VkFormat *);
+typedef HRESULT(WINAPI *PFN_IopBegin)(void *, ID3D12CommandList *, VkCommandBuffer *);
+typedef HRESULT(WINAPI *PFN_IopEnd)(void *, ID3D12CommandList *);
+#define IOP(T, slot) ((T)(*(void ***)g.interop)[slot])
+
+/* ---- global state ------------------------------------------------------- */
+#define VK_DEVICE_FNS(X)                                                                                        \
+    X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkCreatePipelineLayout) \
+    X(vkCreateComputePipelines) X(vkCreatePipelineCache) X(vkCreateDescriptorPool) X(vkAllocateDescriptorSets) \
+    X(vkUpdateDescriptorSets) X(vkCreateImageView) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets)            \
+    X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkGetBufferDeviceAddress)
+#define DECL_FN(f) PFN_##f f;
+static struct {
+    int ok;
+    ID3D12Device *dev;
+    void *interop;
+    VkInstance inst;
+    VkPhysicalDevice phys;
+    VkDevice vk;
+    PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2;
+    VK_DEVICE_FNS(DECL_FN)
+    int ftz32, subgroup_ctl, full_subgroups;
+    uint32_t subgroup_size, max_images;
+    UINT inc;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout layout;
+    VkPipelineCache pcache;
+    char cache_dir[1024];
+    vkx_heap *null_heap;
+    int va_checked;
+} g;
+
+static volatile LONG n_translated, n_placeholder, n_dispatched, n_skipped;
+
+/* ---- views (indexed by descriptors.c view id; chunked, never moves) ----- */
+typedef struct {
+    uint32_t w[8];               /* AMD slot image (V# for buffer views) */
+    VkImageView view[3];         /* abi.rs bindings 0 sampled, 1 storage, 2 storage r32ui */
+    VkImageLayout layout[3];
+} vview;
+#define VCHUNK 65536u
+static vview *vchunk[65536];
+static SRWLOCK vlock = SRWLOCK_INIT;
+
+static vview *view_get(uint32_t id, int create) {
+    uint32_t c = id / VCHUNK;
+    if (c >= sizeof vchunk / sizeof vchunk[0]) return NULL;
+    vview *p = vchunk[c];
+    if (!p && create) {
+        AcquireSRWLockExclusive(&vlock);
+        if (!vchunk[c])
+            vchunk[c] = VirtualAlloc(NULL, VCHUNK * sizeof(vview), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        p = vchunk[c];
+        ReleaseSRWLockExclusive(&vlock);
+    }
+    return p ? &p[id % VCHUNK] : NULL;
+}
+
+/* ---- heaps --------------------------------------------------------------- */
+struct vkx_heap {
+    uint64_t gpu_start;
+    uint32_t n;
+    uint32_t *slot_id; /* view id per slot */
+    SRWLOCK lk;
+    int live, failed;
+    ID3D12Resource *mirror;
+    uint8_t *map;
+    uint64_t mirror_va;
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+};
+static vkx_heap *heaps[1024];
+static volatile LONG nheaps;
+
+static vkx_heap *heap_for(uint64_t gpu) {
+    LONG n = nheaps;
+    for (LONG i = 0; i < n; i++) {
+        vkx_heap *h = heaps[i];
+        if (h && h != g.null_heap && gpu >= h->gpu_start && gpu < h->gpu_start + (uint64_t)h->n * g.inc) return h;
+    }
+    return NULL;
+}
+
+/* ---- per-list root state (open-addressing map keyed by list object) ----- */
+typedef struct {
+    void *list;
+    void *pso;
+    uint64_t table[MAX_ROOT], cbv[MAX_ROOT];
+} lstate;
+static lstate **lmap;
+static uint32_t lcap, lcount;
+static SRWLOCK llock = SRWLOCK_INIT;
+
+static uint32_t lhash(void *p, uint32_t cap) { return (uint32_t)(((uintptr_t)p >> 4) * 0x9e3779b1u) & (cap - 1); }
+
+static lstate *list_state(void *list, int create) {
+    AcquireSRWLockShared(&llock);
+    lstate *found = NULL;
+    for (uint32_t i = lcap ? lhash(list, lcap) : 0, k = 0; k < lcap; k++, i = (i + 1) & (lcap - 1)) {
+        if (!lmap[i]) break;
+        if (lmap[i]->list == list) { found = lmap[i]; break; }
+    }
+    ReleaseSRWLockShared(&llock);
+    if (found || !create) return found;
+    lstate *s = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *s);
+    if (!s) return NULL;
+    s->list = list;
+    AcquireSRWLockExclusive(&llock);
+    if ((lcount + 1) * 2 > lcap) {
+        uint32_t cap = lcap ? lcap * 2 : 256;
+        lstate **m = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap * sizeof *m);
+        if (!m) { ReleaseSRWLockExclusive(&llock); HeapFree(GetProcessHeap(), 0, s); return NULL; }
+        for (uint32_t i = 0; i < lcap; i++)
+            if (lmap[i]) {
+                uint32_t j = lhash(lmap[i]->list, cap);
+                while (m[j]) j = (j + 1) & (cap - 1);
+                m[j] = lmap[i];
+            }
+        HeapFree(GetProcessHeap(), 0, lmap);
+        lmap = m;
+        lcap = cap;
+    }
+    uint32_t j = lhash(list, lcap);
+    while (lmap[j] && lmap[j]->list != list) j = (j + 1) & (lcap - 1);
+    if (lmap[j]) { HeapFree(GetProcessHeap(), 0, s); s = lmap[j]; }
+    else { lmap[j] = s; lcount++; }
+    ReleaseSRWLockExclusive(&llock);
+    return s;
+}
+
+/* ---- init ---------------------------------------------------------------- */
+static void cache_dir_init(void) {
+    char v[900];
+    DWORD n = GetEnvironmentVariableA("VISPOT_SHADER_CACHE", v, sizeof v);
+    if (n && n < sizeof v) { snprintf(g.cache_dir, sizeof g.cache_dir, "%s", v); return; }
+    /* Launcher sets VKD3D_SHADER_CACHE_PATH=<repo>/.cache/pipelines (Unix path):
+     * the SPIR-V cache is its sibling .cache/shaders, reached through Z:. */
+    n = GetEnvironmentVariableA("VKD3D_SHADER_CACHE_PATH", v, sizeof v);
+    if (!n || n >= sizeof v) { g.cache_dir[0] = 0; return; }
+    char *slash = strrchr(v, '/');
+    if (slash) *slash = 0;
+    snprintf(g.cache_dir, sizeof g.cache_dir, "%s%s/shaders", v[0] == '/' ? "Z:" : "", v);
+    for (char *p = g.cache_dir; *p; p++) if (*p == '/') *p = '\\';
+}
+
+static int load_vr2(void) {
+    HMODULE m = LoadLibraryA("vispot_rdna2.dll");
+    if (!m) { vs_log("d3d12_xs: RDNA2 executor: vispot_rdna2.dll not found (%lu)", GetLastError()); return 0; }
+#define LOAD(field, name) if (!(*(void **)&vr2.field = (void *)GetProcAddress(m, name))) return 0;
+    LOAD(abi_version, "vr2_abi_version") LOAD(last_error, "vr2_last_error") LOAD(translate, "vr2_translate")
+    LOAD(info, "vr2_info") LOAD(words, "vr2_words") LOAD(binding, "vr2_binding") LOAD(free, "vr2_free")
+#undef LOAD
+    if (vr2.abi_version() != VR2_ABI) {
+        vs_log("d3d12_xs: RDNA2 executor: vispot_rdna2.dll translator ABI %u, expected %u", vr2.abi_version(), VR2_ABI);
+        return 0;
+    }
+    return 1;
+}
+
+/* Walks the enabled-feature chain vkd3d-proton created its device with. */
+static void scan_features(const VkPhysicalDeviceFeatures2 *f, int *uab, int *bda) {
+    *uab = *bda = 0;
+    for (const VkBaseInStructure *s = f ? (const VkBaseInStructure *)f->pNext : NULL; s; s = s->pNext) {
+        switch ((int)s->sType) {
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
+            const VkPhysicalDeviceVulkan13Features *v = (const void *)s;
+            g.subgroup_ctl |= !!v->subgroupSizeControl;
+            g.full_subgroups |= !!v->computeFullSubgroups;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: {
+            const VkPhysicalDeviceSubgroupSizeControlFeatures *v = (const void *)s;
+            g.subgroup_ctl |= !!v->subgroupSizeControl;
+            g.full_subgroups |= !!v->computeFullSubgroups;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
+            const VkPhysicalDeviceVulkan12Features *v = (const void *)s;
+            *uab |= v->descriptorBindingPartiallyBound && v->descriptorBindingSampledImageUpdateAfterBind &&
+                    v->descriptorBindingStorageImageUpdateAfterBind && v->runtimeDescriptorArray;
+            *bda |= !!v->bufferDeviceAddress;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: {
+            const VkPhysicalDeviceDescriptorIndexingFeatures *v = (const void *)s;
+            *uab |= v->descriptorBindingPartiallyBound && v->descriptorBindingSampledImageUpdateAfterBind &&
+                    v->descriptorBindingStorageImageUpdateAfterBind && v->runtimeDescriptorArray;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES: {
+            *bda |= !!((const VkPhysicalDeviceBufferDeviceAddressFeatures *)(const void *)s)->bufferDeviceAddress;
+            break;
+        }
+        default: break;
+        }
+    }
+}
+
+static uint32_t umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
+
+void vkx_init(void *real_device) {
+    char v[8];
+    if (GetEnvironmentVariableA("VISPOT_RDNA2", v, sizeof v) == 1 && v[0] == '0') {
+        vs_log("d3d12_xs: RDNA2 executor disabled (VISPOT_RDNA2=0)");
+        return;
+    }
+    g.dev = real_device;
+    g.inc = ID3D12Device_GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (FAILED(ID3D12Device_QueryInterface(g.dev, &IID_DXVKInteropDevice1, &g.interop))) {
+        vs_log("d3d12_xs: RDNA2 executor: backend has no ID3D12DXVKInteropDevice1 (needs vkd3d-proton >= 2.13)");
+        return;
+    }
+    if (FAILED(IOP(PFN_IopHandles, IOP_GET_VULKAN_HANDLES)(g.interop, &g.inst, &g.phys, &g.vk)) || !g.vk) {
+        vs_log("d3d12_xs: RDNA2 executor: GetVulkanHandles failed");
+        return;
+    }
+    HMODULE vkm = GetModuleHandleA("vulkan-1.dll");
+    if (!vkm) vkm = LoadLibraryA("vulkan-1.dll");
+    PFN_vkGetInstanceProcAddr gipa = vkm ? (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(vkm, "vkGetInstanceProcAddr") : NULL;
+    PFN_vkGetDeviceProcAddr gdpa = gipa ? (PFN_vkGetDeviceProcAddr)(void *)gipa(g.inst, "vkGetDeviceProcAddr") : NULL;
+    if (!gdpa) { vs_log("d3d12_xs: RDNA2 executor: vulkan-1.dll entry points unavailable"); return; }
+    g.vkGetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)(void *)gipa(g.inst, "vkGetPhysicalDeviceProperties2");
+#define LOAD_FN(f) if (!(g.f = (PFN_##f)(void *)gdpa(g.vk, #f))) { vs_log("d3d12_xs: RDNA2 executor: no " #f); return; }
+    VK_DEVICE_FNS(LOAD_FN)
+#undef LOAD_FN
+    if (!g.vkGetPhysicalDeviceProperties2) return;
+    VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+    VkPhysicalDeviceVulkan12Properties p12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES, .pNext = &p13};
+    VkPhysicalDeviceVulkan11Properties p11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, .pNext = &p12};
+    VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p11};
+    g.vkGetPhysicalDeviceProperties2(g.phys, &p);
+    const VkPhysicalDeviceFeatures2 *feat = NULL;
+    IOP(PFN_IopFeatures, IOP_GET_DEVICE_FEATURES)(g.interop, &feat);
+    int uab = 0, bda = 0;
+    scan_features(feat, &uab, &bda);
+    if (!(p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT)) g.subgroup_ctl = 0;
+    g.subgroup_size = p11.subgroupSize;
+    g.ftz32 = !!p12.shaderDenormFlushToZeroFloat32;
+    /* Bindless image arrays: as large as the device allows, capped at the
+     * desktop D3D12 shader-visible heap size (the shadow heaps' own limit). */
+    g.max_images = umin(umin(p12.maxDescriptorSetUpdateAfterBindSampledImages,
+                             p12.maxDescriptorSetUpdateAfterBindStorageImages / 2),
+                        umin(umin(p12.maxPerStageDescriptorUpdateAfterBindSampledImages,
+                                  p12.maxPerStageDescriptorUpdateAfterBindStorageImages / 2),
+                             umin((p12.maxPerStageUpdateAfterBindResources - 1) / 3, 1000000u)));
+    vs_log("d3d12_xs: RDNA2 executor: VkDevice %p (%s), subgroup %u (control %d, full %d), ftz32 %d, "
+           "update-after-bind %d, BDA %d, bindless images %u, CBV/SRV/UAV increment %u",
+           (void *)g.vk, p.properties.deviceName, g.subgroup_size, g.subgroup_ctl, g.full_subgroups, g.ftz32, uab,
+           bda, g.max_images, g.inc);
+    if (!uab || !bda || !g.max_images) { vs_log("d3d12_xs: RDNA2 executor: required device features not enabled"); return; }
+    if (!load_vr2()) { vs_log("d3d12_xs: RDNA2 executor: vispot_rdna2.dll unusable"); return; }
+    cache_dir_init();
+
+    VkDescriptorSetLayoutBinding b[4] = {
+        {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, g.max_images, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, g.max_images, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, g.max_images, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+        /* Static samplers are not supported yet (such PSOs stay placeholders). */
+        {3, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+    };
+    const VkDescriptorBindingFlags img = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                                         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                                         VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+    VkDescriptorBindingFlags bf[4] = {img, img, img, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT};
+    VkDescriptorSetLayoutBindingFlagsCreateInfo bfi = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, .bindingCount = 4, .pBindingFlags = bf};
+    VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                           .pNext = &bfi,
+                                           .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+                                           .bindingCount = 4,
+                                           .pBindings = b};
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 80 /* abi.rs PC_SIZE */};
+    VkResult r = g.vkCreateDescriptorSetLayout(g.vk, &dci, NULL, &g.dsl);
+    if (r == VK_SUCCESS) {
+        VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                          .pSetLayouts = &g.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
+        r = g.vkCreatePipelineLayout(g.vk, &pli, NULL, &g.layout);
+    }
+    VkPipelineCacheCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    if (r == VK_SUCCESS) r = g.vkCreatePipelineCache(g.vk, &pci, NULL, &g.pcache);
+    if (r != VK_SUCCESS) { vs_log("d3d12_xs: RDNA2 executor: layout creation failed (%d)", r); return; }
+    g.ok = 1;
+    g.null_heap = vkx_heap_create(0, 1);
+    vs_log("d3d12_xs: RDNA2 executor ready (translator ABI %u, SPIR-V cache %s)", VR2_ABI,
+           g.cache_dir[0] ? g.cache_dir : "(none)");
+}
+
+/* ---- view encoding ------------------------------------------------------- */
+static UINT fmt_bytes(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT:
+    case DXGI_FORMAT_R32G32B32A32_SINT: return 16;
+    case DXGI_FORMAT_R32G32B32_TYPELESS: case DXGI_FORMAT_R32G32B32_FLOAT: case DXGI_FORMAT_R32G32B32_UINT:
+    case DXGI_FORMAT_R32G32B32_SINT: return 12;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SNORM: case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_R32G32_SINT: return 8;
+    case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_UNORM:
+    case DXGI_FORMAT_R16G16_UINT: case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R16G16_SINT:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UINT:
+    case DXGI_FORMAT_R8G8B8A8_SNORM: case DXGI_FORMAT_R8G8B8A8_SINT: case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_UINT: case DXGI_FORMAT_R11G11B10_FLOAT: case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT:
+        return 4;
+    case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SNORM: case DXGI_FORMAT_R16_SINT: case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_UINT:
+        return 2;
+    case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_SINT: return 1;
+    default: return 0;
+    }
+}
+
+static VkFormat vk_format(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: return VK_FORMAT_R32G32B32A32_SFLOAT;
+    case DXGI_FORMAT_R32G32B32A32_UINT: return VK_FORMAT_R32G32B32A32_UINT;
+    case DXGI_FORMAT_R32G32B32A32_SINT: return VK_FORMAT_R32G32B32A32_SINT;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case DXGI_FORMAT_R16G16B16A16_UNORM: return VK_FORMAT_R16G16B16A16_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_SNORM: return VK_FORMAT_R16G16B16A16_SNORM;
+    case DXGI_FORMAT_R16G16B16A16_UINT: return VK_FORMAT_R16G16B16A16_UINT;
+    case DXGI_FORMAT_R32G32_FLOAT: return VK_FORMAT_R32G32_SFLOAT;
+    case DXGI_FORMAT_R32G32_UINT: return VK_FORMAT_R32G32_UINT;
+    case DXGI_FORMAT_R10G10B10A2_UNORM: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case DXGI_FORMAT_R11G11B10_FLOAT: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    case DXGI_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return VK_FORMAT_R8G8B8A8_SRGB;
+    case DXGI_FORMAT_R8G8B8A8_SNORM: return VK_FORMAT_R8G8B8A8_SNORM;
+    case DXGI_FORMAT_R8G8B8A8_UINT: return VK_FORMAT_R8G8B8A8_UINT;
+    case DXGI_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return VK_FORMAT_B8G8R8A8_SRGB;
+    case DXGI_FORMAT_R16G16_FLOAT: return VK_FORMAT_R16G16_SFLOAT;
+    case DXGI_FORMAT_R16G16_UNORM: return VK_FORMAT_R16G16_UNORM;
+    case DXGI_FORMAT_R16G16_UINT: return VK_FORMAT_R16G16_UINT;
+    case DXGI_FORMAT_R32_FLOAT: return VK_FORMAT_R32_SFLOAT;
+    case DXGI_FORMAT_R32_UINT: return VK_FORMAT_R32_UINT;
+    case DXGI_FORMAT_R32_SINT: return VK_FORMAT_R32_SINT;
+    case DXGI_FORMAT_R8G8_UNORM: return VK_FORMAT_R8G8_UNORM;
+    case DXGI_FORMAT_R16_FLOAT: return VK_FORMAT_R16_SFLOAT;
+    case DXGI_FORMAT_R16_UNORM: return VK_FORMAT_R16_UNORM;
+    case DXGI_FORMAT_R16_UINT: return VK_FORMAT_R16_UINT;
+    case DXGI_FORMAT_R8_UNORM: return VK_FORMAT_R8_UNORM;
+    case DXGI_FORMAT_R8_UINT: return VK_FORMAT_R8_UINT;
+    default: return VK_FORMAT_UNDEFINED;
+    }
+}
+
+static int is_depth(VkFormat f) {
+    return f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_D24_UNORM_S8_UINT ||
+           f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_X8_D24_UNORM_PACK32;
+}
+
+static void unsupported_view(const char *what, int dim) {
+    static volatile LONG n;
+    LONG k = InterlockedIncrement(&n);
+    if (vs_should_log(k)) vs_log("d3d12_xs: RDNA2 executor: %s view dimension %d not mirrored (#%ld)", what, dim, k);
+}
+
+static void encode_buffer(vview *v, uint64_t va, uint64_t size) {
+    if (va >> 48 || size > 0xffffffffu) {
+        static volatile LONG n;
+        if (vs_should_log(InterlockedIncrement(&n)))
+            vs_log("d3d12_xs: RDNA2 executor: buffer view va %#llx size %llu outside V# range", (unsigned long long)va,
+                   (unsigned long long)size);
+        return;
+    }
+    v->w[0] = (uint32_t)va;
+    v->w[1] = (uint32_t)(va >> 32) & 0xffff;
+    v->w[2] = (uint32_t)size;
+    v->w[3] = 0x31016facu; /* abi.rs RAW_VSHARP_WORD3 */
+}
+
+/* Image view for binding `b` (0 sampled, 1 storage float, 2 storage r32ui). */
+static void encode_image(vview *v, ID3D12Resource *res, DXGI_FORMAT vf, UINT mip, UINT levels, UINT swz, int storage) {
+    UINT64 handle = 0, off = 0;
+    VkFormat rf = VK_FORMAT_UNDEFINED;
+    if (FAILED(IOP(PFN_IopResInfo1, IOP_GET_RESOURCE_INFO1)(g.interop, res, &handle, &off, &rf)) || !handle) return;
+    VkFormat f = is_depth(rf) ? rf : vk_format(vf);
+    if (f == VK_FORMAT_UNDEFINED) f = rf;
+    int b = !storage ? 0 : (f == VK_FORMAT_R32_UINT || f == VK_FORMAT_R32_SINT) ? 2 : 1;
+    if (b == 2) f = VK_FORMAT_R32_UINT;
+    static const VkComponentSwizzle sw[6] = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B,
+                                             VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE};
+    VkImageViewUsageCreateInfo usage = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+                                        .usage = storage ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT};
+    VkImageViewCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .pNext = &usage,
+        .image = (VkImage)(uintptr_t)handle,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = f,
+        .subresourceRange = {is_depth(f) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, mip,
+                             levels == (UINT)-1 ? VK_REMAINING_MIP_LEVELS : (levels ? levels : 1), 0, 1},
+    };
+    if (!storage) {
+        VkComponentSwizzle *c[4] = {&ci.components.r, &ci.components.g, &ci.components.b, &ci.components.a};
+        for (int k = 0; k < 4; k++) {
+            UINT s = (swz >> (3 * k)) & 7;
+            *c[k] = s < 6 ? sw[s] : VK_COMPONENT_SWIZZLE_IDENTITY;
+        }
+    }
+    VkImageView view = VK_NULL_HANDLE;
+    VkResult r = g.vkCreateImageView(g.vk, &ci, NULL, &view);
+    if (r != VK_SUCCESS) {
+        static volatile LONG n;
+        if (vs_should_log(InterlockedIncrement(&n)))
+            vs_log("d3d12_xs: RDNA2 executor: vkCreateImageView(fmt %d, dxgi %d, storage %d) -> %d", f, vf, storage, r);
+        return;
+    }
+    VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
+    if (!storage)
+        IOP(PFN_IopLayout, IOP_GET_IMAGE_LAYOUT)(g.interop, res,
+                                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &layout);
+    v->view[b] = view;
+    v->layout[b] = layout;
+}
+
+/* Default (NULL-desc) view: Texture2D over the whole resource. */
+static int res_is_tex2d(ID3D12Resource *res, DXGI_FORMAT *fmt) {
+    D3D12_RESOURCE_DESC d;
+    void **vt = *(void ***)res;
+    void *fn = abi_original(vt, 10);
+    ((D3D12_RESOURCE_DESC * (WINAPI *)(void *, D3D12_RESOURCE_DESC *))(fn ? fn : vt[10]))(res, &d);
+    *fmt = d.Format;
+    return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1;
+}
+
+void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const void *c) {
+    if (!g.ok) return;
+    vview *v = view_get(id, 1);
+    if (!v) return;
+    memset(v, 0, sizeof *v);
+    ID3D12Resource *res = (ID3D12Resource *)a;
+    DXGI_FORMAT df;
+    if (kind == 0) { /* CBV: BufferLocation already translated to a backend VA */
+        const D3D12_CONSTANT_BUFFER_VIEW_DESC *d = a;
+        if (d && d->BufferLocation) encode_buffer(v, d->BufferLocation, d->SizeInBytes);
+    } else if (kind == 1) {
+        const D3D12_SHADER_RESOURCE_VIEW_DESC *d = b;
+        if (!res) return; /* null descriptor: zero V# (num_records 0) */
+        if (!d) {
+            if (res_is_tex2d(res, &df)) encode_image(v, res, df, 0, (UINT)-1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
+            else unsupported_view("SRV(default)", -1);
+        } else if (d->ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+            UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride
+                          : (d->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4 : fmt_bytes(d->Format);
+            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + d->Buffer.FirstElement * stride,
+                          (uint64_t)d->Buffer.NumElements * stride);
+        } else if (d->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+            encode_image(v, res, d->Format, d->Texture2D.MostDetailedMip, d->Texture2D.MipLevels,
+                         d->Shader4ComponentMapping, 0);
+        } else unsupported_view("SRV", d->ViewDimension);
+    } else if (kind == 2) {
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC *d = c;
+        if (!res) return;
+        if (!d) {
+            if (res_is_tex2d(res, &df)) encode_image(v, res, df, 0, 1, 0, 1);
+            else unsupported_view("UAV(default)", -1);
+        } else if (d->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+            UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride
+                          : (d->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) ? 4 : fmt_bytes(d->Format);
+            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + d->Buffer.FirstElement * stride,
+                          (uint64_t)d->Buffer.NumElements * stride);
+        } else if (d->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D) {
+            encode_image(v, res, d->Format, d->Texture2D.MipSlice, 1, 0, 1);
+        } else unsupported_view("UAV", d->ViewDimension);
+    }
+}
+
+/* ---- heap mirrors ---------------------------------------------------------- */
+vkx_heap *vkx_heap_create(uint64_t gpu_start, uint32_t n) {
+    if (!g.ok || !n) return NULL;
+    vkx_heap *h = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *h);
+    if (!h) return NULL;
+    h->gpu_start = gpu_start;
+    h->n = n;
+    InitializeSRWLock(&h->lk);
+    h->slot_id = VirtualAlloc(NULL, (SIZE_T)n * sizeof(uint32_t), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!h->slot_id) { HeapFree(GetProcessHeap(), 0, h); return NULL; }
+    LONG k = InterlockedIncrement(&nheaps) - 1;
+    if (k >= (LONG)(sizeof heaps / sizeof heaps[0])) { InterlockedDecrement(&nheaps); return h; }
+    heaps[k] = h;
+    return h;
+}
+
+/* Writes slot `index` of a live heap. Caller holds h->lk. */
+static void write_slot(vkx_heap *h, uint32_t index, uint32_t id) {
+    static const vview zero;
+    const vview *v = id ? view_get(id, 0) : NULL;
+    if (!v) v = &zero;
+    memcpy(h->map + (uint64_t)index * SLOT, v->w, SLOT);
+    if (index >= g.max_images) return;
+    VkDescriptorImageInfo ii[3];
+    VkWriteDescriptorSet w[3];
+    uint32_t nw = 0;
+    for (uint32_t b = 0; b < 3; b++) {
+        if (!v->view[b]) continue;
+        ii[nw] = (VkDescriptorImageInfo){VK_NULL_HANDLE, v->view[b], v->layout[b]};
+        w[nw] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = h->set,
+                                       .dstBinding = b, .dstArrayElement = index, .descriptorCount = 1,
+                                       .descriptorType = b ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                       .pImageInfo = &ii[nw]};
+        nw++;
+    }
+    if (nw) g.vkUpdateDescriptorSets(g.vk, nw, w, 0, NULL);
+}
+
+void vkx_heap_slot(vkx_heap *h, uint32_t index, uint32_t id) {
+    if (!h || index >= h->n) return;
+    AcquireSRWLockExclusive(&h->lk);
+    h->slot_id[index] = id;
+    if (h->live) write_slot(h, index, id);
+    ReleaseSRWLockExclusive(&h->lk);
+}
+
+/* Checks once that backend GPU VAs are Vulkan buffer device addresses. */
+static int check_va_is_bda(ID3D12Resource *res, uint64_t va) {
+    UINT64 handle = 0, off = 0;
+    VkFormat f;
+    if (FAILED(IOP(PFN_IopResInfo1, IOP_GET_RESOURCE_INFO1)(g.interop, res, &handle, &off, &f)) || !handle) return 0;
+    VkBufferDeviceAddressInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = (VkBuffer)(uintptr_t)handle};
+    uint64_t bda = g.vkGetBufferDeviceAddress(g.vk, &bi) + off;
+    vs_log("d3d12_xs: RDNA2 executor: GetGPUVirtualAddress %#llx vs buffer device address %#llx -> %s",
+           (unsigned long long)va, (unsigned long long)bda, va == bda ? "identical" : "MISMATCH");
+    return va == bda;
+}
+
+static int materialize(vkx_heap *h) {
+    if (h->live) return 1;
+    AcquireSRWLockExclusive(&h->lk);
+    if (!h->live && !h->failed) {
+        h->failed = 1;
+        D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_UPLOAD};
+        D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = (UINT64)h->n * SLOT,
+                                  .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+                                  .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        HRESULT hr = ID3D12Device_CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                          D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource,
+                                                          (void **)&h->mirror);
+        if (SUCCEEDED(hr)) hr = ID3D12Resource_Map(h->mirror, 0, NULL, (void **)&h->map);
+        if (SUCCEEDED(hr)) {
+            h->mirror_va = ID3D12Resource_GetGPUVirtualAddress(h->mirror);
+            if (!g.va_checked) {
+                g.va_checked = check_va_is_bda(h->mirror, h->mirror_va) ? 1 : -1;
+            }
+            if (g.va_checked < 0) hr = E_FAIL;
+        }
+        uint32_t ni = umin(h->n, g.max_images);
+        VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, g.max_images},
+                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * g.max_images},
+                                      {VK_DESCRIPTOR_TYPE_SAMPLER, 1}};
+        VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                         .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+                                         .maxSets = 1, .poolSizeCount = 3, .pPoolSizes = ps};
+        VkResult r = SUCCEEDED(hr) ? g.vkCreateDescriptorPool(g.vk, &pi, NULL, &h->pool) : VK_ERROR_UNKNOWN;
+        if (r == VK_SUCCESS) {
+            VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                              .descriptorPool = h->pool, .descriptorSetCount = 1, .pSetLayouts = &g.dsl};
+            r = g.vkAllocateDescriptorSets(g.vk, &ai, &h->set);
+        }
+        if (r == VK_SUCCESS) {
+            h->live = 1;
+            h->failed = 0;
+            uint32_t used = 0;
+            for (uint32_t i = 0; i < h->n; i++) {
+                write_slot(h, i, h->slot_id[i]);
+                used += h->slot_id[i] != 0;
+            }
+            vs_log("d3d12_xs: RDNA2 executor: mirror for heap gpu %#llx (%u slots, %u bound, %u image slots) at %#llx",
+                   (unsigned long long)h->gpu_start, h->n, used, ni, (unsigned long long)h->mirror_va);
+        } else {
+            vs_log("d3d12_xs: RDNA2 executor: mirror for heap gpu %#llx failed (hr %#lx, vk %d)",
+                   (unsigned long long)h->gpu_start, (unsigned long)hr, r);
+        }
+    }
+    ReleaseSRWLockExclusive(&h->lk);
+    return h->live;
+}
+
+/* ---- pipelines ------------------------------------------------------------ */
+typedef struct {
+    VkPipeline pipe;
+    vr2_info info;
+    uint32_t nb, serial;
+    vr2_binding b[MAX_BINDINGS];
+} vpso;
+
+static const char pso_tag[] = "rdna2-pso";
+static HRESULT WINAPI pso_qi(void *o, const GUID *iid, void **out) { *out = o; InterlockedIncrement(&vs_meta(o)->refs); return S_OK; }
+static ULONG WINAPI pso_addref(void *o) { return (ULONG)InterlockedIncrement(&vs_meta(o)->refs); }
+static ULONG WINAPI pso_release(void *o) { LONG r = InterlockedDecrement(&vs_meta(o)->refs); return r > 0 ? (ULONG)r : 0; }
+
+int vkx_is_pso(void *o) {
+    if (!o) return 0;
+    vs_xmeta *m = vs_meta(o);
+    return *(void ***)o == m->slots && m->user == (void *)pso_tag;
+}
+
+/* Rejections other than "not ACCC" (e.g. real DXIL) are always logged. */
+static void *reject(const char *why, size_t len, const vr2_info *info, int common) {
+    LONG k = InterlockedIncrement(&n_placeholder);
+    static volatile LONG seen;
+    if (!common || vs_should_log(InterlockedIncrement(&seen)) || k <= 8) {
+        char cc[48] = "";
+        if (info)
+            for (int i = 0, o = 0; i < 8 && info->fourcc[i] && o < 40; i++)
+                o += snprintf(cc + o, sizeof cc - o, "%.4s,", (const char *)&info->fourcc[i]);
+        vs_log("d3d12_xs: RDNA2 compute PSO not translated (cs %zu B%s%s): %s [placeholders %ld, translated %ld]", len,
+               cc[0] ? ", chunks " : "", cc, why, k, (long)n_translated);
+    }
+    return NULL;
+}
+
+void *vkx_create_compute_pso(const void *code, size_t len) {
+    if (!g.ok) return NULL; /* executor unavailable: logged once at init */
+    if (!code || len < 32) return reject("no shader bytecode", len, NULL, 0);
+    vr2_module *m = NULL;
+    int rc = vr2.translate(code, len, g.ftz32, g.cache_dir[0] ? g.cache_dir : NULL, &m);
+    if (rc != VR2_OK) {
+        char why[256];
+        snprintf(why, sizeof why, "%s: %s",
+                 rc == VR2_NOT_ACCC ? "not ACCC" : rc == VR2_PARSE_ERROR ? "parse error" : "unsupported",
+                 vr2.last_error());
+        return reject(why, len, NULL, rc == VR2_NOT_ACCC);
+    }
+    vr2_info info;
+    vr2.info(m, &info);
+    vpso *p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *p);
+    const char *why = NULL;
+    char buf[128];
+    if (!p) why = "out of memory";
+    else if (info.nbindings > MAX_BINDINGS) why = "too many binding records";
+    else if (info.user_sgprs > 16) why = "more than 16 user SGPRs";
+    else if (info.nsamplers) why = "static samplers (not supported by the executor yet)";
+    else if (info.subgroup_size != g.subgroup_size && !g.subgroup_ctl) {
+        snprintf(buf, sizeof buf, "needs subgroup size %u (device %u, no size control)", info.subgroup_size, g.subgroup_size);
+        why = buf;
+    }
+    for (uint32_t i = 0; !why && i < info.nbindings; i++) {
+        vr2.binding(m, i, &p->b[i]);
+        if (p->b[i].kind == VR2_BIND_STATIC_SAMPLER) why = "static sampler binding";
+        else if (p->b[i].root_param >= MAX_ROOT) why = "root parameter index out of range";
+        else if (p->b[i].user_sgpr + (p->b[i].kind == VR2_BIND_ROOT_CBV) >= 16) why = "user SGPR out of range";
+    }
+    if (why) { vr2.free(m); HeapFree(GetProcessHeap(), 0, p); return reject(why, len, &info, 0); }
+    p->nb = info.nbindings;
+    p->info = info;
+    size_t nw = 0;
+    const uint32_t *words = vr2.words(m, &nw);
+    VkShaderModuleCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = words};
+    VkShaderModule sm = VK_NULL_HANDLE;
+    VkResult r = g.vkCreateShaderModule(g.vk, &si, NULL, &sm);
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+        .requiredSubgroupSize = info.subgroup_size};
+    VkComputePipelineCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                  .pNext = g.subgroup_ctl ? &rss : NULL,
+                  .flags = g.full_subgroups && info.local_size[0] % info.subgroup_size == 0
+                               ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0,
+                  .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                  .module = sm,
+                  .pName = "main"},
+        .layout = g.layout};
+    if (r == VK_SUCCESS) r = g.vkCreateComputePipelines(g.vk, g.pcache, 1, &ci, NULL, &p->pipe);
+    if (sm) g.vkDestroyShaderModule(g.vk, sm, NULL);
+    vr2.free(m);
+    if (r != VK_SUCCESS) {
+        snprintf(buf, sizeof buf, "Vulkan pipeline creation failed (%d)", r);
+        HeapFree(GetProcessHeap(), 0, p);
+        return reject(buf, len, &info, 0);
+    }
+    void *o = vs_xobj_new("d3d12_xs.dll", "ID3D12PipelineStateX(rdna2)", NULL, 0, 0x100);
+    if (!o) return NULL;
+    vs_xmeta *xm = vs_meta(o);
+    xm->user = (void *)pso_tag;
+    xm->flags = (uint64_t)(uintptr_t)p;
+    xm->slots[0] = (void *)pso_qi;
+    xm->slots[1] = (void *)pso_addref;
+    xm->slots[2] = (void *)pso_release;
+    xm->def_ret = S_OK;
+    xm->refs = 1;
+    p->serial = (uint32_t)InterlockedIncrement(&n_translated);
+    vs_log("d3d12_xs: RDNA2 compute PSO #%u translated (cs %zu B, %s, local %ux%ux%u, wave%u, %u bindings, "
+           "%zu SPIR-V words) [placeholders %ld]",
+           p->serial, len, info.from_cache ? "cache hit" : "translated", info.local_size[0], info.local_size[1],
+           info.local_size[2], info.wave_size, info.nbindings, nw, (long)n_placeholder);
+    return o;
+}
+
+/* ---- command lists --------------------------------------------------------- */
+void vkx_list_set_pso(void *list, void *pso) {
+    lstate *s = list_state(list, pso != NULL);
+    if (s) s->pso = pso;
+}
+
+static void WINAPI rs_table(void *obj, UINT p, D3D12_GPU_DESCRIPTOR_HANDLE h) {
+    lstate *s = list_state(obj, 1);
+    if (s && p < MAX_ROOT) s->table[p] = h.ptr;
+    ID3D12GraphicsCommandList_SetComputeRootDescriptorTable((ID3D12GraphicsCommandList *)vs_real(obj), p, h);
+}
+/* Root CBV: the title VA is translated to a backend VA (memory.c) for both
+ * the backend and the executor. */
+static void WINAPI rs_cbv(void *obj, UINT p, D3D12_GPU_VIRTUAL_ADDRESS va) {
+    va = mem_translate_va(va);
+    lstate *s = list_state(obj, 1);
+    if (s && p < MAX_ROOT) s->cbv[p] = va;
+    ID3D12GraphicsCommandList_SetComputeRootConstantBufferView((ID3D12GraphicsCommandList *)vs_real(obj), p, va);
+}
+void vkx_hook_list_slots(void **slots) {
+    slots[31] = (void *)rs_table; /* SetComputeRootDescriptorTable */
+    slots[37] = (void *)rs_cbv;   /* SetComputeRootConstantBufferView */
+}
+
+static int skip(const char *why, const vpso *p, UINT param) {
+    LONG k = InterlockedIncrement(&n_skipped);
+    if (vs_should_log(k))
+        vs_log("d3d12_xs: RDNA2 dispatch skipped (PSO #%u, root param %u): %s [skipped %ld, executed %ld]",
+               p ? p->serial : 0, param, why, k, (long)n_dispatched);
+    return 0;
+}
+
+int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
+    lstate *s = list_state(list, 0);
+    if (!s || !vkx_is_pso(s->pso)) return skip("no translated PSO state", NULL, 0);
+    const vpso *p = (const vpso *)(uintptr_t)vs_meta(s->pso)->flags;
+    uint32_t pc[20] = {0};
+    vkx_heap *heap = NULL;
+    for (uint32_t i = 0; i < p->nb; i++) {
+        const vr2_binding *b = &p->b[i];
+        if (b->kind == VR2_BIND_ROOT_CBV) {
+            uint64_t va = s->cbv[b->root_param];
+            if (!va) return skip("root CBV not set", p, b->root_param);
+            pc[b->user_sgpr] = (uint32_t)va;
+            pc[b->user_sgpr + 1] = (uint32_t)(va >> 32);
+        } else {
+            uint64_t t = s->table[b->root_param];
+            vkx_heap *h = t ? heap_for(t) : NULL;
+            if (!t) return skip("descriptor table not set", p, b->root_param);
+            if (!h) return skip("descriptor table outside shader-visible CBV/SRV/UAV heaps", p, b->root_param);
+            if (heap && h != heap) return skip("descriptor tables in different heaps", p, b->root_param);
+            heap = h;
+            pc[b->user_sgpr] = (uint32_t)((t - h->gpu_start) / g.inc * SLOT);
+        }
+    }
+    if (!heap) heap = g.null_heap;
+    if (!heap || !materialize(heap)) return skip("descriptor mirror unavailable", p, 0);
+    pc[16] = (uint32_t)heap->mirror_va; /* abi.rs PC_TABLE_WINDOW */
+    pc[17] = (uint32_t)(heap->mirror_va >> 32);
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (FAILED(IOP(PFN_IopBegin, IOP_BEGIN_CB)(g.interop, (ID3D12CommandList *)real, &cb)) || !cb)
+        return skip("BeginVkCommandBufferInterop failed", p, 0);
+    /* D3D12 orders dispatches only through the title's barriers, which vkd3d
+     * has already translated; a full memory dependency around the foreign
+     * dispatch keeps it ordered against vkd3d work it cannot see. */
+    VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                          .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                          .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    g.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                           NULL, 0, NULL);
+    g.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
+    g.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.layout, 0, 1, &heap->set, 0, NULL);
+    g.vkCmdPushConstants(cb, g.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+    g.vkCmdDispatch(cb, x, y, z);
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    g.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
+                           NULL, 0, NULL);
+    IOP(PFN_IopEnd, IOP_END_CB)(g.interop, (ID3D12CommandList *)real);
+    LONG k = InterlockedIncrement(&n_dispatched);
+    if (vs_should_log(k))
+        vs_log("d3d12_xs: RDNA2 dispatch #%ld executed (PSO #%u, %ux%ux%u groups) [skipped %ld]", k, p->serial, x, y, z,
+               (long)n_skipped);
+    return 1;
+}

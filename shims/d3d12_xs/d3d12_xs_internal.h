@@ -18,6 +18,15 @@ void mem_init(void *real_device);
 uint64_t mem_translate_va(uint64_t va);
 #ifdef __d3d12_h__
 ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base);
+void mem_desc_to_desktop(D3D12_RESOURCE_DESC *d);
+D3D12_RESOURCE_ALLOCATION_INFO *WINAPI dev_get_alloc_info(D3D12_RESOURCE_ALLOCATION_INFO *ret, void *obj, UINT mask,
+                                                         UINT n, const D3D12_RESOURCE_DESC *descs);
+HRESULT WINAPI dev_create_committed_resource(void *obj, const D3D12_HEAP_PROPERTIES *hp, D3D12_HEAP_FLAGS flags,
+                                             const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state,
+                                             const D3D12_CLEAR_VALUE *clear, REFIID iid, void **out);
+void WINAPI dev_get_copyable_footprints(void *obj, const D3D12_RESOURCE_DESC *desc, UINT first, UINT num, UINT64 base,
+                                        D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts, UINT *rows, UINT64 *row_sizes,
+                                        UINT64 *total);
 /* descriptors.c */
 void desc_init(void *real_device);
 HRESULT desc_create_heap(const D3D12_DESCRIPTOR_HEAP_DESC *desc, void **out);

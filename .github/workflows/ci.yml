@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-24.04
     container: archlinux:base-devel
     steps:
-      - run: pacman -Syu --noconfirm --needed mingw-w64-gcc git
+      - run: pacman -Syu --noconfirm --needed mingw-w64-gcc vulkan-headers git
       - uses: actions/checkout@v4
       - run: shims/build.sh
       - run: tests/win/build.sh

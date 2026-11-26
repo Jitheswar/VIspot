@@ -1,0 +1,13 @@
+[package]
+name = "vispot-rdna2-capi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "C ABI (vispot_rdna2.dll) over vispot-rdna2 for the PE-side d3d12_xs shim"
+
+[lib]
+name = "vispot_rdna2_capi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vispot-rdna2 = { path = "../vispot-rdna2" }

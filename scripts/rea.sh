@@ -27,8 +27,16 @@ cleanup() {
 trap cleanup EXIT
 # Analyzed programs are checkpointed so the (slow) first import of a large
 # binary happens once; later queries reuse it. Dot-free path, gitignored.
-export REA_GHIDRA_CHECKPOINT_DIR="${REA_GHIDRA_CHECKPOINT_DIR:-$root/target/rea/checkpoints}"
-mkdir -p "$REA_GHIDRA_CHECKPOINT_DIR"
+# Prefer the pre-analyzed project from scripts/ghidra-project.sh when present
+# (REA rejects combining it with a checkpoint dir).
+if [ -z "${REA_GHIDRA_PROJECT_PATH:-}" ] && [ -z "${REA_GHIDRA_CHECKPOINT_DIR:-}" ] \
+   && [ -f "$root/target/rea/project/vispot-title.gpr" ]; then
+  export REA_GHIDRA_PROJECT_PATH="$root/target/rea/project/vispot-title.gpr"
+fi
+if [ -z "${REA_GHIDRA_PROJECT_PATH:-}" ]; then
+  export REA_GHIDRA_CHECKPOINT_DIR="${REA_GHIDRA_CHECKPOINT_DIR:-$root/target/rea/checkpoints}"
+  mkdir -p "$REA_GHIDRA_CHECKPOINT_DIR"
+fi
 # Ghidra heap from currently available memory (40%, at least 2 GiB); no fixed size.
 if [ -z "${GHIDRA_HEADLESS_MAXMEM:-}" ]; then
   avail_kib=$(awk '/MemAvailable/ {print $2}' /proc/meminfo)

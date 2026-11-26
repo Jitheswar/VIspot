@@ -115,12 +115,12 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
     if (!out || !desc) return E_INVALIDARG;
     *out = NULL;
     D3D12_RESOURCE_DESC d = *desc;
-    if (InterlockedIncrement(&logged) <= 8)
+    if (InterlockedIncrement(&logged) <= 8 || d.Layout > D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)
         vs_log("d3d12_xs: CreatePlacedResourceX(va=%#llx dim=%d w=%llu h=%u d=%u mips=%u fmt=%d "
                "layout=%d flags=%#x state=%#x)", (unsigned long long)va, d.Dimension,
                (unsigned long long)d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format,
                d.Layout, d.Flags, state);
-    d.Flags &= 0x1ff; /* desktop resource flags; Xbox-only bits stripped */
+    mem_desc_to_desktop(&d);
     ID3D12Resource *res = NULL;
     HRESULT hr;
     AcquireSRWLockExclusive(&lock);
@@ -210,3 +210,102 @@ static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t
     return res;
 }
 
+
+/* ---- Xbox -> desktop resource descriptions -----------------------------
+ * Xbox descs carry XG swizzle modes in Layout (e.g. 0x116) and Xbox-only flag
+ * bits (e.g. 0x100000/0x200000). The backend rejects both, and the title sizes
+ * its texture allocations from GetResourceAllocationInfo, so every desc that
+ * reaches the backend is converted here. Texture placement in title memory is
+ * VIspot's business (xg_xs computes the Xbox layout), so tiled layouts become
+ * UNKNOWN (driver-optimal). */
+void mem_desc_to_desktop(D3D12_RESOURCE_DESC *d) {
+    if ((unsigned)d->Layout > D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE) {
+        d->Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        d->Alignment = 0;
+    }
+    d->Flags &= 0x1ff;
+    if (d->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) d->Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+}
+
+/* Xbox texture size/alignment from xg_xs (Mesa AddrLib Gfx10 layouts): the
+ * title places textures in its own pools sized for Xbox layouts, which are far
+ * smaller than desktop requirements (e.g. 4 MiB MSAA alignment). */
+static int xg_texture_info(const D3D12_RESOURCE_DESC *d, D3D12_RESOURCE_ALLOCATION_INFO *out) {
+    typedef HRESULT(WINAPI *create_t)(const D3D12_RESOURCE_DESC *, void **);
+    static create_t create;
+    static int resolved;
+    if (!resolved) {
+        HMODULE m = GetModuleHandleA("xg_xs.dll");
+        if (!m) m = LoadLibraryA("xg_xs.dll");
+        create = m ? (create_t)(void *)GetProcAddress(m, "XGCreateTextureComputer") : NULL;
+        resolved = 1;
+    }
+    void *c = NULL;
+    if (!create || d->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || FAILED(create(d, &c)) || !c) return 0;
+    void **vt = *(void ***)c;
+    out->SizeInBytes = ((uint64_t(WINAPI *)(void *))vt[3])(c);
+    out->Alignment = ((uint64_t(WINAPI *)(void *))vt[4])(c);
+    ((ULONG(WINAPI *)(void *))vt[1])(c);
+    if (out->Alignment < 0x100) out->Alignment = 0x100;
+    return out->SizeInBytes != 0;
+}
+
+/* Device slot 25. Title ABI: ret = f(ret*, this, mask, n, descs). */
+D3D12_RESOURCE_ALLOCATION_INFO *WINAPI dev_get_alloc_info(D3D12_RESOURCE_ALLOCATION_INFO *ret, void *obj, UINT mask,
+                                                         UINT n, const D3D12_RESOURCE_DESC *descs) {
+    typedef D3D12_RESOURCE_ALLOCATION_INFO *(STDMETHODCALLTYPE *fn_t)(void *, D3D12_RESOURCE_ALLOCATION_INFO *, UINT,
+                                                                       UINT, const D3D12_RESOURCE_DESC *);
+    void *real = xobj_real(obj);
+    D3D12_RESOURCE_DESC stack[16], *d = n <= 16 ? stack : HeapAlloc(GetProcessHeap(), 0, sizeof(*d) * n);
+    if (!d) { ret->SizeInBytes = UINT64_MAX; ret->Alignment = 0; return ret; }
+    for (UINT i = 0; i < n; i++) { d[i] = descs[i]; mem_desc_to_desktop(&d[i]); }
+    if (!(n == 1 && xg_texture_info(&descs[0], ret)))
+        ((fn_t)(*(void ***)real)[25])(real, ret, 0, n, d);
+    /* Xbox placement alignment is at most 64 KiB (desktop MSAA asks 4 MiB, which
+     * the title's allocator rejects). Textures are backed by committed backend
+     * resources, so the title's placement only reserves address space. */
+    if (ret->SizeInBytes != UINT64_MAX && ret->Alignment > 0x10000) {
+        ret->Alignment = 0x10000;
+        ret->SizeInBytes = (ret->SizeInBytes + 0xffff) & ~(UINT64)0xffff;
+    }
+    static volatile LONG logged;
+    if (InterlockedIncrement(&logged) <= 64 || ret->SizeInBytes == UINT64_MAX)
+        vs_log("d3d12_xs: GetResourceAllocationInfo(n=%u dim=%d %llux%ux%u mips=%u fmt=%d samples=%u/%u align=%#llx "
+               "layout=%#x flags=%#x) -> size %#llx align %#llx caller=%p",
+               n, n ? (int)descs[0].Dimension : -1, n ? (unsigned long long)descs[0].Width : 0ull, n ? descs[0].Height : 0,
+               n ? descs[0].DepthOrArraySize : 0, n ? descs[0].MipLevels : 0, n ? (int)descs[0].Format : 0,
+               n ? descs[0].SampleDesc.Count : 0, n ? descs[0].SampleDesc.Quality : 0,
+               n ? (unsigned long long)descs[0].Alignment : 0ull, n ? (unsigned)descs[0].Layout : 0u,
+               n ? (unsigned)descs[0].Flags : 0u, (unsigned long long)ret->SizeInBytes,
+               (unsigned long long)ret->Alignment, __builtin_return_address(0));
+    if (d != stack) HeapFree(GetProcessHeap(), 0, d);
+    return ret;
+}
+
+/* Device slot 27: CreateCommittedResource. */
+HRESULT WINAPI dev_create_committed_resource(void *obj, const D3D12_HEAP_PROPERTIES *hp, D3D12_HEAP_FLAGS flags,
+                                             const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state,
+                                             const D3D12_CLEAR_VALUE *clear, REFIID iid, void **out) {
+    ID3D12Device *real = xobj_real(obj);
+    if (!hp || !desc) return E_INVALIDARG;
+    D3D12_HEAP_PROPERTIES h = *hp;
+    h.CreationNodeMask = h.VisibleNodeMask = 0;
+    D3D12_RESOURCE_DESC d = *desc;
+    mem_desc_to_desktop(&d);
+    HRESULT hr = ID3D12Device_CreateCommittedResource(real, &h, flags & 0xffff, &d, state, clear, iid, out);
+    if (FAILED(hr))
+        vs_log("d3d12_xs: CreateCommittedResource(dim=%d %llux%u fmt=%d layout=%#x flags=%#x) -> %#lx", desc->Dimension,
+               (unsigned long long)desc->Width, desc->Height, desc->Format, (unsigned)desc->Layout,
+               (unsigned)desc->Flags, (unsigned long)hr);
+    return hr;
+}
+
+/* Device slot 38: GetCopyableFootprints. */
+void WINAPI dev_get_copyable_footprints(void *obj, const D3D12_RESOURCE_DESC *desc, UINT first, UINT num, UINT64 base,
+                                        D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts, UINT *rows, UINT64 *row_sizes,
+                                        UINT64 *total) {
+    ID3D12Device *real = xobj_real(obj);
+    D3D12_RESOURCE_DESC d = *desc;
+    mem_desc_to_desktop(&d);
+    ID3D12Device_GetCopyableFootprints(real, &d, first, num, base, layouts, rows, row_sizes, total);
+}

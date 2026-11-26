@@ -1,4 +1,4 @@
-# vispot-rdna2 — containers, gfx10.3 decoder, analysis (tranche 1) and SPIR-V emission (tranche 2)
+# vispot-rdna2 — containers, gfx10.3 decoder, analysis (tranche 1), SPIR-V emission (tranche 2), in-title execution (tranche 3)
 Crate: `crates/vispot-rdna2` (MIT OR Apache-2.0, edition 2024). Clean-room: the spec is AMD's public
 *RDNA 2 ISA Reference Guide* plus empirical reading of the shipped binaries. No shadPS4 code was consulted.
 `llvm-mc -mcpu=gfx1030` is used only as an offline test oracle; library code never links or runs it.
@@ -244,7 +244,127 @@ The Vulkan binding contract built on this analysis is in §7.
 write-then-rename, plus an FNV checksum. Torn, stale or ABI-mismatched entries are misses.
 `Rdna2Translator { opts, cache_dir }` implements `ShaderTranslator` end to end.
 
-## 8. Open problems
+## 8. Tranche 3: in-title execution (`shims/d3d12_xs/vkexec.c`)
+
+**Build.** `crates/vispot-rdna2-capi` is a C ABI cdylib (`vr2_translate/info/words/binding/sampler/free`,
+`vr2_abi_version`, thread-local `vr2_last_error`). `crates/vispot-rdna2-capi/build-win.sh` builds it as
+`target/win64-dlls/vispot_rdna2.dll`. It uses a repo-local rustup/cargo home
+(`target/rustup`, `target/cargo-home`) with the `x86_64-pc-windows-gnu` target and
+`x86_64-w64-mingw32-gcc`. `shims/build.sh d3d12_xs` calls it, and exposes the system Vulkan headers to
+mingw through `target/vk-include`.
+
+**Interop.** On the backend device, `d3d12_xs` queries vkd3d-proton's `ID3D12DXVKInteropDevice1`
+`{902d8115-…}`. The slots used are:
+
+| Slot | Method |
+|---|---|
+| 6 | `GetDeviceFeatures` |
+| 7 | `GetVulkanHandles` |
+| 9 | `GetVulkanImageLayout` |
+| 13 | `GetVulkanResourceInfo1` |
+| 16 | `BeginVkCommandBufferInterop` |
+| 17 | `EndVkCommandBufferInterop` |
+
+vkd3d-proton's interop IDL is LGPL-2.1, so only the IIDs and the vtable order are restated; no header
+is included. Vulkan is called through `vulkan-1.dll` (winevulkan) on vkd3d's own `VkDevice`.
+
+**Pipelines.** `CreateComputePipelineStateX` (+0x1f0) tries the backend first (DXIL; off by default),
+then `vr2_translate`. Translation is cache-first: the cache is `.cache/shaders`, the sibling of
+`VKD3D_SHADER_CACHE_PATH`, reached via `Z:`, or `VISPOT_SHADER_CACHE`. A translated PSO becomes a
+`VkPipeline` on one shared ABI v1 layout:
+
+- set 0 holds `texture2D[]`, `image2D[]` and `uimage2D[]`, sized from the device's
+  update-after-bind limits (capped at the 1 M shader-visible heap size), plus `sampler[1]`;
+- an 80 B push-constant range;
+- required subgroup size and full subgroups, when vkd3d enabled them.
+
+A PSO stays a counted UNTRANSLATED placeholder in each of these cases (the reason is logged):
+
+- the container is not ACCC;
+- translation is unsupported;
+- the code uses immediate samplers (FFX #27 only);
+- there are more than 16 user SGPRs;
+- pipeline creation fails.
+
+**Descriptors.** `descriptors.c` reports each CBV/SRV/UAV view by id. Each view is encoded once:
+
+- buffers become a raw V# (base = `GetGPUVirtualAddress` + offset, size in bytes);
+- `TEXTURE2D` SRVs become a sampled `VkImageView`, from `GetVulkanResourceInfo1` and the view format.
+  The layout comes from `GetVulkanImageLayout(NON_PIXEL_SHADER_RESOURCE)`;
+- `TEXTURE2D` UAVs become a storage view in `GENERAL` layout; `R32_UINT`/`SINT` views go to binding 2;
+- other dimensions are logged and left zero.
+
+Each shader-visible CBV/SRV/UAV shadow heap has a per-slot view-id table. On the first translated
+dispatch that uses the heap, it is materialised: an UPLOAD-heap mirror buffer (32 B/slot, persistently
+mapped) plus a descriptor set, after which `shadow_update` keeps both current. vkd3d-proton GPU VAs are
+Vulkan BDAs; this is checked at the first materialisation (`… -> identical` on the RTX 3050).
+
+**Dispatch.** Wrapped lists record `SetComputeRootDescriptorTable` (slot 31) and
+`SetComputeRootConstantBufferView` (slot 37) in a per-list side table, then forward. The root CBV VA is
+translated with `mem_translate_va` for the backend too. `Dispatch` with a translated PSO builds the push
+constants:
+
+- table bindings get `(handle − heap_start)/increment × 32`;
+- root CBVs get the VA lo/hi;
+- `table_window` gets the mirror BDA.
+
+It then records into the backend list's command buffer inside `Begin/EndVkCommandBufferInterop`:
+barrier, bind pipeline, bind set 0, push constants, `vkCmdDispatch`, barrier.
+
+**State interplay with vkd3d-proton.**
+- `Begin` hands over the list's current command buffer (outside a render pass). `End` makes vkd3d
+  re-emit its pipeline, descriptor and root state before its next command. vkd3d therefore never sees
+  our bindings, and we never depend on its state.
+- Title `ResourceBarrier`s keep going to vkd3d. The two full memory barriers (`ALL_COMMANDS` →
+  `COMPUTE` → `ALL_COMMANDS`) order the foreign dispatch against vkd3d work. In the e2e test (upload
+  copy → title barrier → interop dispatch → barrier → readback copy, all in one list), every result is
+  correct. Image layout transitions that vkd3d defers are not yet exercised (buffers only).
+- A translated PSO is never passed to vkd3d. `SetPipelineState` with one marks the list. Draws and
+  `ExecuteIndirect` while it is bound are skipped and counted, like untranslated work. Setting any other
+  PSO clears the mark.
+
+**End-to-end test** (`shims/d3d12_xs/tests/run.sh`). `examples/vkexec_e2e.rs prepare` reads the FFX DLL
+at test time and checks that each ACCC table slot equals the RTS0 range slot. It writes these into
+`target/tmp`, which is deleted afterwards:
+
+- synthetic inputs (32 MiB buffers, small-valued CB);
+- the container offset;
+- the CPU-interpreter outputs.
+
+`vkexec_e2e.exe` then reads the container from `G:` (read-only, memory only) and drives `d3d12_xs` as a
+title would:
+
+1. Xbox device and +0x1f0 PSO;
+2. a title heap with RAW buffer UAV/SRV views;
+3. root tables and CBVs;
+4. `Dispatch` and readback.
+
+`compare` checks every dword. **Result on the RTX 3050:**
+
+| Shader | Wave | Dwords written | Dwords compared | Exact | Mismatch |
+|---|---|---|---|---|---|
+| #2 `pass5_post` | 32 | 224 | 8.4 M | 8.4 M | 0 |
+| #6 `pass9` | 64 | 4,100 | 16.8 M | 16.8 M | 0 |
+
+**Title run** (`scripts/run.sh --timeout 180`):
+
+- 53 `CreateComputePipelineStateX` calls. All are real DXIL containers
+  (`SFI0,ISG1,OSG1,PSV0,RTS0,STAT,ILDN,HASH,DXIL`, XboxBvhBuilder-style) and correctly stay placeholders.
+- 0 ACCC PSOs reached the executor, 0 translated, 0 dispatches; the boot does not reach FidelityFX or
+  title compute yet.
+
+## 9. Open problems
+- Executor: immediate (static) samplers are unsupported. The planned fix is a per-pipeline set 1,
+  which needs an ABI bump.
+- Executor: root constants and root SRV/UAV bindings are not mapped; no ACCC binding kind for them
+  has been seen yet.
+- Executor: there are no `VkPipelineCache` persistence, no view GC and no `ImageView` destruction.
+  Uint images used without atomics (binding 1 with a UINT view) are undefined. Non-2D views are
+  unmirrored.
+- Executor: placeholders and translated PSOs passed to `Reset`/`CreateCommandList` as the initial PSO
+  would reach vkd3d. This is pre-existing for placeholders.
+- Executor: whether Xbox lists use the desktop root-setter slots 31/37 is unverified in-title; no
+  title dispatch has run yet.
 - Unexplained but recorded: HwState w0/w1, ShaderId word, trailer "+5"; binding kind/`count` bytes inferred.
 - Exe shaders: the Xbox code is not in the DXBC containers. Next steps are to inflate `XBCH` and follow
   the `PRIV` lookup (exe `0x140fa0a00`) into `shaders.rpf`.

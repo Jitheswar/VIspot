@@ -28,11 +28,21 @@ for n in "${dlls[@]}"; do
     echo "built $name"
     continue
   fi
+  extra=()
+  if [ "$n" = d3d12_xs ]; then
+    # vkexec.c needs the Vulkan headers only (no Linux libs): expose the system
+    # copies to mingw through a private include dir.
+    vkinc="${VISPOT_VULKAN_INCLUDE:-/usr/include}"; vki="$root/target/vk-include"; mkdir -p "$vki"
+    for h in vulkan vk_video; do ln -sfn "$vkinc/$h" "$vki/$h"; done
+    extra=(-I"$vki")
+    # RDNA2 translator DLL loaded by vkexec.c (optional: the executor disables itself without it).
+    "$root/crates/vispot-rdna2-capi/build-win.sh" >/dev/null || echo "build.sh: warning: vispot_rdna2.dll not built" >&2
+  fi
   srcs=("$root/shims/$n"/*.c)
   defs=("$root/shims/$n"/*.def)
   [ -e "${defs[0]}" ] || defs=()
   "$cc" -shared -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
-    -std=gnu11 -fno-strict-aliasing -I"$root/shims/include" \
+    -std=gnu11 -fno-strict-aliasing -I"$root/shims/include" "${extra[@]}" \
     -o "$out/$name" "${srcs[@]}" "${defs[@]}" \
     -static-libgcc -Wl,--enable-stdcall-fixup -Wl,--kill-at -ldxguid
   echo "built $name"

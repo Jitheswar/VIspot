@@ -196,6 +196,7 @@ __declspec(dllexport) BOOL VispotXMemMappedRun(const void *va, void **base, uint
  * process, so a vectored handler logs each site once and resumes after the
  * int3. Disable with VISPOT_SKIP_INT3=0. xmem.dll hosts this because it is the
  * first VIspot module the loader maps. */
+static void log_backtrace(const char *tag, CONTEXT c, int depth);
 static LONG CALLBACK skip_int3(EXCEPTION_POINTERS *ep) {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT) return EXCEPTION_CONTINUE_SEARCH;
     uint8_t *rip = (uint8_t *)ep->ContextRecord->Rip;
@@ -210,6 +211,7 @@ static LONG CALLBACK skip_int3(EXCEPTION_POINTERS *ep) {
         if (i < 256) seen[i] = (uintptr_t)rip;
         vs_log("soft-assert int3 at %p skipped (rcx=%#llx rax=%#llx)", rip,
                (unsigned long long)ep->ContextRecord->Rcx, (unsigned long long)ep->ContextRecord->Rax);
+        log_backtrace("soft-assert", *ep->ContextRecord, 6);
     }
     ep->ContextRecord->Rip += 1;
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -252,7 +254,13 @@ static LONG CALLBACK fault_report(EXCEPTION_POINTERS *ep) {
            er->ExceptionInformation[0] ? "write" : "read",
            (unsigned long long)er->ExceptionInformation[1], er->ExceptionAddress, name,
            c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.R8, c.R9, c.Rsp);
-    for (int i = 0; i < 24 && c.Rip; i++) {
+    log_backtrace("fault", c, 24);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void log_backtrace(const char *tag, CONTEXT c, int depth) {
+    char name[160];
+    for (int i = 0; i < depth && c.Rip; i++) {
         DWORD64 base = 0;
         PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c.Rip, &base, NULL);
         if (!fn) { /* leaf function: return address at [rsp] */
@@ -264,9 +272,8 @@ static LONG CALLBACK fault_report(EXCEPTION_POINTERS *ep) {
         }
         if (!c.Rip) break;
         frame_name(c.Rip, name, sizeof name);
-        vs_log("fault:   #%d %p %s", i + 1, (void *)(uintptr_t)c.Rip, name);
+        vs_log("%s:   #%d %p %s", tag, i + 1, (void *)(uintptr_t)c.Rip, name);
     }
-    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {

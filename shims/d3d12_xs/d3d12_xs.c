@@ -19,9 +19,10 @@
 #include <d3d12.h>
 #include "vs_xobj.h"
 #include "d3d12_xs_internal.h"
+#include "vkexec.h"
 
 /* Struct-returning slots: Xbox titles pass (ret, this, ...); see abi.c. */
-VS_FWDSWAP(18) VS_FWDSWAP(25) VS_FWDSWAP(26) VS_FWDRET8(43)
+VS_FWDSWAP(18) VS_FWDSWAP(26) VS_FWDRET8(43)
 
 typedef HRESULT(WINAPI *PFN_CreateDevice)(void *adapter, int fl, const GUID *riid, void **out);
 typedef HRESULT(WINAPI *PFN_Serialize)(const void *desc, void **blob, void **err);
@@ -181,6 +182,7 @@ static void *wrap_list(void *real, int type) {
         m->slots[48] = (void *)list_clear_rtv;
         m->slots[49] = (void *)list_clear_uav_uint;
         m->slots[50] = (void *)list_clear_uav_float;
+        vkx_hook_list_slots(m->slots); /* compute root arguments (vkexec.c) */
     }
     return l;
 }
@@ -348,6 +350,7 @@ static HRESULT WINAPI dev_register_memory_x(void *obj, uint64_t va, uint64_t pag
  * (and count) its draws/dispatches. Shader bytes are never written to disk;
  * only a hash and size are logged. */
 #define LIST_FLAG_UNTRANSLATED_PSO 1ull
+#define LIST_FLAG_RDNA2_PSO 2ull /* translated compute PSO (vkexec.c); dispatches run it */
 static volatile LONG skipped_work;
 
 static uint64_t fnv1a(const uint8_t *p, size_t n) {
@@ -409,6 +412,7 @@ static HRESULT WINAPI dev_create_compute_pso_x(void *obj, const D3D12_COMPUTE_PI
         vs_log("d3d12_xs: CreateComputePipelineStateX(cs %zu B) backend -> %#lx", (size_t)d->CS.BytecodeLength,
                (unsigned long)hr);
     if (SUCCEEDED(hr)) return hr;
+    if ((*out = vkx_create_compute_pso(d->CS.pShaderBytecode, d->CS.BytecodeLength))) return S_OK; /* RDNA2 */
     *out = placeholder_pso("compute(+0x1f0)", d->CS.pShaderBytecode, d->CS.BytecodeLength);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
@@ -477,6 +481,10 @@ static HRESULT WINAPI dev_create_graphics_pso(void *obj, const D3D12_GRAPHICS_PI
  * 14 Dispatch, 59 ExecuteIndirect). */
 static void WINAPI list_set_pso(void *obj, void *pso) {
     vs_xmeta *m = vs_meta(obj);
+    /* Translated PSOs run only through list_dispatch; draws and ExecuteIndirect
+     * with one bound are skipped like untranslated work. */
+    if (vkx_is_pso(pso)) { m->flags |= LIST_FLAG_RDNA2_PSO | LIST_FLAG_UNTRANSLATED_PSO; vkx_list_set_pso(obj, pso); return; }
+    if (m->flags & LIST_FLAG_RDNA2_PSO) { m->flags &= ~LIST_FLAG_RDNA2_PSO; vkx_list_set_pso(obj, NULL); }
     if (is_placeholder_pso(pso)) { m->flags |= LIST_FLAG_UNTRANSLATED_PSO; return; }
     m->flags &= ~LIST_FLAG_UNTRANSLATED_PSO;
     ID3D12GraphicsCommandList_SetPipelineState((ID3D12GraphicsCommandList *)m->real, pso);
@@ -495,6 +503,7 @@ static void WINAPI list_draw_indexed(void *obj, UINT a, UINT b, UINT c, INT d, U
         ID3D12GraphicsCommandList_DrawIndexedInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d, e);
 }
 static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
+    if (vs_meta(obj)->flags & LIST_FLAG_RDNA2_PSO) { vkx_dispatch(obj, vs_real(obj), x, y, z); return; }
     if (!skip_work(obj)) ID3D12GraphicsCommandList_Dispatch((ID3D12GraphicsCommandList *)vs_real(obj), x, y, z);
 }
 static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *args, UINT64 off, void *cnt, UINT64 coff) {
@@ -524,6 +533,10 @@ static HRESULT WINAPI dev_create_committed_resource3(void *obj, const D3D12_HEAP
     h.CreationNodeMask = h.VisibleNodeMask = 0;
     D3D12_HEAP_FLAGS f = flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES |
                                   D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES | D3D12_HEAP_FLAG_ALLOW_DISPLAY);
+    D3D12_RESOURCE_DESC1 dd = *(const D3D12_RESOURCE_DESC1 *)desc1;
+    mem_desc_to_desktop((D3D12_RESOURCE_DESC *)&dd); /* DESC1 extends DESC */
+    const void *orig_desc1 = desc1;
+    desc1 = &dd;
     HRESULT hr = ID3D12Device_QueryInterface((ID3D12Device *)real, &IID_Device10_, &d10);
     if (SUCCEEDED(hr)) {
         PFN_CCR3 fn = (PFN_CCR3)(*(void ***)d10)[DEVICE10_CREATE_COMMITTED_RESOURCE3];
@@ -532,7 +545,7 @@ static HRESULT WINAPI dev_create_committed_resource3(void *obj, const D3D12_HEAP
             hr = fn(d10, &h, f & ~D3D12_HEAP_FLAG_ALLOW_DISPLAY, desc1, layout, clear, NULL, ncast, cast, iid, out);
         ((ID3D12Device *)d10)->lpVtbl->Release((ID3D12Device *)d10);
     }
-    const D3D12_RESOURCE_DESC *d = desc1;
+    const D3D12_RESOURCE_DESC *d = orig_desc1;
     static volatile LONG n;
     if (InterlockedIncrement(&n) <= 8 || FAILED(hr))
         vs_log("d3d12_xs: CreateCommittedResource3(heap=%d flags=%#x dim=%d %llux%u fmt=%d flags=%#x layout=%u) -> %#lx",
@@ -680,7 +693,9 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
     void *dev = vs_xobj_new("d3d12_xs.dll", "ID3D12DeviceX", real, DEVICE_FORWARD_SLOTS, XOBJ_BODY);
     if (!dev) return E_OUTOFMEMORY;
     vs_meta(dev)->slots[0] = (void *)dev_query_interface;
-    vs_meta(dev)->slots[25] = (void *)vs_fwdswap_25; /* GetResourceAllocationInfo */
+    vs_meta(dev)->slots[25] = (void *)dev_get_alloc_info; /* GetResourceAllocationInfo (struct return, Xbox desc) */
+    vs_meta(dev)->slots[27] = (void *)dev_create_committed_resource;
+    vs_meta(dev)->slots[38] = (void *)dev_get_copyable_footprints;
     vs_meta(dev)->slots[26] = (void *)vs_fwdswap_26; /* GetCustomHeapProperties */
     vs_meta(dev)->slots[43] = (void *)vs_fwdret8_43; /* GetAdapterLuid (LUID, 8 B in RAX) */
     vs_meta(dev)->slots[48] = (void *)dev_create_queue_x;  /* +0x180 */

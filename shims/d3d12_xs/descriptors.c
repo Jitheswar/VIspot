@@ -18,6 +18,7 @@
 #include <d3d12.h>
 #include "vs_xobj.h"
 #include "d3d12_xs_internal.h"
+#include "vkexec.h"
 
 #define SLOT 32u
 #define REC_MAGIC 0x56445356u /* 'VSDV' */
@@ -47,6 +48,7 @@ typedef struct dheap {
     uint32_t shadow_n;
     uint32_t *slot_view; /* view id currently in shadow slot (0 = none) */
     void *wrapper;
+    vkx_heap *vkx; /* RDNA2 executor's AMD-slot mirror (vkexec.c), CBV_SRV_UAV only */
 } dheap_t;
 
 static SRWLOCK lock = SRWLOCK_INIT;
@@ -79,6 +81,7 @@ static void heap_starts(ID3D12DescriptorHeap *h, uint64_t *cpu, uint64_t *gpu) {
 void desc_init(void *real_device) {
     dev = real_device;
     for (int t = 0; t < 4; t++) inc[t] = ID3D12Device_GetDescriptorHandleIncrementSize(dev, t);
+    vkx_init(real_device);
 }
 
 /* Allocates a staging slot for a new view of type t; returns its CPU handle. */
@@ -148,6 +151,7 @@ static void shadow_update(dheap_t *h, uint32_t index, uint32_t id) {
     if (!src.ptr || (int)id_type[id] != (int)h->desc.Type) return;
     ID3D12Device_CopyDescriptorsSimple(dev, 1, dst, src, h->desc.Type);
     h->slot_view[index] = id;
+    if (h->vkx) vkx_heap_slot(h->vkx, index, id);
 }
 
 /* ---- heap wrapper (title-facing) --------------------------------------- */
@@ -199,6 +203,7 @@ HRESULT desc_create_heap(const D3D12_DESCRIPTOR_HEAP_DESC *desc, void **out) {
         h->slot_view = VirtualAlloc(NULL, (SIZE_T)h->shadow_n * sizeof(uint32_t), MEM_RESERVE | MEM_COMMIT,
                                     PAGE_READWRITE);
         if (!h->slot_view) { hr = E_OUTOFMEMORY; goto fail; }
+        if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) h->vkx = vkx_heap_create(h->shadow_gpu, h->shadow_n);
     }
     h->wrapper = vs_xobj_new("d3d12_xs.dll", "ID3D12DescriptorHeapX", h->shadow, 8, 0x100);
     if (!h->wrapper) { hr = E_OUTOFMEMORY; goto fail; }
@@ -247,6 +252,7 @@ static void create_view(view_kind k, const void *a, const void *b, const void *c
     case V_DSV: ID3D12Device_CreateDepthStencilView(dev, (ID3D12Resource *)a, b, s); break;
     case V_SAMPLER: ID3D12Device_CreateSampler(dev, a, s); break;
     }
+    if (k <= V_UAV) vkx_view_created(id, (int)k, a, b, c);
     if (!h) {
         static volatile LONG n;
         if (InterlockedIncrement(&n) <= 8)
