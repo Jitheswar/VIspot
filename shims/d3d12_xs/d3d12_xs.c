@@ -104,7 +104,6 @@ static HRESULT WINAPI dev_query_interface(void *obj, const GUID *iid, void **out
  * (+0xb8/+0xc0/+0x100 observed) which trace. */
 #define QUEUE_FORWARD_SLOTS 19
 /* Desktop ID3D12GraphicsCommandList8 ends at slot 81 (OMSetFrontAndBackStencilRef). */
-#define LIST_FORWARD_SLOTS 82
 /* Xbox command lists record inline at cursor +0x18 bounded by +0x28/+0x30, with
  * per-root-parameter headers at +0x344 and state copies up to ~+0x564. A zeroed
  * body makes cursor == bound == 0, so every inline writer takes its vtable
@@ -246,24 +245,138 @@ static HRESULT WINAPI list_reset(void *obj, void *alloc, void *pso) {
     return hr;
 }
 
+/* ---- Xbox ID3D12GraphicsCommandList layout (analysis/d3d12x-command-list.md) ----
+ * 0..25 as desktop; Xbox inserts four methods before ResourceBarrier, so Xbox
+ * 30..54 = desktop 26..50; ExecuteIndirect is 61 (desktop 59); 70 OMSetDepthBounds
+ * (62), 126 RSSetShadingRate (77). Everything else is a logged stub until its
+ * call site is identified. */
+#define XL_SHIFT_FIRST 30
+#define XL_SHIFT_LAST 54
+#define XL_SHIFT 4
+
+static void xl_once(const char *what, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    vs_log("d3d12_xs: list %s (%#llx, %#llx, %#llx, %#llx)", what, (unsigned long long)a, (unsigned long long)b,
+           (unsigned long long)c, (unsigned long long)d);
+}
+#define XL_ONCE(what, a, b, c, d) do { static volatile LONG o; if (InterlockedIncrement(&o) <= 2) \
+    xl_once(what, (uint64_t)(a), (uint64_t)(b), (uint64_t)(c), (uint64_t)(d)); } while (0)
+
+/* Slot 71: Write32BitValueBottomOfPipeX(va, value, flush, flags) - frame progress
+ * markers the CPU polls. GPU-visible destinations get an ordered desktop
+ * WriteBufferImmediate (MARKER_OUT); CPU-only memory is written at record time. */
+static void WINAPI list_write32_bop(void *obj, uint64_t va, UINT value, UINT flush, UINT flags) {
+    uint64_t gva = mem_translate_va(va);
+    if (gva != va) {
+        XL_ONCE("Write32BitValueBottomOfPipeX[71] (GPU)", va, value, flush, flags);
+        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER prm = {gva, value};
+        D3D12_WRITEBUFFERIMMEDIATE_MODE mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+        ID3D12GraphicsCommandList2_WriteBufferImmediate((ID3D12GraphicsCommandList2 *)vs_real(obj), 1, &prm, &mode);
+        return;
+    }
+    XL_ONCE("Write32BitValueBottomOfPipeX[71] (CPU memory, written at record time)", va, value, flush, flags);
+    MEMORY_BASIC_INFORMATION mbi;
+    if (va && VirtualQuery((void *)(uintptr_t)va, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT)
+        *(volatile UINT *)(uintptr_t)va = value;
+}
+/* Slots 131/132: GFX10 cache control (GCR_CNTL-like words, base, range). The
+ * backend tracks hazards through barriers; 131 also appears mid-list, so it
+ * becomes a global UAV barrier there. */
+static void WINAPI list_cache_131(void *obj, UINT ctl, UINT flags, uint64_t base, uint64_t range) {
+    XL_ONCE("cache op[131]", ctl, flags, base, range);
+    D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV};
+    ID3D12GraphicsCommandList_ResourceBarrier((ID3D12GraphicsCommandList *)vs_real(obj), 1, &b);
+}
+static void WINAPI list_cache_132(void *obj, UINT ctl, UINT a, uint64_t base, uint64_t range) {
+    XL_ONCE("cache op[132] (no-op)", ctl, a, base, range);
+}
+/* Slot 139: ResetX(allocator, 0, 0) for lists popped from the title's pool. */
+static HRESULT WINAPI list_reset_x(void *obj, void *alloc, uint64_t a2, uint64_t a3) {
+    XL_ONCE("ResetX[139]", alloc, a2, a3, 0);
+    return list_reset(obj, alloc, NULL);
+}
+
+/* Root views and IA buffer views carry title GPU VAs: translate to backend VAs. */
+typedef void(WINAPI *PFN_RootVA)(void *, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
+#define ROOT_VA(name, dslot) \
+    static void WINAPI name(void *obj, UINT p, D3D12_GPU_VIRTUAL_ADDRESS va) { \
+        void *r = vs_real(obj); ((PFN_RootVA)(*(void ***)r)[dslot])(r, p, mem_translate_va(va)); }
+ROOT_VA(list_root_gfx_cbv, 38)
+ROOT_VA(list_root_cs_srv, 39)
+ROOT_VA(list_root_gfx_srv, 40)
+ROOT_VA(list_root_cs_uav, 41)
+ROOT_VA(list_root_gfx_uav, 42)
+static void WINAPI list_ia_set_index_buffer(void *obj, const D3D12_INDEX_BUFFER_VIEW *v) {
+    D3D12_INDEX_BUFFER_VIEW t;
+    if (v) { t = *v; t.BufferLocation = mem_translate_va(t.BufferLocation); v = &t; }
+    ID3D12GraphicsCommandList_IASetIndexBuffer((ID3D12GraphicsCommandList *)vs_real(obj), v);
+}
+static void WINAPI list_ia_set_vertex_buffers(void *obj, UINT first, UINT n, const D3D12_VERTEX_BUFFER_VIEW *v) {
+    D3D12_VERTEX_BUFFER_VIEW t[32];
+    if (v && n <= 32) {
+        for (UINT i = 0; i < n; i++) { t[i] = v[i]; t[i].BufferLocation = mem_translate_va(t[i].BufferLocation); }
+        v = t;
+    }
+    ID3D12GraphicsCommandList_IASetVertexBuffers((ID3D12GraphicsCommandList *)vs_real(obj), first, n, v);
+}
+
+/* Copies address placed buffers by resource offset: apply the backend start shift. */
+static void WINAPI list_copy_buffer_region(void *obj, ID3D12Resource *dst, UINT64 doff, ID3D12Resource *src, UINT64 soff,
+                                           UINT64 n) {
+    ID3D12GraphicsCommandList_CopyBufferRegion((ID3D12GraphicsCommandList *)vs_real(obj), dst,
+                                               doff + mem_buffer_delta(dst, NULL), src,
+                                               soff + mem_buffer_delta(src, NULL), n);
+}
+static void WINAPI list_copy_texture_region(void *obj, const D3D12_TEXTURE_COPY_LOCATION *dst, UINT x, UINT y, UINT z,
+                                            const D3D12_TEXTURE_COPY_LOCATION *src, const D3D12_BOX *box) {
+    D3D12_TEXTURE_COPY_LOCATION d = *dst, s = *src;
+    if (d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) d.PlacedFootprint.Offset += mem_buffer_delta(d.pResource, NULL);
+    if (s.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) s.PlacedFootprint.Offset += mem_buffer_delta(s.pResource, NULL);
+    ID3D12GraphicsCommandList_CopyTextureRegion((ID3D12GraphicsCommandList *)vs_real(obj), &d, x, y, z, &s, box);
+}
+static void WINAPI list_copy_resource(void *obj, ID3D12Resource *dst, ID3D12Resource *src) {
+    uint64_t dw = 0, sw = 0, dd = mem_buffer_delta(dst, &dw), sd = mem_buffer_delta(src, &sw);
+    ID3D12GraphicsCommandList *l = (ID3D12GraphicsCommandList *)vs_real(obj);
+    if (dd || sd) /* never touch the shifted prefix */
+        ID3D12GraphicsCommandList_CopyBufferRegion(l, dst, dd, src, sd, dw ? dw : sw);
+    else
+        ID3D12GraphicsCommandList_CopyResource(l, dst, src);
+}
+
 static void *wrap_list(void *real, int type) {
-    void *l = vs_xobj_new("d3d12_xs.dll", list_type_name(type), real, LIST_FORWARD_SLOTS, LIST_BODY);
+    void *l = vs_xobj_new("d3d12_xs.dll", list_type_name(type), real, 26, LIST_BODY);
     if (l) {
         vs_xmeta *m = vs_meta(l);
         m->user = (void *)list_type_name; /* tag for is_xlist */
+        for (unsigned x = XL_SHIFT_FIRST; x <= XL_SHIFT_LAST; x++) m->slots[x] = vs_fwd_table[x - XL_SHIFT];
         m->slots[10] = (void *)list_reset;
         m->slots[12] = (void *)list_draw;
         m->slots[13] = (void *)list_draw_indexed;
         m->slots[14] = (void *)list_dispatch;
+        m->slots[15] = (void *)list_copy_buffer_region;
+        m->slots[16] = (void *)list_copy_texture_region;
+        m->slots[17] = (void *)list_copy_resource;
         m->slots[25] = (void *)list_set_pso;
-        m->slots[59] = (void *)list_execute_indirect;
-        m->slots[28] = (void *)list_set_descriptor_heaps;
-        m->slots[46] = (void *)list_om_set_render_targets;
-        m->slots[47] = (void *)list_clear_dsv;
-        m->slots[48] = (void *)list_clear_rtv;
-        m->slots[49] = (void *)list_clear_uav_uint;
-        m->slots[50] = (void *)list_clear_uav_float;
-        vkx_hook_list_slots(m->slots); /* compute root arguments (vkexec.c) */
+        m->slots[28 + XL_SHIFT] = (void *)list_set_descriptor_heaps;
+        m->slots[46 + XL_SHIFT] = (void *)list_om_set_render_targets;
+        m->slots[47 + XL_SHIFT] = (void *)list_clear_dsv;       /* provisional */
+        m->slots[48 + XL_SHIFT] = (void *)list_clear_rtv;       /* provisional */
+        m->slots[49 + XL_SHIFT] = (void *)list_clear_uav_uint;  /* provisional */
+        m->slots[50 + XL_SHIFT] = (void *)list_clear_uav_float; /* provisional */
+        m->slots[38 + XL_SHIFT] = (void *)list_root_gfx_cbv;
+        m->slots[39 + XL_SHIFT] = (void *)list_root_cs_srv;
+        m->slots[40 + XL_SHIFT] = (void *)list_root_gfx_srv;
+        m->slots[41 + XL_SHIFT] = (void *)list_root_cs_uav;
+        m->slots[42 + XL_SHIFT] = (void *)list_root_gfx_uav;
+        m->slots[43 + XL_SHIFT] = (void *)list_ia_set_index_buffer;
+        m->slots[44 + XL_SHIFT] = (void *)list_ia_set_vertex_buffers;
+        m->slots[61] = (void *)list_execute_indirect;
+        m->slots[70] = vs_fwd_table[62];  /* OMSetDepthBounds */
+        m->slots[71] = (void *)list_write32_bop;
+        m->slots[126] = vs_fwd_table[77]; /* RSSetShadingRate */
+        m->slots[131] = (void *)list_cache_131;
+        m->slots[132] = (void *)list_cache_132;
+        m->slots[139] = (void *)list_reset_x;
+        vkx_hook_list_slots(m->slots, XL_SHIFT); /* compute root arguments (vkexec.c) */
     }
     return l;
 }

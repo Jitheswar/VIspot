@@ -14,6 +14,7 @@
 #define INITGUID
 #include <windows.h>
 #include <d3d12.h>
+#include "vs_xbox_list.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -131,6 +132,7 @@ static D3D12_RESOURCE_BARRIER transition(ID3D12Resource *r, D3D12_RESOURCE_STATE
 }
 
 int main(int argc, char **argv) {
+    vs_xbox_list = 1; /* the list under test is a d3d12_xs Xbox wrapper */
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc != 3) FAILF("usage: vkexec_e2e.exe <spec dir> <fidelityfx dll>");
     const char *dir = argv[1];

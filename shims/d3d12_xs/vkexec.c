@@ -786,9 +786,10 @@ static void WINAPI rs_cbv(void *obj, UINT p, D3D12_GPU_VIRTUAL_ADDRESS va) {
     if (s && p < MAX_ROOT) s->cbv[p] = va;
     ID3D12GraphicsCommandList_SetComputeRootConstantBufferView((ID3D12GraphicsCommandList *)vs_real(obj), p, va);
 }
-void vkx_hook_list_slots(void **slots) {
-    slots[31] = (void *)rs_table; /* SetComputeRootDescriptorTable */
-    slots[37] = (void *)rs_cbv;   /* SetComputeRootConstantBufferView */
+/* `shift`: Xbox list slot = desktop slot + shift for this range. */
+void vkx_hook_list_slots(void **slots, unsigned shift) {
+    slots[31 + shift] = (void *)rs_table; /* SetComputeRootDescriptorTable */
+    slots[37 + shift] = (void *)rs_cbv;   /* SetComputeRootConstantBufferView */
 }
 
 static int skip(const char *why, const vpso *p, UINT param) {

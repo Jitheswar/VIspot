@@ -16,6 +16,7 @@ void *xobj_real(void *obj);
 /* memory.c */
 void mem_init(void *real_device);
 uint64_t mem_translate_va(uint64_t va);
+uint64_t mem_buffer_delta(void *res, uint64_t *width);
 #ifdef __d3d12_h__
 ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base);
 void mem_desc_to_desktop(D3D12_RESOURCE_DESC *d);

@@ -31,6 +31,12 @@ static const GUID IID_Device13_ = {0x14eecffc, 0x4df8, 0x40f7, {0xa1, 0x18, 0x5c
 
 typedef struct { uint8_t *base; uint64_t size; ID3D12Heap *heap; } heap_ent;
 typedef struct { uint64_t va, size, gpu; ID3D12Resource *res; int buffer; } range_ent;
+/* Placed buffers whose title offset is not 64 KiB aligned start `delta` bytes
+ * early in the backend; resource-relative offsets are shifted by it. */
+#define MAX_DELTAS 4096
+typedef struct { ID3D12Resource *res; uint64_t delta, width; } delta_ent;
+static delta_ent deltas[MAX_DELTAS];
+static volatile LONG ndeltas;
 
 static SRWLOCK lock = SRWLOCK_INIT;
 static heap_ent heaps[MAX_HEAPS];
@@ -129,9 +135,21 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
         if (!h) { hr = E_OUTOFMEMORY; goto out; }
         d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
         d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        hr = ID3D12Device_CreatePlacedResource(real, h->heap, va - (uint64_t)h->base, &d,
+        uint64_t off = va - (uint64_t)h->base, delta = off & 0xffff, width = d.Width;
+        d.Width += delta;
+        hr = ID3D12Device_CreatePlacedResource(real, h->heap, off - delta, &d,
                                                D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource,
                                                (void **)&res);
+        d.Width = width;
+        if (SUCCEEDED(hr)) {
+            uint64_t gpu = ID3D12Resource_GetGPUVirtualAddress(res) + delta;
+            add_range(va, width, gpu, res, 1);
+            if (delta) {
+                LONG i = InterlockedIncrement(&ndeltas) - 1;
+                if (i < MAX_DELTAS) deltas[i] = (delta_ent){res, delta, width};
+            }
+            goto out;
+        }
     } else {
         D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_DEFAULT};
         d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -145,8 +163,9 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
         uint64_t gpu = size ? ID3D12Resource_GetGPUVirtualAddress(res) : 0;
         add_range(va, size, gpu, res, d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
     } else {
-        vs_log("d3d12_xs: CreatePlacedResourceX(va=%#llx dim=%d) backend failed %#lx",
-               (unsigned long long)va, d.Dimension, (unsigned long)hr);
+        vs_log("d3d12_xs: CreatePlacedResourceX(va=%#llx dim=%d w=%llu fmt=%d flags=%#x) backend failed %#lx",
+               (unsigned long long)va, d.Dimension, (unsigned long long)d.Width, d.Format, d.Flags,
+               (unsigned long)hr);
     }
 out:
     ReleaseSRWLockExclusive(&lock);
@@ -224,6 +243,8 @@ void mem_desc_to_desktop(D3D12_RESOURCE_DESC *d) {
         d->Alignment = 0;
     }
     d->Flags &= 0x1ff;
+    /* Xbox allows UAV access on depth targets; desktop D3D12 rejects the combination. */
+    if (d->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) d->Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (d->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) d->Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 }
 
@@ -329,4 +350,12 @@ D3D12_RESOURCE_ALLOCATION_INFO *WINAPI dev_get_alloc_info1(D3D12_RESOURCE_ALLOCA
     ret->SizeInBytes = offset;
     ret->Alignment = align;
     return ret;
+}
+
+/* Byte shift of a placed buffer's backend start (0 for all other resources). */
+uint64_t mem_buffer_delta(void *res, uint64_t *width) {
+    LONG n = ndeltas < MAX_DELTAS ? ndeltas : MAX_DELTAS;
+    for (LONG i = n - 1; i >= 0; i--)
+        if (deltas[i].res == res) { if (width) *width = deltas[i].width; return deltas[i].delta; }
+    return 0;
 }

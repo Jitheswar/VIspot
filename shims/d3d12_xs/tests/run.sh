@@ -17,7 +17,7 @@ trap 'rm -rf -- "${dirs[@]}"' EXIT
 
 "$root/shims/build.sh" d3d12_xs >/dev/null || exit 1
 mkdir -p "$root/target/win-tests"
-"$cc" -O2 -Wall -Wextra -Werror -o "$exe" "$root/shims/d3d12_xs/tests/vkexec_e2e.c" -ld3d12 -ldxguid || exit 1
+"$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" -o "$exe" "$root/shims/d3d12_xs/tests/vkexec_e2e.c" -ld3d12 -ldxguid || exit 1
 cargo build -q --release --manifest-path "$root/Cargo.toml" -p vispot-rdna2 --example vkexec_e2e || exit 1
 "$tool" list >/dev/null; rc=$?
 if [ $rc -eq 77 ]; then echo "SKIP vkexec e2e: game files not available"; exit 0; fi

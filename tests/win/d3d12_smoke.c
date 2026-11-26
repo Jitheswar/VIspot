@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include "vs_xbox_list.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
@@ -31,6 +32,7 @@ typedef HRESULT(WINAPI *PFN_XboxCreate)(void *, const void *, REFIID, void **);
 
 int main(int argc, char **argv) {
     int xbox = argc > 1 && !strcmp(argv[1], "--xbox");
+    vs_xbox_list = xbox;
     setvbuf(stdout, NULL, _IONBF, 0);
     IDXGIFactory4 *fac = NULL;
     CHECK(CreateDXGIFactory2(0, &IID_IDXGIFactory4, (void **)&fac));

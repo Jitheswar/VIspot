@@ -44,7 +44,9 @@ Reproduce: `shims/build.sh && scripts/run.sh --timeout 150 2>&1 | grep vispot` (
 | 20 | command allocator slot 9 `(callback, ctx)` | Xbox allocator: title callback supplies command-buffer memory | allocators wrapped; callback recorded (backend owns command memory); unwrapped in CreateCommandList(X)/Reset |
 | 21 | title exports `__XMemAllocationHooks__` `{alloc, free}`; dispatches by allocator id `(attrs>>16)&0xff` (D3D = 128) to per-thread handlers | GDK hook mechanism; Xbox D3D runtime allocates descriptor heaps/committed memory through it (soft asserts `0x141cf336c`, `0x14247af2d`) | xmem `XMemAlloc/XMemFree` route through hooks; d3d12_xs does not allocate via XMemAlloc yet |
 | 22a | texture SRVs by VA (`+0x230`) point into title memory pools (the title stores texture data there, Xbox-tiled) | resolve to the implicit buffer over title memory; executor guarded (no VkImage over a buffer) | **open**: per-texture backend images + detile/upload via xg_xs `VispotXGDetileSubresource` |
-| 22 | list slots 71 (`+0x238`), 139 (`+0x458`, E_NOTIMPL -> soft assert), then title hang watchdog (`0x142215c35`, deliberate NULL write) | Xbox list vtable diverges from desktop above slot ~59; 0..81 are forwarded blindly | **next** |
+| 22 | Xbox list vtable (`analysis/d3d12x-command-list.md`): 30..54 = desktop 26..50, 61 ExecuteIndirect, 71 Write32BitValueBottomOfPipeX, 131/132 cache ops, 139 ResetX | explicit slot map; root/IA VAs translated; tests call Xbox slots (`shims/include/vs_xbox_list.h`) | done |
+| 23 | depth targets with UAV flag (Xbox-legal) -> desktop size `UINT64_MAX`; placed buffers at 4 KiB title offsets -> E_INVALIDARG (desktop needs 64 KiB) | UAV dropped on depth descs; buffers placed `delta` early, copies shifted | done |
+| 24 | present thread: device slot 80 `(0,0,0)` (likely WaitFrameEventX) and queue slot 35 `(1, planes, params, 0)` (PresentX) E_NOTIMPL -> main thread stalls -> watchdog `0x142215c35` | frame events + present path missing | **next** |
 
 **Rendering status:** no frame yet. Every title pipeline is an UNTRANSLATED placeholder
 until `vispot-rdna2` emits SPIR-V (tranche 2 in progress), so all draws/dispatches are skipped.

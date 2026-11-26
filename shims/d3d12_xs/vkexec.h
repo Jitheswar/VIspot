@@ -33,5 +33,5 @@ int vkx_dispatch(void *list, void *real_list, unsigned x, unsigned y, unsigned z
 /* Installs root-argument recorders (compute slots 31 SetComputeRootDescriptorTable,
  * 37 SetComputeRootConstantBufferView) into a wrapped list's vtable; they
  * record and forward to the backend. */
-void vkx_hook_list_slots(void **slots);
+void vkx_hook_list_slots(void **slots, unsigned shift);
 #endif
