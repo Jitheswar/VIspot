@@ -1,0 +1,163 @@
+/* d3d12_xs memory model (MIT OR Apache-2.0), clean-room.
+ *
+ * Xbox titles own their GPU memory: they allocate/map physical pages (xmem)
+ * and create resources at raw virtual addresses (device +0x428,
+ * CreatePlacedResourceX(va, desc, state, clear, iid, out)). On a discrete
+ * PC GPU:
+ *  - buffers alias the title's memory directly: each contiguous mapped run is
+ *    imported once as a heap (ID3D12Device13::OpenExistingHeapFromAddress1,
+ *    VK_EXT_external_memory_host) and buffers are placed inside it. Verified
+ *    by the heap-import probe: the GPU reads title-written physical pages.
+ *  - textures cannot alias host memory (tiled layouts; imported heaps are
+ *    cross-adapter = buffers/row-major only): they get VRAM resources; data
+ *    the title writes to their VA must be synchronised separately (TODO).
+ *  - title VAs differ from Vulkan device addresses, so an interval map
+ *    translates title VAs for APIs taking GPU virtual addresses.
+ */
+#define COBJMACROS
+#include "vispot_shim.h"
+#include <d3d12.h>
+#include "d3d12_xs_internal.h"
+
+#define PG ((uint64_t)64 * 1024)
+#define MAX_HEAPS 4096
+#define MAX_RANGES 65536
+
+typedef HRESULT(STDMETHODCALLTYPE *PFN_Open1)(void *, const void *, SIZE_T, REFIID, void **);
+typedef BOOL(WINAPI *PFN_MappedRun)(const void *, void **, uint64_t *);
+
+static const GUID IID_Device13_ = {0x14eecffc, 0x4df8, 0x40f7, {0xa1, 0x18, 0x5c, 0x81, 0x6f, 0x45, 0x69, 0x5e}};
+#define DEVICE13_OPEN_HEAP_FROM_ADDRESS1 81 /* ID3D12Device..Device13 vtable slot */
+
+typedef struct { uint8_t *base; uint64_t size; ID3D12Heap *heap; } heap_ent;
+typedef struct { uint64_t va, size, gpu; ID3D12Resource *res; int buffer; } range_ent;
+
+static SRWLOCK lock = SRWLOCK_INIT;
+static heap_ent heaps[MAX_HEAPS];
+static unsigned nheaps;
+static range_ent *ranges; /* sorted by va */
+static unsigned nranges;
+static void *dev13;
+static PFN_MappedRun mapped_run;
+
+void mem_init(void *real_device) {
+    if (FAILED(ID3D12Device_QueryInterface((ID3D12Device *)real_device, &IID_Device13_, &dev13)))
+        vs_log("d3d12_xs: backend lacks ID3D12Device13 (host-memory heaps unavailable)");
+    HMODULE x = GetModuleHandleA("xmem.dll");
+    mapped_run = x ? (PFN_MappedRun)(void *)GetProcAddress(x, "VispotXMemMappedRun") : NULL;
+    ranges = VirtualAlloc(NULL, MAX_RANGES * sizeof(range_ent), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
+/* Heap covering [va, va+size) imported from title memory; caller holds lock. */
+static heap_ent *heap_for(const uint8_t *va, uint64_t size) {
+    for (unsigned i = 0; i < nheaps; i++)
+        if (va >= heaps[i].base && va + size <= heaps[i].base + heaps[i].size) return &heaps[i];
+    if (!dev13 || nheaps >= MAX_HEAPS) return NULL;
+    void *base = NULL;
+    uint64_t len = 0;
+    if (!(mapped_run && mapped_run(va, &base, &len))) {
+        /* Ordinary committed memory (XMemVirtualAlloc MEM_COMMIT): one allocation. */
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery(va, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return NULL;
+        base = mbi.BaseAddress;
+        len = mbi.RegionSize;
+    }
+    if ((uint8_t *)va + size > (uint8_t *)base + len) {
+        vs_log("d3d12_xs: resource %p+%#llx exceeds mapped run %p+%#llx", (void *)va,
+               (unsigned long long)size, base, (unsigned long long)len);
+        return NULL;
+    }
+    ID3D12Heap *h = NULL;
+    HRESULT hr = ((PFN_Open1)(*(void ***)dev13)[DEVICE13_OPEN_HEAP_FROM_ADDRESS1])(
+        dev13, base, (SIZE_T)len, &IID_ID3D12Heap, (void **)&h);
+    if (FAILED(hr)) {
+        vs_log("d3d12_xs: OpenExistingHeapFromAddress1(%p, %#llx) failed %#lx", base,
+               (unsigned long long)len, (unsigned long)hr);
+        return NULL;
+    }
+    heaps[nheaps] = (heap_ent){(uint8_t *)base, len, h};
+    VS_INFO("d3d12_xs: imported title memory %p+%#llx as heap %p", base, (unsigned long long)len, (void *)h);
+    return &heaps[nheaps++];
+}
+
+static void add_range(uint64_t va, uint64_t size, uint64_t gpu, ID3D12Resource *res, int buffer) {
+    if (nranges >= MAX_RANGES) return;
+    unsigned i = nranges;
+    while (i > 0 && ranges[i - 1].va > va) { ranges[i] = ranges[i - 1]; i--; }
+    ranges[i] = (range_ent){va, size, gpu, res, buffer};
+    nranges++;
+}
+
+uint64_t mem_translate_va(uint64_t va) {
+    AcquireSRWLockShared(&lock);
+    uint64_t out = va;
+    unsigned lo = 0, hi = nranges;
+    while (lo < hi) { /* last range with start <= va */
+        unsigned mid = (lo + hi) / 2;
+        if (ranges[mid].va <= va) lo = mid + 1; else hi = mid;
+    }
+    if (lo > 0) {
+        range_ent *r = &ranges[lo - 1];
+        if (va < r->va + r->size && r->buffer) out = r->gpu + (va - r->va);
+    }
+    ReleaseSRWLockShared(&lock);
+    return out;
+}
+
+/* Device +0x428 (slot 133). */
+HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_RESOURCE_DESC *desc,
+                                            UINT state, const D3D12_CLEAR_VALUE *clear,
+                                            const GUID *iid, void **out) {
+    static volatile LONG logged;
+    ID3D12Device *real = xobj_real(obj);
+    if (!out || !desc) return E_INVALIDARG;
+    *out = NULL;
+    D3D12_RESOURCE_DESC d = *desc;
+    if (InterlockedIncrement(&logged) <= 8)
+        vs_log("d3d12_xs: CreatePlacedResourceX(va=%#llx dim=%d w=%llu h=%u d=%u mips=%u fmt=%d "
+               "layout=%d flags=%#x state=%#x)", (unsigned long long)va, d.Dimension,
+               (unsigned long long)d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format,
+               d.Layout, d.Flags, state);
+    d.Flags &= 0x1ff; /* desktop resource flags; Xbox-only bits stripped */
+    ID3D12Resource *res = NULL;
+    HRESULT hr;
+    AcquireSRWLockExclusive(&lock);
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        heap_ent *h = heap_for((const uint8_t *)va, d.Width);
+        if (!h) { hr = E_OUTOFMEMORY; goto out; }
+        d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        hr = ID3D12Device_CreatePlacedResource(real, h->heap, va - (uint64_t)h->base, &d,
+                                               D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource,
+                                               (void **)&res);
+    } else {
+        D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+        d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        d.Alignment = 0;
+        hr = ID3D12Device_CreateCommittedResource(real, &hp, D3D12_HEAP_FLAG_NONE, &d,
+                                                  D3D12_RESOURCE_STATE_COMMON, clear,
+                                                  &IID_ID3D12Resource, (void **)&res);
+    }
+    if (SUCCEEDED(hr)) {
+        uint64_t size = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? d.Width : 0;
+        uint64_t gpu = size ? ID3D12Resource_GetGPUVirtualAddress(res) : 0;
+        add_range(va, size, gpu, res, d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+    } else {
+        vs_log("d3d12_xs: CreatePlacedResourceX(va=%#llx dim=%d) backend failed %#lx",
+               (unsigned long long)va, d.Dimension, (unsigned long)hr);
+    }
+out:
+    ReleaseSRWLockExclusive(&lock);
+    if (SUCCEEDED(hr)) {
+        if (iid && !IsEqualGUID(iid, &IID_ID3D12Resource)) {
+            void *q = NULL;
+            if (SUCCEEDED(ID3D12Resource_QueryInterface(res, iid, &q))) {
+                ID3D12Resource_Release(res);
+                *out = q;
+                return S_OK;
+            }
+        }
+        *out = res;
+    }
+    return hr;
+}

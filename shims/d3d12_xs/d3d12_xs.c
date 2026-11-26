@@ -176,6 +176,189 @@ static HRESULT WINAPI dev_create_list(void *obj, UINT mask, int type, void *allo
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
+void *xobj_real(void *obj) { return vs_real(obj); }
+
+static void hexlog(const char *what, const void *p, size_t n) {
+    char line[3 * 64 + 1];
+    size_t m = n > 64 ? 64 : n;
+    for (size_t i = 0; i < m; i++) snprintf(line + 3 * i, 4, "%02x ", ((const uint8_t *)p)[i]);
+    vs_log("d3d12_xs: %s [%zu]: %s", what, m, m ? line : "");
+}
+
+/* Xbox device +0x180 (slot 48): (desc, riid, out) with IID_ID3D12CommandQueue -
+ * an extended CreateCommandQueue. The leading 16 bytes are assumed to be the
+ * desktop D3D12_COMMAND_QUEUE_DESC (Type, Priority, Flags, NodeMask); the raw
+ * descriptor is logged until its Xbox extension is understood. */
+static HRESULT WINAPI dev_create_queue_x(void *obj, const uint8_t *desc, const GUID *iid, void **out) {
+    static volatile LONG n;
+    if (InterlockedIncrement(&n) <= 4) hexlog("CreateCommandQueueX desc", desc, 32);
+    D3D12_COMMAND_QUEUE_DESC qd;
+    memcpy(&qd, desc, sizeof qd);
+    qd.NodeMask = 0;
+    if ((unsigned)qd.Type > 3) qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    qd.Flags &= D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT;
+    return dev_create_queue(obj, &qd, &IID_ID3D12CommandQueue, out);
+}
+
+/* Xbox device +0x248 (slot 73): (desc, allocator, initialState, riid, out),
+ * riid = c3827890-4024-474c-98cf-645b51dc4874 (Xbox graphics command list).
+ * Type is assumed at +0 of the descriptor (logged). */
+static HRESULT WINAPI dev_create_list_x(void *obj, const uint8_t *desc, void *alloc, void *pso,
+                                        const GUID *iid, void **out) {
+    static volatile LONG n;
+    if (InterlockedIncrement(&n) <= 4) hexlog("CreateCommandListX desc", desc, 32);
+    uint32_t type;
+    memcpy(&type, desc, 4);
+    if (type > 3) type = 0;
+    void *real = vs_real(obj), *l = NULL;
+    HRESULT hr = ID3D12Device_CreateCommandList((ID3D12Device *)real, 0, (D3D12_COMMAND_LIST_TYPE)type,
+                                                alloc, pso, &IID_ID3D12GraphicsCommandList, &l);
+    if (FAILED(hr) || !out) {
+        vs_log("d3d12_xs: CreateCommandListX(type=%u) backend failed %#lx", type, (unsigned long)hr);
+        if (out) *out = NULL;
+        return hr;
+    }
+    *out = wrap_list(l, (int)type);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+/* ---- Xbox frame pacing ------------------------------------------------------
+ * Device +0x270 (slot 78) SetFrameIntervalX(output, intervalUs, period, flags):
+ *   observed (NULL, 33333, 2|>=3, 0) -> 30 Hz frame interval.
+ * Device +0x278 (slot 78+1) ScheduleFrameEventX(type, offsetUs, flags, ...):
+ *   observed (2, 0, 0, 0). Accepted and recorded; the present path drives
+ *   pacing from these values (frame events are signalled by the presenter). */
+static volatile LONG frame_interval_us = 16667, frame_period = 1;
+
+static HRESULT WINAPI dev_set_frame_interval_x(void *obj, void *output, UINT interval_us,
+                                               UINT period, UINT flags) {
+    InterlockedExchange(&frame_interval_us, (LONG)interval_us);
+    InterlockedExchange(&frame_period, (LONG)period);
+    vs_log("d3d12_xs: SetFrameIntervalX(output=%p, %u us, period=%u, flags=%#x)", output,
+           interval_us, period, flags);
+    return S_OK;
+}
+
+static HRESULT WINAPI dev_schedule_frame_event_x(void *obj, UINT type, UINT offset_us, UINT flags,
+                                                 void *extra) {
+    vs_log("d3d12_xs: ScheduleFrameEventX(type=%u, offset=%u us, flags=%#x, %p)", type, offset_us,
+           flags, extra);
+    return S_OK;
+}
+
+/* ---- Probe: who writes into backend descriptor-heap memory? -------------
+ * VISPOT_PROBE_DESC_WRITES=1 write-protects the host memory behind the large
+ * shader-visible heap and logs the first writing instructions (then restores
+ * access for that page and continues). Diagnostic only. */
+static uint8_t *probe_lo, *probe_hi;
+static LONG CALLBACK probe_handler(EXCEPTION_POINTERS *ep) {
+    EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->ExceptionInformation[0] != 1)
+        return EXCEPTION_CONTINUE_SEARCH;
+    uint8_t *a = (uint8_t *)er->ExceptionInformation[1];
+    if (a < probe_lo || a >= probe_hi) return EXCEPTION_CONTINUE_SEARCH;
+    static volatile LONG n;
+    if (InterlockedIncrement(&n) <= 16) {
+        HMODULE m = NULL;
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)er->ExceptionAddress, &m);
+        char name[MAX_PATH] = "?";
+        if (m) GetModuleFileNameA(m, name, sizeof name);
+        vs_log("d3d12_xs: PROBE descriptor-heap write %p by %p (%s+%#llx)", (void *)a,
+               er->ExceptionAddress, strrchr(name, '\\') ? strrchr(name, '\\') + 1 : name,
+               (unsigned long long)((uintptr_t)er->ExceptionAddress - (uintptr_t)m));
+    }
+    DWORD old;
+    VirtualProtect((void *)((uintptr_t)a & ~(uintptr_t)0xfff), 0x1000, PAGE_READWRITE, &old);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static void probe_desc_writes(uint64_t cpu) {
+    char v[4];
+    if (GetEnvironmentVariableA("VISPOT_PROBE_DESC_WRITES", v, sizeof v) != 1 || v[0] != '1') return;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((void *)(uintptr_t)cpu, &mbi, sizeof mbi)) return;
+    probe_lo = mbi.BaseAddress;
+    probe_hi = (uint8_t *)mbi.BaseAddress + mbi.RegionSize;
+    AddVectoredExceptionHandler(1, probe_handler);
+    DWORD old;
+    VirtualProtect(probe_lo, (SIZE_T)(probe_hi - probe_lo), PAGE_READONLY, &old);
+    vs_log("d3d12_xs: PROBE write-protecting %p..%p (alloc base %p)", (void *)probe_lo, (void *)probe_hi,
+           mbi.AllocationBase);
+}
+
+/* Device +0x70 (slot 14) CreateDescriptorHeap: logged with its result. */
+static HRESULT WINAPI dev_create_descriptor_heap(void *obj, const D3D12_DESCRIPTOR_HEAP_DESC *desc,
+                                                 const GUID *iid, void **out) {
+    void *real = vs_real(obj);
+    D3D12_DESCRIPTOR_HEAP_DESC d = *desc;
+    /* Xbox permits larger shader-visible heaps than desktop D3D12 (1,000,000).
+     * Clamp to the backend maximum; indices beyond it would be invalid. */
+    const UINT desktop_max = 1000000;
+    if (d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+        (d.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && d.NumDescriptors > desktop_max) {
+        vs_log("d3d12_xs: WARNING shader-visible CBV/SRV/UAV heap of %u descriptors clamped to %u",
+               d.NumDescriptors, desktop_max);
+        d.NumDescriptors = desktop_max;
+    }
+    d.NodeMask = 0;
+    HRESULT hr = ID3D12Device_CreateDescriptorHeap((ID3D12Device *)real, &d, iid, out);
+    uint64_t cpu = 0, gpu = 0;
+    if (SUCCEEDED(hr) && out && *out) {
+        /* Backend (desktop) convention: (this, &ret). Called via the original
+         * implementation because the vtable slots are patched for the title. */
+        void **v = *(void ***)*out;
+        typedef void *(*PFN)(void *, uint64_t *);
+        if (abi_original(v, 9)) ((PFN)abi_original(v, 9))(*out, &cpu);
+        if ((d.Flags & 1) && abi_original(v, 10)) ((PFN)abi_original(v, 10))(*out, &gpu);
+    }
+    if (cpu && d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && (d.Flags & 1)) probe_desc_writes(cpu);
+    vs_log("d3d12_xs: CreateDescriptorHeap(type=%d n=%u flags=%#x node=%#x) -> %#lx cpu=%#llx gpu=%#llx inc=%u",
+           desc->Type, desc->NumDescriptors, desc->Flags, desc->NodeMask, (unsigned long)hr,
+           (unsigned long long)cpu, (unsigned long long)gpu,
+           ID3D12Device_GetDescriptorHandleIncrementSize((ID3D12Device *)real, d.Type));
+    return hr;
+}
+
+/* ---- Views ----------------------------------------------------------------
+ * Device slots 17..20 (CBV, SRV, UAV, RTV). CBV BufferLocation is a GPU
+ * virtual address: title VAs are translated to backend addresses. The first
+ * calls are logged with raw descriptors to confirm Xbox layouts match. */
+static void *const *backend_resource_vtbl;
+static int is_backend_resource(void *r) {
+    return r && backend_resource_vtbl && *(void *const **)r == backend_resource_vtbl;
+}
+
+static void WINAPI dev_create_cbv(void *obj, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc,
+                                  D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    D3D12_CONSTANT_BUFFER_VIEW_DESC d;
+    if (desc) {
+        d = *desc;
+        d.BufferLocation = mem_translate_va(d.BufferLocation);
+        static volatile LONG n;
+        if (InterlockedIncrement(&n) <= 4)
+            vs_log("d3d12_xs: CreateConstantBufferView(va=%#llx -> %#llx, size=%u, h=%#llx)",
+                   (unsigned long long)desc->BufferLocation, (unsigned long long)d.BufferLocation,
+                   d.SizeInBytes, (unsigned long long)h.ptr);
+    }
+    ID3D12Device_CreateConstantBufferView((ID3D12Device *)vs_real(obj), desc ? &d : NULL, h);
+}
+
+static void WINAPI dev_create_srv(void *obj, ID3D12Resource *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
+                                  D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    static volatile LONG n;
+    if (InterlockedIncrement(&n) <= 6) {
+        vs_log("d3d12_xs: CreateShaderResourceView(res=%p backend=%d desc=%p h=%#llx)", (void *)res,
+               is_backend_resource(res), (const void *)desc, (unsigned long long)h.ptr);
+        if (desc) hexlog("  SRV desc", desc, sizeof *desc);
+    }
+    if (res && !is_backend_resource(res)) {
+        vs_log("d3d12_xs: CreateShaderResourceView with non-backend resource %p skipped", (void *)res);
+        return;
+    }
+    ID3D12Device_CreateShaderResourceView((ID3D12Device *)vs_real(obj), res, desc, h);
+}
+
 /* Creates one object of each backend type the title receives unwrapped and
  * patches the struct-returning slots of their vtables (abi.c). */
 static void patch_backend_abi(void *real) {
@@ -198,7 +381,10 @@ static void patch_backend_abi(void *real) {
     static const abi_slot dheap_slots[] = {{8, 0} /* GetDesc (16 B) */,
                                            {9, 1} /* GetCPUDescriptorHandleForHeapStart (8 B) */,
                                            {10, 1} /* GetGPUDescriptorHandleForHeapStart (8 B) */};
-    if (res) abi_patch_object(res, res_slots, 1, "ID3D12Resource");
+    if (res) {
+        backend_resource_vtbl = *(void *const **)res;
+        abi_patch_object(res, res_slots, 1, "ID3D12Resource");
+    }
     else vs_log("d3d12_xs: ABI probe resource creation failed");
     if (heap) abi_patch_object(heap, heap_slots, 1, "ID3D12Heap");
     else vs_log("d3d12_xs: ABI probe heap creation failed");
@@ -235,7 +421,16 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
     vs_meta(dev)->slots[25] = (void *)vs_fwdswap_25; /* GetResourceAllocationInfo */
     vs_meta(dev)->slots[26] = (void *)vs_fwdswap_26; /* GetCustomHeapProperties */
     vs_meta(dev)->slots[43] = (void *)vs_fwdret8_43; /* GetAdapterLuid (LUID, 8 B in RAX) */
+    vs_meta(dev)->slots[48] = (void *)dev_create_queue_x;  /* +0x180 */
+    vs_meta(dev)->slots[73] = (void *)dev_create_list_x;   /* +0x248 */
+    vs_meta(dev)->slots[78] = (void *)dev_set_frame_interval_x;   /* +0x270 */
+    vs_meta(dev)->slots[79] = (void *)dev_schedule_frame_event_x; /* +0x278 */
     patch_backend_abi(real);
+    mem_init(real);
+    vs_meta(dev)->slots[133] = (void *)dev_create_placed_resource_x; /* +0x428 */
+    vs_meta(dev)->slots[14] = (void *)dev_create_descriptor_heap;    /* +0x70 */
+    vs_meta(dev)->slots[17] = (void *)dev_create_cbv;                /* +0x88 */
+    vs_meta(dev)->slots[18] = (void *)dev_create_srv;                /* +0x90 */
     vs_meta(dev)->slots[8] = (void *)dev_create_queue;
     vs_meta(dev)->slots[12] = (void *)dev_create_list;
     vs_log("d3d12_xs: device %p wraps backend device %p", dev, real);

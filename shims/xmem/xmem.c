@@ -103,7 +103,9 @@ __declspec(dllexport) void *XMemVirtualAlloc(void *addr, uint64_t size, uint32_t
     static volatile LONG calls;
     /* MEM_PHYSICAL (0x400000) / MEM_LARGE_PAGES / Xbox-only bits: plain reservation
      * for now; physical pages are mapped into it by XMemMapPhysicalPages. */
-    if (type & MEM_PHYSICAL_) {
+    /* MEM_PHYSICAL ranges and explicit placeholder reservations (the title then
+     * splits them itself and maps physical pages in) both become placeholders. */
+    if (type & (MEM_PHYSICAL_ | MEM_RESERVE_PLACEHOLDER)) {
         void *p = phys_reserve(addr, size);
         /* MEM_PHYSICAL | MEM_COMMIT: the title writes immediately, so back the
          * whole range with freshly allocated (zeroed) pages. */
@@ -118,7 +120,7 @@ __declspec(dllexport) void *XMemVirtualAlloc(void *addr, uint64_t size, uint32_t
             if (pfns) HeapFree(GetProcessHeap(), 0, pfns);
         }
         VS_INFO("xmem: XMemVirtualAlloc(%p, %#llx, type=%#x, attrs=%#llx, prot=%#x) -> %p "
-                "(MEM_PHYSICAL placeholder)", addr, (unsigned long long)size, type,
+                "(placeholder)", addr, (unsigned long long)size, type,
                 (unsigned long long)attrs, protect, p);
         return p;
     }
@@ -155,11 +157,14 @@ __declspec(dllexport) BOOL XMemAllocatePhysicalPages(uint64_t attrs, uint64_t *c
     return ok;
 }
 
-__declspec(dllexport) BOOL XMemFreePhysicalPages(uint64_t attrs, uint64_t *count, const uint64_t *pfns) {
-    LOG_FIRST("XMemFreePhysicalPages", "(attrs=%#llx, count=%llu, pfns=%p) caller=%p",
-              (unsigned long long)attrs, (unsigned long long)(count ? *count : 0), (const void *)pfns,
+/* Observed (title @0x142473133): XMemFreePhysicalPages(numberOfPages, pageArray). */
+__declspec(dllexport) BOOL XMemFreePhysicalPages(uint64_t count, const uint64_t *pfns) {
+    uint64_t n = count;
+    BOOL ok = phys_free_pages(&n, pfns);
+    LOG_FIRST("XMemFreePhysicalPages", "(count=%llu, pfns=%p) -> %d (freed %llu) caller=%p",
+              (unsigned long long)count, (const void *)pfns, ok, (unsigned long long)n,
               __builtin_return_address(0));
-    return phys_free_pages(count, pfns);
+    return ok;
 }
 
 __declspec(dllexport) BOOL XMemMapPhysicalPages(void *va, uint64_t count, const uint64_t *pfns) {
@@ -179,6 +184,11 @@ __declspec(dllexport) BOOL XMemMapPhysicalPagesScatter(void *const *vas, uint64_
 VS_STUB("xmem.dll", XMemTransferMemory, VS_E_NOTIMPL)
 VS_STUB("xmem.dll", XMemGetWorkingSetStatistics, VS_E_NOTIMPL)
 VS_STUB("xmem.dll", XMemIsToolsMemAvailable, 0)
+
+/* VIspot-internal export for d3d12_xs: contiguous mapped physical run at va. */
+__declspec(dllexport) BOOL VispotXMemMappedRun(const void *va, void **base, uint64_t *size) {
+    return phys_mapped_run(va, base, size);
+}
 
 /* ---- Soft-assert handling -------------------------------------------------
  * The profile-build title raises `int3` on failed HRESULT checks and then

@@ -110,3 +110,11 @@ int abi_patch_object(void *obj, const abi_slot *slots, unsigned nslots, const ch
     if (!ok) vs_log("d3d12_xs: ABI patching of %s failed (patches=%ld)", what, npatches);
     return ok;
 }
+
+/* Original implementation behind a patched slot (NULL if not patched). */
+void *abi_original(void **vtbl, unsigned slot) {
+    void *cur = vtbl[slot];
+    for (LONG k = 0; k < npatches; k++)
+        if (cur == thunks[k] || cur == ret8_thunks[k]) return vs_abi_patches[k].orig;
+    return NULL;
+}

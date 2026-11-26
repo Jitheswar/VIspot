@@ -65,9 +65,22 @@ static int resolve(void) {
     return 1;
 }
 
+static region_t *find_region(const uint8_t *va, uint64_t *idx);
+
 void *phys_reserve(void *addr, uint64_t size) {
     AcquireSRWLockExclusive(&lock);
     void *p = NULL;
+    /* Sub-range of a placeholder region we already manage (the title reserves
+     * a large placeholder, splits it and re-reserves parts as MEM_PHYSICAL with
+     * MEM_REPLACE_PLACEHOLDER): its slots are already mappable. */
+    if (addr) {
+        uint64_t idx;
+        region_t *r = find_region(addr, &idx);
+        if (r && ((uintptr_t)addr & (PG - 1)) == 0 && idx + (size + PG - 1) / PG <= r->pages) {
+            p = addr;
+            goto out;
+        }
+    }
     if (!resolve() || nregions >= MAX_REGIONS) goto out;
     size = (size + PG - 1) & ~(PG - 1);
     p = p_va2(NULL, addr, (SIZE_T)size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0);
@@ -255,4 +268,22 @@ uint64_t phys_pages_in_use(void) {
     for (uint32_t i = 0; i < nchunks; i++) n += CHUNK_PAGES - chunks[i]->nfree;
     ReleaseSRWLockShared(&lock);
     return n;
+}
+
+/* VIspot-internal (not an Xbox API): contiguous run of mapped 64 KiB slots
+ * containing `va`, so the D3D12 layer can import whole runs as GPU heaps. */
+int phys_mapped_run(const void *va, void **base, uint64_t *size) {
+    AcquireSRWLockShared(&lock);
+    uint64_t idx;
+    region_t *r = find_region(va, &idx);
+    int ok = r && r->slot[idx] < SLOT_ISOLATED;
+    if (ok) {
+        uint64_t lo = idx, hi = idx;
+        while (lo > 0 && r->slot[lo - 1] < SLOT_ISOLATED) lo--;
+        while (hi + 1 < r->pages && r->slot[hi + 1] < SLOT_ISOLATED) hi++;
+        *base = r->base + lo * PG;
+        *size = (hi - lo + 1) * PG;
+    }
+    ReleaseSRWLockShared(&lock);
+    return ok;
 }
