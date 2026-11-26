@@ -31,6 +31,7 @@ typedef HRESULT(WINAPI *PFN_XboxCreate)(void *, const void *, REFIID, void **);
 
 int main(int argc, char **argv) {
     int xbox = argc > 1 && !strcmp(argv[1], "--xbox");
+    setvbuf(stdout, NULL, _IONBF, 0);
     IDXGIFactory4 *fac = NULL;
     CHECK(CreateDXGIFactory2(0, &IID_IDXGIFactory4, (void **)&fac));
     IDXGIAdapter1 *ad = NULL;
@@ -72,10 +73,6 @@ int main(int argc, char **argv) {
         if (got.NumDescriptors != 8 || !cpu || !gpu) {
             printf("FAIL title descriptor heap getters (n=%u cpu=%llx gpu=%llx)\n", got.NumDescriptors,
                    (unsigned long long)cpu, (unsigned long long)gpu); return 1; }
-        /* Desktop convention must keep working on the patched (non ret8) slot. */
-        D3D12_DESCRIPTOR_HEAP_DESC got2 = {0};
-        ((void *(*)(void *, void *))(*(void ***)dh)[8])(dh, &got2); /* desktop: this, ret */
-        if (got2.NumDescriptors != 8) { printf("FAIL desktop GetDesc after patch\n"); return 1; }
         printf("PASS title-ABI struct returns (heap props, desc heap desc/cpu/gpu handles)\n");
     } else {
         CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_12_0, &IID_ID3D12Device, (void **)&dev));
@@ -113,6 +110,53 @@ int main(int argc, char **argv) {
     CHECK(ID3D12Resource_Map(rb, 0, &all, (void **)&p));
     for (UINT32 i = 0; i < N / 4; i++)
         if (p[i] != i * 2654435761u) { printf("FAIL mismatch at %u\n", i); return 1; }
+    if (xbox) {
+        typedef UINT64 (*PFN_Rax)(void *self);
+        /* Descriptor emulation: title-style raw memcpy of a descriptor into a
+         * shader-visible heap, then a GPU clear through it. */
+        D3D12_DESCRIPTOR_HEAP_DESC sv = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 64, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+        D3D12_DESCRIPTOR_HEAP_DESC cpuonly = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+        ID3D12DescriptorHeap *H = NULL, *Cq = NULL;
+        CHECK(ID3D12Device_CreateDescriptorHeap(dev, &sv, &IID_ID3D12DescriptorHeap, (void **)&H));
+        CHECK(ID3D12Device_CreateDescriptorHeap(dev, &cpuonly, &IID_ID3D12DescriptorHeap, (void **)&Cq));
+        uint8_t *hcpu = (uint8_t *)(uintptr_t)((PFN_Rax)(*(void ***)H)[9])(H);
+        uint8_t *ccpu = (uint8_t *)(uintptr_t)((PFN_Rax)(*(void ***)Cq)[9])(Cq);
+        UINT64 hgpu = ((PFN_Rax)(*(void ***)H)[10])(H);
+        for (UINT32 i = 0; i < 5; i++) *(UINT32 *)(hcpu + 32 * i) = i + 1; /* free-list scribbles */
+        D3D12_HEAP_PROPERTIES dhp = {D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC ub = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, 1024, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                  D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        ID3D12Resource *ubuf = NULL, *urb = make_buffer(dev, D3D12_HEAP_TYPE_READBACK, 1024, D3D12_RESOURCE_STATE_COPY_DEST);
+        CHECK(ID3D12Device_CreateCommittedResource(dev, &dhp, D3D12_HEAP_FLAG_NONE, &ub, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                   NULL, &IID_ID3D12Resource, (void **)&ubuf));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {.Format = DXGI_FORMAT_R32_UINT, .ViewDimension = D3D12_UAV_DIMENSION_BUFFER,
+                                               .Buffer = {.NumElements = 256}};
+        D3D12_CPU_DESCRIPTOR_HANDLE c0 = {(SIZE_T)ccpu};
+        ID3D12Device_CreateUnorderedAccessView(dev, ubuf, NULL, &uv, c0);
+        memcpy(hcpu + 5 * 32, ccpu, 32); /* raw title-style descriptor copy */
+        ID3D12CommandAllocator_Reset(al);
+        CHECK(ID3D12GraphicsCommandList_Reset(cl, al, NULL));
+        ID3D12GraphicsCommandList_SetDescriptorHeaps(cl, 1, &H);
+        D3D12_GPU_DESCRIPTOR_HANDLE g5 = {hgpu + 5 * 32};
+        UINT vals[4] = {0xC0FFEE11, 0, 0, 0};
+        ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint(cl, g5, c0, ubuf, vals, 0, NULL);
+        D3D12_RESOURCE_BARRIER ub2 = { .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            .Transition = { .pResource = ubuf, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            .StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE } };
+        ID3D12GraphicsCommandList_ResourceBarrier(cl, 1, &ub2);
+        ID3D12GraphicsCommandList_CopyBufferRegion(cl, urb, 0, ubuf, 0, 1024);
+        CHECK(ID3D12GraphicsCommandList_Close(cl));
+        ID3D12CommandList *dl[] = { (ID3D12CommandList *)cl };
+        ID3D12CommandQueue_ExecuteCommandLists(q, 1, dl);
+        CHECK(ID3D12CommandQueue_Signal(q, f, 2));
+        HANDLE ev2 = CreateEventA(NULL, FALSE, FALSE, NULL);
+        CHECK(ID3D12Fence_SetEventOnCompletion(f, 2, ev2));
+        if (WaitForSingleObject(ev2, 10000) != WAIT_OBJECT_0) { printf("FAIL uav clear fence timeout\n"); return 1; }
+        UINT32 *u; D3D12_RANGE ur = {0, 1024};
+        CHECK(ID3D12Resource_Map(urb, 0, &ur, (void **)&u));
+        for (int i = 0; i < 256; i++) if (u[i] != 0xC0FFEE11) { printf("FAIL descriptor emulation: u[%d]=%#x\n", i, u[i]); return 1; }
+        printf("PASS descriptor emulation (raw memcpy into shader-visible heap -> GPU clear via shadow)\n");
+    }
     printf("PASS d3d12 smoke%s: ", xbox ? " (d3d12_xs wrapper)" : "");
     printf("device+queue+fence+copy/readback of %llu bytes\n", (unsigned long long)N);
     return 0;
