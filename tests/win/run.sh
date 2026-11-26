@@ -3,7 +3,8 @@
 # needs Wine, and the GPU for d3d12_smoke). Exit status != 0 on any failure.
 set -uo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-"$root/shims/build.sh" >/dev/null && "$root/tests/win/build.sh" >/dev/null || exit 1
+"$root/shims/build.sh" >/dev/null && "$root/tests/win/build.sh" >/dev/null && \
+  "$root/shims/xg_xs/build.sh" --test >/dev/null || exit 1
 t="$root/target/win-tests"; fail=0
 run() { # name expected-pass-regex cmd...
   local name="$1" re="$2"; shift 2
@@ -22,4 +23,5 @@ run d3d12_smoke_xbox 'PASS title-ABI' $R "$t/d3d12_smoke.exe" --xbox
 scratch="$(mktemp -d "$root/.cache/saves/xgr-test.XXXXXXXX")"
 run xgameruntime_smoke 'passed' env VISPOT_SAVE_DIR="$scratch" $R "$t/xgameruntime_smoke.exe"
 rm -rf -- "$scratch"
+run xg_xs_layout 'PASS boot XGSuggestSwizzleMode' $R "$root/target/xg/xg-layout-test.exe"
 exit $fail

@@ -71,6 +71,7 @@ static int resolve(void) {
 }
 
 static region_t *find_region(const uint8_t *va, uint64_t *idx);
+static void span_mark(region_t *r, uint64_t a, uint64_t n);
 
 void *phys_reserve(void *addr, uint64_t size) {
     AcquireSRWLockExclusive(&lock);
@@ -82,6 +83,8 @@ void *phys_reserve(void *addr, uint64_t size) {
         uint64_t idx;
         region_t *r = find_region(addr, &idx);
         if (r && ((uintptr_t)addr & (PG - 1)) == 0 && idx + (size + PG - 1) / PG <= r->pages) {
+            /* The title split this range out itself: mirror the boundary. */
+            span_mark(r, idx, (size + PG - 1) / PG);
             p = addr;
             goto out;
         }
@@ -234,6 +237,22 @@ static int span_insert(region_t *r, uint32_t at, uint32_t start, uint32_t len, u
     return 1;
 }
 
+/* Bookkeeping-only split of the free span containing [a, a+n) at its edges
+ * (the real placeholder was already split by the title). */
+static void span_mark(region_t *r, uint64_t a, uint64_t n) {
+    uint32_t si = span_find(r, a);
+    struct span sp = r->spans[si];
+    if (sp.view || a + n > (uint64_t)sp.start + sp.len) return;
+    uint32_t left = (uint32_t)(a - sp.start), right = sp.len - left - (uint32_t)n;
+    if (left) {
+        r->spans[si].len = left;
+        if (!span_insert(r, ++si, (uint32_t)a, (uint32_t)n, 0)) return;
+    } else {
+        r->spans[si].len = (uint32_t)n;
+    }
+    if (right) span_insert(r, si + 1, (uint32_t)(a + n), right, 0);
+}
+
 /* Carves [a, a+n) out of the free placeholder span containing it, so that it
  * becomes exactly one placeholder span. Returns its span index or -1. */
 static int64_t carve(region_t *r, uint64_t a, uint64_t n) {
@@ -241,11 +260,9 @@ static int64_t carve(region_t *r, uint64_t a, uint64_t n) {
     struct span sp = r->spans[si];
     if (sp.view || a + n > (uint64_t)sp.start + sp.len) return -1;
     if (a == sp.start && n == sp.len) return si;
-    if (!VirtualFree(r->base + a * PG, (SIZE_T)(n * PG), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
-        vs_log("xmem: split %p+%llu pages failed err=%lu", (void *)(r->base + a * PG), (unsigned long long)n,
-               GetLastError());
-        return -1;
-    }
+    /* May fail if the title split this memory itself in ways we did not see;
+     * map_run then falls back to per-page splitting. */
+    VirtualFree(r->base + a * PG, (SIZE_T)(n * PG), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
     uint32_t left = (uint32_t)(a - sp.start), right = sp.len - left - (uint32_t)n;
     if (left) {
         r->spans[si].len = left;
@@ -265,6 +282,31 @@ static int map_run(region_t *r, uint64_t idx, uint64_t pfn, uint64_t n) {
     chunk_t *c = chunks[pfn / CHUNK_PAGES];
     void *v = p_mv3(c->section, GetCurrentProcess(), va, (pfn % CHUNK_PAGES) * PG, (SIZE_T)(n * PG),
                     MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0);
+    if (v != va && n > 1) {
+        /* Real placeholders differ from our bookkeeping: map page by page. */
+        static volatile LONG warned;
+        if (InterlockedIncrement(&warned) <= 4)
+            vs_log("xmem: %llu-page view at %p not possible (err=%lu); mapping per page", (unsigned long long)n,
+                   (void *)va, GetLastError());
+        for (uint64_t k = 0; k < n; k++) {
+            uint8_t *pv = va + k * PG;
+            if (k + 1 < n) VirtualFree(pv, (SIZE_T)PG, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+            if (p_mv3(c->section, GetCurrentProcess(), pv, ((pfn + k) % CHUNK_PAGES) * PG, (SIZE_T)PG,
+                      MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0) != pv) {
+                vs_log("xmem: per-page map %p failed err=%lu", (void *)pv, GetLastError());
+                return 0;
+            }
+        }
+        /* Record as single-page views. */
+        r->spans[si].len = 1;
+        r->spans[si].view = 1;
+        r->slot[idx] = (uint32_t)pfn;
+        for (uint64_t k = 1; k < n; k++) {
+            if (!span_insert(r, (uint32_t)(si + k), (uint32_t)(idx + k), 1, 1)) return 0;
+            r->slot[idx + k] = (uint32_t)(pfn + k);
+        }
+        return 1;
+    }
     if (v != va) {
         vs_log("xmem: map %llu page(s) %#llx at %p failed err=%lu", (unsigned long long)n,
                (unsigned long long)pfn, (void *)va, GetLastError());

@@ -23,6 +23,11 @@ fi
 
 for n in "${dlls[@]}"; do
   name="${pe_name[$n]:-$n.dll}"
+  if [ "$n" = xg_xs ]; then
+    "$root/shims/xg_xs/build.sh"
+    echo "built $name"
+    continue
+  fi
   srcs=("$root/shims/$n"/*.c)
   defs=("$root/shims/$n"/*.def)
   [ -e "${defs[0]}" ] || defs=()
