@@ -1,0 +1,16 @@
+[package]
+name = "vispot-rdna2"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Clean-room AMD RDNA2 (gfx10.3 / Xbox Series 'Scarlett') shader container parser, ISA decoder and translation front-end for VIspot"
+
+[dependencies]
+# Workspace config resolution (`resolve_game_dir`) for the corpus helpers and report tool.
+vispot = { path = "../vispot" }
+# PE section table for locating embedded DXBC containers (read-only, in memory).
+object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "std"] }
+
+[[bin]]
+name = "rdna2-report"
+path = "src/bin/rdna2-report.rs"

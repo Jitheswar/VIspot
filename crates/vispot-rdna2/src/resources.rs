@@ -1,0 +1,860 @@
+//! Resource-access analysis: follows descriptors from user SGPRs through
+//! scalar loads to the vector memory instructions that consume them, and
+//! resolves each one to an `ACCC` hardware binding (and thus an RTS0 root
+//! parameter / HLSL register).
+//!
+//! Abstract interpretation over the uniform CFG: every SGPR holds an
+//! [`Sv`] provenance value; joins keep a value only if all predecessors agree.
+//! Observed patterns (all 29 FidelityFX shaders):
+//!
+//! * descriptor tables: a 32-bit table pointer in user SGPR `n` is widened
+//!   with `s_mov_b32 s(k+1), 0` and descriptors are fetched with
+//!   `s_load_dwordx4/x8 s[..], s[k:k+1], slot*32`;
+//! * root CBVs: a 64-bit VA in user SGPRs `n, n+1` is turned into an inline
+//!   V# (`s_mov_b64` + `s_mov_b32 -1` + `s_mov_b32 0x31016fac`) read with
+//!   `s_buffer_load_dword*`;
+//! * descriptor patching: loaded V# words are modified with
+//!   `s_and_b32`/`s_or_b32`/`s_bfe_u32`/`s_mul_i32` (stride / OOB mode);
+//! * static samplers: S# built from literals (`s_mov_b32` x4).
+
+use crate::accc::{Accc, BindingClass, HwBinding, ResourceDecl};
+use crate::cfg::Cfg;
+use crate::isa::{Encoding, Instruction, Operand};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Abstract value of one 32-bit SGPR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Sv {
+    Unknown,
+    Const(u32),
+    /// Initial value of user SGPR `n`.
+    User(u8),
+    /// Workgroup id component (from COMPUTE_PGM_RSRC2 TGID_*_EN).
+    TgId(u8),
+    /// `User(n) + offset` (low half of an address).
+    Ptr {
+        user: u8,
+        offset: i32,
+    },
+    /// Dword fetched from a descriptor table at `byte` (relative to the table
+    /// base in user SGPR `user`); `modified` once ALU-patched.
+    Desc {
+        user: u8,
+        byte: i32,
+        modified: bool,
+    },
+    /// Dword fetched from a table at a run-time offset.
+    DynDesc {
+        user: u8,
+    },
+    /// Scalar read from a constant buffer whose V# came from root VA `user`.
+    CbData {
+        user: u8,
+        byte: i32,
+    },
+}
+
+fn join(a: Sv, b: Sv) -> Sv {
+    if a == b { a } else { Sv::Unknown }
+}
+
+/// Where a consumed descriptor came from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Origin {
+    /// Fetched from descriptor table (user SGPR) at a constant byte offset.
+    Table {
+        user_sgpr: u8,
+        byte_offset: i32,
+    },
+    /// Fetched from a table at a dynamic offset (bindless index).
+    DynamicTable {
+        user_sgpr: u8,
+    },
+    /// V# synthesised from a 64-bit root VA held in user SGPRs.
+    RootVa {
+        user_sgpr: u8,
+        byte_offset: i32,
+    },
+    /// Built from immediates (e.g. static sampler S#).
+    Immediate(Vec<u32>),
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Access {
+    /// `s_buffer_load*` (constant-buffer read).
+    ScalarLoad,
+    Load,
+    Store,
+    Atomic,
+    Sample,
+    Gather,
+    Query,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Role {
+    /// T# (image) or V# (buffer) operand.
+    Resource,
+    /// S# operand of a sampling instruction.
+    Sampler,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceUse {
+    pub inst: usize,
+    pub offset: u32,
+    pub op: &'static str,
+    pub access: Access,
+    pub role: Role,
+    pub origin: Origin,
+    /// Descriptor dwords were patched by scalar ALU before use.
+    pub modified: bool,
+    pub binding: Option<HwBinding>,
+    pub decl: Option<ResourceDecl>,
+}
+
+/// One `s_load_dword*` that fetches descriptor dwords from a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescFetch {
+    pub inst: usize,
+    pub user_sgpr: u8,
+    /// `None` for dynamic (SGPR) offsets.
+    pub byte_offset: Option<i32>,
+    pub dwords: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Report {
+    pub uses: Vec<ResourceUse>,
+    pub fetches: Vec<DescFetch>,
+    /// Constant-buffer byte offsets read per root-VA user SGPR.
+    pub cb_reads: BTreeMap<u8, BTreeSet<i32>>,
+}
+
+impl Report {
+    pub fn resolved(&self) -> usize {
+        self.uses
+            .iter()
+            .filter(|u| u.binding.is_some() || matches!(u.origin, Origin::Immediate(_)))
+            .count()
+    }
+}
+
+const NREG: usize = 108; // s0..s105 + vcc_lo/vcc_hi (used as scalar temporaries)
+
+/// Abstract machine state: SGPR provenance plus SGPR values spilled into
+/// VGPR lanes with `v_writelane_b32` (restored by `v_readlane_b32`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct State {
+    s: [Sv; NREG],
+    lanes: BTreeMap<(u8, u8), Sv>,
+}
+
+impl std::ops::Index<usize> for State {
+    type Output = Sv;
+    fn index(&self, i: usize) -> &Sv {
+        &self.s[i]
+    }
+}
+
+impl State {
+    fn get(&self, i: usize) -> Option<&Sv> {
+        self.s.get(i)
+    }
+
+    fn join(&self, o: &State) -> State {
+        State {
+            s: core::array::from_fn(|r| join(self.s[r], o.s[r])),
+            lanes: self
+                .lanes
+                .iter()
+                .filter(|(k, v)| o.lanes.get(k) == Some(v))
+                .map(|(k, v)| (*k, *v))
+                .collect(),
+        }
+    }
+}
+
+/// Folds the scalar ALU ops seen building immediate descriptors.
+fn fold(name: &str, a: u32, b: u32) -> Option<u32> {
+    Some(match name {
+        "s_and_b32" => a & b,
+        "s_or_b32" => a | b,
+        "s_xor_b32" => a ^ b,
+        "s_andn2_b32" => a & !b,
+        "s_lshl_b32" => a.wrapping_shl(b & 31),
+        "s_lshr_b32" => a.wrapping_shr(b & 31),
+        "s_mul_i32" => a.wrapping_mul(b),
+        "s_bfm_b32" => (((1u64 << (a & 31)) - 1) as u32).wrapping_shl(b & 31),
+        _ => return None,
+    })
+}
+
+fn reg_range(o: &Operand) -> Option<(usize, usize)> {
+    match *o {
+        Operand::Sreg { idx, count } if (idx as usize) < NREG => {
+            Some((idx as usize, count as usize))
+        }
+        _ => None,
+    }
+}
+
+fn read(st: &State, o: &Operand) -> Sv {
+    match *o {
+        Operand::Sreg { idx, .. } if (idx as usize) < NREG => st.s[idx as usize],
+        _ => o.const_u32().map_or(Sv::Unknown, Sv::Const),
+    }
+}
+
+fn read_n(st: &State, o: &Operand, n: usize) -> Vec<Sv> {
+    match reg_range(o) {
+        Some((b, _)) => (0..n)
+            .map(|k| st.get(b + k).copied().unwrap_or(Sv::Unknown))
+            .collect(),
+        None => vec![read(st, o); n],
+    }
+}
+
+fn write(st: &mut State, o: &Operand, vals: &[Sv]) {
+    if let Some((b, c)) = reg_range(o) {
+        for k in 0..c {
+            if b + k < NREG {
+                st.s[b + k] = vals.get(k).copied().unwrap_or(Sv::Unknown);
+            }
+        }
+    }
+}
+
+fn clobber(st: &mut State, o: &Operand) {
+    if let Some((b, c)) = reg_range(o) {
+        for v in st.s.iter_mut().take((b + c).min(NREG)).skip(b) {
+            *v = Sv::Unknown;
+        }
+    }
+    if let Operand::Vreg { idx, count } = *o {
+        st.lanes
+            .retain(|&(v, _), _| v < idx || v >= idx.saturating_add(count));
+    }
+}
+
+/// Address `(user, byte)` of a 64-bit scalar base pointer pair.
+fn base_ptr(lo: Sv, hi: Sv) -> Option<(u8, i32)> {
+    let (u, off) = match lo {
+        Sv::User(u) => (u, 0),
+        Sv::Ptr { user, offset } => (user, offset),
+        _ => return None,
+    };
+    match hi {
+        Sv::Const(0) => Some((u, off)),
+        Sv::User(h) if h == u + 1 => Some((u, off)),
+        _ => None,
+    }
+}
+
+/// Classifies the provenance of a descriptor occupying `vals`.
+fn origin_of(vals: &[Sv]) -> (Origin, bool) {
+    if vals.iter().all(|v| matches!(v, Sv::Const(_))) {
+        let c = vals
+            .iter()
+            .map(|v| if let Sv::Const(c) = v { *c } else { 0 })
+            .collect();
+        return (Origin::Immediate(c), false);
+    }
+    if let Sv::Desc { user, byte, .. } = vals[0] {
+        let consecutive = vals.iter().enumerate().all(|(k, v)| {
+            matches!(*v, Sv::Desc { user: u, byte: b, .. } if u == user && b == byte + 4 * k as i32)
+        });
+        if consecutive {
+            let modified = vals
+                .iter()
+                .any(|v| matches!(v, Sv::Desc { modified: true, .. }));
+            return (
+                Origin::Table {
+                    user_sgpr: user,
+                    byte_offset: byte,
+                },
+                modified,
+            );
+        }
+    }
+    if let Sv::DynDesc { user } = vals[0] {
+        return (Origin::DynamicTable { user_sgpr: user }, false);
+    }
+    if vals.len() >= 2
+        && let Some((u, off)) = base_ptr(vals[0], vals[1])
+    {
+        return (
+            Origin::RootVa {
+                user_sgpr: u,
+                byte_offset: off,
+            },
+            false,
+        );
+    }
+    // A table descriptor with some dwords replaced by immediates still
+    // identifies its slot through the first dword.
+    if let Sv::Desc { user, byte, .. } = vals[0] {
+        return (
+            Origin::Table {
+                user_sgpr: user,
+                byte_offset: byte,
+            },
+            true,
+        );
+    }
+    (Origin::Unknown, false)
+}
+
+fn transfer(
+    st: &mut State,
+    i: &Instruction,
+    fetches: &mut Vec<DescFetch>,
+    k: usize,
+    cb: &mut BTreeMap<u8, BTreeSet<i32>>,
+) {
+    let src = |n: usize| i.src.get(n).map_or(Sv::Unknown, |o| read(st, o));
+    match (i.enc, i.name) {
+        (Encoding::Sop1, "s_mov_b32") => {
+            let v = src(0);
+            write(st, &i.dst[0], &[v]);
+        }
+        (Encoding::Sop1, "s_mov_b64") => {
+            let v = read_n(st, &i.src[0], 2);
+            let v = match (i.src[0], src(0)) {
+                (Operand::Sreg { .. }, _) => v,
+                // 32-bit constant widened to 64 bits; the high half is only
+                // known when the sign bit is clear.
+                (_, Sv::Const(c)) if c >> 31 == 0 => vec![Sv::Const(c), Sv::Const(0)],
+                (_, c) => vec![c, Sv::Unknown],
+            };
+            write(st, &i.dst[0], &v);
+        }
+        (Encoding::Vop3, "v_writelane_b32") => {
+            if let (Operand::Vreg { idx, .. }, Some(lane)) = (i.dst[0], i.src[1].const_u32()) {
+                let v = src(0);
+                st.lanes.insert((idx, lane as u8), v);
+            } else {
+                clobber(st, &i.dst[0]);
+            }
+        }
+        (Encoding::Vop3, "v_readlane_b32") => {
+            let v = match (i.src[0], i.src[1].const_u32()) {
+                (Operand::Vreg { idx, .. }, Some(lane)) => st
+                    .lanes
+                    .get(&(idx, lane as u8))
+                    .copied()
+                    .unwrap_or(Sv::Unknown),
+                _ => Sv::Unknown,
+            };
+            write(st, &i.dst[0], &[v]);
+        }
+        (Encoding::Sopk, "s_movk_i32") => {
+            if let crate::isa::Extra::Simm16(imm) = i.extra {
+                write(st, &i.dst[0], &[Sv::Const(imm as i16 as i32 as u32)]);
+            }
+        }
+        (Encoding::Sop2, "s_add_u32" | "s_add_i32" | "s_sub_u32" | "s_sub_i32") => {
+            let sub = i.name.starts_with("s_sub");
+            let v = match (src(0), src(1)) {
+                (Sv::Const(a), Sv::Const(b)) => Sv::Const(if sub {
+                    a.wrapping_sub(b)
+                } else {
+                    a.wrapping_add(b)
+                }),
+                (Sv::User(u), Sv::Const(c)) | (Sv::Const(c), Sv::User(u))
+                    if !sub || matches!(src(1), Sv::Const(_)) =>
+                {
+                    Sv::Ptr {
+                        user: u,
+                        offset: if sub { -(c as i32) } else { c as i32 },
+                    }
+                }
+                (Sv::Ptr { user, offset }, Sv::Const(c)) => Sv::Ptr {
+                    user,
+                    offset: if sub {
+                        offset - c as i32
+                    } else {
+                        offset + c as i32
+                    },
+                },
+                _ => Sv::Unknown,
+            };
+            write(st, &i.dst[0], &[v]);
+        }
+        (Encoding::Sop2, "s_addc_u32" | "s_subb_u32") => {
+            // High half of a pointer: stays 0 when adding 0 (table pointers are 32-bit).
+            let v = match (src(0), src(1)) {
+                (Sv::Const(0), Sv::Const(0)) => Sv::Const(0),
+                (Sv::User(h), Sv::Const(0)) => Sv::User(h),
+                _ => Sv::Unknown,
+            };
+            write(st, &i.dst[0], &[v]);
+        }
+        (Encoding::Smem, n) if n.starts_with("s_load_dword") => {
+            let base = read_n(st, &i.src[0], 2);
+            let crate::isa::Extra::Smem { offset, .. } = i.extra else {
+                return;
+            };
+            let dyn_off = i.src.get(1).map(|o| read(st, o));
+            let count = i.dst.first().and_then(reg_range).map_or(0, |r| r.1);
+            let vals: Vec<Sv> = match (base_ptr(base[0], base[1]), dyn_off) {
+                (Some((u, off)), None | Some(Sv::Const(_))) => {
+                    let extra = match dyn_off {
+                        Some(Sv::Const(c)) => c as i32,
+                        _ => 0,
+                    };
+                    let b = off + offset + extra;
+                    fetches.push(DescFetch {
+                        inst: k,
+                        user_sgpr: u,
+                        byte_offset: Some(b),
+                        dwords: count as u8,
+                    });
+                    (0..count)
+                        .map(|d| Sv::Desc {
+                            user: u,
+                            byte: b + 4 * d as i32,
+                            modified: false,
+                        })
+                        .collect()
+                }
+                (Some((u, _)), Some(_)) => {
+                    fetches.push(DescFetch {
+                        inst: k,
+                        user_sgpr: u,
+                        byte_offset: None,
+                        dwords: count as u8,
+                    });
+                    vec![Sv::DynDesc { user: u }; count]
+                }
+                _ => vec![Sv::Unknown; count],
+            };
+            write(st, &i.dst[0], &vals);
+        }
+        (Encoding::Smem, n) if n.starts_with("s_buffer_load") => {
+            let desc = read_n(st, &i.src[0], 4);
+            let crate::isa::Extra::Smem { offset, .. } = i.extra else {
+                return;
+            };
+            let count = i.dst.first().and_then(reg_range).map_or(0, |r| r.1);
+            let vals: Vec<Sv> = match (origin_of(&desc).0, i.src.get(1).map(|o| read(st, o))) {
+                (
+                    Origin::RootVa {
+                        user_sgpr,
+                        byte_offset,
+                    },
+                    None,
+                ) => {
+                    let b = byte_offset + offset;
+                    let set = cb.entry(user_sgpr).or_default();
+                    (0..count)
+                        .map(|d| {
+                            set.insert(b + 4 * d as i32);
+                            Sv::CbData {
+                                user: user_sgpr,
+                                byte: b + 4 * d as i32,
+                            }
+                        })
+                        .collect()
+                }
+                _ => vec![Sv::Unknown; count],
+            };
+            write(st, &i.dst[0], &vals);
+        }
+        (Encoding::Sop2, n)
+            if matches!((src(0), src(1)), (Sv::Const(_), Sv::Const(_)))
+                && fold(n, 0, 0).is_some() =>
+        {
+            let (Sv::Const(a), Sv::Const(b)) = (src(0), src(1)) else {
+                unreachable!()
+            };
+            write(st, &i.dst[0], &[Sv::Const(fold(n, a, b).unwrap())]);
+        }
+        (Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopk, _) if !i.dst.is_empty() => {
+            // Patching a fetched descriptor dword keeps its provenance.
+            let first_desc = i
+                .src
+                .iter()
+                .map(|o| read(st, o))
+                .find(|v| matches!(v, Sv::Desc { .. }));
+            let same_reg = i
+                .src
+                .first()
+                .is_some_and(|s| reg_range(s) == reg_range(&i.dst[0]));
+            match first_desc {
+                Some(Sv::Desc { user, byte, .. })
+                    if same_reg && reg_range(&i.dst[0]).is_some_and(|r| r.1 == 1) =>
+                {
+                    write(
+                        st,
+                        &i.dst[0],
+                        &[Sv::Desc {
+                            user,
+                            byte,
+                            modified: true,
+                        }],
+                    );
+                }
+                _ => {
+                    for d in &i.dst {
+                        clobber(st, d);
+                    }
+                }
+            }
+        }
+        _ => {
+            for d in &i.dst {
+                clobber(st, d);
+            }
+        }
+    }
+}
+
+fn access_of(i: &Instruction) -> Option<Access> {
+    let n = i.name;
+    Some(match i.enc {
+        Encoding::Smem if n.starts_with("s_buffer_load") => Access::ScalarLoad,
+        Encoding::Mubuf | Encoding::Mtbuf => {
+            if n.contains("atomic") {
+                Access::Atomic
+            } else if n.contains("store") {
+                Access::Store
+            } else if n.contains("_gl") {
+                return None;
+            } else {
+                Access::Load
+            }
+        }
+        Encoding::Mimg => {
+            if n.contains("atomic") {
+                Access::Atomic
+            } else if n.contains("store") {
+                Access::Store
+            } else if n.contains("sample") {
+                Access::Sample
+            } else if n.contains("gather") {
+                Access::Gather
+            } else if n.contains("get_") {
+                Access::Query
+            } else {
+                Access::Load
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// Descriptor operands (`role`, operand, dwords) of a memory instruction.
+fn descriptor_operands(i: &Instruction) -> Vec<(Role, Operand, usize)> {
+    match i.enc {
+        Encoding::Smem => vec![(Role::Resource, i.src[0], 4)],
+        Encoding::Mubuf | Encoding::Mtbuf => vec![(Role::Resource, i.src[i.src.len() - 2], 4)],
+        Encoding::Mimg => {
+            let sampled = i.name.contains("sample")
+                || i.name.contains("gather")
+                || i.name.contains("get_lod");
+            let n = i.src.len();
+            if sampled {
+                let r = i.src[n - 2];
+                let rc = reg_range(&r).map_or(8, |x| x.1);
+                vec![(Role::Resource, r, rc), (Role::Sampler, i.src[n - 1], 4)]
+            } else {
+                let r = i.src[n - 1];
+                vec![(Role::Resource, r, reg_range(&r).map_or(8, |x| x.1))]
+            }
+        }
+        _ => vec![],
+    }
+}
+
+fn resolve_binding(accc: &Accc, origin: &Origin, role: Role) -> Option<HwBinding> {
+    let hw: Vec<&HwBinding> = accc.bindings.hw().collect();
+    match *origin {
+        Origin::Table {
+            user_sgpr,
+            byte_offset,
+        } => hw
+            .iter()
+            .find(|b| {
+                b.user_sgpr == user_sgpr
+                    && matches!(
+                        b.class(),
+                        BindingClass::SrvInTable | BindingClass::UavInTable
+                    )
+                    && b.table_byte_offset() as i32 == byte_offset
+            })
+            .copied()
+            .copied(),
+        Origin::RootVa { user_sgpr, .. } => hw
+            .iter()
+            .find(|b| b.user_sgpr == user_sgpr && b.class() == BindingClass::RootCbv)
+            .copied()
+            .copied(),
+        Origin::Immediate(_) if role == Role::Sampler => hw
+            .iter()
+            .find(|b| b.class() == BindingClass::StaticSampler)
+            .copied()
+            .copied(),
+        _ => None,
+    }
+}
+
+fn decl_for(accc: &Accc, b: &HwBinding) -> Option<ResourceDecl> {
+    let class = match b.class() {
+        BindingClass::SrvInTable => 0,
+        BindingClass::UavInTable => 1,
+        _ => return None,
+    };
+    accc.bindings
+        .decls()
+        .find(|d| d.class == class && d.register == b.register)
+        .copied()
+}
+
+/// Runs the analysis on a decoded program.
+pub fn analyze(accc: &Accc, insts: &[Instruction], cfg: &Cfg) -> Report {
+    let mut entry = State {
+        s: [Sv::Unknown; NREG],
+        lanes: BTreeMap::new(),
+    };
+    for (u, v) in entry
+        .s
+        .iter_mut()
+        .enumerate()
+        .take(accc.hw.rsrc2.user_sgpr as usize)
+    {
+        *v = Sv::User(u as u8);
+    }
+    for (axis, s) in accc.hw.rsrc2.system_sgprs().tgid.iter().enumerate() {
+        if let Some(s) = s {
+            entry.s[*s as usize] = Sv::TgId(axis as u8);
+        }
+    }
+    let n = cfg.blocks.len();
+    let mut ins: Vec<Option<State>> = vec![None; n];
+    ins[0] = Some(entry);
+    let order = cfg.rpo();
+    let mut scratch = (Vec::new(), BTreeMap::new());
+    // Fixpoint over block entry states.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &order {
+            let Some(mut st) = ins[b].clone() else {
+                continue;
+            };
+            let blk = &cfg.blocks[b];
+            for (k, i) in insts.iter().enumerate().take(blk.last + 1).skip(blk.first) {
+                transfer(&mut st, i, &mut scratch.0, k, &mut scratch.1);
+            }
+            for &(s, _) in &cfg.blocks[b].succs {
+                let new = match &ins[s] {
+                    None => st.clone(),
+                    Some(old) => old.join(&st),
+                };
+                if ins[s].as_ref() != Some(&new) {
+                    ins[s] = Some(new);
+                    changed = true;
+                }
+            }
+        }
+    }
+    // Final pass: record fetches and uses with converged entry states.
+    let mut report = Report::default();
+    for &b in &order {
+        let Some(mut st) = ins[b].clone() else {
+            continue;
+        };
+        let blk = &cfg.blocks[b];
+        for (k, i) in insts.iter().enumerate().take(blk.last + 1).skip(blk.first) {
+            if let Some(access) = access_of(i) {
+                for (role, op, dwords) in descriptor_operands(i) {
+                    let vals = read_n(&st, &op, dwords);
+                    let (origin, modified) = origin_of(&vals);
+                    let binding = resolve_binding(accc, &origin, role);
+                    let decl = binding.as_ref().and_then(|b| decl_for(accc, b));
+                    report.uses.push(ResourceUse {
+                        inst: k,
+                        offset: i.offset,
+                        op: i.name,
+                        access,
+                        role,
+                        origin,
+                        modified,
+                        binding,
+                        decl,
+                    });
+                }
+            }
+            transfer(&mut st, i, &mut report.fetches, k, &mut report.cb_reads);
+        }
+    }
+    report.uses.sort_by_key(|u| (u.inst, u.role));
+    report.fetches.sort_by_key(|f| f.inst);
+    report.fetches.dedup();
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accc::tests::build_fspx;
+    use crate::isa::decode_all;
+
+    #[test]
+    fn table_and_root_cbv_patterns_resolve() {
+        // Mirrors the observed prologue (synthetic encodings, wave32):
+        //   s_mov_b64 s[8:9], s[6:7] ; s_mov_b32 s10, -1 ; s_mov_b32 s11, 0x31016fac
+        //   s_buffer_load_dwordx2 s[8:9], s[8:11], 0x60
+        //   s_mov_b32 s8, s4 ; s_mov_b32 s9, 0 ; s_load_dwordx4 s[8:11], s[8:9], 0x160
+        //   s_and_b32 s11, s11, 0xcfffffff
+        //   buffer_store_dwordx4 v[0:3], v7, s[8:11], 0 offen ; s_endpgm
+        let words: [u32; 15] = [
+            0xbe88_0406,
+            0xbe8a_03c1,
+            0xbe8b_03ff,
+            0x3101_6fac,
+            0xf424_0204,
+            0xfa00_0060,
+            0xbe88_0304,
+            0xbe89_0380,
+            0xf408_0204,
+            0xfa00_0160,
+            0x870b_ff0b,
+            0xcfff_ffff,
+            0xe078_1000,
+            0x8002_0007,
+            0xbf81_0000,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let insts = decode_all(&code, false).unwrap();
+        let cfg = Cfg::build(&insts).unwrap();
+        // build_fspx declares u11 at table dword 0x58 via user SGPR 4.
+        let blob = build_fspx(&[1; 16], &words, true);
+        let accc = Accc::parse(&blob).unwrap();
+        let r = analyze(&accc, &insts, &cfg);
+        assert_eq!(
+            r.fetches,
+            vec![DescFetch {
+                inst: 6,
+                user_sgpr: 4,
+                byte_offset: Some(0x160),
+                dwords: 4
+            }]
+        );
+        assert_eq!(r.uses.len(), 2);
+        let cb = &r.uses[0];
+        assert_eq!(cb.access, Access::ScalarLoad);
+        assert_eq!(
+            cb.origin,
+            Origin::RootVa {
+                user_sgpr: 6,
+                byte_offset: 0
+            }
+        );
+        assert_eq!(r.cb_reads[&6], BTreeSet::from([0x60, 0x64]));
+        let st = &r.uses[1];
+        assert_eq!(st.access, Access::Store);
+        assert_eq!(
+            st.origin,
+            Origin::Table {
+                user_sgpr: 4,
+                byte_offset: 0x160
+            }
+        );
+        assert!(st.modified);
+        let b = st.binding.unwrap();
+        assert_eq!((b.register, b.class()), (11, BindingClass::UavInTable));
+        assert_eq!(st.decl.unwrap().kind, 11);
+    }
+
+    #[test]
+    fn join_and_immediates() {
+        assert_eq!(join(Sv::Const(1), Sv::Const(1)), Sv::Const(1));
+        assert_eq!(join(Sv::Const(1), Sv::User(1)), Sv::Unknown);
+        let (o, m) = origin_of(&[Sv::Const(1), Sv::Const(2), Sv::Const(3), Sv::Const(4)]);
+        assert_eq!(o, Origin::Immediate(vec![1, 2, 3, 4]));
+        assert!(!m);
+        assert_eq!(
+            origin_of(&[Sv::DynDesc { user: 5 }; 4]).0,
+            Origin::DynamicTable { user_sgpr: 5 }
+        );
+        assert_eq!(
+            base_ptr(
+                Sv::Ptr {
+                    user: 4,
+                    offset: 32
+                },
+                Sv::Const(0)
+            ),
+            Some((4, 32))
+        );
+        assert_eq!(base_ptr(Sv::User(6), Sv::User(7)), Some((6, 0)));
+        assert_eq!(base_ptr(Sv::User(6), Sv::User(9)), None);
+    }
+
+    #[test]
+    fn folds_immediate_sampler_and_tracks_lane_spills() {
+        // s_movk_i32 s16, 0x3092 ; s_bfm_b32 s17, 12, 12 ; s_mov_b64 s[18:19], 0x18500000
+        // v_writelane_b32 v1, s6, 0 ; v_writelane_b32 v1, s7, 1 ; s_mov_b32 s6, 0 ; s_mov_b32 s7, 0
+        // v_readlane_b32 s8, v1, 0 ; v_readlane_b32 s9, v1, 1 ; s_mov_b32 s10, -1 ; s_mov_b32 s11, 0
+        // s_buffer_load_dword s12, s[8:11], 0x10
+        // image_sample_lz v[0:3], v[4:5], s[20:27], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D ; s_endpgm
+        let words: [u32; 25] = [
+            0xb010_3092,
+            0x9211_8c8c,
+            0xbe92_04ff,
+            0x1850_0000,
+            0xd761_0001,
+            0x0001_0006,
+            0xd761_0001,
+            0x0001_0207,
+            0xbe86_0380,
+            0xbe87_0380,
+            0xd760_0008,
+            0x0001_0101,
+            0xd760_0009,
+            0x0001_0301,
+            0xbe8a_03c1,
+            0xbe8b_0380,
+            0xf420_0304,
+            0xfa00_0010,
+            0xf09c_0f08,
+            0x0085_0004,
+            0xbf81_0000,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let code: Vec<u8> = words[..21].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let insts = decode_all(&code, false).unwrap();
+        assert_eq!(insts[1].to_llvm(), "s_bfm_b32 s17, 12, 12");
+        assert_eq!(insts[7].to_llvm(), "v_readlane_b32 s8, v1, 0");
+        let cfg = Cfg::build(&insts).unwrap();
+        let blob = build_fspx(&[1; 16], &words[..21], true);
+        let accc = Accc::parse(&blob).unwrap();
+        let r = analyze(&accc, &insts, &cfg);
+        let cb = r
+            .uses
+            .iter()
+            .find(|u| u.access == Access::ScalarLoad)
+            .unwrap();
+        assert_eq!(
+            cb.origin,
+            Origin::RootVa {
+                user_sgpr: 6,
+                byte_offset: 0
+            }
+        );
+        let samp = r.uses.iter().find(|u| u.role == Role::Sampler).unwrap();
+        assert_eq!(
+            samp.origin,
+            Origin::Immediate(vec![0x3092, 0x00ff_f000, 0x1850_0000, 0])
+        );
+        assert_eq!(fold("s_bfm_b32", 12, 12), Some(0x00ff_f000));
+        assert_eq!(fold("s_lshl_b32", 1, 33), Some(2));
+        assert_eq!(fold("s_nand_b32", 1, 1), None);
+    }
+}

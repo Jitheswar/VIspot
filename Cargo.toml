@@ -1,3 +1,3 @@
 [workspace]
 resolver = "2"
-members = ["crates/vispot"]
+members = ["crates/vispot", "crates/vispot-rdna2"]
