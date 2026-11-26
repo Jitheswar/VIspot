@@ -1,0 +1,225 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
+/* Xbox ID3D12Fence: desktop slots 0..11 plus slot 12 `UINT64 *GetCompletedValueAddress()`.
+ * The title spins on that CPU-visible value (MONITORX/MWAITX between reads; -1 =
+ * device removed). Each wrapped fence owns a value that a watcher thread keeps
+ * equal to the backend fence's completed value, driven by SetEventOnCompletion. */
+#define COBJMACROS
+#include <windows.h>
+#include <d3d12.h>
+#include <stdint.h>
+#include "vispot_shim.h"
+#include "vs_xobj.h"
+#include "d3d12_xs_internal.h"
+
+#define MAX_FENCES 1024
+#define WAIT_BATCH (MAXIMUM_WAIT_OBJECTS - 1)
+
+typedef struct {
+    ID3D12Fence *real;
+    volatile UINT64 *value; /* title-visible completed value */
+    HANDLE event;
+    UINT64 armed;          /* value the event is armed for */
+} fence_ent;
+
+static fence_ent fences[MAX_FENCES];
+static volatile LONG nfences;
+static HANDLE wake;
+static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+static char fence_tag;
+
+static void refresh(fence_ent *f) {
+    if (!f->real) return; /* slot reserved, not yet published */
+    UINT64 v = ID3D12Fence_GetCompletedValue(f->real);
+    *f->value = v; /* UINT64_MAX on device removal, matching the Xbox convention */
+    if (v != UINT64_MAX && f->armed != v + 1) {
+        f->armed = v + 1;
+        ID3D12Fence_SetEventOnCompletion(f->real, v + 1, f->event);
+    }
+}
+
+static void drain_writes(HANDLE *h, DWORD *k);
+static DWORD WINAPI watcher(void *arg) {
+    (void)arg;
+    HANDLE h[MAXIMUM_WAIT_OBJECTS];
+    for (;;) {
+        LONG n = nfences;
+        for (LONG i = 0; i < n; i++) refresh(&fences[i]);
+        DWORD k = 0;
+        h[k++] = wake;
+        drain_writes(h, &k);
+        for (LONG i = 0; i < n && k < MAXIMUM_WAIT_OBJECTS; i++)
+            if (fences[i].real) h[k++] = fences[i].event;
+        /* More fences than one wait can hold: poll the rest every millisecond. */
+        WaitForMultipleObjects(k, h, FALSE, n > WAIT_BATCH ? 1 : 100);
+    }
+    return 0;
+}
+
+static BOOL CALLBACK start(INIT_ONCE *o, void *p, void **c) {
+    (void)o; (void)p; (void)c;
+    wake = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HANDLE t = CreateThread(NULL, 0, watcher, NULL, 0, NULL);
+    if (t) { SetThreadPriority(t, THREAD_PRIORITY_ABOVE_NORMAL); CloseHandle(t); }
+    return TRUE;
+}
+
+static UINT64 *WINAPI fence_completed_value_address(void *obj) {
+    fence_ent *f = (fence_ent *)(uintptr_t)vs_meta(obj)->flags;
+    static volatile LONG n;
+    if (InterlockedIncrement(&n) <= 6)
+        vs_log("d3d12_xs: fence %p GetCompletedValueAddress -> %p (value %llu) caller=%p", obj, (void *)f->value,
+               (unsigned long long)*f->value, __builtin_return_address(0));
+    return (UINT64 *)f->value;
+}
+/* CPU Signal (slot 10): publish immediately. */
+static HRESULT WINAPI fence_signal(void *obj, UINT64 v) {
+    fence_ent *f = (fence_ent *)(uintptr_t)vs_meta(obj)->flags;
+    HRESULT hr = ID3D12Fence_Signal(f->real, v);
+    if (SUCCEEDED(hr)) { *f->value = ID3D12Fence_GetCompletedValue(f->real); SetEvent(wake); }
+    return hr;
+}
+
+int fence_is_x(void *obj) {
+    if (!obj) return 0;
+    vs_xmeta *m = vs_meta(obj);
+    return *(void ***)obj == m->slots && m->user == (void *)&fence_tag;
+}
+void *fence_unwrap(void *obj) { return fence_is_x(obj) ? vs_real(obj) : obj; }
+
+void *fence_wrap(void *real) {
+    InitOnceExecuteOnce(&once, start, NULL, NULL);
+    LONG i = InterlockedIncrement(&nfences) - 1;
+    if (i >= MAX_FENCES) {
+        InterlockedDecrement(&nfences);
+        vs_log("d3d12_xs: more than %d fences; returning an unwrapped fence", MAX_FENCES);
+        return real;
+    }
+    void *x = vs_xobj_new("d3d12_xs.dll", "ID3D12FenceX", real, 12, 0x1000);
+    if (!x) { InterlockedDecrement(&nfences); return real; }
+    fence_ent *f = &fences[i];
+    f->value = VirtualAlloc(NULL, sizeof(UINT64), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    f->event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    f->armed = 0;
+    *f->value = ID3D12Fence_GetCompletedValue((ID3D12Fence *)real);
+    MemoryBarrier();
+    f->real = real; /* published last: the watcher reads entries < nfences */
+    vs_xmeta *m = vs_meta(x);
+    m->user = (void *)&fence_tag;
+    m->flags = (uint64_t)(uintptr_t)f;
+    m->slots[10] = (void *)fence_signal;
+    m->slots[12] = (void *)fence_completed_value_address;
+    SetEvent(wake);
+    static volatile LONG logged;
+    if (InterlockedIncrement(&logged) == 1) vs_log("d3d12_xs: Xbox fences wrapped (slot 12 completed-value address)");
+    return x;
+}
+
+/* ---- GPU-ordered writes to CPU memory -------------------------------------
+ * Xbox lists write 32/64-bit values (frame markers, timestamps, completion
+ * words) to memory the CPU polls. When the destination is not GPU-visible to
+ * the backend, the write is recorded per list and applied by the watcher once
+ * the queue's internal fence shows the submission completed. */
+#define MAX_LISTS 1024
+#define WRITES_PER_LIST 64
+#define MAX_PENDING 8192
+#define MAX_QUEUES 16
+
+typedef struct { uint64_t va, value; int size; } cpu_write;
+typedef struct { void *list; UINT n; cpu_write w[WRITES_PER_LIST]; } list_writes;
+typedef struct { ID3D12CommandQueue *q; ID3D12Fence *f; HANDLE ev; UINT64 seq; } queue_ent;
+typedef struct { queue_ent *q; UINT64 at; cpu_write w; } pending_write;
+
+static SRWLOCK wlock = SRWLOCK_INIT;
+static list_writes lw[MAX_LISTS];
+static unsigned nlw;
+static queue_ent queues[MAX_QUEUES];
+static volatile LONG nqueues;
+static pending_write pend[MAX_PENDING];
+static unsigned npend;
+
+static void apply(const cpu_write *w) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!w->va || !VirtualQuery((void *)(uintptr_t)w->va, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return;
+    if (w->size == 8) *(volatile uint64_t *)(uintptr_t)w->va = w->value;
+    else *(volatile uint32_t *)(uintptr_t)w->va = (uint32_t)w->value;
+}
+
+static list_writes *list_slot(void *list, int create) {
+    for (unsigned i = 0; i < nlw; i++) if (lw[i].list == list) return &lw[i];
+    if (!create || nlw >= MAX_LISTS) return NULL;
+    lw[nlw] = (list_writes){.list = list};
+    return &lw[nlw++];
+}
+
+void cpuw_record(void *list, uint64_t va, uint64_t value, int size) {
+    cpu_write w = {va, value, size};
+    AcquireSRWLockExclusive(&wlock);
+    list_writes *l = list_slot(list, 1);
+    int ok = l && l->n < WRITES_PER_LIST;
+    if (ok) l->w[l->n++] = w;
+    ReleaseSRWLockExclusive(&wlock);
+    if (!ok) apply(&w); /* overflow: best effort, immediately */
+}
+
+void cpuw_reset(void *list) {
+    AcquireSRWLockExclusive(&wlock);
+    list_writes *l = list_slot(list, 0);
+    if (l) l->n = 0;
+    ReleaseSRWLockExclusive(&wlock);
+}
+
+static queue_ent *queue_for(ID3D12CommandQueue *q) {
+    LONG n = nqueues;
+    for (LONG i = 0; i < n; i++) if (queues[i].q == q) return &queues[i];
+    if (n >= MAX_QUEUES) return NULL;
+    ID3D12Device *dev = NULL;
+    if (FAILED(ID3D12CommandQueue_GetDevice(q, &IID_ID3D12Device, (void **)&dev))) return NULL;
+    queue_ent e = {.q = q, .ev = CreateEventA(NULL, FALSE, FALSE, NULL)};
+    HRESULT hr = ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&e.f);
+    ID3D12Device_Release(dev);
+    if (FAILED(hr)) return NULL;
+    queues[n] = e;
+    MemoryBarrier();
+    InterlockedIncrement(&nqueues);
+    return &queues[n];
+}
+
+/* After ExecuteCommandLists on `q` (backend queue) with the title's lists. */
+void cpuw_submit(void *q, UINT n, void *const *lists) {
+    InitOnceExecuteOnce(&once, start, NULL, NULL);
+    AcquireSRWLockExclusive(&wlock);
+    queue_ent *qe = NULL;
+    for (UINT i = 0; i < n; i++) {
+        list_writes *l = list_slot(lists[i], 0);
+        if (!l || !l->n) continue;
+        if (!qe) {
+            if (!(qe = queue_for(q))) break;
+            qe->seq++; /* one internal signal per submission */
+        }
+        for (UINT k = 0; k < l->n; k++) {
+            if (npend < MAX_PENDING) pend[npend++] = (pending_write){qe, qe->seq, l->w[k]};
+            else apply(&l->w[k]);
+        }
+        l->n = 0; /* a list is re-recorded after Reset */
+    }
+    if (qe) {
+        ID3D12CommandQueue_Signal(qe->q, qe->f, qe->seq);
+        ID3D12Fence_SetEventOnCompletion(qe->f, qe->seq, qe->ev);
+    }
+    ReleaseSRWLockExclusive(&wlock);
+    if (qe) SetEvent(wake);
+}
+
+static void drain_writes(HANDLE *h, DWORD *k) {
+    AcquireSRWLockExclusive(&wlock);
+    unsigned o = 0;
+    for (unsigned i = 0; i < npend; i++) {
+        pending_write *p = &pend[i];
+        if (ID3D12Fence_GetCompletedValue(p->q->f) >= p->at) apply(&p->w);
+        else pend[o++] = *p;
+    }
+    npend = o;
+    ReleaseSRWLockExclusive(&wlock);
+    LONG nq = nqueues;
+    for (LONG i = 0; i < nq && *k < MAXIMUM_WAIT_OBJECTS; i++) h[(*k)++] = queues[i].ev;
+}

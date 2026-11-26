@@ -67,7 +67,7 @@ export MESA_SHADER_CACHE_DIR="$c/driver"
 unset DISPLAY
 if [ "$headless" = 1 ]; then unset WAYLAND_DISPLAY; fi
 
-# Windowed runs: place the game on the first free Hyprland workspace (>= 3).
+# Windowed runs: move the game silently to Hyprland workspace 5 (VISPOT_HYPR_WS overrides).
 export VISPOT_RUN_ID="vispot-$$-$RANDOM"
 if [ "$headless" = 0 ]; then
   ws=$("$root/scripts/hypr-place.sh" pick || true)

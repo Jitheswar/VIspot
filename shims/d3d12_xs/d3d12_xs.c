@@ -156,32 +156,49 @@ static void WINAPI queue_execute(void *obj, UINT n, void *const *lists) {
     if (!unwrapped) return;
     for (UINT i = 0; i < n; i++) unwrapped[i] = is_xlist(lists[i]) ? vs_real(lists[i]) : lists[i];
     ((PFN_Execute)(*(void ***)real)[10])(real, n, unwrapped);
+    cpuw_submit(real, n, lists); /* GPU-ordered writes into CPU memory (fence.c) */
     if (unwrapped != stack) HeapFree(GetProcessHeap(), 0, unwrapped);
 }
 
-/* Xbox ID3D12CommandQueue layout: slots 0..15 as desktop (ExecuteCommandLists 10,
- * Signal 14, Wait 15); slot 18 is GetTimestampFrequency (title: hr = q->f(&u64),
- * then 1/freq), desktop slot 16. Working hypothesis: two Xbox-only methods at
- * 16/17, so desktop 16..18 sit at 18..20. First calls are logged to confirm. */
+/* Xbox ID3D12CommandQueue layout (title evidence): slot 10 ExecuteCommandLists,
+ * 16 Signal(fence, value), 18 GetTimestampFrequency(&u64). Two Xbox-only methods
+ * sit at 11/12, so desktop 11..18 (SetMarker..GetDesc) are Xbox 13..20. */
 #define QSLOT(x) ((void **)*(void ***)vs_real(q))[x]
 static void q_first(const char *what, void *q, uint64_t a, uint64_t b) {
     vs_log("d3d12_xs: queue %p %s first call (%#llx, %#llx)", q, what, (unsigned long long)a, (unsigned long long)b);
 }
 #define Q_ONCE(what, a, b) do { static volatile LONG o; if (!InterlockedExchange(&o, 1)) q_first(what, q, (uint64_t)(a), (uint64_t)(b)); } while (0)
-static uint64_t WINAPI queue_x16(void *q, uint64_t a, uint64_t b) { Q_ONCE("Xbox slot 16 (UNIMPL)", a, b); return 0; }
-static uint64_t WINAPI queue_x17(void *q, uint64_t a, uint64_t b) { Q_ONCE("Xbox slot 17 (UNIMPL)", a, b); return 0; }
+static uint64_t WINAPI queue_x11(void *q, uint64_t a, uint64_t b) { Q_ONCE("Xbox slot 11 (UNIMPL)", a, b); return 0; }
+static uint64_t WINAPI queue_x12(void *q, uint64_t a, uint64_t b) { Q_ONCE("Xbox slot 12 (UNIMPL)", a, b); return 0; }
+static void WINAPI queue_set_marker(void *q, UINT m, const void *d, UINT n) {
+    ((void(WINAPI *)(void *, UINT, const void *, UINT))QSLOT(11))(vs_real(q), m, d, n);
+}
+static void WINAPI queue_begin_event(void *q, UINT m, const void *d, UINT n) {
+    ((void(WINAPI *)(void *, UINT, const void *, UINT))QSLOT(12))(vs_real(q), m, d, n);
+}
+static void WINAPI queue_end_event(void *q) { ((void(WINAPI *)(void *))QSLOT(13))(vs_real(q)); }
 static HRESULT WINAPI queue_timestamp_freq(void *q, UINT64 *f) {
     HRESULT hr = ((HRESULT(WINAPI *)(void *, UINT64 *))QSLOT(16))(vs_real(q), f);
     Q_ONCE("GetTimestampFrequency(18)", hr, f ? *f : 0);
     return hr;
 }
 static HRESULT WINAPI queue_clock_calibration(void *q, UINT64 *g, UINT64 *c) {
-    Q_ONCE("GetClockCalibration(19)", g, c); return ((HRESULT(WINAPI *)(void *, UINT64 *, UINT64 *))QSLOT(17))(vs_real(q), g, c);
+    return ((HRESULT(WINAPI *)(void *, UINT64 *, UINT64 *))QSLOT(17))(vs_real(q), g, c);
 }
 /* GetDesc (20): title ABI ret = f(ret*, this). */
 static D3D12_COMMAND_QUEUE_DESC *WINAPI queue_get_desc(D3D12_COMMAND_QUEUE_DESC *ret, void *q) {
-    Q_ONCE("GetDesc(20)", ret, 0);
     return ((D3D12_COMMAND_QUEUE_DESC * (WINAPI *)(void *, D3D12_COMMAND_QUEUE_DESC *))QSLOT(18))(vs_real(q), ret);
+}
+
+static HRESULT WINAPI queue_signal(void *q, void *f, UINT64 v) {
+    void *r = vs_real(q);
+    static volatile LONG n;
+    if (InterlockedIncrement(&n) <= 6) vs_log("d3d12_xs: queue %p Signal(fence %p, %llu)", q, f, (unsigned long long)v);
+    return ((HRESULT(WINAPI *)(void *, void *, UINT64))(*(void ***)r)[14])(r, fence_unwrap(f), v);
+}
+static HRESULT WINAPI queue_wait(void *q, void *f, UINT64 v) {
+    void *r = vs_real(q);
+    return ((HRESULT(WINAPI *)(void *, void *, UINT64))(*(void ***)r)[15])(r, fence_unwrap(f), v);
 }
 
 static void *wrap_queue(void *real) {
@@ -189,8 +206,13 @@ static void *wrap_queue(void *real) {
     if (q) {
         void **s = vs_meta(q)->slots;
         s[10] = (void *)queue_execute;
-        s[16] = (void *)queue_x16;
-        s[17] = (void *)queue_x17;
+        s[11] = (void *)queue_x11;
+        s[12] = (void *)queue_x12;
+        s[13] = (void *)queue_set_marker;
+        s[14] = (void *)queue_begin_event;
+        s[15] = (void *)queue_end_event;
+        s[16] = (void *)queue_signal;
+        s[17] = (void *)queue_wait;
         s[18] = (void *)queue_timestamp_freq;
         s[19] = (void *)queue_clock_calibration;
         s[20] = (void *)queue_get_desc;
@@ -233,12 +255,21 @@ static HRESULT WINAPI dev_create_allocator(void *obj, int type, const GUID *iid,
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
+static HRESULT WINAPI dev_create_fence(void *obj, UINT64 init, D3D12_FENCE_FLAGS flags, const GUID *iid, void **out) {
+    ID3D12Fence *f = NULL;
+    HRESULT hr = ID3D12Device_CreateFence((ID3D12Device *)vs_real(obj), init, flags, &IID_ID3D12Fence, (void **)&f);
+    if (FAILED(hr) || !out) { if (out) *out = NULL; return hr; }
+    *out = fence_wrap(f);
+    return S_OK;
+}
+
 static void WINAPI list_set_pso(void *obj, void *pso);
 /* List slot 10: Reset(allocator, initialPSO). The initial PSO goes through
  * list_set_pso so placeholder/translated pipelines never reach the backend. */
 static HRESULT WINAPI list_reset(void *obj, void *alloc, void *pso) {
     void *real = vs_real(obj);
     HRESULT hr = ((HRESULT(WINAPI *)(void *, void *, void *))(*(void ***)real)[10])(real, unwrap_alloc(alloc), NULL);
+    cpuw_reset(obj);
     if (FAILED(hr)) return hr;
     if (pso) { list_set_pso(obj, pso); return hr; }
     vs_xmeta *m = vs_meta(obj);
@@ -275,10 +306,37 @@ static void WINAPI list_write32_bop(void *obj, uint64_t va, UINT value, UINT flu
         ID3D12GraphicsCommandList2_WriteBufferImmediate((ID3D12GraphicsCommandList2 *)vs_real(obj), 1, &prm, &mode);
         return;
     }
-    XL_ONCE("Write32BitValueBottomOfPipeX[71] (CPU memory, written at record time)", va, value, flush, flags);
-    MEMORY_BASIC_INFORMATION mbi;
-    if (va && VirtualQuery((void *)(uintptr_t)va, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT)
-        *(volatile UINT *)(uintptr_t)va = value;
+    XL_ONCE("Write32BitValueBottomOfPipeX[71] (CPU memory, applied on completion)", va, value, flush, flags);
+    cpuw_record(obj, va, value, 4);
+}
+/* Slot 72: (va, 0, 0, 1) followed by query bookkeeping: 64-bit GPU timestamp at
+ * bottom of pipe. Ticks of the queue timestamp frequency (1 GHz in the backend). */
+static void WINAPI list_write_timestamp_bop(void *obj, uint64_t va, uint64_t a, uint64_t b, UINT flags) {
+    XL_ONCE("WriteTimestampBottomOfPipeX?[72]", va, a, b, flags);
+    LARGE_INTEGER c, f;
+    QueryPerformanceCounter(&c);
+    QueryPerformanceFrequency(&f);
+    uint64_t ns = (uint64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
+    uint64_t gva = mem_translate_va(va);
+    if (gva != va) {
+        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p[2] = {{gva, (UINT)ns}, {gva + 4, (UINT)(ns >> 32)}};
+        D3D12_WRITEBUFFERIMMEDIATE_MODE m[2] = {D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT};
+        ID3D12GraphicsCommandList2_WriteBufferImmediate((ID3D12GraphicsCommandList2 *)vs_real(obj), 2, p, m);
+    } else {
+        cpuw_record(obj, va, ns, 8);
+    }
+}
+/* Slot 74: (va, 7, value, 1): 64-bit value write at bottom of pipe (completion words). */
+static void WINAPI list_write64_bop(void *obj, uint64_t va, UINT op, uint64_t value, UINT flags) {
+    XL_ONCE("Write64BitValueBottomOfPipeX?[74]", va, op, value, flags);
+    uint64_t gva = mem_translate_va(va);
+    if (gva != va) {
+        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p[2] = {{gva, (UINT)value}, {gva + 4, (UINT)(value >> 32)}};
+        D3D12_WRITEBUFFERIMMEDIATE_MODE m[2] = {D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT};
+        ID3D12GraphicsCommandList2_WriteBufferImmediate((ID3D12GraphicsCommandList2 *)vs_real(obj), 2, p, m);
+    } else {
+        cpuw_record(obj, va, value, 8);
+    }
 }
 /* Slots 131/132: GFX10 cache control (GCR_CNTL-like words, base, range). The
  * backend tracks hazards through barriers; 131 also appears mid-list, so it
@@ -374,6 +432,8 @@ static void *wrap_list(void *real, int type) {
         m->slots[61] = (void *)list_execute_indirect;
         m->slots[70] = vs_fwd_table[62];  /* OMSetDepthBounds */
         m->slots[71] = (void *)list_write32_bop;
+        m->slots[72] = (void *)list_write_timestamp_bop;
+        m->slots[74] = (void *)list_write64_bop;
         m->slots[126] = vs_fwd_table[77]; /* RSSetShadingRate */
         m->slots[131] = (void *)list_cache_131;
         m->slots[132] = (void *)list_cache_132;
@@ -920,6 +980,7 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
     vs_meta(dev)->slots[127] = (void *)dev_create_committed_resource3; /* +0x3f8 */
     vs_meta(dev)->slots[8] = (void *)dev_create_queue;
     vs_meta(dev)->slots[9] = (void *)dev_create_allocator;
+    vs_meta(dev)->slots[36] = (void *)dev_create_fence;
     vs_meta(dev)->slots[12] = (void *)dev_create_list;
     vs_log("d3d12_xs: device %p wraps backend device %p", dev, real);
     *out = dev;

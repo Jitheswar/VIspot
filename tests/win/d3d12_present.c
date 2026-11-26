@@ -99,6 +99,10 @@ int main(int argc, char **argv) {
     xs_present_fn present = (xs_present_fn)(*(void ***)queue)[XS_PRESENT];
     REQUIRE(present(queue, 1, NULL, NULL) == E_INVALIDARG);
     CHECK(present(queue, 0, NULL, NULL));
+    /* The compositor may size the window (e.g. the hidden scratchpad); presenting
+     * itself must never resize it. */
+    RECT before;
+    REQUIRE(GetClientRect(window, &before));
     const UINT frames = 120;
     for (UINT i = 0; i < frames; i++) {
         MSG msg;
@@ -109,7 +113,7 @@ int main(int argc, char **argv) {
     }
     RECT client;
     REQUIRE(GetClientRect(window, &client));
-    REQUIRE(client.right == 640 && client.bottom == 360);
+    REQUIRE(client.right == before.right && client.bottom == before.bottom);
 
     ID3D12CommandQueue_Release(queue);
     ID3D12GraphicsCommandList_Release(list);

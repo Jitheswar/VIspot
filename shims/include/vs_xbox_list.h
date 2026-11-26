@@ -32,6 +32,21 @@ static inline void vs_xl_clear_uav_uint(ID3D12GraphicsCommandList *l, D3D12_GPU_
     ((void(WINAPI *)(void *, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource *, const UINT *,
                      UINT, const D3D12_RECT *))vs_xl_fn(l, 49))(l, g, c, r, v, n, rc);
 }
+/* Xbox ID3D12CommandQueue: desktop 11..18 sit at 13..20 (Signal 16, Wait 17). */
+static inline void *vs_xq_fn(void *o, unsigned d) {
+    return (*(void ***)o)[vs_xbox_list && d >= 11 && d <= 18 ? d + 2 : d];
+}
+static inline HRESULT vs_xq_signal(ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 v) {
+    return ((HRESULT(WINAPI *)(void *, ID3D12Fence *, UINT64))vs_xq_fn(q, 14))(q, f, v);
+}
+static inline HRESULT vs_xq_wait(ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 v) {
+    return ((HRESULT(WINAPI *)(void *, ID3D12Fence *, UINT64))vs_xq_fn(q, 15))(q, f, v);
+}
+#undef ID3D12CommandQueue_Signal
+#define ID3D12CommandQueue_Signal vs_xq_signal
+#undef ID3D12CommandQueue_Wait
+#define ID3D12CommandQueue_Wait vs_xq_wait
+
 #undef ID3D12GraphicsCommandList_ResourceBarrier
 #define ID3D12GraphicsCommandList_ResourceBarrier vs_xl_barrier
 #undef ID3D12GraphicsCommandList_SetDescriptorHeaps

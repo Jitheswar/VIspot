@@ -13,6 +13,14 @@ void *abi_original(void **vtbl, unsigned slot);
 /* d3d12_xs.c: backend object behind an Xbox wrapper. */
 void *xobj_real(void *obj);
 
+/* fence.c: Xbox fences (slot 12 = completed-value address). */
+void *fence_wrap(void *real);
+void *fence_unwrap(void *obj);
+int fence_is_x(void *obj);
+void cpuw_record(void *list, uint64_t va, uint64_t value, int size);
+void cpuw_reset(void *list);
+void cpuw_submit(void *backend_queue, UINT n, void *const *lists);
+
 /* memory.c */
 void mem_init(void *real_device);
 uint64_t mem_translate_va(uint64_t va);

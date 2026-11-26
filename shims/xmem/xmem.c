@@ -250,7 +250,7 @@ static LONG CALLBACK skip_int3(EXCEPTION_POINTERS *ep) {
 
 /* ---- AMD-only instructions -----------------------------------------------------
  * The title targets Zen 2 and uses CLZERO (0F 01 FC: zero the 64-byte line at
- * [rAX]), which Intel CPUs lack (#UD). Emulated here; hit counts are logged at
+ * [rAX]) and MONITORX/MWAITX, which Intel CPUs lack (#UD). Emulated here; hit counts are logged at
  * powers of two so hot sites can be found. Disable with VISPOT_EMULATE_AMD=0. */
 static LONG CALLBACK emulate_amd(EXCEPTION_POINTERS *ep) {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return EXCEPTION_CONTINUE_SEARCH;
@@ -263,6 +263,21 @@ static LONG CALLBACK emulate_amd(EXCEPTION_POINTERS *ep) {
         static volatile LONG hits;
         LONG n = InterlockedIncrement(&hits);
         if ((n & (n - 1)) == 0) vs_log("xmem: emulated CLZERO x%ld (last at %p)", n, (const void *)ip);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (ip[0] == 0x0f && ip[1] == 0x01 && (ip[2] == 0xfa || ip[2] == 0xfb)) {
+        /* MONITORX (FA): arm nothing. MWAITX (FB): the title re-reads the monitored
+         * value right after, so yielding the CPU is a faithful wait. */
+        if (ip[2] == 0xfb) SwitchToThread();
+        c->Rip += 3;
+        static volatile LONG mw;
+        LONG n = InterlockedIncrement(&mw);
+        if ((n & (n - 1)) == 0 && n >= 1024)
+            vs_log("xmem: emulated MONITORX/MWAITX x%ld (last at %p) rsi=%#llx rbx=%#llx rdi=%#llx r12=%#llx r13=%#llx "
+                   "r14=%#llx r15=%#llx rax=%#llx", n, (const void *)ip, (unsigned long long)c->Rsi,
+                   (unsigned long long)c->Rbx, (unsigned long long)c->Rdi, (unsigned long long)c->R12,
+                   (unsigned long long)c->R13, (unsigned long long)c->R14, (unsigned long long)c->R15,
+                   (unsigned long long)c->Rax);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     static volatile LONG unknown;
