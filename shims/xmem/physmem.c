@@ -20,8 +20,9 @@
 #define MAX_CHUNKS 4096u  /* address-space bookkeeping only (1 TiB of pages) */
 #define MAX_REGIONS 64u
 
-#define SLOT_UNSPLIT 0xffffffffu  /* inside the original large placeholder */
-#define SLOT_ISOLATED 0xfffffffeu /* own 64 KiB placeholder, nothing mapped */
+#define SLOT_UNSPLIT 0xffffffffu  /* inside a placeholder that may span many pages */
+/* Runs of consecutive pages are mapped as one multi-page view: Wine's per-view
+ * cost made per-page views quadratic (16k pages: 9 s; now ~1 ms). */
 
 typedef PVOID(WINAPI *PFN_VA2)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void *, ULONG);
 typedef PVOID(WINAPI *PFN_MV3)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void *, ULONG);
@@ -38,7 +39,11 @@ typedef struct {
 typedef struct {
     uint8_t *base;
     uint64_t pages;
-    uint32_t *slot; /* per 64 KiB page: SLOT_* or mapped page number */
+    uint32_t *slot; /* per 64 KiB page: SLOT_UNSPLIT (free) or mapped page number */
+    /* Sorted, contiguous, non-overlapping spans covering [0, pages): each is
+     * either one placeholder or one view (runs of consecutive pages). */
+    struct span { uint32_t start, len; uint8_t view; } *spans;
+    uint32_t nspans, capspans;
 } region_t;
 
 static SRWLOCK lock = SRWLOCK_INIT;
@@ -92,7 +97,15 @@ void *phys_reserve(void *addr, uint64_t size) {
     r->pages = size / PG;
     r->slot = VirtualAlloc(NULL, (SIZE_T)(r->pages * sizeof(uint32_t)), MEM_RESERVE | MEM_COMMIT,
                            PAGE_READWRITE);
-    if (!r->slot) {
+    r->capspans = 64;
+    r->spans = r->slot ? HeapAlloc(GetProcessHeap(), 0, r->capspans * sizeof *r->spans) : NULL;
+    if (r->spans) {
+        r->spans[0].start = 0;
+        r->spans[0].len = (uint32_t)r->pages;
+        r->spans[0].view = 0;
+        r->nspans = 1;
+    }
+    if (!r->slot || !r->spans) {
         VirtualFree(p, 0, MEM_RELEASE);
         p = NULL;
         goto out;
@@ -196,39 +209,121 @@ int phys_free_pages(uint64_t *count, const uint64_t *pfns) {
     return ok;
 }
 
-/* Maps (pfn != NO_PAGE) or unmaps one 64 KiB slot. Caller holds the lock. */
-static int map_slot(region_t *r, uint64_t idx, uint64_t pfn) {
+/* ---- span bookkeeping ---------------------------------------------------- */
+static uint32_t span_find(region_t *r, uint64_t idx) { /* span containing idx */
+    uint32_t lo = 0, hi = r->nspans;
+    while (hi - lo > 1) {
+        uint32_t mid = (lo + hi) / 2;
+        if (r->spans[mid].start <= idx) lo = mid; else hi = mid;
+    }
+    return lo;
+}
+
+static int span_insert(region_t *r, uint32_t at, uint32_t start, uint32_t len, uint8_t view) {
+    if (r->nspans == r->capspans) {
+        void *n = HeapReAlloc(GetProcessHeap(), 0, r->spans, r->capspans * 2 * sizeof *r->spans);
+        if (!n) return 0;
+        r->spans = n;
+        r->capspans *= 2;
+    }
+    memmove(&r->spans[at + 1], &r->spans[at], (r->nspans - at) * sizeof *r->spans);
+    r->spans[at].start = start;
+    r->spans[at].len = len;
+    r->spans[at].view = view;
+    r->nspans++;
+    return 1;
+}
+
+/* Carves [a, a+n) out of the free placeholder span containing it, so that it
+ * becomes exactly one placeholder span. Returns its span index or -1. */
+static int64_t carve(region_t *r, uint64_t a, uint64_t n) {
+    uint32_t si = span_find(r, a);
+    struct span sp = r->spans[si];
+    if (sp.view || a + n > (uint64_t)sp.start + sp.len) return -1;
+    if (a == sp.start && n == sp.len) return si;
+    if (!VirtualFree(r->base + a * PG, (SIZE_T)(n * PG), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+        vs_log("xmem: split %p+%llu pages failed err=%lu", (void *)(r->base + a * PG), (unsigned long long)n,
+               GetLastError());
+        return -1;
+    }
+    uint32_t left = (uint32_t)(a - sp.start), right = sp.len - left - (uint32_t)n;
+    if (left) {
+        r->spans[si].len = left;
+        if (!span_insert(r, ++si, (uint32_t)a, (uint32_t)n, 0)) return -1;
+    } else {
+        r->spans[si].len = (uint32_t)n;
+    }
+    if (right && !span_insert(r, si + 1, (uint32_t)(a + n), right, 0)) return -1;
+    return si;
+}
+
+/* Maps pages [pfn, pfn+n) of one chunk over free slots [idx, idx+n). */
+static int map_run(region_t *r, uint64_t idx, uint64_t pfn, uint64_t n) {
+    int64_t si = carve(r, idx, n);
+    if (si < 0) return 0;
     uint8_t *va = r->base + idx * PG;
-    uint32_t s = r->slot[idx];
-    if (s < SLOT_ISOLATED) {
-        if (pfn == s) return 1;
-        if (!p_uv2(GetCurrentProcess(), va, MEM_PRESERVE_PLACEHOLDER)) {
-            vs_log("xmem: unmap %p failed err=%lu", (void *)va, GetLastError());
-            return 0;
-        }
-        r->slot[idx] = s = SLOT_ISOLATED;
-    }
-    if (pfn == PHYS_NO_PAGE) return 1;
-    if (!page_valid(pfn)) {
-        vs_log("xmem: map %p: invalid page %#llx", (void *)va, (unsigned long long)pfn);
-        return 0;
-    }
-    if (s == SLOT_UNSPLIT) {
-        /* Splitting fails when the remaining placeholder is already exactly
-         * this page (all neighbours split off); then it can be replaced as is. */
-        VirtualFree(va, (SIZE_T)PG, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-        r->slot[idx] = SLOT_ISOLATED;
-    }
     chunk_t *c = chunks[pfn / CHUNK_PAGES];
-    void *v = p_mv3(c->section, GetCurrentProcess(), va, (pfn % CHUNK_PAGES) * PG, (SIZE_T)PG,
+    void *v = p_mv3(c->section, GetCurrentProcess(), va, (pfn % CHUNK_PAGES) * PG, (SIZE_T)(n * PG),
                     MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0);
     if (v != va) {
-        vs_log("xmem: map page %#llx at %p failed err=%lu", (unsigned long long)pfn, (void *)va,
-               GetLastError());
+        vs_log("xmem: map %llu page(s) %#llx at %p failed err=%lu", (unsigned long long)n,
+               (unsigned long long)pfn, (void *)va, GetLastError());
         return 0;
     }
-    r->slot[idx] = (uint32_t)pfn;
+    r->spans[si].view = 1;
+    for (uint64_t k = 0; k < n; k++) r->slot[idx + k] = (uint32_t)(pfn + k);
     return 1;
+}
+
+/* Unmaps the whole view span si; it becomes a placeholder span. */
+static int unmap_span(region_t *r, uint32_t si) {
+    struct span *sp = &r->spans[si];
+    if (!p_uv2(GetCurrentProcess(), r->base + (uint64_t)sp->start * PG, MEM_PRESERVE_PLACEHOLDER)) {
+        vs_log("xmem: unmap %p failed err=%lu", (void *)(r->base + (uint64_t)sp->start * PG), GetLastError());
+        return 0;
+    }
+    sp->view = 0;
+    for (uint32_t k = 0; k < sp->len; k++) r->slot[sp->start + k] = SLOT_UNSPLIT;
+    return 1;
+}
+
+/* Makes slot idx free (unmapping its view; other pages of a multi-page view
+ * are remapped as single-page views). */
+static int free_slot(region_t *r, uint64_t idx) {
+    if (r->slot[idx] == SLOT_UNSPLIT) return 1;
+    uint32_t si = span_find(r, idx);
+    struct span sp = r->spans[si];
+    uint32_t first = r->slot[sp.start];
+    if (!unmap_span(r, si)) return 0;
+    int ok = 1;
+    for (uint32_t k = 0; k < sp.len && ok; k++)
+        if (sp.start + k != idx) ok = map_run(r, sp.start + k, (uint64_t)first + k, 1);
+    return ok;
+}
+
+/* Maps (pfn != NO_PAGE) or unmaps one 64 KiB slot. Caller holds the lock. */
+static int map_slot(region_t *r, uint64_t idx, uint64_t pfn) {
+    if (r->slot[idx] != SLOT_UNSPLIT && r->slot[idx] == pfn) return 1;
+    if (!free_slot(r, idx)) return 0;
+    if (pfn == PHYS_NO_PAGE) return 1;
+    if (!page_valid(pfn)) {
+        vs_log("xmem: map %p: invalid page %#llx", (void *)(r->base + idx * PG), (unsigned long long)pfn);
+        return 0;
+    }
+    return map_run(r, idx, pfn, 1);
+}
+
+/* Length of the run at k that maps as one view: free slots within one
+ * placeholder span, consecutive valid pages in one chunk. */
+static uint64_t fast_run(region_t *r, uint64_t idx, const uint64_t *pfns, uint64_t k, uint64_t count) {
+    uint32_t si = span_find(r, idx + k);
+    uint64_t end = (uint64_t)r->spans[si].start + r->spans[si].len;
+    uint64_t m = 0;
+    while (k + m < count && idx + k + m < end && r->slot[idx + k + m] == SLOT_UNSPLIT &&
+           page_valid(pfns[k + m]) && pfns[k + m] == pfns[k] + m &&
+           pfns[k + m] / CHUNK_PAGES == pfns[k] / CHUNK_PAGES)
+        m++;
+    return m;
 }
 
 int phys_map(void *va, uint64_t count, const uint64_t *pfns) {
@@ -240,7 +335,32 @@ int phys_map(void *va, uint64_t count, const uint64_t *pfns) {
         vs_log("xmem: map %p x%llu outside MEM_PHYSICAL reservations", va, (unsigned long long)count);
         ok = 0;
     }
-    for (uint64_t k = 0; ok && k < count; k++) ok = map_slot(r, idx + k, pfns ? pfns[k] : PHYS_NO_PAGE);
+    for (uint64_t k = 0; ok && k < count;) {
+        uint64_t i = idx + k;
+        if (r->slot[i] != SLOT_UNSPLIT) {
+            if (pfns && r->slot[i] == pfns[k]) { k++; continue; } /* unchanged */
+            uint32_t si = span_find(r, i);
+            struct span sp = r->spans[si];
+            if (sp.start == i && k + sp.len <= count) {
+                /* Whole view unmapped or replaced: one unmap call. */
+                ok = unmap_span(r, si);
+                if (!pfns) { k += sp.len; continue; }
+            } else {
+                ok = map_slot(r, i, pfns ? pfns[k] : PHYS_NO_PAGE); /* fragments the view */
+                k++;
+                continue;
+            }
+        }
+        if (!ok) break;
+        uint64_t m = pfns ? fast_run(r, idx, pfns, k, count) : 0;
+        if (m >= 2) {
+            ok = map_run(r, i, pfns[k], m);
+            k += m;
+            continue;
+        }
+        ok = map_slot(r, i, pfns ? pfns[k] : PHYS_NO_PAGE);
+        k++;
+    }
     ReleaseSRWLockExclusive(&lock);
     return ok;
 }
@@ -276,11 +396,11 @@ int phys_mapped_run(const void *va, void **base, uint64_t *size) {
     AcquireSRWLockShared(&lock);
     uint64_t idx;
     region_t *r = find_region(va, &idx);
-    int ok = r && r->slot[idx] < SLOT_ISOLATED;
+    int ok = r && r->slot[idx] != SLOT_UNSPLIT;
     if (ok) {
         uint64_t lo = idx, hi = idx;
-        while (lo > 0 && r->slot[lo - 1] < SLOT_ISOLATED) lo--;
-        while (hi + 1 < r->pages && r->slot[hi + 1] < SLOT_ISOLATED) hi++;
+        while (lo > 0 && r->slot[lo - 1] != SLOT_UNSPLIT) lo--;
+        while (hi + 1 < r->pages && r->slot[hi + 1] != SLOT_UNSPLIT) hi++;
         *base = r->base + lo * PG;
         *size = (hi - lo + 1) * PG;
     }

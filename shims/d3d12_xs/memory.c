@@ -39,8 +39,10 @@ static range_ent *ranges; /* sorted by va */
 static unsigned nranges;
 static void *dev13;
 static PFN_MappedRun mapped_run;
+static ID3D12Device *mem_device;
 
 void mem_init(void *real_device) {
+    mem_device = real_device;
     if (FAILED(ID3D12Device_QueryInterface((ID3D12Device *)real_device, &IID_Device13_, &dev13)))
         vs_log("d3d12_xs: backend lacks ID3D12Device13 (host-memory heaps unavailable)");
     HMODULE x = GetModuleHandleA("xmem.dll");
@@ -162,19 +164,49 @@ out:
     return hr;
 }
 
-/* Backend resource whose title VA range contains va (buffers and textures). */
+/* Backend resource whose title VA range contains va (buffers and textures).
+ * Xbox lets titles view any GPU-visible VA without creating a resource; on a
+ * miss, the containing allocation/run is imported and covered by an implicit
+ * buffer resource. */
+static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t *base);
+
 ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base) {
+    ID3D12Resource *r0 = NULL;
     AcquireSRWLockShared(&lock);
-    ID3D12Resource *res = NULL;
-    unsigned lo = 0, hi = nranges;
-    while (lo < hi) {
-        unsigned mid = (lo + hi) / 2;
-        if (ranges[mid].va <= va) lo = mid + 1; else hi = mid;
-    }
-    if (lo > 0) {
-        range_ent *r = &ranges[lo - 1];
-        if (va == r->va || va < r->va + r->size) { res = r->res; *base = r->va; }
+    unsigned l0 = 0, h0 = nranges;
+    while (l0 < h0) { unsigned m = (l0 + h0) / 2; if (ranges[m].va <= va) l0 = m + 1; else h0 = m; }
+    if (l0 > 0 && (va == ranges[l0 - 1].va || va < ranges[l0 - 1].va + ranges[l0 - 1].size)) {
+        r0 = ranges[l0 - 1].res;
+        *base = ranges[l0 - 1].va;
     }
     ReleaseSRWLockShared(&lock);
+    if (r0) return r0;
+    return mem_device ? implicit_buffer(mem_device, va, base) : NULL;
+}
+
+static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t *base) {
+    AcquireSRWLockExclusive(&lock);
+    ID3D12Resource *res = NULL;
+    heap_ent *h = heap_for((const uint8_t *)va, 1);
+    if (h) {
+        D3D12_RESOURCE_DESC d = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = h->size, .Height = 1,
+                                 .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+                                 .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                 .Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        HRESULT hr = ID3D12Device_CreatePlacedResource(real, h->heap, 0, &d, D3D12_RESOURCE_STATE_COMMON, NULL,
+                                                       &IID_ID3D12Resource, (void **)&res);
+        if (SUCCEEDED(hr)) {
+            add_range((uint64_t)h->base, h->size, ID3D12Resource_GetGPUVirtualAddress(res), res, 1);
+            *base = (uint64_t)h->base;
+            VS_INFO("d3d12_xs: implicit buffer over title memory %p+%#llx for va %#llx", (void *)h->base,
+                    (unsigned long long)h->size, (unsigned long long)va);
+        } else {
+            vs_log("d3d12_xs: implicit buffer %p+%#llx failed %#lx", (void *)h->base, (unsigned long long)h->size,
+                   (unsigned long)hr);
+            res = NULL;
+        }
+    }
+    ReleaseSRWLockExclusive(&lock);
     return res;
 }
+

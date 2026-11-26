@@ -306,6 +306,30 @@ static void WINAPI dev_create_srv_x(void *obj, const D3D12_RESOURCE_DESC *rdesc,
     desc_create_srv(res, &d, h.ptr);
 }
 
+/* ---- Argument probes for unidentified Xbox device slots ---------------- */
+static void dump_arg(const char *tag, uint64_t v) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (v > 0x10000 && VirtualQuery((void *)(uintptr_t)v, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
+        !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        hexlog(tag, (const void *)(uintptr_t)v, 64);
+}
+#define PROBE_SLOT(K)                                                                                     \
+    static HRESULT WINAPI dev_probe_##K(void *obj, uint64_t a, uint64_t b, uint64_t c, uint64_t s0,        \
+                                        uint64_t s1, uint64_t s2) {                                       \
+        static volatile LONG n;                                                                           \
+        if (InterlockedIncrement(&n) <= 3) {                                                              \
+            vs_log("UNIMPL d3d12_xs.dll!{ID3D12DeviceX}[" #K "] (%#llx, %#llx, %#llx | %#llx %#llx %#llx) " \
+                   "caller=%p", (unsigned long long)a, (unsigned long long)b, (unsigned long long)c,        \
+                   (unsigned long long)s0, (unsigned long long)s1, (unsigned long long)s2,                  \
+                   __builtin_return_address(0));                                                          \
+            dump_arg("  [" #K "] *a", a);                                                                 \
+            dump_arg("  [" #K "] *b", b);                                                                 \
+            dump_arg("  [" #K "] *c", c);                                                                 \
+        }                                                                                                 \
+        return E_NOTIMPL;                                                                                 \
+    }
+PROBE_SLOT(61) PROBE_SLOT(74) PROBE_SLOT(86)
+
 /* ---- Pipelines -------------------------------------------------------------
  * Titles ship native RDNA2 shaders (ACCC / stripped DXIL), which the backend
  * cannot compile. Until vispot-rdna2 emits SPIR-V, such pipelines become
@@ -616,6 +640,9 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
     vs_meta(dev)->slots[24] = (void *)dev_copy_descriptors_simple;
     vs_meta(dev)->slots[70] = (void *)dev_create_srv_x; /* +0x230 */
     vs_meta(dev)->slots[62] = (void *)dev_create_compute_pso_x; /* +0x1f0 */
+    vs_meta(dev)->slots[61] = (void *)dev_probe_61;
+    vs_meta(dev)->slots[74] = (void *)dev_probe_74;
+    vs_meta(dev)->slots[86] = (void *)dev_probe_86;
     vs_meta(dev)->slots[10] = (void *)dev_create_graphics_pso;
     vs_meta(dev)->slots[11] = (void *)dev_create_compute_pso;
     vs_meta(dev)->slots[127] = (void *)dev_create_committed_resource3; /* +0x3f8 */

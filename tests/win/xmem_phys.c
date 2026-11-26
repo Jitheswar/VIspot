@@ -18,7 +18,8 @@ int main(void) {
     CHECK(x, "load xmem");
     PFN_VA va = (PFN_VA)(void *)GetProcAddress(x, "XMemVirtualAlloc");
     PFN_ALLOC al = (PFN_ALLOC)(void *)GetProcAddress(x, "XMemAllocatePhysicalPages");
-    PFN_ALLOC fr = (PFN_ALLOC)(void *)GetProcAddress(x, "XMemFreePhysicalPages");
+    typedef BOOL (*PFN_FREE)(uint64_t, const uint64_t *);
+    PFN_FREE fr = (PFN_FREE)(void *)GetProcAddress(x, "XMemFreePhysicalPages");
     PFN_MAP map = (PFN_MAP)(void *)GetProcAddress(x, "XMemMapPhysicalPages");
     PFN_SCAT sc = (PFN_SCAT)(void *)GetProcAddress(x, "XMemMapPhysicalPagesScatter");
     CHECK(va && al && fr && map && sc, "exports");
@@ -39,7 +40,7 @@ int main(void) {
     r[0] = 1; CHECK(r[PG] == 0x42 && r[0] == 1, "remap took effect");
     CHECK(map(r, 8, NULL), "unmap 8 pages");
     CHECK(sc(&alias, 1, NULL), "unmap alias");
-    CHECK(fr(0x280, &n, p), "free pages");
+    CHECK(fr(n, p), "free pages");
     uint64_t m = 8, q[8];
     CHECK(al(0x280, &m, q) && m == 8, "reallocate");
     CHECK(map(r, 8, q), "map reused pages");
@@ -47,6 +48,26 @@ int main(void) {
     char *c = va(NULL, 320 * (uint64_t)PG, 0x20403000, 0x181, 4);
     CHECK(c, "MEM_PHYSICAL|MEM_COMMIT 320 pages");
     c[0] = 1; c[320 * PG - 1] = 2;
-    printf("PASS xmem physical pages\n");
+    /* Mid-view remap: replace page 4 of an 8-page view with a fresh page. */
+    uint64_t one = 1, extra;
+    CHECK(al(0x280, &one, &extra) && one == 1, "allocate extra page");
+    for (int i = 0; i < 8; i++) r[i * PG] = (char)(0x10 + i);
+    CHECK(map(r + 4 * PG, 1, &extra), "remap middle page of multi-page view");
+    CHECK(r[4 * PG] == 0 && r[3 * PG] == 0x13 && r[5 * PG] == 0x15, "neighbours intact after mid-view remap");
+    /* Unmap singles, then map a fresh run over the leftover placeholders. */
+    CHECK(map(r, 8, NULL), "unmap fragmented range");
+    CHECK(map(r, 8, q), "remap run over leftover single placeholders");
+    CHECK(r[3 * PG] == 0x13, "data follows pages, not addresses");
+    /* Performance bound: large consecutive maps must not be per-page. */
+    static uint64_t big[32768];
+    uint64_t nb = 32768;
+    CHECK(al(0x380, &nb, big) && nb == 32768, "allocate 2 GiB of pages");
+    LARGE_INTEGER f, t0, t1;
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+    CHECK(map(r + ((uint64_t)1 << 30), 32768, big), "map 32768 pages");
+    QueryPerformanceCounter(&t1);
+    double secs = (double)(t1.QuadPart - t0.QuadPart) / f.QuadPart;
+    CHECK(secs < 1.0, "32768-page map under 1 s");
+    printf("PASS xmem physical pages (32768-page map %.3f s)\n", secs);
     return 0;
 }
