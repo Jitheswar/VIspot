@@ -20,6 +20,7 @@
 #include "vs_xobj.h"
 #include "d3d12_xs_internal.h"
 #include "vkexec.h"
+#include "present.h"
 
 /* Struct-returning slots: Xbox titles pass (ret, this, ...); see abi.c. */
 VS_FWDSWAP(26) VS_FWDRET8(43)
@@ -193,6 +194,7 @@ static void *wrap_queue(void *real) {
         s[18] = (void *)queue_timestamp_freq;
         s[19] = (void *)queue_clock_calibration;
         s[20] = (void *)queue_get_desc;
+        present_queue_slots(s);
     }
     return q;
 }
@@ -451,30 +453,6 @@ static HRESULT WINAPI dev_create_list_x(void *obj, const uint8_t *desc, void *al
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
-/* ---- Xbox frame pacing ------------------------------------------------------
- * Device +0x270 (slot 78) SetFrameIntervalX(output, intervalUs, period, flags):
- *   observed (NULL, 33333, 2|>=3, 0) -> 30 Hz frame interval.
- * Device +0x278 (slot 78+1) ScheduleFrameEventX(type, offsetUs, flags, ...):
- *   observed (2, 0, 0, 0). Accepted and recorded; the present path drives
- *   pacing from these values (frame events are signalled by the presenter). */
-static volatile LONG frame_interval_us = 16667, frame_period = 1;
-
-static HRESULT WINAPI dev_set_frame_interval_x(void *obj, void *output, UINT interval_us,
-                                               UINT period, UINT flags) {
-    InterlockedExchange(&frame_interval_us, (LONG)interval_us);
-    InterlockedExchange(&frame_period, (LONG)period);
-    vs_log("d3d12_xs: SetFrameIntervalX(output=%p, %u us, period=%u, flags=%#x)", output,
-           interval_us, period, flags);
-    return S_OK;
-}
-
-static HRESULT WINAPI dev_schedule_frame_event_x(void *obj, UINT type, UINT offset_us, UINT flags,
-                                                 void *extra) {
-    vs_log("d3d12_xs: ScheduleFrameEventX(type=%u, offset=%u us, flags=%#x, %p)", type, offset_us,
-           flags, extra);
-    return S_OK;
-}
-
 /* ---- Unidentified Xbox device methods: dump arguments ------------------- */
 /* Device +0x230 (slot 70): CreateShaderResourceViewX(resourceDesc, srvDescX, handle).
  * srvDescX = desktop D3D12_SHADER_RESOURCE_VIEW_DESC (40 B) + u64 GPU VA at +40
@@ -624,6 +602,25 @@ static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_ST
                                               void **out) {
     if (!out || !d) return E_INVALIDARG;
     *out = placeholder_pso("stream(+0x2b0)", d->pPipelineStateSubobjectStream, d->SizeInBytes);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+/* Device +0x1b8 (slot 55): (mem, kind, desc, IID_ID3D12PipelineState, out); the
+ * title's bulk pipeline creation (hundreds at boot). `mem` is title memory
+ * (likely PSO storage), kind 1/2. Layout under investigation: first calls are
+ * dumped; placeholder PSOs until the shader location in `desc` is confirmed. */
+static HRESULT WINAPI dev_create_pso_x55(void *obj, const uint8_t *mem, UINT kind, const uint8_t *desc, const GUID *iid,
+                                         void **out) {
+    if (!out) return E_INVALIDARG;
+    static volatile LONG n;
+    LONG k = InterlockedIncrement(&n);
+    if (k <= 3 || (k <= 6 && kind != 1)) {
+        vs_log("d3d12_xs: CreatePipelineStateX55 #%ld mem=%p kind=%u desc=%p", k, (const void *)mem, kind,
+               (const void *)desc);
+        if (desc) { hexlog("  x55 desc", desc, 64); hexlog("  x55 desc+64", desc + 64, 64); }
+        if (mem) hexlog("  x55 mem", mem, 64);
+    }
+    *out = placeholder_pso(kind == 1 ? "x55 kind 1" : "x55 kind 2", NULL, 0);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -895,8 +892,7 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
     vs_meta(dev)->slots[43] = (void *)vs_fwdret8_43; /* GetAdapterLuid (LUID, 8 B in RAX) */
     vs_meta(dev)->slots[48] = (void *)dev_create_queue_x;  /* +0x180 */
     vs_meta(dev)->slots[73] = (void *)dev_create_list_x;   /* +0x248 */
-    vs_meta(dev)->slots[78] = (void *)dev_set_frame_interval_x;   /* +0x270 */
-    vs_meta(dev)->slots[79] = (void *)dev_schedule_frame_event_x; /* +0x278 */
+    present_device_slots(vs_meta(dev)->slots);
     patch_backend_abi(real);
     mem_init(real);
     desc_init(real);
@@ -916,6 +912,7 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
     vs_meta(dev)->slots[74] = (void *)dev_register_memory_x;    /* +0x250 */
     vs_meta(dev)->slots[86] = (void *)dev_create_pso_stream_x;  /* +0x2b0 */
     vs_meta(dev)->slots[67] = (void *)dev_create_pso_x67;       /* +0x218 */
+    vs_meta(dev)->slots[55] = (void *)dev_create_pso_x55;       /* +0x1b8 */
     vs_meta(dev)->slots[57] = (void *)dev_create_pso_x67;       /* +0x1c8: same shape (desc, IID_PSO, out) */
     vs_meta(dev)->slots[41] = (void *)dev_create_command_signature;
     vs_meta(dev)->slots[10] = (void *)dev_create_graphics_pso;

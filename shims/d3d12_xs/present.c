@@ -1,0 +1,510 @@
+/* D3D12.X frame pacing and single-plane DXGI presentation (MIT OR Apache-2.0). */
+#define COBJMACROS
+#include "vispot_shim.h"
+#include "vs_xobj.h"
+#include "present.h"
+#include <dxgi1_4.h>
+
+_Static_assert(offsetof(xs_present_plane, resources) == 0x10, "plane resource array");
+_Static_assert(offsetof(xs_present_plane, source) == 0x18, "plane source");
+_Static_assert(sizeof(xs_present_plane) == 0x48, "plane stride");
+
+enum { FRAME_ORIGIN = 0, FRAME_SECONDARY = 2, FRAME_EVENT_COUNT = 3 };
+#define WAIT_TIMEOUT_HR HRESULT_FROM_WIN32(ERROR_TIMEOUT)
+
+typedef struct {
+    BOOL scheduled;
+    UINT offset_us;
+    UINT64 due;
+    UINT64 last_token;
+} frame_event;
+
+typedef struct {
+    CONDITION_VARIABLE changed;
+    UINT64 frequency;
+    UINT64 interval;
+    UINT64 next_token;
+    frame_event events[FRAME_EVENT_COUNT];
+} frame_clock;
+
+static SRWLOCK frame_lock = SRWLOCK_INIT;
+
+/* Device wrappers already have zero-initialized space before the Xbox body. */
+static frame_clock *device_clock(void *device) {
+    _Static_assert(sizeof(vs_xmeta) + sizeof(frame_clock) <= VS_XMETA_SIZE, "frame clock fits");
+    _Static_assert(sizeof(vs_xmeta) % _Alignof(frame_clock) == 0, "frame clock alignment");
+    return (frame_clock *)(vs_meta(device) + 1);
+}
+
+static UINT64 ticks_now(void) {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (UINT64)now.QuadPart;
+}
+
+static frame_clock *get_clock(void *device) {
+    frame_clock *clock = device_clock(device);
+    if (!clock->frequency) {
+        LARGE_INTEGER frequency;
+        QueryPerformanceFrequency(&frequency);
+        clock->frequency = (UINT64)frequency.QuadPart;
+        clock->interval = (clock->frequency * 16667 + 999999) / 1000000;
+    }
+    return clock;
+}
+
+static void reset_due(frame_clock *clock, frame_event *event, UINT64 now) {
+    const UINT64 offset = clock->frequency * event->offset_us / 1000000;
+    event->due = now + clock->interval + offset;
+}
+
+static HRESULT WINAPI set_frame_interval(void *device, void *output, UINT interval_us,
+                                         UINT latency, UINT flags) {
+    static volatile LONG calls;
+    VS_LOG_ONCE_PER_POW2(calls, "d3d12_xs: SetFrameIntervalX(output=%p, interval=%u us, latency=%u, flags=%#x)",
+                        output, interval_us, latency, flags);
+    if (!interval_us) return E_INVALIDARG;
+    AcquireSRWLockExclusive(&frame_lock);
+    frame_clock *clock = get_clock(device);
+    clock->interval = (clock->frequency * interval_us + 999999) / 1000000;
+    const UINT64 now = ticks_now();
+    for (UINT i = 0; i < FRAME_EVENT_COUNT; i++) {
+        if (clock->events[i].scheduled) reset_due(clock, &clock->events[i], now);
+    }
+    WakeAllConditionVariable(&clock->changed);
+    ReleaseSRWLockExclusive(&frame_lock);
+    return S_OK;
+}
+
+static HRESULT WINAPI schedule_frame_event(void *device, UINT type, UINT offset_us,
+                                           const void *params, UINT flags) {
+    static volatile LONG calls;
+    VS_LOG_ONCE_PER_POW2(calls, "d3d12_xs: ScheduleFrameEventX(type=%u, offset=%u us, params=%p, flags=%#x)",
+                        type, offset_us, params, flags);
+    if (type != FRAME_ORIGIN && type != FRAME_SECONDARY) {
+        static volatile LONG unsupported;
+        VS_LOG_ONCE_PER_POW2(unsupported, "UNIMPL d3d12_xs.dll!ScheduleFrameEventX event type %u", type);
+        return E_NOTIMPL;
+    }
+
+    AcquireSRWLockExclusive(&frame_lock);
+    frame_clock *clock = get_clock(device);
+    frame_event *event = &clock->events[type];
+    if (!event->scheduled || event->offset_us != offset_us) {
+        event->scheduled = TRUE;
+        event->offset_us = offset_us;
+        reset_due(clock, event, ticks_now());
+        WakeAllConditionVariable(&clock->changed);
+    }
+    ReleaseSRWLockExclusive(&frame_lock);
+    return S_OK;
+}
+
+static HRESULT WINAPI wait_frame_event(void *device, UINT type, UINT timeout_ms,
+                                       const UINT64 *origin, UINT flags, UINT64 *token) {
+    static volatile LONG calls;
+    LONG call = InterlockedIncrement(&calls);
+    if (!token) return E_POINTER;
+    if (type != FRAME_ORIGIN && type != FRAME_SECONDARY) {
+        static volatile LONG unsupported;
+        VS_LOG_ONCE_PER_POW2(unsupported, "UNIMPL d3d12_xs.dll!WaitFrameEventX event type %u", type);
+        return E_NOTIMPL;
+    }
+
+    AcquireSRWLockExclusive(&frame_lock);
+    frame_clock *clock = get_clock(device);
+    frame_event *event = &clock->events[type];
+    const UINT64 start = ticks_now();
+    const UINT64 deadline = start + clock->frequency * timeout_ms / 1000;
+    HRESULT hr = WAIT_TIMEOUT_HR;
+    UINT64 signaled = 0;
+    for (;;) {
+        UINT64 now = ticks_now();
+        if (event->scheduled && now >= event->due &&
+            (timeout_ms == INFINITE || event->due <= deadline)) {
+            /* Skip elapsed ticks; never replay a burst after a stalled frame. */
+            event->due += ((now - event->due) / clock->interval + 1) * clock->interval;
+            signaled = ++clock->next_token;
+            event->last_token = signaled;
+            *token = signaled;
+            hr = S_OK;
+            break;
+        }
+        /* The title's origin poll carries flag 2 and no input token. Return the
+         * current origin when a caller polls within the same interval. */
+        if (type == FRAME_ORIGIN && timeout_ms == 0 && flags == 2 && event->last_token) {
+            *token = signaled = event->last_token;
+            hr = S_OK;
+            break;
+        }
+        if (timeout_ms != INFINITE && now >= deadline) break;
+        DWORD sleep_ms = INFINITE;
+        if (event->scheduled || timeout_ms != INFINITE) {
+            UINT64 wake = event->scheduled ? event->due : deadline;
+            if (timeout_ms != INFINITE && wake > deadline) wake = deadline;
+            UINT64 ms = ((wake - now) * 1000 + clock->frequency - 1) / clock->frequency;
+            sleep_ms = ms >= INFINITE ? INFINITE - 1 : (DWORD)ms;
+        }
+        if (!SleepConditionVariableSRW(&clock->changed, &frame_lock, sleep_ms, 0) &&
+            GetLastError() != ERROR_TIMEOUT) {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&frame_lock);
+    if (vs_should_log(call))
+        vs_log("d3d12_xs: WaitFrameEventX(type=%u, timeout=%u ms, origin=%p, flags=%#x) -> %#lx token=%llu",
+               type, timeout_ms, (const void *)origin, flags, (unsigned long)hr, (unsigned long long)signaled);
+    return hr;
+}
+
+typedef struct {
+    HWND window;
+    IDXGISwapChain3 *swapchain;
+    DXGI_SWAP_CHAIN_DESC1 desc;
+    ID3D12CommandAllocator *allocator;
+    ID3D12GraphicsCommandList *list;
+    ID3D12Fence *fence;
+    HANDLE completion;
+    UINT64 submitted;
+    ID3D12Resource *source_in_flight;
+    ID3D12Resource *target_in_flight;
+    HRESULT submission_error;
+    UINT64 first_present_ms;
+    UINT64 presents;
+} presenter;
+
+static UINT output_dimension(const char *key, UINT fallback) {
+    char value[16];
+    DWORD length = GetEnvironmentVariableA(key, value, sizeof value);
+    if (!length || length >= sizeof value) return fallback;
+    for (DWORD i = 0; i < length; ++i)
+        if (value[i] < '0' || value[i] > '9') return fallback;
+    unsigned long n = strtoul(value, NULL, 10);
+    return n > 0 && n <= INT_MAX ? (UINT)n : fallback;
+}
+
+typedef struct { HWND hwnd; UINT64 area; } window_candidate;
+
+static BOOL CALLBACK find_window(HWND hwnd, LPARAM param) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER) ||
+        (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
+    RECT rect;
+    if (!GetClientRect(hwnd, &rect) || rect.right <= 0 || rect.bottom <= 0) return TRUE;
+    window_candidate *best = (window_candidate *)param;
+    const UINT64 area = (UINT64)rect.right * (UINT64)rect.bottom;
+    if (area > best->area) *best = (window_candidate){ hwnd, area };
+    return TRUE;
+}
+
+static void size_window(HWND window, UINT width, UINT height) {
+    RECT outer;
+    if (!GetWindowRect(window, &outer)) return;
+    outer.right = (LONG)width;
+    outer.bottom = (LONG)height;
+    outer.left = outer.top = 0;
+    if (AdjustWindowRectEx(&outer, GetWindowLongW(window, GWL_STYLE), GetMenu(window) != NULL,
+                           GetWindowLongW(window, GWL_EXSTYLE))) {
+        SetWindowPos(window, NULL, 0, 0, outer.right - outer.left, outer.bottom - outer.top,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+}
+
+static HRESULT open_swapchain(presenter *p, ID3D12CommandQueue *queue, HWND window,
+                              UINT width, UINT height, DXGI_FORMAT format) {
+    /* Match the source dimensions for a copy. DXGI scales that buffer to the
+     * client area, whose size is independent of the title's render resolution. */
+    DXGI_SWAP_CHAIN_DESC1 desc = {
+        .Width = width, .Height = height, .Format = format,
+        .SampleDesc.Count = 1, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        .BufferCount = 2, .Scaling = DXGI_SCALING_STRETCH,
+        .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .AlphaMode = DXGI_ALPHA_MODE_IGNORE,
+    };
+    HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+    if (!dxgi) dxgi = LoadLibraryW(L"dxgi.dll");
+    typedef HRESULT (WINAPI *create_factory_fn)(REFIID, void **);
+    create_factory_fn create_factory = dxgi ?
+        (create_factory_fn)(void *)GetProcAddress(dxgi, "CreateDXGIFactory1") : NULL;
+    if (!create_factory) return DXGI_ERROR_UNSUPPORTED;
+
+    IDXGIFactory2 *factory = NULL;
+    IDXGISwapChain1 *swapchain = NULL;
+    HRESULT hr = create_factory(&IID_IDXGIFactory2, (void **)&factory);
+    if (FAILED(hr)) return hr;
+    hr = IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)queue, window, &desc,
+                                             NULL, NULL, &swapchain);
+    if (SUCCEEDED(hr)) {
+        IDXGIFactory2_MakeWindowAssociation(factory, window, DXGI_MWA_NO_ALT_ENTER);
+        hr = IDXGISwapChain1_QueryInterface(swapchain, &IID_IDXGISwapChain3, (void **)&p->swapchain);
+        IDXGISwapChain1_Release(swapchain);
+    }
+    IDXGIFactory2_Release(factory);
+    if (FAILED(hr)) return hr;
+    p->window = window;
+    p->desc = desc;
+    const UINT output_width = output_dimension("VISPOT_OUTPUT_WIDTH", 1920);
+    const UINT output_height = output_dimension("VISPOT_OUTPUT_HEIGHT", 1080);
+    size_window(window, output_width, output_height);
+    vs_log("d3d12_xs: PresentX swapchain hwnd=%p buffer=%ux%u format=%u requested client=%ux%u",
+           window, width, height, format, output_width, output_height);
+    return S_OK;
+}
+
+static HRESULT make_copy_context(presenter *p, ID3D12Device *device) {
+    HRESULT hr = ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                     &IID_ID3D12CommandAllocator, (void **)&p->allocator);
+    if (FAILED(hr)) return hr;
+    hr = ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, p->allocator, NULL,
+                                       &IID_ID3D12GraphicsCommandList, (void **)&p->list);
+    if (FAILED(hr)) return hr;
+    hr = ID3D12GraphicsCommandList_Close(p->list);
+    if (FAILED(hr)) return hr;
+    hr = ID3D12Device_CreateFence(device, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&p->fence);
+    if (FAILED(hr)) return hr;
+    p->completion = CreateEventW(NULL, FALSE, FALSE, NULL);
+    return p->completion ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+}
+
+static void release_copy_resources(presenter *p) {
+    if (p->source_in_flight) ID3D12Resource_Release(p->source_in_flight);
+    if (p->target_in_flight) ID3D12Resource_Release(p->target_in_flight);
+    p->source_in_flight = p->target_in_flight = NULL;
+}
+
+static HRESULT wait_for_copy(presenter *p) {
+    if (!p->source_in_flight) return S_OK;
+    if (FAILED(p->submission_error)) return p->submission_error;
+    UINT64 completed = ID3D12Fence_GetCompletedValue(p->fence);
+    if (completed != UINT64_MAX) {
+        DWORD waited = WaitForSingleObject(p->completion, 1000);
+        if (waited == WAIT_TIMEOUT) return WAIT_TIMEOUT_HR;
+        if (waited != WAIT_OBJECT_0) return HRESULT_FROM_WIN32(GetLastError());
+        completed = ID3D12Fence_GetCompletedValue(p->fence);
+    }
+    if (completed < p->submitted) return WAIT_TIMEOUT_HR;
+    release_copy_resources(p);
+    return completed == UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
+}
+
+static void destroy_presenter(presenter *p) {
+    if (p->source_in_flight) {
+        wait_for_copy(p);
+        /* Keep the allocator and resources alive if completion is unknown. */
+        if (p->source_in_flight) return;
+    }
+    if (p->swapchain) IDXGISwapChain3_Release(p->swapchain);
+    if (p->completion) CloseHandle(p->completion);
+    if (p->fence) ID3D12Fence_Release(p->fence);
+    if (p->list) ID3D12GraphicsCommandList_Release(p->list);
+    if (p->allocator) ID3D12CommandAllocator_Release(p->allocator);
+    HeapFree(GetProcessHeap(), 0, p);
+}
+
+static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12Resource *source,
+                                const D3D12_BOX *region) {
+    HRESULT hr = ID3D12CommandAllocator_Reset(p->allocator);
+    if (FAILED(hr)) return hr;
+    ID3D12Resource *target = NULL;
+    UINT index = IDXGISwapChain3_GetCurrentBackBufferIndex(p->swapchain);
+    hr = IDXGISwapChain3_GetBuffer(p->swapchain, index, &IID_ID3D12Resource, (void **)&target);
+    if (FAILED(hr)) return hr;
+    hr = ID3D12GraphicsCommandList_Reset(p->list, p->allocator, NULL);
+    if (SUCCEEDED(hr)) {
+        D3D12_RESOURCE_BARRIER barriers[] = {
+            {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+             .Transition = {source, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE}},
+            {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+             .Transition = {target, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST}},
+        };
+        ID3D12GraphicsCommandList_ResourceBarrier(p->list, 2, barriers);
+        D3D12_TEXTURE_COPY_LOCATION dst = {target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = 0}};
+        D3D12_TEXTURE_COPY_LOCATION src = {source, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = 0}};
+        ID3D12GraphicsCommandList_CopyTextureRegion(p->list, &dst, 0, 0, 0, &src, region);
+        for (UINT i = 0; i < 2; i++) {
+            barriers[i].Transition.StateBefore = barriers[i].Transition.StateAfter;
+            barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+        }
+        ID3D12GraphicsCommandList_ResourceBarrier(p->list, 2, barriers);
+        hr = ID3D12GraphicsCommandList_Close(p->list);
+    }
+    if (FAILED(hr)) {
+        ID3D12Resource_Release(target);
+        return hr;
+    }
+
+    ID3D12Resource_AddRef(source);
+    p->source_in_flight = source;
+    p->target_in_flight = target;
+    ID3D12CommandList *list = (ID3D12CommandList *)p->list;
+    ID3D12CommandQueue_ExecuteCommandLists(queue, 1, &list);
+    hr = ID3D12CommandQueue_Signal(queue, p->fence, ++p->submitted);
+    if (SUCCEEDED(hr)) hr = ID3D12Fence_SetEventOnCompletion(p->fence, p->submitted, p->completion);
+    if (FAILED(hr)) {
+        p->submission_error = hr;
+        return hr;
+    }
+    hr = IDXGISwapChain3_Present(p->swapchain, 0, 0);
+    if (hr == S_OK && ++p->presents == 1) {
+        p->first_present_ms = GetTickCount64();
+        vs_log("d3d12_xs: PresentX submitted first DXGI present");
+    } else if (hr == S_OK && p->presents % 120 == 0) {
+        const UINT64 elapsed = GetTickCount64() - p->first_present_ms;
+        if (elapsed)
+            vs_log("d3d12_xs: PresentX submitted %llu DXGI presents (%.1f/s since first)",
+                   (unsigned long long)p->presents, (p->presents - 1) * 1000.0 / elapsed);
+    }
+    return hr;
+}
+
+static HRESULT present_plane(void *obj, ID3D12Resource *source, const RECT *rect) {
+    D3D12_RESOURCE_DESC desc;
+    source->lpVtbl->GetDesc(source, &desc);
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 ||
+        desc.DepthOrArraySize != 1 || desc.Width > INT_MAX || desc.Height > INT_MAX) return E_INVALIDARG;
+    RECT rect_full = {0, 0, (LONG)desc.Width, (LONG)desc.Height};
+    if (!rect || (!rect->left && !rect->top && !rect->right && !rect->bottom)) rect = &rect_full;
+    if (IsRectEmpty(rect) || rect->left < 0 || rect->top < 0 || rect->right > rect_full.right ||
+        rect->bottom > rect_full.bottom) return E_INVALIDARG;
+    const UINT width = rect->right - rect->left;
+    const UINT height = rect->bottom - rect->top;
+    D3D12_BOX region = {rect->left, rect->top, 0, rect->right, rect->bottom, 1};
+
+    ID3D12CommandQueue *queue = vs_real(obj);
+    presenter *p = vs_meta(obj)->user;
+    HRESULT hr;
+    if (!p) {
+        ID3D12Device *device = NULL;
+        hr = ID3D12CommandQueue_GetDevice(queue, &IID_ID3D12Device, (void **)&device);
+        if (FAILED(hr)) return hr;
+        p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *p);
+        hr = p ? make_copy_context(p, device) : E_OUTOFMEMORY;
+        ID3D12Device_Release(device);
+        if (FAILED(hr)) {
+            if (p) destroy_presenter(p);
+            return hr;
+        }
+        vs_meta(obj)->user = p;
+    }
+    hr = wait_for_copy(p);
+    if (FAILED(hr)) return hr;
+    if (p->swapchain && !IsWindow(p->window)) {
+        IDXGISwapChain3_Release(p->swapchain);
+        p->swapchain = NULL;
+    }
+    if (!p->swapchain) {
+        window_candidate best = {0};
+        EnumWindows(find_window, (LPARAM)&best);
+        if (!best.hwnd) return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+        hr = open_swapchain(p, queue, best.hwnd, width, height, desc.Format);
+        if (FAILED(hr)) return hr;
+    } else if (width != p->desc.Width || height != p->desc.Height || desc.Format != p->desc.Format) {
+        hr = IDXGISwapChain3_ResizeBuffers(p->swapchain, 0, width, height, desc.Format, 0);
+        if (FAILED(hr)) return hr;
+        p->desc.Width = width;
+        p->desc.Height = height;
+        p->desc.Format = desc.Format;
+    }
+    return copy_and_present(p, queue, source, &region);
+}
+
+static SRWLOCK present_lock = SRWLOCK_INIT;
+
+static HRESULT WINAPI queue_present(void *obj, UINT count, const xs_present_plane *planes,
+                                    const void *params) {
+    static volatile LONG calls, failures, unsupported;
+    LONG call = InterlockedIncrement(&calls);
+    xs_present_plane plane = {0};
+    RECT rect = {0};
+    xs_present_bounds dest = {0};
+    ID3D12Resource *source = NULL;
+    HRESULT hr = S_OK;
+    if (count > 1) {
+        VS_LOG_ONCE_PER_POW2(unsupported, "UNIMPL d3d12_xs.dll!PresentX multi-plane count=%u", count);
+        hr = E_NOTIMPL;
+    } else if (count == 1) {
+        HANDLE process = GetCurrentProcess();
+        if (!ReadProcessMemory(process, planes, &plane, sizeof plane, NULL) ||
+            (plane.resource_count == 1 &&
+             !ReadProcessMemory(process, plane.resources, &source, sizeof source, NULL)) ||
+            (plane.source && !ReadProcessMemory(process, plane.source, &rect, sizeof rect, NULL)) ||
+            (plane.destination && !ReadProcessMemory(process, plane.destination, &dest, sizeof dest, NULL))) {
+            hr = E_INVALIDARG;
+        } else if (plane.resource_count > 1) {
+            VS_LOG_ONCE_PER_POW2(unsupported, "UNIMPL d3d12_xs.dll!PresentX plane resource count=%u", plane.resource_count);
+            hr = E_NOTIMPL;
+        } else if (plane.color_space || (plane.destination &&
+                   (dest.left != 0.0f || dest.top != 0.0f || dest.right != 1.0f || dest.bottom != 1.0f))) {
+            VS_LOG_ONCE_PER_POW2(unsupported, "UNIMPL d3d12_xs.dll!PresentX destination or color conversion");
+            hr = E_NOTIMPL;
+        } else if (!source) {
+            hr = E_INVALIDARG;
+        } else {
+            AcquireSRWLockExclusive(&present_lock);
+            hr = present_plane(obj, source, plane.source ? &rect : NULL);
+            ReleaseSRWLockExclusive(&present_lock);
+        }
+    }
+    if (vs_should_log(call) || (FAILED(hr) && vs_should_log(InterlockedIncrement(&failures)))) {
+        HANDLE process = GetCurrentProcess();
+        UINT params_word = 0;
+        if (params) ReadProcessMemory(process, (const BYTE *)params + 0x18, &params_word, sizeof params_word, NULL);
+        vs_log("d3d12_xs: PresentX #%ld(count=%u, params=%p, params[+0x18]=%#x, planeToken=%llu, resources=%u "
+               "resource=%p src=[%ld,%ld,%ld,%ld] dst=[%g,%g,%g,%g] color=%u) -> %#lx",
+               call, count, params, params_word, (unsigned long long)plane.token,
+               plane.resource_count, source, rect.left, rect.top, rect.right, rect.bottom,
+               dest.left, dest.top, dest.right, dest.bottom, plane.color_space, (unsigned long)hr);
+    }
+    return hr;
+}
+
+static void WINAPI queue_execute_with_token(void *obj, UINT count, void *const *lists,
+                                            UINT64 token, UINT flags) {
+    static volatile LONG calls;
+    VS_LOG_ONCE_PER_POW2(calls, "d3d12_xs: ExecuteCommandListsX(count=%u, lists=%p, token=%llu, flags=%#x)",
+                        count, lists, (unsigned long long)token, flags);
+    typedef void (WINAPI *execute_fn)(void *, UINT, void *const *);
+    ((execute_fn)vs_meta(obj)->slots[10])(obj, count, lists);
+}
+
+static ULONG WINAPI queue_add_ref(void *obj) {
+    return InterlockedIncrement(&vs_meta(obj)->refs);
+}
+
+static HRESULT WINAPI queue_query_interface(void *obj, REFIID iid, void **out) {
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_ID3D12Object) ||
+        IsEqualGUID(iid, &IID_ID3D12DeviceChild) || IsEqualGUID(iid, &IID_ID3D12Pageable) ||
+        IsEqualGUID(iid, &IID_ID3D12CommandQueue)) {
+        *out = obj;
+        queue_add_ref(obj);
+        return S_OK;
+    }
+    return ID3D12CommandQueue_QueryInterface((ID3D12CommandQueue *)vs_real(obj), iid, out);
+}
+
+static ULONG WINAPI queue_release(void *obj) {
+    vs_xmeta *meta = vs_meta(obj);
+    ULONG refs = InterlockedDecrement(&meta->refs);
+    if (!refs) {
+        if (meta->user) destroy_presenter(meta->user);
+        ID3D12CommandQueue_Release((ID3D12CommandQueue *)meta->real);
+        VirtualFree(meta, 0, MEM_RELEASE);
+    }
+    return refs;
+}
+
+void present_device_slots(void **slots) {
+    slots[XS_SET_FRAME_INTERVAL] = (xs_set_frame_interval_fn)set_frame_interval;
+    slots[XS_SCHEDULE_FRAME_EVENT] = (xs_schedule_frame_event_fn)schedule_frame_event;
+    slots[XS_WAIT_FRAME_EVENT] = (xs_wait_frame_event_fn)wait_frame_event;
+}
+
+void present_queue_slots(void **slots) {
+    slots[0] = queue_query_interface;
+    slots[1] = queue_add_ref;
+    slots[2] = queue_release;
+    slots[XS_PRESENT] = (xs_present_fn)queue_present;
+    slots[XS_EXECUTE_WITH_TOKEN] = queue_execute_with_token;
+}

@@ -20,6 +20,12 @@ run placeholder_probe 'PASS placeholder probe' $R "$t/placeholder_probe.exe"
 run xmem_phys 'PASS xmem physical pages' $R "$t/xmem_phys.exe"
 run d3d12_smoke 'PASS d3d12 smoke' $R "$t/d3d12_smoke.exe"
 run d3d12_smoke_xbox 'PASS title-ABI' $R "$t/d3d12_smoke.exe" --xbox
+run d3d12_frame_events 'PASS D3D12.X frame events' $R "$t/d3d12_present.exe" --timing-only
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  run d3d12_present 'PASS D3D12.X PresentX' "$root/scripts/run.sh" --timeout 90 -- "$t/d3d12_present.exe"
+else
+  echo "SKIP d3d12_present: WAYLAND_DISPLAY is unset"
+fi
 scratch="$(mktemp -d "$root/.cache/saves/xgr-test.XXXXXXXX")"
 run xgameruntime_smoke 'passed' env VISPOT_SAVE_DIR="$scratch" $R "$t/xgameruntime_smoke.exe"
 rm -rf -- "$scratch"

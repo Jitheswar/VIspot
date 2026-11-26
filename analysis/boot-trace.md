@@ -46,10 +46,11 @@ Reproduce: `shims/build.sh && scripts/run.sh --timeout 150 2>&1 | grep vispot` (
 | 22a | texture SRVs by VA (`+0x230`) point into title memory pools (the title stores texture data there, Xbox-tiled) | resolve to the implicit buffer over title memory; executor guarded (no VkImage over a buffer) | **open**: per-texture backend images + detile/upload via xg_xs `VispotXGDetileSubresource` |
 | 22 | Xbox list vtable (`analysis/d3d12x-command-list.md`): 30..54 = desktop 26..50, 61 ExecuteIndirect, 71 Write32BitValueBottomOfPipeX, 131/132 cache ops, 139 ResetX | explicit slot map; root/IA VAs translated; tests call Xbox slots (`shims/include/vs_xbox_list.h`) | done |
 | 23 | depth targets with UAV flag (Xbox-legal) -> desktop size `UINT64_MAX`; placed buffers at 4 KiB title offsets -> E_INVALIDARG (desktop needs 64 KiB) | UAV dropped on depth descs; buffers placed `delta` early, copies shifted | done |
-| 24 | present thread: device slot 80 `(0,0,0)` (likely WaitFrameEventX) and queue slot 35 `(1, planes, params, 0)` (PresentX) E_NOTIMPL -> main thread stalls -> watchdog `0x142215c35` | frame events + present path missing | **next** |
+| 24 | Device slot 80 `WaitFrameEventX`, queue slot 35 extended list submission, queue slot 32 `PresentX` | Token 1 and one successful DXGI present of the 3840×2160 RGBA8 display plane. Window screenshot shows a black client area. | **Next:** fence slot 12 CPU completion address at `0x144fb0aef` asserts inside vkd3d-proton. Watchdog still fires at `0x142215c35`. See [presentation trace](present.md). |
 
-**Rendering status:** no frame yet. Every title pipeline is an UNTRANSLATED placeholder
-until `vispot-rdna2` emits SPIR-V (tranche 2 in progress), so all draws/dispatches are skipped.
+**Rendering status:** One black frame reached the display path. Most title graphics
+pipelines remain untranslated placeholders. Sustained title presentation and visible
+gameplay imagery remain unverified.
 
 ### xgameruntime interfaces seen so far (provider / iface → slots used)
 
