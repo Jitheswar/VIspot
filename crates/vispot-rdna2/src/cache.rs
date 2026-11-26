@@ -1,0 +1,199 @@
+//! Content-addressed SPIR-V cache (`<repo>/.cache/shaders/`).
+//!
+//! Key = shader HASH digest + [`crate::abi::TRANSLATOR_ABI`] + crate version +
+//! emit options, so any translator or option change invalidates entries.
+//! Each entry is `<key>.spv` (little-endian words) plus `<key>.meta` (text,
+//! includes an FNV-1a checksum of the module). Both files are written to a
+//! temporary name in the same directory and atomically renamed; a reader
+//! accepts an entry only if the checksum matches, so torn or stale files are
+//! treated as misses.
+
+use crate::abi::{SamplerDesc, TRANSLATOR_ABI};
+use crate::spirv::{EmitOptions, Emitted};
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+pub struct ShaderCache {
+    dir: PathBuf,
+}
+
+fn fnv1a(words: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for w in words {
+        for b in w.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// Finds `<repo>/.cache/shaders`: `VISPOT_CACHE_DIR` if set, else the nearest
+/// ancestor of the current directory containing `.vispot.local` or `AGENTS.md`.
+pub fn default_dir() -> Option<PathBuf> {
+    if let Ok(d) = std::env::var("VISPOT_CACHE_DIR")
+        && !d.trim().is_empty()
+    {
+        return Some(PathBuf::from(d).join("shaders"));
+    }
+    let cwd = std::env::current_dir().ok()?;
+    cwd.ancestors()
+        .find(|a| a.join(".vispot.local").is_file() || a.join("AGENTS.md").is_file())
+        .map(|r| r.join(".cache").join("shaders"))
+}
+
+impl ShaderCache {
+    pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
+        fs::create_dir_all(dir.as_ref())?;
+        Ok(ShaderCache {
+            dir: dir.as_ref().to_path_buf(),
+        })
+    }
+
+    pub fn key(hash: &[u8; 16], opts: EmitOptions) -> String {
+        let h: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        format!(
+            "{h}-abi{TRANSLATOR_ABI}-v{}-ftz{}",
+            env!("CARGO_PKG_VERSION"),
+            opts.ftz32 as u8
+        )
+    }
+
+    fn paths(&self, key: &str) -> (PathBuf, PathBuf) {
+        (
+            self.dir.join(format!("{key}.spv")),
+            self.dir.join(format!("{key}.meta")),
+        )
+    }
+
+    pub fn get(&self, key: &str) -> Option<Emitted> {
+        let (spv, meta) = self.paths(key);
+        let bytes = fs::read(spv).ok()?;
+        let text = fs::read_to_string(meta).ok()?;
+        if bytes.len() % 4 != 0 {
+            return None;
+        }
+        let words: Vec<u32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let mut e = Emitted {
+            words,
+            local_size: [0; 3],
+            subgroup_size: 0,
+            wave_size: 0,
+            lanes_per_invocation: 0,
+            lds_bytes: 0,
+            samplers: vec![],
+        };
+        let mut checksum = None;
+        for line in text.lines() {
+            let (k, v) = line.split_once('=')?;
+            let nums = |v: &str| {
+                v.split(',')
+                    .map(|x| x.parse::<u64>().ok())
+                    .collect::<Option<Vec<u64>>>()
+            };
+            match k {
+                "abi" if v.parse::<u32>().ok()? != TRANSLATOR_ABI => return None,
+                "fnv" => checksum = u64::from_str_radix(v, 16).ok(),
+                "local" => {
+                    let n = nums(v)?;
+                    e.local_size = [n[0] as u32, n[1] as u32, n[2] as u32];
+                }
+                "subgroup" => e.subgroup_size = v.parse().ok()?,
+                "wave" => e.wave_size = v.parse().ok()?,
+                "lanes" => e.lanes_per_invocation = v.parse().ok()?,
+                "lds" => e.lds_bytes = v.parse().ok()?,
+                "sampler" => {
+                    let n = nums(v)?;
+                    e.samplers.push(SamplerDesc::decode([
+                        n[0] as u32,
+                        n[1] as u32,
+                        n[2] as u32,
+                        n[3] as u32,
+                    ]));
+                }
+                _ => {}
+            }
+        }
+        (checksum? == fnv1a(&e.words)).then_some(e)
+    }
+
+    fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(data)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, path)
+    }
+
+    pub fn put(&self, key: &str, e: &Emitted) -> io::Result<()> {
+        let (spv, meta) = self.paths(key);
+        let bytes: Vec<u8> = e.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut m = format!(
+            "abi={TRANSLATOR_ABI}\nfnv={:016x}\nlocal={},{},{}\nsubgroup={}\nwave={}\nlanes={}\nlds={}\n",
+            fnv1a(&e.words),
+            e.local_size[0],
+            e.local_size[1],
+            e.local_size[2],
+            e.subgroup_size,
+            e.wave_size,
+            e.lanes_per_invocation,
+            e.lds_bytes
+        );
+        for s in &e.samplers {
+            m.push_str(&format!(
+                "sampler={},{},{},{}\n",
+                s.words[0], s.words[1], s.words[2], s.words[3]
+            ));
+        }
+        self.atomic_write(&spv, &bytes)?;
+        self.atomic_write(&meta, m.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Emitted {
+        Emitted {
+            words: vec![0x0723_0203, 1, 2, 3],
+            local_size: [32, 1, 1],
+            subgroup_size: 32,
+            wave_size: 64,
+            lanes_per_invocation: 2,
+            lds_bytes: 512,
+            samplers: vec![SamplerDesc::decode([0x3092, 0x00ff_f000, 0x1850_0000, 0])],
+        }
+    }
+
+    #[test]
+    fn round_trip_and_invalidation() {
+        let dir = crate::test_tmp("rdna2-cache");
+        let c = ShaderCache::open(&dir).unwrap();
+        let k1 = ShaderCache::key(&[7; 16], EmitOptions { ftz32: true });
+        let k2 = ShaderCache::key(&[7; 16], EmitOptions { ftz32: false });
+        assert_ne!(k1, k2);
+        assert!(c.get(&k1).is_none());
+        c.put(&k1, &sample()).unwrap();
+        assert_eq!(c.get(&k1), Some(sample()));
+        // Corrupt the module: checksum mismatch -> miss.
+        fs::write(dir.join(format!("{k1}.spv")), [0u8; 8]).unwrap();
+        assert!(c.get(&k1).is_none());
+        assert!(
+            fs::read_dir(&dir).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp"))
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -21,18 +21,30 @@
 //! LLVM's `llvm-mc` is used *only* as an offline differential-test oracle and
 //! is never linked or invoked by library code.
 
+pub mod abi;
 pub mod accc;
+pub mod cache;
 pub mod cfg;
 pub mod corpus;
 pub mod dxbc;
 pub mod dxil;
+pub mod interp;
 pub mod ir;
 pub mod isa;
 pub mod psv0;
 pub mod resources;
 pub mod rts0;
+pub mod spirv;
 pub mod translator;
 
 mod bytes;
 
 pub use bytes::ParseError;
+
+/// Scratch directory for unit tests (inside the workspace `target/`).
+#[cfg(test)]
+pub(crate) fn test_tmp(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("{name}-{}", std::process::id()))
+}

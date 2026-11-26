@@ -10,6 +10,12 @@ description = "Clean-room AMD RDNA2 (gfx10.3 / Xbox Series 'Scarlett') shader co
 vispot = { path = "../vispot" }
 # PE section table for locating embedded DXBC containers (read-only, in memory).
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "std"] }
+# SPIR-V module construction (MIT OR Apache-2.0).
+rspirv = "0.13.0"
+
+[dev-dependencies]
+# Headless Vulkan compute harness for GPU-vs-CPU differential tests (MIT OR Apache-2.0).
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "debug"] }
 
 [[bin]]
 name = "rdna2-report"

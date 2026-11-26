@@ -1,4 +1,4 @@
-# vispot-rdna2 — Tranche 1: containers, gfx10.3 decoder, CFG, IR and resource analysis
+# vispot-rdna2 — containers, gfx10.3 decoder, analysis (tranche 1) and SPIR-V emission (tranche 2)
 Crate: `crates/vispot-rdna2` (MIT OR Apache-2.0, edition 2024). Clean-room: the spec is AMD's public
 *RDNA 2 ISA Reference Guide* plus empirical reading of the shipped binaries. No shadPS4 code was consulted.
 `llvm-mc -mcpu=gfx1030` is used only as an offline test oracle; library code never links or runs it.
@@ -149,14 +149,7 @@ VGPR lanes (`v_writelane` → `v_readlane`) and folds constants for S# immediate
 semantics, not just "the descriptor at slot N". Table fetches use only constant offsets: there is no
 dynamic indexing in this corpus.
 
-**Vulkan mapping for tranche 2:**
-- Each RTS0 descriptor table becomes a bindless array (`VK_EXT_descriptor_indexing`), one set per root
-  parameter, indexed by `table_byte_offset / 32`.
-- Root CBVs, and buffers addressed through patched V#s, use `VK_KHR_buffer_device_address`
-  (`PhysicalStorageBuffer` pointers plus an explicit `num_records` clamp). The shader already does raw
-  64-bit VA arithmetic.
-- The VA and table-pointer user SGPRs travel in push constants. This matches `d3d12_xs`'s root-argument
-  model.
+The Vulkan binding contract built on this analysis is in §7.
 
 ## 6. Opcode histogram (29 shaders, counts only; 177 distinct mnemonics)
 - **By encoding:** VOP2 30,888 · SOP1 4,008 · SOP2 2,578 · VOP3 2,567 · VOP3P 1,803 · SMEM 1,481 ·
@@ -172,28 +165,95 @@ dynamic indexing in this corpus.
   Emission should target `SPV_KHR_integer_dot_product` (`OpSDotAccSat`, packed 4×8-bit), with a
   bit-exact fallback.
 
-## 7. Tranche 2 plan: SPIR-V emission (compute first)
-1. **Emitter.** Lower `Instruction` + `Frontend` into a typed SSA IR (the φ plan from §4), then to
-   SPIR-V with `rspirv` (MIT/Apache).
-   - Order of work: scalar ALU → VALU f32/i32 → VOP3P/f16x2 and int dot (exact `v_dot4c`
-     accumulate/clamp semantics) → SMEM/MUBUF/MIMG through the §5 bindings → LDS
-     (`Workgroup` array sized from LDS_SIZE) → cross-lane via `GroupNonUniform*`.
-   - Denorm/IEEE behaviour from FLOAT_MODE/IEEE_MODE uses `SPV_KHR_float_controls`.
-   - Exact transcendental behaviour (`v_exp`/`v_log`/`v_rcp`) is checked against reference tests.
-2. **Validation gates:**
-   - `spirv-val --target-env vulkan1.3` on all 29 shaders, run in CI as a game-gated test;
-   - headless Vulkan compute reference tests. Each instruction family first runs synthetic micro-shaders,
-     encoded with our own encoder from the vector set, whose expected lanes come from an independent
-     scalar model of the ISA. Then each FidelityFX pass runs on seeded random inputs/weights, comparing
-     against a CPU interpreter built on the same decoder (test-only) bit-exactly for integer paths and
-     ULP-bounded for float paths;
-   - `VkPipelineCache` warm hits recorded under `.cache/pipelines/`.
-3. **Precompile hooks.** Content-addressed front end (HASH digest + translator ABI) for `.cache/shaders/`.
+## 7. Tranche 2: SPIR-V emission (`spirv.rs`) and validation
+**Emitter.** `rspirv` builds a SPIR-V 1.6 / Vulkan 1.3 GLCompute module.
+- **Registers** are `Function` variables: 128 SGPRs + SCC (uniform), and VGPRs per lane half. Drivers
+  promote them to SSA.
+- **Control flow** is the uniform machine CFG inside one structured dispatch loop:
+  `loop { switch (pc) { case B: …; pc = next } } while (pc != EXIT)`. It is always valid structured
+  SPIR-V, and every branch condition (SCC, VCCZ, EXECZ) is wave-uniform. Replacing it with
+  selection/loop merges is a later optimisation (the §3 plan already finds every merge).
+- **EXEC** is SGPRs 126/127. Every lane write is predicated on the lane's bit: `OpSelect` for VGPRs, a
+  structured `if` for memory. VOPC/VOP3b/`v_cmpx` lane masks are `subgroupBallot(cond && active)`.
+- **Cross-lane:** readlane/readfirstlane use `GroupNonUniformBroadcast`. DPP16/DPP8 (quad_perm,
+  row_shl/shr/ror/mirror/share/xmask, bound_ctrl, fi, row/bank masks) and `v_permlanex16` use
+  `GroupNonUniformShuffle`, run with all invocations present. A subgroup barrier follows each LDS or
+  global write, because lanes are not lock-stepped in SPIR-V.
+- **Waves:** wave32 runs on a 32-wide subgroup (`requiredSubgroupSize` 32 + `REQUIRE_FULL_SUBGROUPS`;
+  native on NVIDIA). **wave64 is emulated with two lanes per invocation** (`L`, `L+32`, so `LocalSize` =
+  threads/2). DPP rows, `permlanex16` and quad ops never cross a 32-lane half, so they stay intra-subgroup.
+  Ballots, readlane and mbcnt combine both halves explicitly. Thread id = `SubgroupId·W + lane`.
+- **Arithmetic:**
+  - f32 ops carry `NoContraction`; only the ISA's fused ops use `Fma`.
+  - fp32 denormal flushing (`FLOAT_MODE` 0xc0) emits `DenormFlushToZero` when the device supports it.
+    The RTX 3050 does not, so the CPU reference follows the device.
+  - f16 and packed-f16 maths is computed in f32 and rounded to nearest-even by `PackHalf2x16`.
+  - `v_dot4*` is bit-exact (VOP3P `op_sel` on inline constants honoured; 16-bit inline constants).
+  - `cvt_pk_u8` and f→i conversions use explicit saturating rules.
+- **Memory:**
+  - MUBUF and `s_buffer_load` decode the V# at run time (48-bit base, stride, num_records, OOB_SELECT
+    0–3) and access `PhysicalStorageBuffer64` pointers with hardware bounds rules: OOB loads return 0,
+    OOB stores are dropped.
+  - LDS is a `Workgroup` array of LDS_SIZE bytes, bounds-checked.
+  - Images: 2D `image_load`, `image_store` (x/xy/xyz/xyzw dmask, d16, a16, NSA), `image_atomic_add`
+    (R32_UINT), and `image_sample_lz` with the immediate static sampler. They use bindless arrays with
+    `OpImageQuerySize` bounds checks.
+- **Coverage:** all 29 corpus shaders emit; `spirv-val --target-env vulkan1.3` passes **29/29**
+  (`tests/spirv_emit.rs`). Opcodes outside the corpus set return `EmitError::Unsupported` (never skipped).
+
+**Binding contract (`abi.rs`, ABI v1) for `d3d12_xs` / vkd3d-proton.**
+- **Push constants (80 B):** `user_sgpr[16]`, `table_window` (u64), and a reserved `va_map` (u64).
+- **Descriptor tables:** a table pointer is the byte offset of the table in the shader-visible shadow
+  heap (`gpu_handle − heap_gpu_start`). SMEM fetches proven by §5 to use a 32-bit table pointer read
+  `table_window + ptr + offset`, where `table_window` is the BDA of a GPU copy of the 32-byte shadow slots.
+- **Image slots:** index `(ptr + byte_offset)/32`, the same as the vkd3d-proton bindless index. Set 0
+  binding 0 is `texture2D[]`, 1 is `image2D[]` (format-less), 2 is `uimage2D[]` (r32ui), 3 is `sampler[]`
+  (static samplers in `Emitted::samplers` order).
+- **Buffer slots** hold an AMD V# written by the host at view-creation time: **base = Vulkan device
+  address** (CPU-side rewrite of the title VA through `mem_translate_va`), num_records = size,
+  `OOB_SELECT=3` (`abi::raw_vsharp`).
+- **Root CBV/SRV/UAV VAs** in user SGPRs are translated by the host before the push. So no per-access
+  translation runs in the shader. VAs the shader would read from title memory are the reserved `va_map`
+  hook (a sorted range table); none occur in the corpus.
+
+**CPU reference interpreter (`interp.rs`).**
+- Independent of the emitter, written from ISA semantics.
+- Real 32/64-lane waves with 64-bit EXEC/VCC.
+- Round-robin waves per workgroup with `s_barrier`, LDS, and the same memory/image ABI.
+- An instruction budget and coverage statistics.
+
+**GPU harness (`tests/gpu.rs`, ash, headless).**
+- Picks the device dynamically: discrete first, `VISPOT_GPU` overrides.
+- Feature requirements: BDA, subgroup-size control + full subgroups, descriptor indexing (partially
+  bound), format-less storage images, `shaderInt64`.
+- Per shader:
+  - 32 MiB random SRV/UAV buffers in the shadow heap;
+  - 64×64 RGBA32F (or R32_UINT) images;
+  - constant buffers of small values (two fills; three for `main`);
+  - 2 workgroups.
+- Every output dword of every buffer and image is compared CPU vs GPU: exact, approx (≤2e-3 relative or
+  one u8/f16 step: transcendental and bilinear-filter rounding), or mismatch.
+- **Result on the RTX 3050: 59/59 runs pass (29/29 shaders, wave32 and wave64), 0 mismatches.**
+  - 48,055 dwords were written by the shaders; about 747 M dwords were compared in total.
+  - 60 dwords are approx, all in the bilinear-sampling prepass (#27) and the transcendental-heavy
+    postpass (#15).
+  - Cross-check: the llvm-mc decoder differential is unchanged (46,284 / 46,373 agree, 89
+    oracle-unrepresentable, 0 disagree).
+
+**Cache (`cache.rs`).** `.cache/shaders/<HASH>-abi<N>-v<crate>-ftz<b>.{spv,meta}`, written with
+write-then-rename, plus an FNV checksum. Torn, stale or ABI-mismatched entries are misses.
+`Rdna2Translator { opts, cache_dir }` implements `ShaderTranslator` end to end.
 
 ## 8. Open problems
 - Unexplained but recorded: HwState w0/w1, ShaderId word, trailer "+5"; binding kind/`count` bytes inferred.
 - Exe shaders: the Xbox code is not in the DXBC containers. Next steps are to inflate `XBCH` and follow
   the `PRIV` lookup (exe `0x140fa0a00`) into `shaders.rpf`.
-- The oracle cannot check integer-dot `op_sel` (89 instructions). Its semantics must be confirmed by GPU
-  reference tests in tranche 2.
+- Integer-dot `op_sel`, `cvt_pk_u8` rounding, gfx10 zeroing of the f16 high half, d16 store channels
+  and `v_cmp` ordering are interpretations. CPU and GPU agree with each other, but only real RDNA2
+  hardware (or vendor documentation) can confirm them.
+- Coverage is input-limited. `main` (#1) reaches 29–53% of its instructions and writes 1 dword under
+  synthetic constant buffers. Realistic CB contents from boot traces are needed to drive every path.
+- Only compute is translated. The dispatch-loop CFG costs performance; the next step is structured
+  emission from the §3 merge plan plus `SPV_KHR_integer_dot_product`.
+- wave64 on subgroup-64 hardware (AMD) could run natively; for now the emulation is used everywhere.
 - MTBUF/FLAT/EXP/VINTRP are verified only by synthetic vectors; `shaders.rpf` graphics shaders will exercise them.

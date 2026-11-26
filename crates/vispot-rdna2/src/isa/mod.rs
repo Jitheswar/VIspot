@@ -9,6 +9,7 @@ mod decode;
 pub mod opcodes;
 mod print;
 
+pub(crate) use decode::mem_data_dwords as mem_dwords;
 pub use decode::{DecodeError, Decoder, decode_all};
 
 /// Top-level microcode format.

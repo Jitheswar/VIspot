@@ -1,10 +1,9 @@
 //! The frozen `ShaderTranslator` contract (analysis/architecture.md §3) and
 //! the tranche-1 front-end pipeline that feeds it.
 //!
-//! `Rdna2Translator::translate` runs the complete front end (container ->
-//! ACCC -> decode -> CFG -> resources) and then returns
-//! [`ShaderError::EmissionUnimplemented`]: SPIR-V emission is tranche 2. It
-//! never returns placeholder SPIR-V.
+//! `Rdna2Translator::translate` runs the front end (container -> ACCC ->
+//! decode -> CFG -> resources), emits SPIR-V ([`crate::spirv`]) and, when a
+//! cache directory is configured, stores/loads it via [`crate::cache`].
 
 use crate::ParseError;
 use crate::accc::Accc;
@@ -49,14 +48,8 @@ impl ShaderMetadata {
     }
 }
 
-/// Translated output (populated from tranche 2 on).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TranslatedSpirv {
-    pub words: Vec<u32>,
-    /// Required subgroup size (wave size) for `VK_EXT_subgroup_size_control`.
-    pub subgroup_size: u32,
-    pub local_size: [u32; 3],
-}
+/// Translated output: SPIR-V words plus pipeline requirements.
+pub type TranslatedSpirv = crate::spirv::Emitted;
 
 #[derive(Debug)]
 pub enum ShaderError {
@@ -64,8 +57,7 @@ pub enum ShaderError {
     MissingChunk(&'static str),
     Decode(DecodeError),
     Cfg(CfgError),
-    /// Front end succeeded; SPIR-V emission is not implemented yet (tranche 2).
-    EmissionUnimplemented,
+    Emit(crate::spirv::EmitError),
 }
 
 impl fmt::Display for ShaderError {
@@ -75,9 +67,7 @@ impl fmt::Display for ShaderError {
             ShaderError::MissingChunk(c) => write!(f, "missing {c} chunk"),
             ShaderError::Decode(e) => write!(f, "decode: {e}"),
             ShaderError::Cfg(e) => write!(f, "cfg: {e}"),
-            ShaderError::EmissionUnimplemented => {
-                write!(f, "SPIR-V emission not implemented (tranche 2)")
-            }
+            ShaderError::Emit(e) => write!(f, "emit: {e}"),
         }
     }
 }
@@ -140,18 +130,39 @@ pub fn frontend<'a>(container: &Container<'a>) -> Result<Frontend<'a>, ShaderErr
 }
 
 /// `vispot-rdna2` implementation of the contract.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Rdna2Translator;
+#[derive(Debug, Default, Clone)]
+pub struct Rdna2Translator {
+    pub opts: crate::spirv::EmitOptions,
+    /// SPIR-V cache directory (e.g. [`crate::cache::default_dir`]); `None` disables caching.
+    pub cache_dir: Option<std::path::PathBuf>,
+}
 
 impl ShaderTranslator for Rdna2Translator {
     fn translate(
         &self,
         blob: &[u8],
-        _reflection: &ShaderMetadata,
+        reflection: &ShaderMetadata,
     ) -> Result<TranslatedSpirv, ShaderError> {
         let container = Container::parse(blob)?;
-        frontend(&container)?;
-        Err(ShaderError::EmissionUnimplemented)
+        let key = reflection
+            .hash
+            .map(|h| crate::cache::ShaderCache::key(&h, self.opts));
+        let cache = self
+            .cache_dir
+            .as_ref()
+            .and_then(|d| crate::cache::ShaderCache::open(d).ok());
+        if let (Some(c), Some(k)) = (&cache, &key)
+            && let Some(hit) = c.get(k)
+        {
+            return Ok(hit);
+        }
+        let fe = frontend(&container)?;
+        let out = crate::spirv::emit(&fe, self.opts).map_err(ShaderError::Emit)?;
+        if let (Some(c), Some(k)) = (&cache, &key) {
+            // A failed cache write is not a translation failure.
+            let _ = c.put(k, &out);
+        }
+        Ok(out)
     }
 }
 
@@ -162,22 +173,34 @@ mod tests {
     use crate::dxbc::tests::build;
 
     #[test]
-    fn frontend_runs_and_emission_is_explicitly_unimplemented() {
+    fn translates_and_caches() {
         // s_mov_b32 s0, 0 ; s_endpgm
         let fspx = build_fspx(&[3; 16], &[0xbe80_0380, 0xbf81_0000], true);
-        let blob = build(&[(b"SFI0", &[0; 8]), (b"ACCC", &fspx)]);
+        let mut hash = vec![0u8; 4];
+        hash.extend([3u8; 16]);
+        let blob = build(&[(b"SFI0", &[0; 8]), (b"HASH", &hash), (b"ACCC", &fspx)]);
         let c = Container::parse(&blob).unwrap();
         let fe = frontend(&c).unwrap();
         assert_eq!(fe.insts.len(), 2);
         assert_eq!(fe.cfg.blocks.len(), 1);
         let meta = ShaderMetadata::from_container(&c).unwrap();
-        assert!(matches!(
-            Rdna2Translator.translate(&blob, &meta),
-            Err(ShaderError::EmissionUnimplemented)
-        ));
+        let dir = crate::test_tmp("rdna2-translate");
+        let t = Rdna2Translator {
+            opts: Default::default(),
+            cache_dir: Some(dir.clone()),
+        };
+        let a = t.translate(&blob, &meta).unwrap();
+        assert_eq!(a.words[0], 0x0723_0203);
+        assert_eq!(
+            (a.local_size, a.subgroup_size, a.lanes_per_invocation),
+            ([64, 1, 1], 32, 1)
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(t.translate(&blob, &meta).unwrap(), a);
+        std::fs::remove_dir_all(&dir).unwrap();
         let no_accc = build(&[(b"SFI0", &[0; 8])]);
         assert!(matches!(
-            Rdna2Translator.translate(&no_accc, &meta),
+            Rdna2Translator::default().translate(&no_accc, &meta),
             Err(ShaderError::MissingChunk("ACCC"))
         ));
     }

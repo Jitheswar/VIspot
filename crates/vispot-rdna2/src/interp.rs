@@ -1,0 +1,1865 @@
+//! CPU reference interpreter for the RDNA2 subset used by the corpus.
+//!
+//! Written directly from the ISA semantics, independently of the SPIR-V
+//! emitter, so GPU(SPIR-V) vs CPU(RDNA2) differential tests catch lowering
+//! bugs. Waves are modelled exactly (32 or 64 lanes, 64-bit EXEC/VCC); the
+//! waves of a workgroup run round-robin and synchronise at `s_barrier`.
+//! Memory follows the binding contract in [`crate::abi`].
+
+use crate::abi::SamplerDesc;
+use crate::accc::BindingClass;
+use crate::isa::{Dpp, Encoding, Extra, Instruction, Operand, SpecialSrc, SrcMods, sreg};
+use crate::resources::{Origin, ResourceUse, Role};
+use crate::translator::Frontend;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+/// Flat device address space made of byte buffers.
+#[derive(Debug, Clone, Default)]
+pub struct Memory {
+    pub regions: Vec<(u64, Vec<u8>)>,
+}
+
+impl Memory {
+    fn find(&self, a: u64, len: u64) -> Option<(usize, usize)> {
+        self.regions.iter().enumerate().find_map(|(k, (b, d))| {
+            (a >= *b && a + len <= *b + d.len() as u64).then_some((k, (a - b) as usize))
+        })
+    }
+
+    pub fn read32(&self, a: u64) -> Result<u32, InterpError> {
+        let (k, o) = self.find(a, 4).ok_or(InterpError::BadAddress(a))?;
+        Ok(u32::from_le_bytes(
+            self.regions[k].1[o..o + 4].try_into().unwrap(),
+        ))
+    }
+
+    pub fn write32(&mut self, a: u64, v: u32) -> Result<(), InterpError> {
+        let (k, o) = self.find(a, 4).ok_or(InterpError::BadAddress(a))?;
+        self.regions[k].1[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+}
+
+/// A 2D image: float RGBA texels or R32_UINT texels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub float: Vec<[f32; 4]>,
+    pub uint: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Images {
+    /// Bindless slot index -> image.
+    pub by_slot: HashMap<u32, Image>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Dispatch {
+    pub user_sgprs: [u32; 16],
+    pub table_window: u64,
+    pub groups: [u32; 3],
+    /// Per-workgroup instruction budget (all waves).
+    pub budget: u64,
+    /// Flush fp32 denormals (must match the emitted `DenormFlushToZero`).
+    pub ftz32: bool,
+}
+
+/// Execution statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    /// Executed wave-instructions.
+    pub executed: u64,
+    /// Distinct static instructions executed at least once.
+    pub covered: usize,
+    pub total: usize,
+}
+
+thread_local! {
+    static FTZ32: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InterpError {
+    BadAddress(u64),
+    Unsupported { offset: u32, what: String },
+    Budget,
+    Deadlock,
+    MissingImage(u32),
+}
+
+impl fmt::Display for InterpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for InterpError {}
+
+type R<T> = Result<T, InterpError>;
+
+fn unsup<T>(i: &Instruction, w: &str) -> R<T> {
+    Err(InterpError::Unsupported {
+        offset: i.offset,
+        what: format!("{w}: {}", i.to_llvm()),
+    })
+}
+
+#[inline]
+fn ftz(x: f32) -> f32 {
+    if x.is_subnormal() && FTZ32.with(|f| f.get()) {
+        0.0f32.copysign(x)
+    } else {
+        x
+    }
+}
+
+fn fmod(x: f32, m: SrcMods) -> f32 {
+    let mut x = x;
+    if m.abs {
+        x = x.abs();
+    }
+    if m.neg {
+        x = -x;
+    }
+    x
+}
+
+fn bfe(a: u32, off: u32, w: u32, signed: bool) -> u32 {
+    let x = (((a as u64) >> off) & ((1u64 << w.min(63)) - 1)) as u32;
+    if !signed {
+        return x;
+    }
+    if w == 0 {
+        return 0;
+    }
+    let w = w.min(32);
+    (((x << (32 - w)) as i32) >> (32 - w)) as u32
+}
+
+fn sext_sel(x: u32, sel: u8, sext: bool) -> u32 {
+    let (off, bits) = match sel {
+        0..=3 => (8 * sel as u32, 8),
+        4 | 5 => (16 * (sel as u32 - 4), 16),
+        _ => return x,
+    };
+    bfe(x, off, bits, sext)
+}
+
+struct Wave {
+    s: [u32; 128],
+    scc: bool,
+    v: Vec<[u32; 64]>,
+    pc: usize,
+    done: bool,
+    at_barrier: bool,
+}
+
+struct Ctx<'a> {
+    fe: &'a Frontend<'a>,
+    ws: usize,
+    mem: &'a mut Memory,
+    imgs: &'a mut Images,
+    lds: Vec<u32>,
+    by_offset: HashMap<u32, usize>,
+    uses: HashMap<usize, Vec<ResourceUse>>,
+    window_fetch: HashSet<usize>,
+    d: &'a Dispatch,
+    hit: Vec<bool>,
+}
+
+/// Runs a dispatch on the CPU. Returns the number of executed wave-instructions.
+pub fn run(fe: &Frontend, mem: &mut Memory, imgs: &mut Images, d: &Dispatch) -> R<Stats> {
+    FTZ32.with(|f| f.set(d.ftz32));
+    let hw = &fe.accc.hw;
+    let ws = hw.wave_size() as usize;
+    let threads = hw.threads[0] as usize;
+    if !threads.is_multiple_of(ws) || hw.threads[1] != 1 || hw.threads[2] != 1 {
+        return Err(InterpError::Unsupported {
+            offset: 0,
+            what: "thread layout".into(),
+        });
+    }
+    let mut uses: HashMap<usize, Vec<ResourceUse>> = HashMap::new();
+    for u in &fe.resources.uses {
+        uses.entry(u.inst).or_default().push(u.clone());
+    }
+    let mut ctx = Ctx {
+        fe,
+        ws,
+        mem,
+        imgs,
+        lds: vec![0; (hw.rsrc2.lds_bytes() / 4) as usize],
+        by_offset: fe
+            .insts
+            .iter()
+            .enumerate()
+            .map(|(k, i)| (i.offset, k))
+            .collect(),
+        uses,
+        window_fetch: fe.resources.fetches.iter().map(|f| f.inst).collect(),
+        d,
+        hit: vec![false; fe.insts.len()],
+    };
+    let nv = fe
+        .insts
+        .iter()
+        .flat_map(|i| i.dst.iter().chain(i.src.iter()))
+        .filter_map(|o| {
+            if let Operand::Vreg { idx, count } = *o {
+                Some(idx as usize + count as usize)
+            } else {
+                None
+            }
+        })
+        .max()
+        .unwrap_or(1);
+    let mut executed = 0u64;
+    for gz in 0..d.groups[2] {
+        for gy in 0..d.groups[1] {
+            for gx in 0..d.groups[0] {
+                ctx.lds.iter_mut().for_each(|x| *x = 0);
+                let mut waves: Vec<Wave> = (0..threads / ws)
+                    .map(|w| {
+                        let mut s = [0u32; 128];
+                        for (k, v) in s.iter_mut().enumerate().take(hw.rsrc2.user_sgpr as usize) {
+                            *v = d.user_sgprs[k];
+                        }
+                        for (axis, sg) in hw.rsrc2.system_sgprs().tgid.iter().enumerate() {
+                            if let Some(sg) = sg {
+                                s[*sg as usize] = [gx, gy, gz][axis];
+                            }
+                        }
+                        s[sreg::EXEC_LO as usize] = u32::MAX;
+                        if ws == 64 {
+                            s[sreg::EXEC_HI as usize] = u32::MAX;
+                        }
+                        let mut v = vec![[0u32; 64]; nv];
+                        for (l, x) in v[0].iter_mut().enumerate().take(ws) {
+                            *x = (w * ws + l) as u32;
+                        }
+                        Wave {
+                            s,
+                            scc: false,
+                            v,
+                            pc: 0,
+                            done: false,
+                            at_barrier: false,
+                        }
+                    })
+                    .collect();
+                let mut group_exec = 0u64;
+                loop {
+                    let mut progressed = false;
+                    for w in waves.iter_mut() {
+                        while !w.done && !w.at_barrier {
+                            ctx.step(w)?;
+                            group_exec += 1;
+                            progressed = true;
+                            if group_exec > d.budget {
+                                return Err(InterpError::Budget);
+                            }
+                        }
+                    }
+                    if waves.iter().all(|w| w.done) {
+                        break;
+                    }
+                    if waves.iter().filter(|w| !w.done).all(|w| w.at_barrier) {
+                        waves.iter_mut().for_each(|w| w.at_barrier = false);
+                        continue;
+                    }
+                    if !progressed {
+                        return Err(InterpError::Deadlock);
+                    }
+                }
+                executed += group_exec;
+            }
+        }
+    }
+    Ok(Stats {
+        executed,
+        covered: ctx.hit.iter().filter(|h| **h).count(),
+        total: fe.insts.len(),
+    })
+}
+
+impl Ctx<'_> {
+    fn exec(&self, w: &Wave) -> u64 {
+        w.s[126] as u64
+            | if self.ws == 64 {
+                (w.s[127] as u64) << 32
+            } else {
+                0
+            }
+    }
+
+    fn set_exec(&self, w: &mut Wave, m: u64) {
+        w.s[126] = m as u32;
+        if self.ws == 64 {
+            w.s[127] = (m >> 32) as u32;
+        }
+    }
+
+    fn mask_of(&self, w: &Wave, o: &Operand) -> u64 {
+        match *o {
+            Operand::Sreg { idx, .. } => {
+                w.s[idx as usize] as u64
+                    | if self.ws == 64 {
+                        (w.s[idx as usize + 1] as u64) << 32
+                    } else {
+                        0
+                    }
+            }
+            _ => self.cval(w, o, 0, 0, false) as u64,
+        }
+    }
+
+    fn set_mask(&self, w: &mut Wave, o: &Operand, m: u64) {
+        if let Operand::Sreg { idx, .. } = *o {
+            w.s[idx as usize] = m as u32;
+            if self.ws == 64 {
+                w.s[idx as usize + 1] = (m >> 32) as u32;
+            }
+        }
+    }
+
+    fn rd_s(&self, w: &Wave, idx: u8) -> u32 {
+        if idx == sreg::NULL {
+            0
+        } else {
+            w.s[idx as usize]
+        }
+    }
+
+    fn wr_s(&self, w: &mut Wave, idx: u8, v: u32) {
+        if idx != sreg::NULL {
+            w.s[idx as usize] = v;
+        }
+    }
+
+    /// Dword `k` of operand `o` for lane `l` (no modifiers).
+    fn cval(&self, w: &Wave, o: &Operand, k: u8, l: usize, f16: bool) -> u32 {
+        match *o {
+            Operand::Sreg { idx, .. } => self.rd_s(w, idx.wrapping_add(k)),
+            Operand::Vreg { idx, .. } => w.v[idx as usize + k as usize][l],
+            Operand::Int(v) => {
+                let x = v as i64 as u64;
+                if k == 0 { x as u32 } else { (x >> 32) as u32 }
+            }
+            Operand::Float(f) => {
+                if k != 0 {
+                    0
+                } else if f16 {
+                    f32_to_f16(f.value() as f32) as u32
+                } else {
+                    f.f32_bits()
+                }
+            }
+            Operand::Literal(v) => {
+                if k == 0 {
+                    v
+                } else {
+                    0
+                }
+            }
+            Operand::Special(SpecialSrc::Scc) => w.scc as u32,
+            Operand::Special(SpecialSrc::Execz) => (self.exec(w) == 0) as u32,
+            Operand::Special(SpecialSrc::Vccz) => {
+                (self.mask_of(w, &Operand::Sreg { idx: 106, count: 2 }) == 0) as u32
+            }
+            _ => 0,
+        }
+    }
+
+    fn step(&mut self, w: &mut Wave) -> R<()> {
+        let fe = self.fe;
+        let i = &fe.insts[w.pc];
+        let k = w.pc;
+        self.hit[k] = true;
+        let mut next = w.pc + 1;
+        match i.enc {
+            Encoding::Sopp => {
+                let simm = if let Extra::Simm16(v) = i.extra { v } else { 0 };
+                let target =
+                    || self.by_offset[&((i.offset as i64 + 4 + 4 * simm as i16 as i64) as u32)];
+                match i.name {
+                    "s_endpgm" => w.done = true,
+                    "s_barrier" => w.at_barrier = true,
+                    "s_branch" => next = target(),
+                    "s_cbranch_scc0" if !w.scc => next = target(),
+                    "s_cbranch_scc1" if w.scc => next = target(),
+                    "s_cbranch_execz" if self.exec(w) == 0 => next = target(),
+                    "s_cbranch_execnz" if self.exec(w) != 0 => next = target(),
+                    "s_cbranch_vccz"
+                        if self.mask_of(w, &Operand::Sreg { idx: 106, count: 2 }) == 0 =>
+                    {
+                        next = target()
+                    }
+                    "s_cbranch_vccnz"
+                        if self.mask_of(w, &Operand::Sreg { idx: 106, count: 2 }) != 0 =>
+                    {
+                        next = target()
+                    }
+                    n if n.starts_with("s_cbranch") => {}
+                    "s_waitcnt" | "s_waitcnt_depctr" | "s_nop" | "s_clause" | "s_inst_prefetch"
+                    | "s_code_end" | "s_sleep" | "s_setprio" | "s_icache_inv" => {}
+                    _ => return unsup(i, "SOPP"),
+                }
+            }
+            Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => self.salu(w, i)?,
+            Encoding::Smem => self.smem(w, i, k)?,
+            Encoding::Ds => self.ds(w, i)?,
+            Encoding::Mubuf => self.mubuf(w, i)?,
+            Encoding::Mimg => self.mimg(w, i, k)?,
+            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p => {
+                self.valu(w, i)?
+            }
+            _ => return unsup(i, "encoding"),
+        }
+        w.pc = next;
+        if w.pc >= fe.insts.len() {
+            w.done = true;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ SALU
+    fn salu(&mut self, w: &mut Wave, i: &Instruction) -> R<()> {
+        let n = i.name;
+        let sv = |c: &Self, w: &Wave, k: usize, d: u8| c.cval(w, &i.src[k], d, 0, false);
+        let sdst = |i: &Instruction| {
+            if let Some(Operand::Sreg { idx, .. }) = i.dst.first() {
+                Some(*idx)
+            } else {
+                None
+            }
+        };
+        if n.ends_with("_b64")
+            && matches!(
+                n,
+                "s_mov_b64"
+                    | "s_and_b64"
+                    | "s_or_b64"
+                    | "s_xor_b64"
+                    | "s_andn2_b64"
+                    | "s_orn2_b64"
+                    | "s_nor_b64"
+                    | "s_nand_b64"
+                    | "s_xnor_b64"
+                    | "s_not_b64"
+                    | "s_cselect_b64"
+            )
+        {
+            let a = sv(self, w, 0, 0) as u64 | (sv(self, w, 0, 1) as u64) << 32;
+            let b = if i.src.len() > 1 {
+                sv(self, w, 1, 0) as u64 | (sv(self, w, 1, 1) as u64) << 32
+            } else {
+                0
+            };
+            let r = match n {
+                "s_mov_b64" => a,
+                "s_cselect_b64" => {
+                    if w.scc {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                "s_not_b64" => !a,
+                "s_and_b64" => a & b,
+                "s_or_b64" => a | b,
+                "s_xor_b64" => a ^ b,
+                "s_andn2_b64" => a & !b,
+                "s_orn2_b64" => a | !b,
+                "s_nor_b64" => !(a | b),
+                "s_nand_b64" => !(a & b),
+                _ => !(a ^ b),
+            };
+            if n != "s_mov_b64" && n != "s_cselect_b64" {
+                w.scc = r != 0;
+            }
+            let d = sdst(i).unwrap();
+            self.wr_s(w, d, r as u32);
+            self.wr_s(w, d + 1, (r >> 32) as u32);
+            return Ok(());
+        }
+        if n.contains("saveexec") || n.contains("wrexec") {
+            let wide = n.ends_with("b64");
+            let s0 = sv(self, w, 0, 0) as u64
+                | if wide {
+                    (sv(self, w, 0, 1) as u64) << 32
+                } else {
+                    0
+                };
+            let e = self.exec(w);
+            let e = if wide { e } else { e & 0xffff_ffff };
+            let new = if n.starts_with("s_and_saveexec") {
+                s0 & e
+            } else if n.starts_with("s_or_saveexec") {
+                s0 | e
+            } else if n.starts_with("s_andn2") {
+                s0 & !e
+            } else if n.starts_with("s_xor_saveexec") {
+                s0 ^ e
+            } else {
+                return unsup(i, "saveexec");
+            };
+            let new = if wide { new } else { new & 0xffff_ffff };
+            w.scc = new != 0;
+            if wide {
+                self.set_exec(w, new);
+            } else {
+                w.s[126] = new as u32;
+            }
+            let out = if n.contains("wrexec") { new } else { e };
+            let d = sdst(i).unwrap();
+            self.wr_s(w, d, out as u32);
+            if wide {
+                self.wr_s(w, d + 1, (out >> 32) as u32);
+            }
+            return Ok(());
+        }
+        let cmp = |cc: &str, a: u32, b: u32| -> Option<bool> {
+            let (c, ty) = cc.split_once('_').unwrap_or((cc, "u32"));
+            let (sa, sb) = (a as i32, b as i32);
+            let s = ty.starts_with('i');
+            Some(match c {
+                "eq" => a == b,
+                "lg" | "ne" => a != b,
+                "gt" => {
+                    if s {
+                        sa > sb
+                    } else {
+                        a > b
+                    }
+                }
+                "ge" => {
+                    if s {
+                        sa >= sb
+                    } else {
+                        a >= b
+                    }
+                }
+                "lt" => {
+                    if s {
+                        sa < sb
+                    } else {
+                        a < b
+                    }
+                }
+                "le" => {
+                    if s {
+                        sa <= sb
+                    } else {
+                        a <= b
+                    }
+                }
+                _ => return None,
+            })
+        };
+        if i.enc == Encoding::Sopc {
+            let (a, b) = (sv(self, w, 0, 0), sv(self, w, 1, 0));
+            w.scc = cmp(n.trim_start_matches("s_cmp_"), a, b)
+                .ok_or(())
+                .or_else(|_| unsup(i, "SOPC"))?;
+            return Ok(());
+        }
+        if i.enc == Encoding::Sopk {
+            let simm = if let Extra::Simm16(v) = i.extra { v } else { 0 };
+            let Some(Operand::Sreg { idx, .. }) = i.dst.first().or(i.src.first()).copied() else {
+                return unsup(i, "SOPK");
+            };
+            let imm = simm as i16 as i32 as u32;
+            let a = self.rd_s(w, idx);
+            match n {
+                "s_movk_i32" => self.wr_s(w, idx, imm),
+                "s_addk_i32" => {
+                    let (r, o) = (a as i32).overflowing_add(imm as i32);
+                    w.scc = o;
+                    self.wr_s(w, idx, r as u32);
+                }
+                "s_mulk_i32" => self.wr_s(w, idx, a.wrapping_mul(imm)),
+                _ if n.starts_with("s_cmpk_") => {
+                    let cc = n.trim_start_matches("s_cmpk_");
+                    let b = if cc.ends_with("u32") {
+                        simm as u32
+                    } else {
+                        imm
+                    };
+                    w.scc = cmp(cc, a, b).ok_or(()).or_else(|_| unsup(i, "cmpk"))?;
+                }
+                _ => return unsup(i, "SOPK"),
+            }
+            return Ok(());
+        }
+        let a = if i.src.is_empty() {
+            0
+        } else {
+            sv(self, w, 0, 0)
+        };
+        let b = if i.src.len() > 1 {
+            sv(self, w, 1, 0)
+        } else {
+            0
+        };
+        let r = match n {
+            "s_mov_b32" => a,
+            "s_add_u32" => {
+                let (r, c) = a.overflowing_add(b);
+                w.scc = c;
+                r
+            }
+            "s_sub_u32" => {
+                let (r, c) = a.overflowing_sub(b);
+                w.scc = c;
+                r
+            }
+            "s_add_i32" => {
+                let (r, o) = (a as i32).overflowing_add(b as i32);
+                w.scc = o;
+                r as u32
+            }
+            "s_sub_i32" => {
+                let (r, o) = (a as i32).overflowing_sub(b as i32);
+                w.scc = o;
+                r as u32
+            }
+            "s_addc_u32" => {
+                let s = a as u64 + b as u64 + w.scc as u64;
+                w.scc = s > 0xffff_ffff;
+                s as u32
+            }
+            "s_subb_u32" => {
+                let c = w.scc as u64;
+                w.scc = (a as u64) < b as u64 + c;
+                a.wrapping_sub(b).wrapping_sub(c as u32)
+            }
+            "s_mul_i32" => a.wrapping_mul(b),
+            "s_mul_hi_u32" => ((a as u64 * b as u64) >> 32) as u32,
+            "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" => {
+                let r = match n {
+                    "s_lshl_b32" => a << (b & 31),
+                    "s_lshr_b32" => a >> (b & 31),
+                    _ => ((a as i32) >> (b & 31)) as u32,
+                };
+                w.scc = r != 0;
+                r
+            }
+            "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
+                let sh = (n.as_bytes()[6] - b'0') as u32;
+                let s = ((a as u64) << sh) + b as u64;
+                w.scc = s > 0xffff_ffff;
+                s as u32
+            }
+            "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32" | "s_nor_b32"
+            | "s_nand_b32" | "s_xnor_b32" | "s_not_b32" => {
+                let r = match n {
+                    "s_and_b32" => a & b,
+                    "s_or_b32" => a | b,
+                    "s_xor_b32" => a ^ b,
+                    "s_andn2_b32" => a & !b,
+                    "s_orn2_b32" => a | !b,
+                    "s_nor_b32" => !(a | b),
+                    "s_nand_b32" => !(a & b),
+                    "s_xnor_b32" => !(a ^ b),
+                    _ => !a,
+                };
+                w.scc = r != 0;
+                r
+            }
+            "s_brev_b32" => a.reverse_bits(),
+            "s_bcnt1_i32_b32" => {
+                let r = a.count_ones();
+                w.scc = r != 0;
+                r
+            }
+            "s_abs_i32" => {
+                let r = (a as i32).wrapping_abs() as u32;
+                w.scc = r != 0;
+                r
+            }
+            "s_bitset1_b32" | "s_bitset0_b32" => {
+                let d = sdst(i).unwrap();
+                let old = self.rd_s(w, d);
+                if n == "s_bitset1_b32" {
+                    old | 1 << (a & 31)
+                } else {
+                    old & !(1 << (a & 31))
+                }
+            }
+            "s_bfe_u32" | "s_bfe_i32" => {
+                let r = bfe(a, b & 31, (b >> 16) & 0x7f, n == "s_bfe_i32");
+                w.scc = r != 0;
+                r
+            }
+            "s_bfm_b32" => (((1u64 << (a & 31)) - 1) as u32) << (b & 31),
+            "s_min_u32" => {
+                w.scc = a < b;
+                a.min(b)
+            }
+            "s_max_u32" => {
+                w.scc = a > b;
+                a.max(b)
+            }
+            "s_min_i32" => {
+                w.scc = (a as i32) < b as i32;
+                (a as i32).min(b as i32) as u32
+            }
+            "s_max_i32" => {
+                w.scc = (a as i32) > b as i32;
+                (a as i32).max(b as i32) as u32
+            }
+            "s_cselect_b32" => {
+                if w.scc {
+                    a
+                } else {
+                    b
+                }
+            }
+            _ => return unsup(i, "SALU"),
+        };
+        let d = sdst(i).ok_or(()).or_else(|_| unsup(i, "sdst"))?;
+        self.wr_s(w, d, r);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ SMEM
+    fn vsharp(&self, w: &Wave, base: u8) -> (u64, u32, u32, u32) {
+        let (w0, w1, w2, w3) = (
+            w.s[base as usize],
+            w.s[base as usize + 1],
+            w.s[base as usize + 2],
+            w.s[base as usize + 3],
+        );
+        (
+            w0 as u64 | ((w1 & 0xffff) as u64) << 32,
+            (w1 >> 16) & 0x3fff,
+            w2,
+            (w3 >> 28) & 3,
+        )
+    }
+
+    fn in_range(off: u32, index: u32, stride: u32, num: u32, oob: u32) -> bool {
+        match oob {
+            0 => index < num && (stride == 0 || off < stride),
+            1 => index < num,
+            2 => true,
+            _ => off < num,
+        }
+    }
+
+    fn smem(&mut self, w: &mut Wave, i: &Instruction, k: usize) -> R<()> {
+        let Extra::Smem { offset, .. } = i.extra else {
+            return unsup(i, "SMEM");
+        };
+        let Operand::Sreg { idx: dst, count } = i.dst[0] else {
+            return unsup(i, "SMEM dst");
+        };
+        let Operand::Sreg { idx: base, .. } = i.src[0] else {
+            return unsup(i, "SMEM base");
+        };
+        let soff = if i.src.len() > 1 {
+            self.cval(w, &i.src[1], 0, 0, false)
+        } else {
+            0
+        };
+        let off = (offset as u32).wrapping_add(soff);
+        let mut vals = vec![];
+        if i.name.starts_with("s_load") {
+            let lo = w.s[base as usize];
+            let addr = if self.window_fetch.contains(&k) {
+                self.d
+                    .table_window
+                    .wrapping_add(lo as u64)
+                    .wrapping_add(off as u64)
+            } else {
+                (lo as u64 | (w.s[base as usize + 1] as u64) << 32).wrapping_add(off as u64)
+            };
+            for d in 0..count as u64 {
+                vals.push(self.mem.read32(addr + 4 * d)?);
+            }
+        } else {
+            let (a, _, num, _) = self.vsharp(w, base);
+            for d in 0..count as u32 {
+                let o = off.wrapping_add(4 * d);
+                vals.push(if o < num {
+                    self.mem.read32(a.wrapping_add(o as u64))?
+                } else {
+                    0
+                });
+            }
+        }
+        for (d, v) in vals.into_iter().enumerate() {
+            self.wr_s(w, dst + d as u8, v);
+        }
+        Ok(())
+    }
+
+    fn active(&self, w: &Wave, l: usize) -> bool {
+        self.exec(w) >> l & 1 != 0
+    }
+
+    // -------------------------------------------------------------------- DS
+    fn ds(&mut self, w: &mut Wave, i: &Instruction) -> R<()> {
+        let Extra::Ds {
+            offset0, offset1, ..
+        } = i.extra
+        else {
+            return unsup(i, "DS");
+        };
+        let n = i.name;
+        let two = n.contains("2_") || n.contains("2st64");
+        let unit: u32 =
+            if n.contains("b64") { 8 } else { 4 } * if n.contains("st64") { 64 } else { 1 };
+        let offs: Vec<u32> = if two {
+            vec![offset0 as u32 * unit, offset1 as u32 * unit]
+        } else {
+            vec![(offset1 as u32) << 8 | offset0 as u32]
+        };
+        let elem: u32 = if n.contains("b128") {
+            4
+        } else if n.contains("b96") {
+            3
+        } else if n.contains("b64") {
+            2
+        } else {
+            1
+        };
+        let bytes = (self.lds.len() * 4) as u32;
+        let read = n.starts_with("ds_read");
+        if !read && !n.starts_with("ds_write") {
+            return unsup(i, "DS op");
+        }
+        for l in 0..self.ws {
+            if !self.active(w, l) {
+                continue;
+            }
+            let addr = self.cval(w, &i.src[0], 0, l, false);
+            let mut out = vec![];
+            for (j, &o) in offs.iter().enumerate() {
+                let a = addr.wrapping_add(o);
+                for d in 0..elem {
+                    let ad = a.wrapping_add(4 * d);
+                    let ok = ad.wrapping_add(4) <= bytes && ad <= bytes;
+                    if read {
+                        out.push(if ok { self.lds[(ad >> 2) as usize] } else { 0 });
+                    } else if ok {
+                        let v = self.cval(w, &i.src[1 + j], d as u8, l, false);
+                        self.lds[(ad >> 2) as usize] = v;
+                    }
+                }
+            }
+            if read {
+                let Operand::Vreg { idx, .. } = i.dst[0] else {
+                    return unsup(i, "DS dst");
+                };
+                for (k, v) in out.into_iter().enumerate() {
+                    w.v[idx as usize + k][l] = v;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------- MUBUF
+    fn mubuf(&mut self, w: &mut Wave, i: &Instruction) -> R<()> {
+        let Extra::Mubuf {
+            offset,
+            offen,
+            idxen,
+            glc,
+            ..
+        } = i.extra
+        else {
+            return unsup(i, "MUBUF");
+        };
+        let n = i.name;
+        let store = n.contains("store");
+        let atomic = n.contains("atomic");
+        let (vdata, rest) = if store || atomic {
+            (i.src[0], &i.src[1..])
+        } else {
+            (i.dst[0], &i.src[..])
+        };
+        let Operand::Sreg { idx: rs, .. } = rest[1] else {
+            return unsup(i, "srsrc");
+        };
+        let Operand::Vreg { idx: vd, count } = vdata else {
+            return unsup(i, "vdata");
+        };
+        let (base, stride, num, oob) = self.vsharp(w, rs);
+        let soff = self.cval(w, &rest[2], 0, 0, false);
+        let dwords = crate::isa::mem_dwords(n) as u32;
+        if atomic && n != "buffer_atomic_add" {
+            return unsup(i, "buffer atomic");
+        }
+        for l in 0..self.ws {
+            if !self.active(w, l) {
+                continue;
+            }
+            let index = if idxen {
+                self.cval(w, &rest[0], 0, l, false)
+            } else {
+                0
+            };
+            let mut off = (offset as u32).wrapping_add(soff);
+            if offen {
+                off = off.wrapping_add(self.cval(w, &rest[0], idxen as u8, l, false));
+            }
+            let b = base.wrapping_add(index.wrapping_mul(stride) as u64);
+            if atomic {
+                if Self::in_range(off, index, stride, num, oob) {
+                    let a = b.wrapping_add(off as u64);
+                    let old = self.mem.read32(a)?;
+                    self.mem.write32(a, old.wrapping_add(w.v[vd as usize][l]))?;
+                    if glc {
+                        w.v[vd as usize][l] = old;
+                    }
+                } else if glc {
+                    w.v[vd as usize][l] = 0;
+                }
+                continue;
+            }
+            for d in 0..dwords.min(count as u32) {
+                let o = off.wrapping_add(4 * d);
+                let ok = Self::in_range(o, index, stride, num, oob);
+                let a = b.wrapping_add(o as u64);
+                if store {
+                    if ok {
+                        self.mem.write32(a, w.v[vd as usize + d as usize][l])?;
+                    }
+                } else {
+                    w.v[vd as usize + d as usize][l] = if ok { self.mem.read32(a)? } else { 0 };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ MIMG
+    fn mimg(&mut self, w: &mut Wave, i: &Instruction, k: usize) -> R<()> {
+        let Extra::Mimg {
+            dmask,
+            dim,
+            a16,
+            d16,
+            nsa,
+            glc,
+            ..
+        } = i.extra
+        else {
+            return unsup(i, "MIMG");
+        };
+        if dim != 1 {
+            return unsup(i, "image dim");
+        }
+        let n = i.name;
+        let uses = self.uses.get(&k).cloned().unwrap_or_default();
+        let Some(res) = uses.iter().find(|u| u.role == Role::Resource) else {
+            return unsup(i, "image descriptor");
+        };
+        let Origin::Table {
+            user_sgpr,
+            byte_offset,
+        } = res.origin
+        else {
+            return unsup(i, "image origin");
+        };
+        let slot = self.d.user_sgprs[user_sgpr as usize].wrapping_add(byte_offset as u32) >> 5;
+        let _class = res.binding.map(|b| b.class() == BindingClass::SrvInTable);
+        let store = n.starts_with("image_store");
+        let atomic = n.starts_with("image_atomic");
+        let regs: Vec<Operand> = if store || atomic {
+            i.src.clone()
+        } else {
+            [i.dst.clone(), i.src.clone()].concat()
+        };
+        let tail = if n.contains("sample") { 2 } else { 1 };
+        let addr: Vec<Operand> = if nsa {
+            regs[1..regs.len() - tail].to_vec()
+        } else {
+            vec![regs[1]]
+        };
+        let Operand::Vreg { idx: vd, .. } = regs[0] else {
+            return unsup(i, "vdata");
+        };
+        let comps: Vec<usize> = (0..4).filter(|c| dmask >> c & 1 != 0).collect();
+        let sampler = if n == "image_sample_lz" {
+            let Some(su) = uses.iter().find(|u| u.role == Role::Sampler) else {
+                return unsup(i, "sampler");
+            };
+            let Origin::Immediate(words) = &su.origin else {
+                return unsup(i, "sampler origin");
+            };
+            Some(SamplerDesc::decode([
+                words[0], words[1], words[2], words[3],
+            ]))
+        } else {
+            None
+        };
+        let img = self
+            .imgs
+            .by_slot
+            .get_mut(&slot)
+            .ok_or(InterpError::MissingImage(slot))?;
+        for l in 0..self.ws {
+            if !(w.s[126] as u64
+                | if self.ws == 64 {
+                    (w.s[127] as u64) << 32
+                } else {
+                    0
+                })
+                >> l
+                & 1
+                != 0
+            {
+                continue;
+            }
+            let coord = |c: usize| -> u32 {
+                let get = |o: &Operand, k: u8| match *o {
+                    Operand::Vreg { idx, .. } => w.v[idx as usize + k as usize][l],
+                    _ => 0,
+                };
+                if a16 {
+                    let x = if nsa {
+                        get(&addr[c / 2], 0)
+                    } else {
+                        get(&addr[0], (c / 2) as u8)
+                    };
+                    (x >> (16 * (c % 2))) & 0xffff
+                } else if nsa {
+                    get(&addr[c], 0)
+                } else {
+                    get(&addr[0], c as u8)
+                }
+            };
+            let (x, y) = (coord(0), coord(1));
+            let texel: [f32; 4] = if let Some(s) = sampler {
+                sample_bilinear(img, f32::from_bits(x), f32::from_bits(y), &s)
+            } else {
+                let inb = x < img.width && y < img.height;
+                let t = (y * img.width + x) as usize;
+                if atomic {
+                    let old = if inb { img.uint[t] } else { 0 };
+                    if inb {
+                        img.uint[t] = old.wrapping_add(w.v[vd as usize][l]);
+                    }
+                    if glc {
+                        w.v[vd as usize][l] = old;
+                    }
+                    continue;
+                }
+                if store {
+                    if !matches!(dmask, 0x1 | 0x3 | 0x7 | 0xf) {
+                        return unsup(i, "image store dmask");
+                    }
+                    let nc = dmask.count_ones() as usize;
+                    let mut c = [0.0f32; 4];
+                    for (d, cv) in c.iter_mut().enumerate().take(nc) {
+                        *cv = if d16 {
+                            let v = w.v[vd as usize + d / 2][l];
+                            f16_to_f32((v >> (16 * (d % 2))) as u16)
+                        } else {
+                            f32::from_bits(w.v[vd as usize + d][l])
+                        };
+                    }
+                    if inb {
+                        img.float[t] = c;
+                    }
+                    continue;
+                }
+                if inb { img.float[t] } else { [0.0; 4] }
+            };
+            let vals: Vec<f32> = comps.iter().map(|&c| texel[c]).collect();
+            if d16 {
+                for (k, ch) in vals.chunks(2).enumerate() {
+                    let lo = f32_to_f16(ch[0]) as u32;
+                    let hi = if ch.len() == 2 {
+                        f32_to_f16(ch[1]) as u32
+                    } else {
+                        0
+                    };
+                    w.v[vd as usize + k][l] = lo | hi << 16;
+                }
+            } else {
+                for (k, v) in vals.into_iter().enumerate() {
+                    w.v[vd as usize + k][l] = v.to_bits();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ VALU
+    fn src(&self, w: &Wave, i: &Instruction, k: usize, d: u8, l: usize) -> u32 {
+        if let Extra::Valu { dpp: Some(dp), .. } = i.extra
+            && k == 0
+        {
+            let Operand::Vreg { idx, .. } = i.src[0] else {
+                return 0;
+            };
+            let (sl, valid) = self.dpp_lane(w, dp, l);
+            return if valid { w.v[idx as usize][sl] } else { 0 };
+        }
+        let f16 = i.name.ends_with("_f16") && !i.name.starts_with("v_pk_");
+        let x = self.cval(w, &i.src[k], d, l, f16);
+        if let Extra::Valu { sdwa: Some(s), .. } = i.extra
+            && k < 2
+        {
+            return sext_sel(
+                x,
+                if k == 0 { s.src0_sel } else { s.src1_sel },
+                i.mods[k].sext,
+            );
+        }
+        x
+    }
+
+    fn dpp_lane(&self, w: &Wave, d: Dpp, l: usize) -> (usize, bool) {
+        let exec = self.exec(w);
+        let act = |s: usize| exec >> s & 1 != 0;
+        match d {
+            Dpp::Dpp8 { sel, fi } => {
+                let s = (l & !7) + sel[l & 7] as usize;
+                (s, fi || act(s))
+            }
+            Dpp::Dpp16 { ctrl, fi, .. } => {
+                let r = l & 15;
+                let base = l & !15;
+                let (sr, ok) = match ctrl {
+                    0x000..=0x0ff => ((r & !3) + ((ctrl as usize >> (2 * (r & 3))) & 3), true),
+                    0x101..=0x10f => {
+                        let s = r + (ctrl as usize & 15);
+                        (s & 15, s < 16)
+                    }
+                    0x111..=0x11f => {
+                        let n = ctrl as usize & 15;
+                        (r.wrapping_sub(n) & 15, r >= n)
+                    }
+                    0x121..=0x12f => ((r + 16 - (ctrl as usize & 15)) & 15, true),
+                    0x140 => (15 - r, true),
+                    0x141 => (r ^ 7, true),
+                    0x150..=0x15f => (ctrl as usize & 15, true),
+                    0x160..=0x16f => (r ^ (ctrl as usize & 15), true),
+                    _ => (r, false),
+                };
+                let s = base + sr;
+                (s, ok && (fi || act(s)))
+            }
+        }
+    }
+
+    fn write_en(&self, w: &Wave, i: &Instruction, l: usize) -> bool {
+        if !self.active(w, l) {
+            return false;
+        }
+        match i.extra {
+            Extra::Valu {
+                dpp:
+                    Some(
+                        d @ Dpp::Dpp16 {
+                            row_mask,
+                            bank_mask,
+                            bound_ctrl,
+                            ..
+                        },
+                    ),
+                ..
+            } => {
+                let (_, valid) = self.dpp_lane(w, d, l);
+                (bound_ctrl || valid)
+                    && row_mask >> (l / 16) & 1 != 0
+                    && bank_mask >> (l & 3) & 1 != 0
+            }
+            Extra::Valu {
+                dpp: Some(d @ Dpp::Dpp8 { .. }),
+                ..
+            } => self.dpp_lane(w, d, l).1,
+            _ => true,
+        }
+    }
+
+    fn fsrc(&self, w: &Wave, i: &Instruction, k: usize, l: usize) -> f32 {
+        ftz(fmod(
+            ftz(f32::from_bits(self.src(w, i, k, 0, l))),
+            i.mods.get(k).copied().unwrap_or_default(),
+        ))
+    }
+
+    fn fout(i: &Instruction, f: f32) -> u32 {
+        let (clamp, omod) = match i.extra {
+            Extra::Valu { clamp, omod, .. } => (clamp, omod),
+            _ => (false, 0),
+        };
+        let mut f = ftz(f);
+        if omod != 0 {
+            f = ftz(f * [1.0, 2.0, 4.0, 0.5][omod as usize]);
+        }
+        if clamp {
+            f = f.clamp(0.0, 1.0);
+        }
+        f.to_bits()
+    }
+
+    fn wr_dst(&self, w: &mut Wave, i: &Instruction, k: usize, l: usize, val: u32) {
+        let Operand::Vreg { idx, .. } = i.dst[0] else {
+            return;
+        };
+        let r = idx as usize + k;
+        let mut val = val;
+        if let Extra::Valu { sdwa: Some(s), .. } = i.extra {
+            let (off, bits) = match s.dst_sel {
+                0..=3 => (8 * s.dst_sel as u32, 8),
+                4 | 5 => (16 * (s.dst_sel as u32 - 4), 16),
+                _ => (0, 32),
+            };
+            if bits < 32 {
+                let m = ((1u32 << bits) - 1) << off;
+                val = match s.dst_unused {
+                    2 => (w.v[r][l] & !m) | ((val << off) & m),
+                    1 => bfe(val, 0, bits, true) << off,
+                    _ => (val & ((1 << bits) - 1)) << off,
+                };
+            }
+        }
+        w.v[r][l] = val;
+    }
+
+    fn p_src(&self, w: &Wave, i: &Instruction, k: usize, l: usize) -> u32 {
+        let Extra::Vop3p {
+            op_sel, op_sel_hi, ..
+        } = i.extra
+        else {
+            return self.src(w, i, k, 0, l);
+        };
+        let f16 = i.name.ends_with("f16");
+        let x = match i.src[k] {
+            Operand::Int(v) => v as i32 as u32 & 0xffff,
+            Operand::Float(_) => self.cval(w, &i.src[k], 0, l, true),
+            o => self.cval(w, &o, 0, l, f16),
+        };
+        let lo = if op_sel >> k & 1 != 0 {
+            x >> 16
+        } else {
+            x & 0xffff
+        };
+        let hi = if op_sel_hi >> k & 1 != 0 {
+            x >> 16
+        } else {
+            x & 0xffff
+        };
+        lo | hi << 16
+    }
+
+    fn mask_bit(&self, w: &Wave, o: &Operand, l: usize) -> bool {
+        self.mask_of(w, o) >> l & 1 != 0
+    }
+
+    fn valu(&mut self, w: &mut Wave, i: &Instruction) -> R<()> {
+        let n = i.name;
+        let ws = self.ws;
+        match n {
+            "v_readlane_b32" => {
+                let Operand::Vreg { idx, .. } = i.src[0] else {
+                    return unsup(i, "readlane");
+                };
+                let l = self.cval(w, &i.src[1], 0, 0, false) as usize & (ws - 1);
+                let v = w.v[idx as usize][l];
+                if let Operand::Sreg { idx: d, .. } = i.dst[0] {
+                    self.wr_s(w, d, v);
+                }
+                return Ok(());
+            }
+            "v_readfirstlane_b32" => {
+                let Operand::Vreg { idx, .. } = i.src[0] else {
+                    return unsup(i, "readfirstlane");
+                };
+                let e = self.exec(w);
+                let l = if e == 0 {
+                    0
+                } else {
+                    e.trailing_zeros() as usize
+                };
+                let v = w.v[idx as usize][l];
+                if let Operand::Sreg { idx: d, .. } = i.dst[0] {
+                    self.wr_s(w, d, v);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        if n.starts_with("v_cmp") {
+            let mut m = 0u64;
+            for l in 0..ws {
+                if self.active(w, l) && self.vcmp(w, i, l)? {
+                    m |= 1 << l;
+                }
+            }
+            if n.starts_with("v_cmpx") {
+                self.set_exec(w, m);
+            } else {
+                let d = i.dst[0];
+                self.set_mask(w, &d, m);
+            }
+            return Ok(());
+        }
+        // Lanes read the pre-instruction state (cross-lane ops, swaps).
+        let snapshot = if matches!(n, "v_permlanex16_b32")
+            || matches!(i.extra, Extra::Valu { dpp: Some(_), .. })
+        {
+            Some(w.v.clone())
+        } else {
+            None
+        };
+        let mut carry = 0u64;
+        let carry_op = matches!(
+            n,
+            "v_add_co_ci_u32" | "v_add_co_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32"
+        );
+        let mut results: Vec<(usize, Vec<u32>)> = vec![];
+        for l in 0..ws {
+            let en = if n == "v_writelane_b32" {
+                true
+            } else {
+                self.write_en(w, i, l)
+            };
+            if !en {
+                continue;
+            }
+            let s = |k: usize| self.src(w, i, k, 0, l);
+            let f = |k: usize| self.fsrc(w, i, k, l);
+            let out: Vec<u32> = match n {
+                "v_mov_b32" => vec![s(0)],
+                "v_add_f32" => vec![Self::fout(i, f(0) + f(1))],
+                "v_sub_f32" => vec![Self::fout(i, f(0) - f(1))],
+                "v_subrev_f32" => vec![Self::fout(i, f(1) - f(0))],
+                "v_mul_f32" => vec![Self::fout(i, f(0) * f(1))],
+                "v_min_f32" => vec![Self::fout(i, f(0).min(f(1)))],
+                "v_max_f32" => vec![Self::fout(i, f(0).max(f(1)))],
+                "v_fma_f32" | "v_fmamk_f32" | "v_fmaak_f32" => {
+                    vec![Self::fout(i, f(0).mul_add(f(1), f(2)))]
+                }
+                "v_fmac_f32" => {
+                    let Operand::Vreg { idx, .. } = i.dst[0] else {
+                        return unsup(i, "fmac");
+                    };
+                    let d = ftz(f32::from_bits(w.v[idx as usize][l]));
+                    vec![Self::fout(i, f(0).mul_add(f(1), d))]
+                }
+                "v_med3_f32" => {
+                    let (a, b, c) = (f(0), f(1), f(2));
+                    vec![Self::fout(i, a.min(b).max(a.max(b).min(c)))]
+                }
+                "v_max3_f32" => vec![Self::fout(i, f(0).max(f(1)).max(f(2)))],
+                "v_rcp_f32" => vec![Self::fout(i, 1.0 / f(0))],
+                "v_exp_f32" => vec![Self::fout(i, f(0).exp2())],
+                "v_log_f32" => vec![Self::fout(i, f(0).log2())],
+                "v_sqrt_f32" => vec![Self::fout(i, f(0).sqrt())],
+                "v_floor_f32" => vec![Self::fout(i, f(0).floor())],
+                "v_rndne_f32" => vec![Self::fout(i, f(0).round_ties_even())],
+                "v_cvt_f32_i32" => vec![Self::fout(i, s(0) as i32 as f32)],
+                "v_cvt_f32_u32" => vec![Self::fout(i, s(0) as f32)],
+                "v_cvt_u32_f32" | "v_cvt_i32_f32" => {
+                    let x = f(0);
+                    let r = if x.is_nan() {
+                        0
+                    } else if n == "v_cvt_i32_f32" {
+                        x.trunc().clamp(-2147483648.0, 2147483647.0) as i32 as u32
+                    } else {
+                        x.trunc().clamp(0.0, 4294967295.0) as u32
+                    };
+                    vec![r]
+                }
+                "v_cvt_pk_u8_f32" => {
+                    let x = f(0).round_ties_even().clamp(0.0, 255.0);
+                    let sh = 8 * (s(1) & 3);
+                    vec![(s(2) & !(0xff << sh)) | ((x as u32) << sh)]
+                }
+                "v_cvt_f16_f32" => vec![f32_to_f16(f(0)) as u32],
+                "v_rcp_f16" => {
+                    let x = fmod(f16_to_f32(s(0) as u16), i.mods[0]);
+                    vec![f32_to_f16(1.0 / x) as u32]
+                }
+                "v_fma_f16" => {
+                    let Extra::Valu { op_sel, .. } = i.extra else {
+                        return unsup(i, "fma_f16");
+                    };
+                    let h = |k: usize| {
+                        fmod(
+                            f16_to_f32((s(k) >> (16 * (op_sel >> k & 1) as u32)) as u16),
+                            i.mods[k],
+                        )
+                    };
+                    let r = f32_to_f16(h(0).mul_add(h(1), h(2))) as u32;
+                    let Operand::Vreg { idx, .. } = i.dst[0] else {
+                        return unsup(i, "fma_f16");
+                    };
+                    vec![if op_sel & 8 != 0 {
+                        (w.v[idx as usize][l] & 0xffff) | r << 16
+                    } else {
+                        r
+                    }]
+                }
+                "v_pack_b32_f16" => {
+                    let Extra::Valu { op_sel, .. } = i.extra else {
+                        return unsup(i, "pack");
+                    };
+                    let a = (s(0) >> (16 * (op_sel & 1) as u32)) & 0xffff;
+                    let b = (s(1) >> (16 * (op_sel >> 1 & 1) as u32)) & 0xffff;
+                    vec![a | b << 16]
+                }
+                "v_add_nc_u32" => vec![s(0).wrapping_add(s(1))],
+                "v_sub_nc_u32" => vec![s(0).wrapping_sub(s(1))],
+                "v_subrev_nc_u32" => vec![s(1).wrapping_sub(s(0))],
+                "v_and_b32" => vec![s(0) & s(1)],
+                "v_or_b32" => vec![s(0) | s(1)],
+                "v_xor_b32" => vec![s(0) ^ s(1)],
+                "v_not_b32" => vec![!s(0)],
+                "v_mul_lo_u32" => vec![s(0).wrapping_mul(s(1))],
+                "v_mul_hi_u32" => vec![((s(0) as u64 * s(1) as u64) >> 32) as u32],
+                "v_mul_u32_u24" => vec![(s(0) & 0xff_ffff).wrapping_mul(s(1) & 0xff_ffff)],
+                "v_mad_u32_u24" => vec![
+                    (s(0) & 0xff_ffff)
+                        .wrapping_mul(s(1) & 0xff_ffff)
+                        .wrapping_add(s(2)),
+                ],
+                "v_lshlrev_b32" => vec![s(1) << (s(0) & 31)],
+                "v_lshrrev_b32" => vec![s(1) >> (s(0) & 31)],
+                "v_ashrrev_i32" => vec![((s(1) as i32) >> (s(0) & 31)) as u32],
+                "v_lshrrev_b64" => {
+                    let x = self.src(w, i, 1, 0, l) as u64 | (self.src(w, i, 1, 1, l) as u64) << 32;
+                    let r = x >> (s(0) & 63);
+                    vec![r as u32, (r >> 32) as u32]
+                }
+                "v_lshl_add_u32" => vec![(s(0) << (s(1) & 31)).wrapping_add(s(2))],
+                "v_add_lshl_u32" => vec![s(0).wrapping_add(s(1)) << (s(2) & 31)],
+                "v_lshl_or_b32" => vec![(s(0) << (s(1) & 31)) | s(2)],
+                "v_and_or_b32" => vec![(s(0) & s(1)) | s(2)],
+                "v_or3_b32" => vec![s(0) | s(1) | s(2)],
+                "v_add3_u32" => vec![s(0).wrapping_add(s(1)).wrapping_add(s(2))],
+                "v_min_u32" => vec![s(0).min(s(1))],
+                "v_max_u32" => vec![s(0).max(s(1))],
+                "v_min_i32" => vec![(s(0) as i32).min(s(1) as i32) as u32],
+                "v_max_i32" => vec![(s(0) as i32).max(s(1) as i32) as u32],
+                "v_med3_i32" => {
+                    let (a, b, c) = (s(0) as i32, s(1) as i32, s(2) as i32);
+                    vec![a.min(b).max(a.max(b).min(c)) as u32]
+                }
+                "v_bfe_u32" | "v_bfe_i32" => {
+                    vec![bfe(s(0), s(1) & 31, s(2) & 31, n == "v_bfe_i32")]
+                }
+                "v_cndmask_b32" => {
+                    let m = |k: usize, x: u32| {
+                        if i.mods[k].abs || i.mods[k].neg {
+                            fmod(f32::from_bits(x), i.mods[k]).to_bits()
+                        } else {
+                            x
+                        }
+                    };
+                    let (a, b) = (m(0, s(0)), m(1, s(1)));
+                    vec![if self.mask_bit(w, &i.src[2], l) { b } else { a }]
+                }
+                "v_add_co_ci_u32" | "v_add_co_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => {
+                    let (mut a, mut b) = (s(0) as u64, s(1) as u64);
+                    if n == "v_subrev_co_ci_u32" {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    let ci = if n == "v_add_co_u32" {
+                        0
+                    } else {
+                        self.mask_bit(w, &i.src[2], l) as u64
+                    };
+                    let (r, co) = if n.starts_with("v_add") {
+                        let s = a + b + ci;
+                        (s as u32, s > 0xffff_ffff)
+                    } else {
+                        (a.wrapping_sub(b + ci) as u32, a < b + ci)
+                    };
+                    if co {
+                        carry |= 1 << l;
+                    }
+                    vec![r]
+                }
+                "v_mbcnt_lo_u32_b32" => {
+                    let m = if l >= 32 {
+                        u32::MAX
+                    } else {
+                        ((1u64 << l) - 1) as u32
+                    };
+                    vec![(s(0) & m).count_ones().wrapping_add(s(1))]
+                }
+                "v_mbcnt_hi_u32_b32" => {
+                    let m = if l < 32 {
+                        0
+                    } else {
+                        ((1u64 << (l - 32)) - 1) as u32
+                    };
+                    vec![(s(0) & m).count_ones().wrapping_add(s(1))]
+                }
+                "v_writelane_b32" => {
+                    let lane = s(1) as usize & (ws - 1);
+                    if lane != l {
+                        continue;
+                    }
+                    vec![s(0)]
+                }
+                "v_permlanex16_b32" => {
+                    let Extra::Valu { op_sel, .. } = i.extra else {
+                        return unsup(i, "permlane");
+                    };
+                    let Operand::Vreg { idx, .. } = i.src[0] else {
+                        return unsup(i, "permlane");
+                    };
+                    let r = l & 15;
+                    let sel = if r < 8 { s(1) } else { s(2) };
+                    let nib = (sel >> (4 * (r & 7))) & 15;
+                    let src = (l & !31) + ((l & 16) ^ 16) + nib as usize;
+                    let (fi, bc) = (op_sel & 1 != 0, op_sel & 2 != 0);
+                    let valid = fi || self.active(w, src);
+                    let snap = snapshot.as_ref().unwrap();
+                    if !valid && !bc {
+                        continue;
+                    }
+                    vec![if valid { snap[idx as usize][src] } else { 0 }]
+                }
+                "v_swap_b32" => {
+                    let Operand::Vreg { idx: a, .. } = i.dst[0] else {
+                        return unsup(i, "swap");
+                    };
+                    let Operand::Vreg { idx: b, .. } = i.src[0] else {
+                        return unsup(i, "swap");
+                    };
+                    let (va, vb) = (w.v[a as usize][l], w.v[b as usize][l]);
+                    results.push((l, vec![vb, va, u32::MAX]));
+                    continue;
+                }
+                "v_dot4c_i32_i8" | "v_dot4_i32_i8" => {
+                    let (a, b, c) = if n == "v_dot4c_i32_i8" {
+                        let Operand::Vreg { idx, .. } = i.dst[0] else {
+                            return unsup(i, "dot4c");
+                        };
+                        (s(0), s(1), w.v[idx as usize][l])
+                    } else {
+                        (self.p_src(w, i, 0, l), self.p_src(w, i, 1, l), s(2))
+                    };
+                    let mut sum = c as i32 as i64;
+                    for k in 0..4 {
+                        sum += ((a >> (8 * k)) as i8 as i64) * ((b >> (8 * k)) as i8 as i64);
+                    }
+                    let clamp = matches!(i.extra, Extra::Vop3p { clamp: true, .. });
+                    vec![if clamp {
+                        sum.clamp(i32::MIN as i64, i32::MAX as i64) as i32 as u32
+                    } else {
+                        sum as u32
+                    }]
+                }
+                "v_pk_mul_f16" | "v_pk_add_f16" | "v_pk_min_f16" | "v_pk_max_f16"
+                | "v_pk_fma_f16" | "v_pk_fmac_f16" => {
+                    let nsrc = if n == "v_pk_fma_f16" { 3 } else { 2 };
+                    let (neg_lo, neg_hi, clamp) = if let Extra::Vop3p {
+                        neg_lo,
+                        neg_hi,
+                        clamp,
+                        ..
+                    } = i.extra
+                    {
+                        (neg_lo, neg_hi, clamp)
+                    } else {
+                        (0, 0, false)
+                    };
+                    let mut out = 0u32;
+                    for hh in 0..2 {
+                        let mut v = vec![];
+                        for k in 0..nsrc {
+                            let x = if n == "v_pk_fmac_f16" {
+                                s(k)
+                            } else {
+                                self.p_src(w, i, k, l)
+                            };
+                            let mut y = f16_to_f32((x >> (16 * hh)) as u16);
+                            if (if hh == 0 { neg_lo } else { neg_hi }) >> k & 1 != 0 {
+                                y = -y;
+                            }
+                            v.push(y);
+                        }
+                        if n == "v_pk_fmac_f16" {
+                            let Operand::Vreg { idx, .. } = i.dst[0] else {
+                                return unsup(i, "pk_fmac");
+                            };
+                            v.push(f16_to_f32((w.v[idx as usize][l] >> (16 * hh)) as u16));
+                        }
+                        let mut r = match n {
+                            "v_pk_mul_f16" => v[0] * v[1],
+                            "v_pk_add_f16" => v[0] + v[1],
+                            "v_pk_min_f16" => v[0].min(v[1]),
+                            "v_pk_max_f16" => v[0].max(v[1]),
+                            _ => v[0].mul_add(v[1], v[2]),
+                        };
+                        if clamp {
+                            r = r.clamp(0.0, 1.0);
+                        }
+                        out |= (f32_to_f16(r) as u32) << (16 * hh);
+                    }
+                    vec![out]
+                }
+                "v_pk_add_u16" | "v_pk_sub_u16" => {
+                    let (a, b) = (self.p_src(w, i, 0, l), self.p_src(w, i, 1, l));
+                    let clamp = matches!(i.extra, Extra::Vop3p { clamp: true, .. });
+                    let mut out = 0u32;
+                    for hh in 0..2 {
+                        let (x, y) = ((a >> (16 * hh)) & 0xffff, (b >> (16 * hh)) & 0xffff);
+                        let r = if n == "v_pk_add_u16" {
+                            if clamp { (x + y).min(0xffff) } else { x + y }
+                        } else if clamp {
+                            x.saturating_sub(y)
+                        } else {
+                            x.wrapping_sub(y)
+                        };
+                        out |= (r & 0xffff) << (16 * hh);
+                    }
+                    vec![out]
+                }
+                "v_fma_mix_f32" => {
+                    let Extra::Vop3p {
+                        op_sel,
+                        op_sel_hi,
+                        clamp,
+                        ..
+                    } = i.extra
+                    else {
+                        return unsup(i, "fma_mix");
+                    };
+                    let v = |k: usize| {
+                        let is16 = op_sel_hi >> k & 1 != 0;
+                        let x = self.cval(w, &i.src[k], 0, l, is16);
+                        let y = if is16 {
+                            f16_to_f32((x >> (16 * (op_sel >> k & 1) as u32)) as u16)
+                        } else {
+                            ftz(f32::from_bits(x))
+                        };
+                        ftz(fmod(y, i.mods[k]))
+                    };
+                    let mut r = ftz(v(0).mul_add(v(1), v(2)));
+                    if clamp {
+                        r = r.clamp(0.0, 1.0);
+                    }
+                    vec![r.to_bits()]
+                }
+                _ => return unsup(i, "VALU"),
+            };
+            results.push((l, out));
+        }
+        for (l, out) in results {
+            if n == "v_swap_b32" {
+                let Operand::Vreg { idx: a, .. } = i.dst[0] else {
+                    unreachable!()
+                };
+                let Operand::Vreg { idx: b, .. } = i.src[0] else {
+                    unreachable!()
+                };
+                w.v[a as usize][l] = out[0];
+                w.v[b as usize][l] = out[1];
+                continue;
+            }
+            for (k, v) in out.into_iter().enumerate() {
+                self.wr_dst(w, i, k, l, v);
+            }
+        }
+        if carry_op {
+            let d = i.dst[1];
+            self.set_mask(w, &d, carry);
+        }
+        Ok(())
+    }
+
+    fn vcmp(&self, w: &Wave, i: &Instruction, l: usize) -> R<bool> {
+        let body = i
+            .name
+            .trim_start_matches("v_cmpx_")
+            .trim_start_matches("v_cmp_");
+        let (cc, ty) = body.split_once('_').unwrap_or((body, ""));
+        if ty == "f32" {
+            let (a, b) = (self.fsrc(w, i, 0, l), self.fsrc(w, i, 1, l));
+            return Ok(match cc {
+                "lt" => a < b,
+                "le" => a <= b,
+                "gt" => a > b,
+                "ge" => a >= b,
+                "eq" => a == b,
+                // Ordered not-equal: false when either operand is NaN.
+                "lg" => a
+                    .partial_cmp(&b)
+                    .is_some_and(|o| o != std::cmp::Ordering::Equal),
+                "neq" => !(a == b),
+                "u" => a.is_nan() || b.is_nan(),
+                "o" => !(a.is_nan() || b.is_nan()),
+                _ => return unsup(i, "fcmp"),
+            });
+        }
+        let (a, b) = (self.src(w, i, 0, 0, l), self.src(w, i, 1, 0, l));
+        let (sa, sb) = (a as i32, b as i32);
+        let s = ty == "i32";
+        Ok(match cc {
+            "eq" => a == b,
+            "ne" | "lg" => a != b,
+            "lt" => {
+                if s {
+                    sa < sb
+                } else {
+                    a < b
+                }
+            }
+            "le" => {
+                if s {
+                    sa <= sb
+                } else {
+                    a <= b
+                }
+            }
+            "gt" => {
+                if s {
+                    sa > sb
+                } else {
+                    a > b
+                }
+            }
+            "ge" => {
+                if s {
+                    sa >= sb
+                } else {
+                    a >= b
+                }
+            }
+            "f" => false,
+            "t" => true,
+            _ => return unsup(i, "icmp"),
+        })
+    }
+}
+
+/// Bilinear, normalised-coordinate, clamp-to-edge sample at LOD 0.
+fn sample_bilinear(img: &Image, u: f32, v: f32, s: &SamplerDesc) -> [f32; 4] {
+    let (w, h) = (img.width as f32, img.height as f32);
+    let fetch = |x: i64, y: i64| {
+        let x = x.clamp(0, img.width as i64 - 1) as u32;
+        let y = y.clamp(0, img.height as i64 - 1) as u32;
+        img.float[(y * img.width + x) as usize]
+    };
+    if !s.mag_linear {
+        return fetch((u * w).floor() as i64, (v * h).floor() as i64);
+    }
+    let (x, y) = (u * w - 0.5, v * h - 0.5);
+    let (x0, y0) = (x.floor(), y.floor());
+    let (fx, fy) = (x - x0, y - y0);
+    let (x0, y0) = (x0 as i64, y0 as i64);
+    let (a, b, c, d) = (
+        fetch(x0, y0),
+        fetch(x0 + 1, y0),
+        fetch(x0, y0 + 1),
+        fetch(x0 + 1, y0 + 1),
+    );
+    let mut o = [0.0; 4];
+    for k in 0..4 {
+        let top = a[k] + (b[k] - a[k]) * fx;
+        let bot = c[k] + (d[k] - c[k]) * fx;
+        o[k] = top + (bot - top) * fy;
+    }
+    o
+}
+
+/// f32 -> f16 bits, round to nearest even (handles subnormals, inf, NaN).
+pub fn f32_to_f16(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let man = b & 0x7f_ffff;
+    if exp == 0xff {
+        return sign
+            | 0x7c00
+            | if man != 0 {
+                0x200 | (man >> 13) as u16
+            } else {
+                0
+            };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = man | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let rem = m & ((1 << shift) - 1);
+        let mut r = m >> shift;
+        if rem > half || (rem == half && r & 1 == 1) {
+            r += 1;
+        }
+        return sign | r as u16;
+    }
+    let mut r = ((e as u32) << 10) | (man >> 13);
+    let rem = man & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && r & 1 == 1) {
+        r += 1;
+    }
+    sign | r as u16
+}
+
+/// f16 bits -> f32 (exact).
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if man == 0 {
+            sign
+        } else {
+            let mut e = 127 - 15 + 1;
+            let mut m = man;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (man << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (man << 13)
+    };
+    f32::from_bits(bits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_conversions_round_trip_and_round_to_nearest_even() {
+        for h in 0u16..=0xffff {
+            let f = f16_to_f32(h);
+            if f.is_nan() {
+                continue;
+            }
+            assert_eq!(f32_to_f16(f), h, "{h:#x}");
+        }
+        assert_eq!(f32_to_f16(1.0 + 1.0 / 2048.0), 0x3c00); // tie -> even
+        assert_eq!(f32_to_f16(1.0 + 3.0 / 2048.0), 0x3c02);
+        assert_eq!(f32_to_f16(65520.0), 0x7c00);
+        assert_eq!(f32_to_f16(1e-10), 0);
+    }
+
+    #[test]
+    fn bitfield_helpers() {
+        assert_eq!(bfe(0xf0, 4, 4, false), 0xf);
+        assert_eq!(bfe(0xf0, 4, 4, true), u32::MAX);
+        assert_eq!(bfe(0x1234_5678, 0, 32, false), 0x1234_5678);
+        assert_eq!(sext_sel(0x8000_0000, 5, true), 0xffff_8000);
+        assert_eq!(ftz(f32::from_bits(1)), 0.0);
+    }
+}
