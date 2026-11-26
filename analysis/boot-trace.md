@@ -38,7 +38,12 @@ Reproduce: `shims/build.sh && scripts/run.sh --timeout 150 2>&1 | grep vispot` (
 | 14 | 99,776-page (6.2 GiB) physical map | per-page views were quadratic -> watchdog killed title | multi-page views, ~7 ms |
 | 15 | `+0x250` register memory, `+0x2b0`/`+0x218`/`+0x1c8` PSO creation, CreateCommandSignature (Xbox arg type 105) | | accepted / placeholders |
 | 16 | xg_xs texture layout (delegate WIP), DirectStorage queues, shader blobs streamed from `shaders.rpf` (zlib) | ~13 reads before the stop | working |
-| 17 | asset lookup by hash (`0x145204e60`) returns NULL -> crash `game+0xcc2861` | likely data not loaded yet (async loader) | **next** |
+| 17 | default textures (`0x145204e60` -> `0x14034beb0` -> `0x14193de10`) returned NULL -> crash `game+0xcc2861` | title sizes pooled textures with device `+0x360` (slot 108, `GetResourceAllocationInfo1`, `ret = f(ret*, this, mask, n, descs, infos1)`); unimplemented -> garbage size/alignment -> pool alloc fail (REA decompile) | fixed: slots 25/108 from xg_xs (AddrLib) sizes; Xbox descs (layout `0x1xx`, flags `0x300000`) converted for vkd3d |
+| 18 | `CLZERO` (`0F 01 FC`) at `0x144e8aa70` -> #UD on Intel | Zen-only instruction (cache-line zeroing) | emulated in xmem VEH (`VISPOT_EMULATE_AMD=0` disables); ~460 hits/boot at one site |
+| 19 | queue slot 18 called as `hr = q->f(&u64)` | Xbox queue: slot 18 = `GetTimestampFrequency` (desktop 16); hypothesis: Xbox-only 16/17 | mapped; 16/17 logged stubs |
+| 20 | command allocator slot 9 `(callback, ctx)` | Xbox allocator: title callback supplies command-buffer memory | allocators wrapped; callback recorded (backend owns command memory); unwrapped in CreateCommandList(X)/Reset |
+| 21 | title exports `__XMemAllocationHooks__` `{alloc, free}`; dispatches by allocator id `(attrs>>16)&0xff` (D3D = 128) to per-thread handlers | GDK hook mechanism; Xbox D3D runtime allocates descriptor heaps/committed memory through it (soft asserts `0x141cf336c`, `0x14247af2d`) | xmem `XMemAlloc/XMemFree` route through hooks; d3d12_xs does not allocate via XMemAlloc yet |
+| 22 | list slots 71 (`+0x238`), 139 (`+0x458`, E_NOTIMPL -> soft assert), then title hang watchdog (`0x142215c35`, deliberate NULL write) | Xbox list vtable diverges from desktop above slot ~59; 0..81 are forwarded blindly | **next** |
 
 **Rendering status:** no frame yet. Every title pipeline is an UNTRANSLATED placeholder
 until `vispot-rdna2` emits SPIR-V (tranche 2 in progress), so all draws/dispatches are skipped.

@@ -76,10 +76,36 @@ static void xmem_free(void *p) {
     _aligned_free((uint8_t *)p - SMALL_ALIGN);
 }
 
+/* GDK allocation hooks: the title exe exports `__XMemAllocationHooks__`, a
+ * table whose first two entries replace XMemAlloc/XMemFree for every caller
+ * (system components included). The title's hook dispatches on the allocator
+ * id in attrs bits 16..23 (D3D = 128) to per-thread handlers, e.g. to place
+ * descriptor heaps at title-chosen addresses, and falls back to
+ * XMemAllocDefault/XMemFreeDefault. */
+typedef void *(WINAPI *xmem_alloc_fn)(uint64_t, uint64_t);
+typedef void(WINAPI *xmem_free_fn)(void *, uint64_t);
+static struct { xmem_alloc_fn alloc; xmem_free_fn free; } *hooks;
+static INIT_ONCE hooks_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK resolve_hooks(INIT_ONCE *o, void *p, void **c) {
+    (void)o; (void)p; (void)c;
+    char v[4];
+    if (GetEnvironmentVariableA("VISPOT_XMEM_HOOKS", v, sizeof v) == 1 && v[0] == '0') return TRUE;
+    hooks = (void *)GetProcAddress(GetModuleHandleW(NULL), "__XMemAllocationHooks__");
+    if (hooks) vs_log("xmem: title allocation hooks %p (alloc %p, free %p)", (void *)hooks,
+                      (void *)(uintptr_t)hooks->alloc, (void *)(uintptr_t)hooks->free);
+    return TRUE;
+}
+
 __declspec(dllexport) void *XMemAlloc(uint64_t size, uint64_t attrs) {
+    InitOnceExecuteOnce(&hooks_once, resolve_hooks, NULL, NULL);
+    if (hooks && hooks->alloc) return hooks->alloc(size, attrs);
     return xmem_alloc(size, attrs, "XMemAlloc");
 }
-__declspec(dllexport) void XMemFree(void *p, uint64_t attrs) { (void)attrs; xmem_free(p); }
+__declspec(dllexport) void XMemFree(void *p, uint64_t attrs) {
+    InitOnceExecuteOnce(&hooks_once, resolve_hooks, NULL, NULL);
+    if (hooks && hooks->free) { hooks->free(p, attrs); return; }
+    xmem_free(p);
+}
 __declspec(dllexport) void *XMemAllocDefault(uint64_t size, uint64_t attrs) {
     return xmem_alloc(size, attrs, "XMemAllocDefault");
 }
@@ -209,12 +235,41 @@ static LONG CALLBACK skip_int3(EXCEPTION_POINTERS *ep) {
     if (!found) {
         LONG i = InterlockedIncrement(&nseen) - 1;
         if (i < 256) seen[i] = (uintptr_t)rip;
-        vs_log("soft-assert int3 at %p skipped (rcx=%#llx rax=%#llx)", rip,
-               (unsigned long long)ep->ContextRecord->Rcx, (unsigned long long)ep->ContextRecord->Rax);
+        CONTEXT *x = ep->ContextRecord;
+        vs_log("soft-assert int3 at %p skipped (rcx=%#llx rax=%#llx rdx=%#llx r8=%#llx rbx=%#llx rsi=%#llx rdi=%#llx "
+               "rbp=%#llx r12=%#llx r13=%#llx r14=%#llx r15=%#llx)", rip, (unsigned long long)x->Rcx,
+               (unsigned long long)x->Rax, (unsigned long long)x->Rdx, (unsigned long long)x->R8,
+               (unsigned long long)x->Rbx, (unsigned long long)x->Rsi, (unsigned long long)x->Rdi,
+               (unsigned long long)x->Rbp, (unsigned long long)x->R12, (unsigned long long)x->R13,
+               (unsigned long long)x->R14, (unsigned long long)x->R15);
         log_backtrace("soft-assert", *ep->ContextRecord, 6);
     }
     ep->ContextRecord->Rip += 1;
     return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+/* ---- AMD-only instructions -----------------------------------------------------
+ * The title targets Zen 2 and uses CLZERO (0F 01 FC: zero the 64-byte line at
+ * [rAX]), which Intel CPUs lack (#UD). Emulated here; hit counts are logged at
+ * powers of two so hot sites can be found. Disable with VISPOT_EMULATE_AMD=0. */
+static LONG CALLBACK emulate_amd(EXCEPTION_POINTERS *ep) {
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return EXCEPTION_CONTINUE_SEARCH;
+    CONTEXT *c = ep->ContextRecord;
+    const uint8_t *ip = (const uint8_t *)c->Rip;
+    if (ip[0] == 0x0f && ip[1] == 0x01 && ip[2] == 0xfc) { /* CLZERO */
+        uint64_t *line = (uint64_t *)(uintptr_t)(c->Rax & ~(uint64_t)63);
+        for (int i = 0; i < 8; i++) line[i] = 0;
+        c->Rip += 3;
+        static volatile LONG hits;
+        LONG n = InterlockedIncrement(&hits);
+        if ((n & (n - 1)) == 0) vs_log("xmem: emulated CLZERO x%ld (last at %p)", n, (const void *)ip);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    static volatile LONG unknown;
+    if (InterlockedIncrement(&unknown) <= 8)
+        vs_log("xmem: illegal instruction at %p: %02x %02x %02x %02x %02x %02x", (const void *)ip, ip[0], ip[1], ip[2],
+               ip[3], ip[4], ip[5]);
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 /* ---- Fault reporter ---------------------------------------------------------
@@ -254,15 +309,21 @@ static LONG CALLBACK fault_report(EXCEPTION_POINTERS *ep) {
            er->ExceptionInformation[0] ? "write" : "read",
            (unsigned long long)er->ExceptionInformation[1], er->ExceptionAddress, name,
            c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.R8, c.R9, c.Rsp);
+    {
+        char ra[160], rc[160];
+        frame_name(c.Rax, ra, sizeof ra);
+        frame_name(c.Rcx, rc, sizeof rc);
+        vs_log("fault:   rax in %s, rcx in %s", ra, rc);
+    }
     log_backtrace("fault", c, 24);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 static void log_backtrace(const char *tag, CONTEXT c, int depth) {
     char name[160];
-    for (int i = 0; i < depth && c.Rip; i++) {
+    for (int i = 0; i < depth && (c.Rip || i == 0); i++) { /* Rip 0: call through NULL */
         DWORD64 base = 0;
-        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c.Rip, &base, NULL);
+        PRUNTIME_FUNCTION fn = c.Rip ? RtlLookupFunctionEntry(c.Rip, &base, NULL) : NULL;
         if (!fn) { /* leaf function: return address at [rsp] */
             c.Rip = *(DWORD64 *)(uintptr_t)c.Rsp;
             c.Rsp += 8;
@@ -283,6 +344,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
         DWORD n = GetEnvironmentVariableA("VISPOT_SKIP_INT3", v, sizeof v);
         if (!(n == 1 && v[0] == '0')) AddVectoredExceptionHandler(1, skip_int3);
         AddVectoredExceptionHandler(1, fault_report);
+        n = GetEnvironmentVariableA("VISPOT_EMULATE_AMD", v, sizeof v);
+        if (!(n == 1 && v[0] == '0')) AddVectoredExceptionHandler(1, emulate_amd);
     }
     return TRUE;
 }

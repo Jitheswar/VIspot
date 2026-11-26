@@ -21,6 +21,9 @@ ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base);
 void mem_desc_to_desktop(D3D12_RESOURCE_DESC *d);
 D3D12_RESOURCE_ALLOCATION_INFO *WINAPI dev_get_alloc_info(D3D12_RESOURCE_ALLOCATION_INFO *ret, void *obj, UINT mask,
                                                          UINT n, const D3D12_RESOURCE_DESC *descs);
+D3D12_RESOURCE_ALLOCATION_INFO *WINAPI dev_get_alloc_info1(D3D12_RESOURCE_ALLOCATION_INFO *ret, void *obj, UINT mask,
+                                                          UINT n, const D3D12_RESOURCE_DESC *descs,
+                                                          D3D12_RESOURCE_ALLOCATION_INFO1 *infos);
 HRESULT WINAPI dev_create_committed_resource(void *obj, const D3D12_HEAP_PROPERTIES *hp, D3D12_HEAP_FLAGS flags,
                                              const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state,
                                              const D3D12_CLEAR_VALUE *clear, REFIID iid, void **out);

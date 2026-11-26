@@ -22,7 +22,7 @@
 #include "vkexec.h"
 
 /* Struct-returning slots: Xbox titles pass (ret, this, ...); see abi.c. */
-VS_FWDSWAP(18) VS_FWDSWAP(26) VS_FWDRET8(43)
+VS_FWDSWAP(26) VS_FWDRET8(43)
 
 typedef HRESULT(WINAPI *PFN_CreateDevice)(void *adapter, int fl, const GUID *riid, void **out);
 typedef HRESULT(WINAPI *PFN_Serialize)(const void *desc, void **blob, void **err);
@@ -115,6 +115,8 @@ static void WINAPI list_set_descriptor_heaps(void *, UINT, void *const *);
 static void WINAPI list_draw(void *, UINT, UINT, UINT, UINT);
 static void WINAPI list_draw_indexed(void *, UINT, UINT, UINT, INT, UINT);
 static void WINAPI list_dispatch(void *, UINT, UINT, UINT);
+#define LIST_FLAG_UNTRANSLATED_PSO 1ull
+#define LIST_FLAG_RDNA2_PSO 2ull /* translated compute PSO (vkexec.c); dispatches run it */
 static void WINAPI list_set_pso(void *, void *);
 static void WINAPI list_execute_indirect(void *, void *, UINT, void *, UINT64, void *, UINT64);
 static void WINAPI list_om_set_render_targets(void *, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE *, BOOL,
@@ -157,13 +159,91 @@ static void WINAPI queue_execute(void *obj, UINT n, void *const *lists) {
     if (unwrapped != stack) HeapFree(GetProcessHeap(), 0, unwrapped);
 }
 
+/* Xbox ID3D12CommandQueue layout: slots 0..15 as desktop (ExecuteCommandLists 10,
+ * Signal 14, Wait 15); slot 18 is GetTimestampFrequency (title: hr = q->f(&u64),
+ * then 1/freq), desktop slot 16. Working hypothesis: two Xbox-only methods at
+ * 16/17, so desktop 16..18 sit at 18..20. First calls are logged to confirm. */
+#define QSLOT(x) ((void **)*(void ***)vs_real(q))[x]
+static void q_first(const char *what, void *q, uint64_t a, uint64_t b) {
+    vs_log("d3d12_xs: queue %p %s first call (%#llx, %#llx)", q, what, (unsigned long long)a, (unsigned long long)b);
+}
+#define Q_ONCE(what, a, b) do { static volatile LONG o; if (!InterlockedExchange(&o, 1)) q_first(what, q, (uint64_t)(a), (uint64_t)(b)); } while (0)
+static uint64_t WINAPI queue_x16(void *q, uint64_t a, uint64_t b) { Q_ONCE("Xbox slot 16 (UNIMPL)", a, b); return 0; }
+static uint64_t WINAPI queue_x17(void *q, uint64_t a, uint64_t b) { Q_ONCE("Xbox slot 17 (UNIMPL)", a, b); return 0; }
+static HRESULT WINAPI queue_timestamp_freq(void *q, UINT64 *f) {
+    HRESULT hr = ((HRESULT(WINAPI *)(void *, UINT64 *))QSLOT(16))(vs_real(q), f);
+    Q_ONCE("GetTimestampFrequency(18)", hr, f ? *f : 0);
+    return hr;
+}
+static HRESULT WINAPI queue_clock_calibration(void *q, UINT64 *g, UINT64 *c) {
+    Q_ONCE("GetClockCalibration(19)", g, c); return ((HRESULT(WINAPI *)(void *, UINT64 *, UINT64 *))QSLOT(17))(vs_real(q), g, c);
+}
+/* GetDesc (20): title ABI ret = f(ret*, this). */
+static D3D12_COMMAND_QUEUE_DESC *WINAPI queue_get_desc(D3D12_COMMAND_QUEUE_DESC *ret, void *q) {
+    Q_ONCE("GetDesc(20)", ret, 0);
+    return ((D3D12_COMMAND_QUEUE_DESC * (WINAPI *)(void *, D3D12_COMMAND_QUEUE_DESC *))QSLOT(18))(vs_real(q), ret);
+}
+
 static void *wrap_queue(void *real) {
     void *q = vs_xobj_new("d3d12_xs.dll", "ID3D12CommandQueueX", real, QUEUE_FORWARD_SLOTS, 0x1000);
     if (q) {
-        vs_meta(q)->slots[10] = (void *)queue_execute;
-        vs_meta(q)->slots[18] = (void *)vs_fwdswap_18; /* GetDesc */
+        void **s = vs_meta(q)->slots;
+        s[10] = (void *)queue_execute;
+        s[16] = (void *)queue_x16;
+        s[17] = (void *)queue_x17;
+        s[18] = (void *)queue_timestamp_freq;
+        s[19] = (void *)queue_clock_calibration;
+        s[20] = (void *)queue_get_desc;
     }
     return q;
+}
+
+/* Xbox ID3D12CommandAllocator: desktop slots 0..8 plus slot 9, called right
+ * after creation as alloc->f(callback, ctx). The callback allocates title memory
+ * for command buffers (Xbox command memory lives in title memory). The backend
+ * manages its own command memory, so the callback is recorded only. */
+static char alloc_tag;
+static int is_xalloc(void *obj) {
+    if (!obj) return 0;
+    vs_xmeta *m = vs_meta(obj);
+    return *(void ***)obj == m->slots && m->user == (void *)&alloc_tag;
+}
+static void *unwrap_alloc(void *a) { return is_xalloc(a) ? vs_real(a) : a; }
+static HRESULT WINAPI alloc_set_memory_callback(void *a, void *fn, void *ctx) {
+    static volatile LONG n;
+    if (InterlockedIncrement(&n) == 1)
+        vs_log("d3d12_xs: CommandAllocatorX[9] memory callback %p ctx %p recorded (backend owns command memory)", fn, ctx);
+    return S_OK;
+}
+static void *wrap_alloc(void *real) {
+    void *a = vs_xobj_new("d3d12_xs.dll", "ID3D12CommandAllocatorX", real, 9, 0x1000);
+    if (a) {
+        vs_meta(a)->user = (void *)&alloc_tag;
+        vs_meta(a)->slots[9] = (void *)alloc_set_memory_callback;
+    }
+    return a;
+}
+typedef HRESULT(WINAPI *PFN_CreateAlloc)(void *dev, int type, const GUID *iid, void **out);
+static HRESULT WINAPI dev_create_allocator(void *obj, int type, const GUID *iid, void **out) {
+    void *real = vs_real(obj), *a = NULL;
+    HRESULT hr = ((PFN_CreateAlloc)(*(void ***)real)[9])(real, type, iid, &a);
+    if (FAILED(hr) || !out) { if (out) *out = NULL; return hr; }
+    *out = wrap_alloc(a);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+static void WINAPI list_set_pso(void *obj, void *pso);
+/* List slot 10: Reset(allocator, initialPSO). The initial PSO goes through
+ * list_set_pso so placeholder/translated pipelines never reach the backend. */
+static HRESULT WINAPI list_reset(void *obj, void *alloc, void *pso) {
+    void *real = vs_real(obj);
+    HRESULT hr = ((HRESULT(WINAPI *)(void *, void *, void *))(*(void ***)real)[10])(real, unwrap_alloc(alloc), NULL);
+    if (FAILED(hr)) return hr;
+    if (pso) { list_set_pso(obj, pso); return hr; }
+    vs_xmeta *m = vs_meta(obj);
+    if (m->flags & LIST_FLAG_RDNA2_PSO) vkx_list_set_pso(obj, NULL);
+    m->flags &= ~(LIST_FLAG_RDNA2_PSO | LIST_FLAG_UNTRANSLATED_PSO);
+    return hr;
 }
 
 static void *wrap_list(void *real, int type) {
@@ -171,6 +251,7 @@ static void *wrap_list(void *real, int type) {
     if (l) {
         vs_xmeta *m = vs_meta(l);
         m->user = (void *)list_type_name; /* tag for is_xlist */
+        m->slots[10] = (void *)list_reset;
         m->slots[12] = (void *)list_draw;
         m->slots[13] = (void *)list_draw_indexed;
         m->slots[14] = (void *)list_dispatch;
@@ -203,9 +284,10 @@ static HRESULT WINAPI dev_create_queue(void *obj, const void *desc, const GUID *
 static HRESULT WINAPI dev_create_list(void *obj, UINT mask, int type, void *alloc, void *pso,
                                       const GUID *iid, void **out) {
     void *real = vs_real(obj), *l = NULL;
-    HRESULT hr = ((PFN_CreateList)(*(void ***)real)[12])(real, mask, type, alloc, pso, iid, &l);
+    HRESULT hr = ((PFN_CreateList)(*(void ***)real)[12])(real, mask, type, unwrap_alloc(alloc), NULL, iid, &l);
     if (FAILED(hr) || !out) { if (out) *out = NULL; return hr; }
     *out = wrap_list(l, type);
+    if (*out && pso) list_set_pso(*out, pso);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -245,13 +327,14 @@ static HRESULT WINAPI dev_create_list_x(void *obj, const uint8_t *desc, void *al
     if (type > 3) type = 0;
     void *real = vs_real(obj), *l = NULL;
     HRESULT hr = ID3D12Device_CreateCommandList((ID3D12Device *)real, 0, (D3D12_COMMAND_LIST_TYPE)type,
-                                                alloc, pso, &IID_ID3D12GraphicsCommandList, &l);
+                                                unwrap_alloc(alloc), NULL, &IID_ID3D12GraphicsCommandList, &l);
     if (FAILED(hr) || !out) {
         vs_log("d3d12_xs: CreateCommandListX(type=%u) backend failed %#lx", type, (unsigned long)hr);
         if (out) *out = NULL;
         return hr;
     }
     *out = wrap_list(l, (int)type);
+    if (*out && pso) list_set_pso(*out, pso);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -349,8 +432,6 @@ static HRESULT WINAPI dev_register_memory_x(void *obj, uint64_t va, uint64_t pag
  * explicit UNTRANSLATED placeholders: binding one on a list makes the list skip
  * (and count) its draws/dispatches. Shader bytes are never written to disk;
  * only a hash and size are logged. */
-#define LIST_FLAG_UNTRANSLATED_PSO 1ull
-#define LIST_FLAG_RDNA2_PSO 2ull /* translated compute PSO (vkexec.c); dispatches run it */
 static volatile LONG skipped_work;
 
 static uint64_t fnv1a(const uint8_t *p, size_t n) {
@@ -696,6 +777,7 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
     vs_meta(dev)->slots[25] = (void *)dev_get_alloc_info; /* GetResourceAllocationInfo (struct return, Xbox desc) */
     vs_meta(dev)->slots[27] = (void *)dev_create_committed_resource;
     vs_meta(dev)->slots[38] = (void *)dev_get_copyable_footprints;
+    vs_meta(dev)->slots[108] = (void *)dev_get_alloc_info1; /* +0x360 */
     vs_meta(dev)->slots[26] = (void *)vs_fwdswap_26; /* GetCustomHeapProperties */
     vs_meta(dev)->slots[43] = (void *)vs_fwdret8_43; /* GetAdapterLuid (LUID, 8 B in RAX) */
     vs_meta(dev)->slots[48] = (void *)dev_create_queue_x;  /* +0x180 */
@@ -727,6 +809,7 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
     vs_meta(dev)->slots[11] = (void *)dev_create_compute_pso;
     vs_meta(dev)->slots[127] = (void *)dev_create_committed_resource3; /* +0x3f8 */
     vs_meta(dev)->slots[8] = (void *)dev_create_queue;
+    vs_meta(dev)->slots[9] = (void *)dev_create_allocator;
     vs_meta(dev)->slots[12] = (void *)dev_create_list;
     vs_log("d3d12_xs: device %p wraps backend device %p", dev, real);
     *out = dev;

@@ -309,3 +309,24 @@ void WINAPI dev_get_copyable_footprints(void *obj, const D3D12_RESOURCE_DESC *de
     mem_desc_to_desktop(&d);
     ID3D12Device_GetCopyableFootprints(real, &d, first, num, base, layouts, rows, row_sizes, total);
 }
+
+/* Device +0x360 (slot 108): GetResourceAllocationInfo1. Title ABI:
+ * ret = f(ret*, this, mask, n, descs, infos1). The title sizes every pooled
+ * texture with it (and retries with Alignment 0x1000 for small textures). */
+D3D12_RESOURCE_ALLOCATION_INFO *WINAPI dev_get_alloc_info1(D3D12_RESOURCE_ALLOCATION_INFO *ret, void *obj, UINT mask,
+                                                          UINT n, const D3D12_RESOURCE_DESC *descs,
+                                                          D3D12_RESOURCE_ALLOCATION_INFO1 *infos) {
+    uint64_t offset = 0, align = 0;
+    for (UINT i = 0; i < n; i++) {
+        D3D12_RESOURCE_ALLOCATION_INFO one;
+        dev_get_alloc_info(&one, obj, mask, 1, &descs[i]);
+        if (one.SizeInBytes == UINT64_MAX) { ret->SizeInBytes = UINT64_MAX; ret->Alignment = 0; return ret; }
+        offset = (offset + one.Alignment - 1) & ~(one.Alignment - 1);
+        if (infos) { infos[i].Offset = offset; infos[i].Alignment = one.Alignment; infos[i].SizeInBytes = one.SizeInBytes; }
+        offset += one.SizeInBytes;
+        if (one.Alignment > align) align = one.Alignment;
+    }
+    ret->SizeInBytes = offset;
+    ret->Alignment = align;
+    return ret;
+}
