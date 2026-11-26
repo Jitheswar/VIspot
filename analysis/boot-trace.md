@@ -1,6 +1,6 @@
 # Boot Trace (Roadmap Step 6, in progress)
 
-Reproduce: `shims/build.sh && scripts/run.sh --headless --timeout 90 2>&1 | grep vispot`
+Reproduce: `shims/build.sh && scripts/run.sh --timeout 150 2>&1 | grep vispot` (windowed; opens on the first free Hyprland workspace). Windows-side tests: `tests/win/run.sh`.
 (sandbox: game dir read-only bind mount, `--unshare-net`, prefix in `.cache/wineprefix`).
 
 ## Key findings
@@ -27,7 +27,12 @@ Reproduce: `shims/build.sh && scripts/run.sh --headless --timeout 90 2>&1 | grep
 | 3 | `xgameruntime` loader @0x1455e2a70 | `LoadLibraryW("xgameruntime.dll")`, resolves `QueryApiImpl`, `InitializeApiImpl{,Ex,Ex2}`, `UninitializeApiImpl`, `XErrorReport`; calls `InitializeApiImplEx2(0x633600002712, 0x65f400001edd, 2, NULL)` | `S_OK` |
 | 4 | X* APIs | each API thunk calls `QueryApiImpl(&provider, &iface, &p)` (dispatcher @0x1455de048, **161 call sites**) then a vtable slot; interfaces are IUnknown-based | tracer objects log `{iface}[slot]` |
 | 5 | `GameInput!#1` (`GameInputCreate`) @0x145925869 | then `IGameInput` slot 9 | tracer |
-| 6 | `XCRDAPI!DStorageGetFactory(riid, ppv)` @0x141d8e4f0 | title `int3`s and dereferences NULL on failure | **next** |
+| 6 | `XCRDAPI!DStorageGetFactory(riid, ppv)` @0x141d8e4f0 | factory, staging buffer, 12 `G:\*.rpf` archives opened | implemented (`analysis/xcrdapi.md`) |
+| 7 | `xmem!XMemAllocatePhysicalPages(attrs, &count, pfns)` | 64 KiB pages; maps into title placeholders | implemented (placeholder backend) |
+| 8 | `RegisterClassExA`/`CreateWindowExA` | requires a display: run windowed (`scripts/run.sh` without `--headless`) | Wine Wayland driver |
+| 9 | `D3D12XboxCreateDevice` -> vkd3d-proton on the RTX 3050 | device, 1 direct + 4 compute queues (`+0x180`), direct/compute lists (`+0x248`), `SetFrameIntervalX` 33333 us, `ScheduleFrameEventX` | implemented |
+| 10 | `CreatePlacedResourceX` (`+0x428`) | 182 MB buffer on imported title memory | implemented (buffers) |
+| 11 | descriptor heaps | title writes heap memory itself -> vkd3d heap corruption -> crash in `CreateShaderResourceView` | **next**: `analysis/memory-and-descriptors.md` |
 
 ### xgameruntime interfaces seen so far (provider / iface → slots used)
 
