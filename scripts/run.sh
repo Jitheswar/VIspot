@@ -27,13 +27,29 @@ export WINEPREFIX="$c/wineprefix"
 # Shim DLLs are symlinked into the private prefix's system32 (Wine only
 # consults WINEDLLPATH for names that already exist there).
 sys32="$WINEPREFIX/drive_c/windows/system32"
-[ -d "$sys32" ] || WINEDEBUG=-all wineboot -i >/dev/null 2>&1
+if [ ! -f "$WINEPREFIX/.vispot-init" ]; then
+  WINEDEBUG=-all wineboot -i >/dev/null 2>&1
+  # Crashes print a text backtrace instead of opening winedbg's dialog.
+  WINEDEBUG=-all wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1
+  touch "$WINEPREFIX/.vispot-init"
+fi
 shim_overrides=""
 for d in "$root"/target/win64-dlls/*.dll; do
   [ -e "$d" ] || continue
   b="$(basename "$d")"
   ln -sfn "$d" "$sys32/$b"
   shim_overrides+="${shim_overrides:+,}${b%.dll}"
+done
+# D3D12 backend: vkd3d-proton d3d12/d3d12core + DXVK dxgi (paths overridable).
+vkd3d_dir="${VISPOT_VKD3D_DIR:-/usr/share/vkd3d-proton/x64}"
+dxvk_dir="${VISPOT_DXVK_DIR:-/usr/share/dxvk/x64}"
+for d in "$vkd3d_dir/d3d12.dll" "$vkd3d_dir/d3d12core.dll" "$dxvk_dir/dxgi.dll"; do
+  if [ -f "$d" ]; then
+    ln -sfn "$d" "$sys32/$(basename "$d")"
+    b="$(basename "$d")"; shim_overrides+="${shim_overrides:+,}${b%.dll}"
+  else
+    echo "run.sh: warning: $d missing (D3D12 backend unavailable)" >&2
+  fi
 done
 # Shims must win over Wine builtins of the same name (e.g. gameinput).
 export WINEDLLOVERRIDES="mscoree,mshtml=;${shim_overrides:+$shim_overrides=n;}${WINEDLLOVERRIDES:-}"
