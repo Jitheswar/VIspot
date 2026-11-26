@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Builds VIspot PE shim DLLs into target/win64-dlls/ with mingw-w64.
+# Usage: shims/build.sh [dll ...]   (default: every shims/<dll>/ directory)
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+out="$root/target/win64-dlls"
+cc="${VISPOT_MINGW_CC:-x86_64-w64-mingw32-gcc}"
+mkdir -p "$out"
+
+# Export names as declared in source; PE file name casing follows the importer.
+declare -A pe_name=(
+  [xmem]=xmem.dll [d3d12_xs]=d3d12_xs.dll [xg_xs]=xg_xs.dll [xcrdapi]=XCRDAPI.dll
+  [acphal]=AcpHal.dll [chad]=chad.dll [xapu]=xapu.dll [xgameruntime]=xgameruntime.dll [gameinput]=gameinput.dll
+)
+
+dlls=("$@")
+if [ ${#dlls[@]} -eq 0 ]; then
+  for d in "$root"/shims/*/; do
+    n="$(basename "$d")"
+    [ "$n" = include ] || dlls+=("$n")
+  done
+fi
+
+for n in "${dlls[@]}"; do
+  name="${pe_name[$n]:-$n.dll}"
+  srcs=("$root/shims/$n"/*.c)
+  defs=("$root/shims/$n"/*.def)
+  [ -e "${defs[0]}" ] || defs=()
+  "$cc" -shared -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+    -std=gnu11 -fno-strict-aliasing -I"$root/shims/include" \
+    -o "$out/$name" "${srcs[@]}" "${defs[@]}" \
+    -static-libgcc -Wl,--enable-stdcall-fixup -Wl,--kill-at
+  echo "built $name"
+done

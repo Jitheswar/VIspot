@@ -1,0 +1,43 @@
+# Boot Trace (Roadmap Step 6, in progress)
+
+Reproduce: `shims/build.sh && scripts/run.sh --headless --timeout 90 2>&1 | grep vispot`
+(sandbox: game dir read-only bind mount, `--unshare-net`, prefix in `.cache/wineprefix`).
+
+## Key findings
+
+1. **Wine 11.20 already provides every `api-ms-*` / `ext-ms-*` set, MSVC/UCRT, MFPlat,
+   XAudio2_9, WS2_32, WINHTTP, bcrypt.** `vispot imports --missing` shows only 7 DLLs
+   (39 symbols) absent: `xmem`, `d3d12_xs`, `xg_xs`, `XCRDAPI`, `AcpHal`, `chad`, `xapu`.
+   Plus dynamically loaded `xgameruntime.dll` and Wine's stub `GameInput.dll`
+   (its `GameInputCreate` returns `E_NOTIMPL`), both now shimmed.
+2. **Shim loading**: Wine only consults `WINEDLLPATH` for names already present in
+   `system32`. `scripts/run.sh` therefore symlinks `target/win64-dlls/*.dll` into the
+   private prefix's `system32` and forces `name=n` load order (needed to shadow Wine's
+   builtin `gameinput`). Shims must NOT carry the Wine builtin marker.
+3. **Soft asserts**: the profile build executes `int3` after failed HRESULT checks and
+   then continues (`int3; jmp`). `xmem.dll` installs a vectored handler that logs each
+   site once and resumes (`VISPOT_SKIP_INT3=0` disables).
+
+## Ordered call log (current frontier)
+
+| # | Call | Observed args / behaviour | Status |
+|---|------|---------------------------|--------|
+| 1 | `d3d12_xs!D3D12ConfigureVirtualMemoryX` @0x141e1cfe0 | `(cfg*)`; 32-byte struct, `+4` = page-count-derived value; title `int3`s on failure | returns `S_OK` |
+| 2 | `xmem!XMemVirtualAlloc` | ABI is **5 args**: `(addr, size, allocType, attrs, protect)`. Two 24 GiB `MEM_RESERVE\|MEM_PHYSICAL(0x400000)\|0x20000000` reservations, then commits of 1.2 / 2.2 / 0.56 / 0.6 GiB + 20 MiB with `PAGE_GRAPHICS_*` protect bits (e.g. `0x22004` = RW \| GRAPHICS_READWRITE 0x2000 \| GRAPHICS_COHERENT 0x20000) | VirtualAlloc with sanitized flags (lazy commit) |
+| 3 | `xgameruntime` loader @0x1455e2a70 | `LoadLibraryW("xgameruntime.dll")`, resolves `QueryApiImpl`, `InitializeApiImpl{,Ex,Ex2}`, `UninitializeApiImpl`, `XErrorReport`; calls `InitializeApiImplEx2(0x633600002712, 0x65f400001edd, 2, NULL)` | `S_OK` |
+| 4 | X* APIs | each API thunk calls `QueryApiImpl(&provider, &iface, &p)` (dispatcher @0x1455de048, **161 call sites**) then a vtable slot; interfaces are IUnknown-based | tracer objects log `{iface}[slot]` |
+| 5 | `GameInput!#1` (`GameInputCreate`) @0x145925869 | then `IGameInput` slot 9 | tracer |
+| 6 | `XCRDAPI!DStorageGetFactory(riid, ppv)` @0x141d8e4f0 | title `int3`s and dereferences NULL on failure | **next** |
+
+### xgameruntime interfaces seen so far (provider / iface → slots used)
+
+| provider | iface | slots |
+|---|---|---|
+| 073b7dcb-1fcf-4030-94be-e3c9eb623428 | same | 12, 29 (29 called very frequently: `(0, 0x18, ptr)`) |
+| 37e56907-2f10-41e8-b72f-36edb185331a | bf2346b2-39af-4658-b5ea-44713c7e83b3 | 15 |
+| 01acd177-91f9-4763-a38e-ccbb55ce32e0 | same | 33 (`(0, ctx, fnptr)`: callback registration) |
+| 973a344e-24bf-4d0f-8457-56c534892b29 | 2549f142-6419-4a06-97b5-931aab7c2f34 | 3 |
+| e349bd1a-fc20-4e40-b99c-4178cc6b409f | 1861cf2e-e18b-4834-a9f5-b4a4e6efb4cf | 4 |
+
+API-family names for these GUIDs are not yet identified (no symbols in the exe);
+they will be derived from the thunk call patterns.

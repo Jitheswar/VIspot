@@ -1,0 +1,158 @@
+/* xmem.dll shim (MIT OR Apache-2.0), clean-room.
+ *
+ * Phase 0: general allocations are backed by VirtualAlloc (64 KiB granular,
+ * page aligned, zeroed) for large blocks and an aligned CRT heap for small
+ * ones. Every distinct attribute value is logged once so the real
+ * XALLOC_ATTRIBUTES encoding can be confirmed empirically from the title.
+ * Physical-page APIs are traced stubs until the boot trace shows their use.
+ */
+#include "vispot_shim.h"
+#include <malloc.h>
+
+#define SMALL_LIMIT (64u * 1024u)
+#define SMALL_ALIGN 256u /* conservative over-alignment until encoding is confirmed */
+
+/* Small blocks carry a header so XMemFree can tell heap from VirtualAlloc. */
+#define TAG_HEAP 0x50414548u /* 'HEAP' */
+
+typedef struct {
+    uint32_t tag;
+    uint32_t pad;
+    uint64_t size;
+} small_hdr;
+
+static SRWLOCK attr_lock = SRWLOCK_INIT;
+static uint64_t seen_attrs[64];
+static unsigned seen_count;
+
+static void note_attrs(const char *fn, uint64_t size, uint64_t attrs) {
+    AcquireSRWLockExclusive(&attr_lock);
+    int found = 0;
+    for (unsigned i = 0; i < seen_count; i++)
+        if (seen_attrs[i] == attrs) { found = 1; break; }
+    if (!found && seen_count < 64) seen_attrs[seen_count++] = attrs;
+    ReleaseSRWLockExclusive(&attr_lock);
+    if (!found) VS_INFO("xmem: %s new attrs=%#llx (size=%llu)", fn,
+                        (unsigned long long)attrs, (unsigned long long)size);
+}
+
+static void *xmem_alloc(uint64_t size, uint64_t attrs, const char *fn) {
+    note_attrs(fn, size, attrs);
+    if (size == 0) size = 1;
+    if (size >= SMALL_LIMIT) {
+        void *p = VirtualAlloc(NULL, (SIZE_T)size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!p) vs_log("xmem: %s VirtualAlloc(%llu) failed err=%lu", fn,
+                       (unsigned long long)size, GetLastError());
+        return p;
+    }
+    uint8_t *raw = _aligned_malloc((size_t)size + SMALL_ALIGN, SMALL_ALIGN);
+    if (!raw) return NULL;
+    small_hdr *h = (small_hdr *)(raw + SMALL_ALIGN - sizeof(small_hdr));
+    h->tag = TAG_HEAP;
+    h->size = size;
+    memset(raw + SMALL_ALIGN, 0, (size_t)size);
+    return raw + SMALL_ALIGN;
+}
+
+static void xmem_free(void *p) {
+    if (!p) return;
+    /* VirtualAlloc blocks are 64 KiB aligned; heap blocks never are at +SMALL_ALIGN. */
+    if (((uintptr_t)p & 0xffff) == 0) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery(p, &mbi, sizeof mbi) && mbi.AllocationBase == p) {
+            VirtualFree(p, 0, MEM_RELEASE);
+            return;
+        }
+    }
+    small_hdr *h = (small_hdr *)((uint8_t *)p - sizeof(small_hdr));
+    if (h->tag != TAG_HEAP) {
+        vs_log("xmem: XMemFree(%p) of unknown block ignored", p);
+        return;
+    }
+    h->tag = 0;
+    _aligned_free((uint8_t *)p - SMALL_ALIGN);
+}
+
+__declspec(dllexport) void *XMemAlloc(uint64_t size, uint64_t attrs) {
+    return xmem_alloc(size, attrs, "XMemAlloc");
+}
+__declspec(dllexport) void XMemFree(void *p, uint64_t attrs) { (void)attrs; xmem_free(p); }
+__declspec(dllexport) void *XMemAllocDefault(uint64_t size, uint64_t attrs) {
+    return xmem_alloc(size, attrs, "XMemAllocDefault");
+}
+__declspec(dllexport) void XMemFreeDefault(void *p, uint64_t attrs) { (void)attrs; xmem_free(p); }
+
+/* Xbox protection values can combine several base bits (e.g. 0x21) and add
+ * title/GPU-only high bits. Win32 needs exactly one base constant: keep the
+ * most permissive base bit plus the guard/nocache/writecombine modifiers. */
+static uint32_t sanitize_protect(uint32_t protect) {
+    uint32_t base = protect & 0xffu, mods = protect & 0x700u;
+    if (!base) return PAGE_READWRITE;
+    uint32_t top = 1u << (31 - __builtin_clz(base));
+    return top | (top == PAGE_NOACCESS ? 0 : mods);
+}
+
+/* Observed ABI (call sites in the title): (addr, size, allocType, attributes,
+ * protect) where protect carries PAGE_GRAPHICS_* bits above 0x7ff, e.g.
+ * 0x22004 = PAGE_READWRITE | GRAPHICS_READWRITE(0x2000) | GRAPHICS_COHERENT(0x20000). */
+__declspec(dllexport) void *XMemVirtualAlloc(void *addr, uint64_t size, uint32_t type,
+                                             uint64_t attrs, uint32_t protect) {
+    static volatile LONG calls;
+    /* MEM_PHYSICAL (0x400000) / MEM_LARGE_PAGES / Xbox-only bits: plain reservation
+     * for now; physical pages are mapped into it by XMemMapPhysicalPages. */
+    uint32_t t = type & (MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN);
+    if (!(t & (MEM_COMMIT | MEM_RESERVE))) t |= MEM_RESERVE;
+    uint32_t pr = (t & MEM_COMMIT) ? sanitize_protect(protect) : PAGE_NOACCESS;
+    void *p = VirtualAlloc(addr, (SIZE_T)size, t, pr);
+    (void)calls; VS_INFO("xmem: XMemVirtualAlloc(%p, %#llx, type=%#x, attrs=%#llx, prot=%#x) -> %p (err=%lu)",
+                         addr, (unsigned long long)size, type, (unsigned long long)attrs, protect, p, p ? 0ul : GetLastError());
+    return p;
+}
+
+__declspec(dllexport) SIZE_T XMemVirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION *mbi,
+                                              SIZE_T len) {
+    return VirtualQuery(addr, mbi, len);
+}
+
+VS_STUB("xmem.dll", XMemAllocatePhysicalPages, VS_E_NOTIMPL)
+VS_STUB("xmem.dll", XMemFreePhysicalPages, VS_E_NOTIMPL)
+VS_STUB("xmem.dll", XMemMapPhysicalPages, 0)
+VS_STUB("xmem.dll", XMemMapPhysicalPagesScatter, 0)
+VS_STUB("xmem.dll", XMemTransferMemory, VS_E_NOTIMPL)
+VS_STUB("xmem.dll", XMemGetWorkingSetStatistics, VS_E_NOTIMPL)
+VS_STUB("xmem.dll", XMemIsToolsMemAvailable, 0)
+
+/* ---- Soft-assert handling -------------------------------------------------
+ * The profile-build title raises `int3` on failed HRESULT checks and then
+ * continues (int3; jmp next). Under Wine an unhandled breakpoint terminates the
+ * process, so a vectored handler logs each site once and resumes after the
+ * int3. Disable with VISPOT_SKIP_INT3=0. xmem.dll hosts this because it is the
+ * first VIspot module the loader maps. */
+static LONG CALLBACK skip_int3(EXCEPTION_POINTERS *ep) {
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT) return EXCEPTION_CONTINUE_SEARCH;
+    uint8_t *rip = (uint8_t *)ep->ContextRecord->Rip;
+    if (*rip != 0xcc) return EXCEPTION_CONTINUE_SEARCH;
+    static uintptr_t seen[256];
+    static volatile LONG nseen;
+    int found = 0;
+    LONG n = nseen;
+    for (LONG i = 0; i < n && i < 256; i++) if (seen[i] == (uintptr_t)rip) { found = 1; break; }
+    if (!found) {
+        LONG i = InterlockedIncrement(&nseen) - 1;
+        if (i < 256) seen[i] = (uintptr_t)rip;
+        vs_log("soft-assert int3 at %p skipped (rcx=%#llx rax=%#llx)", rip,
+               (unsigned long long)ep->ContextRecord->Rcx, (unsigned long long)ep->ContextRecord->Rax);
+    }
+    ep->ContextRecord->Rip += 1;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(inst);
+        char v[4];
+        DWORD n = GetEnvironmentVariableA("VISPOT_SKIP_INT3", v, sizeof v);
+        if (!(n == 1 && v[0] == '0')) AddVectoredExceptionHandler(1, skip_int3);
+    }
+    return TRUE;
+}

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Sandboxed VIspot launcher (interim shell form of vispot-launcher).
+# - Game dir bind-mounted READ-ONLY; network namespace unshared (zero sockets).
+# - Wine prefix, driver and shader caches confined to .cache/.
+# - RLIMIT_CORE=0; dies with parent.
+# Usage: scripts/run.sh [--headless] [--timeout SECS] [--] [wine program args...]
+#   default program: $VISPOT_GAME_DIR/game_scarlett_master.exe
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+game="${VISPOT_GAME_DIR:-$(sed -n 's/^VISPOT_GAME_DIR=//p' "$root/.vispot.local" 2>/dev/null)}"
+[ -n "$game" ] && [ -d "$game" ] || { echo "run.sh: VISPOT_GAME_DIR not resolved" >&2; exit 1; }
+
+headless=0 timeout_s=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --headless) headless=1; shift ;;
+    --timeout) timeout_s="$2"; shift 2 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+[ $# -gt 0 ] || set -- "$game/game_scarlett_master.exe"
+
+c="$root/.cache"
+mkdir -p "$c"/{wineprefix,pipelines,shaders,driver,saves,logs,run,xdg}
+export WINEPREFIX="$c/wineprefix"
+# Shim DLLs are symlinked into the private prefix's system32 (Wine only
+# consults WINEDLLPATH for names that already exist there).
+sys32="$WINEPREFIX/drive_c/windows/system32"
+[ -d "$sys32" ] || WINEDEBUG=-all wineboot -i >/dev/null 2>&1
+shim_overrides=""
+for d in "$root"/target/win64-dlls/*.dll; do
+  [ -e "$d" ] || continue
+  b="$(basename "$d")"
+  ln -sfn "$d" "$sys32/$b"
+  shim_overrides+="${shim_overrides:+,}${b%.dll}"
+done
+# Shims must win over Wine builtins of the same name (e.g. gameinput).
+export WINEDLLOVERRIDES="mscoree,mshtml=;${shim_overrides:+$shim_overrides=n;}${WINEDLLOVERRIDES:-}"
+export WINEDEBUG="${WINEDEBUG:-err+all,fixme-all}"
+export XDG_CACHE_HOME="$c/xdg"
+export VKD3D_SHADER_CACHE_PATH="$c/pipelines"
+export __GL_SHADER_DISK_CACHE_PATH="$c/driver" __GL_SHADER_DISK_CACHE=1
+export MESA_SHADER_CACHE_DIR="$c/driver"
+unset DISPLAY
+if [ "$headless" = 1 ]; then unset WAYLAND_DISPLAY; fi
+
+ulimit -c 0
+cmd=(bwrap --dev-bind / / --ro-bind "$game" "$game" --unshare-net --die-with-parent
+     --chdir "$c/run" wine "$@")
+if [ "$timeout_s" != 0 ]; then cmd=(timeout -k 5 "$timeout_s" "${cmd[@]}"); fi
+exec "${cmd[@]}"
