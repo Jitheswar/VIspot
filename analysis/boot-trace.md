@@ -32,7 +32,16 @@ Reproduce: `shims/build.sh && scripts/run.sh --timeout 150 2>&1 | grep vispot` (
 | 8 | `RegisterClassExA`/`CreateWindowExA` | requires a display: run windowed (`scripts/run.sh` without `--headless`) | Wine Wayland driver |
 | 9 | `D3D12XboxCreateDevice` -> vkd3d-proton on the RTX 3050 | device, 1 direct + 4 compute queues (`+0x180`), direct/compute lists (`+0x248`), `SetFrameIntervalX` 33333 us, `ScheduleFrameEventX` | implemented |
 | 10 | `CreatePlacedResourceX` (`+0x428`) | 182 MB buffer on imported title memory | implemented (buffers) |
-| 11 | descriptor heaps | title writes heap memory itself -> vkd3d heap corruption -> crash in `CreateShaderResourceView` | **next**: `analysis/memory-and-descriptors.md` |
+| 11 | descriptor heaps | title writes heap memory itself (free list) | emulated: VIspot-owned heap memory + records + shadow heaps (`analysis/memory-and-descriptors.md`) |
+| 12 | `+0x230` SRV-from-VA, `+0x3f8` CreateCommittedResource3 (2x 3840x2160 display RTs), implicit buffers over committed memory | | implemented |
+| 13 | `XboxBvhBuilder` (`+0x1f0` compute PSOs, SM 6.5 DXIL) | dxil-spirv: "Unhandled instruction"; later shader crashes backend | **UNTRANSLATED placeholders** (work skipped, counted) |
+| 14 | 99,776-page (6.2 GiB) physical map | per-page views were quadratic -> watchdog killed title | multi-page views, ~7 ms |
+| 15 | `+0x250` register memory, `+0x2b0`/`+0x218`/`+0x1c8` PSO creation, CreateCommandSignature (Xbox arg type 105) | | accepted / placeholders |
+| 16 | xg_xs texture layout (delegate WIP), DirectStorage queues, shader blobs streamed from `shaders.rpf` (zlib) | ~13 reads before the stop | working |
+| 17 | asset lookup by hash (`0x145204e60`) returns NULL -> crash `game+0xcc2861` | likely data not loaded yet (async loader) | **next** |
+
+**Rendering status:** no frame yet. Every title pipeline is an UNTRANSLATED placeholder
+until `vispot-rdna2` emits SPIR-V (tranche 2 in progress), so all draws/dispatches are skipped.
 
 ### xgameruntime interfaces seen so far (provider / iface → slots used)
 

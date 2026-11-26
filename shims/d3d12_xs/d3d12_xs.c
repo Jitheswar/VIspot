@@ -328,7 +328,18 @@ static void dump_arg(const char *tag, uint64_t v) {
         }                                                                                                 \
         return E_NOTIMPL;                                                                                 \
     }
-PROBE_SLOT(61) PROBE_SLOT(74) PROBE_SLOT(86)
+PROBE_SLOT(61)
+
+/* Device +0x250 (slot 74): observed (va, pageCount, ptr | flags, pageCount,
+ * bytes) right after the title maps 99,776 physical pages (6.2 GiB) at va:
+ * registers title memory for GPU use. VIspot memory is already importable on
+ * demand (memory.c), so this is accepted and logged. */
+static HRESULT WINAPI dev_register_memory_x(void *obj, uint64_t va, uint64_t pages, void *p, uint64_t s0,
+                                            uint64_t s1, uint64_t s2) {
+    vs_log("d3d12_xs: +0x250 register memory va=%#llx pages=%llu (%llu MiB) flags=%#llx", (unsigned long long)va,
+           (unsigned long long)pages, (unsigned long long)(s2 >> 20), (unsigned long long)s0);
+    return S_OK;
+}
 
 /* ---- Pipelines -------------------------------------------------------------
  * Titles ship native RDNA2 shaders (ACCC / stripped DXIL), which the backend
@@ -408,6 +419,52 @@ static HRESULT WINAPI dev_create_compute_pso(void *obj, const D3D12_COMPUTE_PIPE
     *out = placeholder_pso("compute", d->CS.pShaderBytecode, d->CS.BytecodeLength);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
+/* Device +0x2b0 (slot 86): CreatePipelineState(D3D12_PIPELINE_STATE_STREAM_DESC
+ * {SizeInBytes, pStream}, riid = IID_ID3D12PipelineState, out). Streams carry
+ * native RDNA2 shaders: placeholder until vispot-rdna2 emits SPIR-V. */
+static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_STATE_STREAM_DESC *d, const GUID *iid,
+                                              void **out) {
+    if (!out || !d) return E_INVALIDARG;
+    *out = placeholder_pso("stream(+0x2b0)", d->pPipelineStateSubobjectStream, d->SizeInBytes);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+/* Device +0x218 (slot 67): Xbox pipeline creation (desc, IID_ID3D12PipelineState, out);
+ * desc layout not yet confirmed (graphics PSO with native shaders): placeholder. */
+static HRESULT WINAPI dev_create_pso_x67(void *obj, const void *d, const GUID *iid, void **out) {
+    if (!out) return E_INVALIDARG;
+    *out = placeholder_pso("graphics?(+0x218)", NULL, 0);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+/* Device slot 41 CreateCommandSignature: Xbox adds indirect argument types the
+ * backend rejects (observed type 105). Such signatures become placeholders and
+ * ExecuteIndirect with them is skipped and counted. */
+static const char placeholder_sig_tag[] = "placeholder-sig";
+static int is_placeholder_sig(void *o) {
+    return o && *(void ***)o == vs_meta(o)->slots && vs_meta(o)->user == (void *)placeholder_sig_tag;
+}
+static HRESULT WINAPI dev_create_command_signature(void *obj, const D3D12_COMMAND_SIGNATURE_DESC *d, void *rs,
+                                                   const GUID *iid, void **out) {
+    HRESULT hr = ID3D12Device_CreateCommandSignature((ID3D12Device *)vs_real(obj), d, rs, iid, out);
+    if (SUCCEEDED(hr) || !out || !d) return hr;
+    char types[128] = "";
+    size_t o = 0;
+    for (UINT i = 0; i < d->NumArgumentDescs && o + 8 < sizeof types; i++)
+        o += (size_t)snprintf(types + o, sizeof types - o, "%u ", d->pArgumentDescs[i].Type);
+    vs_log("d3d12_xs: CreateCommandSignature(stride=%u, types=[%s]) backend -> %#lx: placeholder", d->ByteStride,
+           types, (unsigned long)hr);
+    void *p = vs_xobj_new("d3d12_xs.dll", "ID3D12CommandSignatureX(placeholder)", NULL, 0, 0x100);
+    if (!p) return E_OUTOFMEMORY;
+    vs_meta(p)->user = (void *)placeholder_sig_tag;
+    vs_meta(p)->slots[0] = (void *)ph_qi;
+    vs_meta(p)->slots[1] = (void *)ph_addref;
+    vs_meta(p)->slots[2] = (void *)ph_release;
+    vs_meta(p)->def_ret = S_OK;
+    *out = p;
+    return S_OK;
+}
+
 static HRESULT WINAPI dev_create_graphics_pso(void *obj, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,
                                               const GUID *iid, void **out) {
     HRESULT hr = ID3D12Device_CreateGraphicsPipelineState((ID3D12Device *)vs_real(obj), d, iid, out);
@@ -441,6 +498,11 @@ static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
     if (!skip_work(obj)) ID3D12GraphicsCommandList_Dispatch((ID3D12GraphicsCommandList *)vs_real(obj), x, y, z);
 }
 static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *args, UINT64 off, void *cnt, UINT64 coff) {
+    if (is_placeholder_sig(sig)) {
+        LONG k = InterlockedIncrement(&skipped_work);
+        if (vs_should_log(k)) vs_log("d3d12_xs: skipped %ld draws/dispatches (unsupported indirect signature)", k);
+        return;
+    }
     if (!skip_work(obj))
         ID3D12GraphicsCommandList_ExecuteIndirect((ID3D12GraphicsCommandList *)vs_real(obj), sig, n, args, off, cnt, coff);
 }
@@ -641,8 +703,11 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
     vs_meta(dev)->slots[70] = (void *)dev_create_srv_x; /* +0x230 */
     vs_meta(dev)->slots[62] = (void *)dev_create_compute_pso_x; /* +0x1f0 */
     vs_meta(dev)->slots[61] = (void *)dev_probe_61;
-    vs_meta(dev)->slots[74] = (void *)dev_probe_74;
-    vs_meta(dev)->slots[86] = (void *)dev_probe_86;
+    vs_meta(dev)->slots[74] = (void *)dev_register_memory_x;    /* +0x250 */
+    vs_meta(dev)->slots[86] = (void *)dev_create_pso_stream_x;  /* +0x2b0 */
+    vs_meta(dev)->slots[67] = (void *)dev_create_pso_x67;       /* +0x218 */
+    vs_meta(dev)->slots[57] = (void *)dev_create_pso_x67;       /* +0x1c8: same shape (desc, IID_PSO, out) */
+    vs_meta(dev)->slots[41] = (void *)dev_create_command_signature;
     vs_meta(dev)->slots[10] = (void *)dev_create_graphics_pso;
     vs_meta(dev)->slots[11] = (void *)dev_create_compute_pso;
     vs_meta(dev)->slots[127] = (void *)dev_create_committed_resource3; /* +0x3f8 */
