@@ -4,7 +4,7 @@
 # - Wine prefix, driver and shader caches confined to .cache/.
 # - RLIMIT_CORE=0; dies with parent.
 # Usage: scripts/run.sh [--headless] [--timeout SECS] [--] [wine program args...]
-#   default program: $VISPOT_GAME_DIR/game_scarlett_master.exe
+#   default program: G:\game_scarlett_master.exe (G: = game dir, read-only)
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 game="${VISPOT_GAME_DIR:-$(sed -n 's/^VISPOT_GAME_DIR=//p' "$root/.vispot.local" 2>/dev/null)}"
@@ -19,7 +19,7 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
-[ $# -gt 0 ] || set -- "$game/game_scarlett_master.exe"
+[ $# -gt 0 ] || set -- 'G:\game_scarlett_master.exe'
 
 c="$root/.cache"
 mkdir -p "$c"/{wineprefix,pipelines,shaders,driver,saves,logs,run,xdg}
@@ -27,12 +27,15 @@ export WINEPREFIX="$c/wineprefix"
 # Shim DLLs are symlinked into the private prefix's system32 (Wine only
 # consults WINEDLLPATH for names that already exist there).
 sys32="$WINEPREFIX/drive_c/windows/system32"
+# Xbox titles see their package at G:. Map it to the game dir, which bwrap
+# mounts read-only (a symlink inside the private prefix; nothing is copied).
 if [ ! -f "$WINEPREFIX/.vispot-init" ]; then
   WINEDEBUG=-all wineboot -i >/dev/null 2>&1
   # Crashes print a text backtrace instead of opening winedbg's dialog.
   WINEDEBUG=-all wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1
   touch "$WINEPREFIX/.vispot-init"
 fi
+ln -sfn "$game" "$WINEPREFIX/dosdevices/g:"
 shim_overrides=""
 for d in "$root"/target/win64-dlls/*.dll; do
   [ -e "$d" ] || continue
