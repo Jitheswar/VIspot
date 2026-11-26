@@ -43,6 +43,7 @@ Reproduce: `shims/build.sh && scripts/run.sh --timeout 150 2>&1 | grep vispot` (
 | 19 | queue slot 18 called as `hr = q->f(&u64)` | Xbox queue: slot 18 = `GetTimestampFrequency` (desktop 16); hypothesis: Xbox-only 16/17 | mapped; 16/17 logged stubs |
 | 20 | command allocator slot 9 `(callback, ctx)` | Xbox allocator: title callback supplies command-buffer memory | allocators wrapped; callback recorded (backend owns command memory); unwrapped in CreateCommandList(X)/Reset |
 | 21 | title exports `__XMemAllocationHooks__` `{alloc, free}`; dispatches by allocator id `(attrs>>16)&0xff` (D3D = 128) to per-thread handlers | GDK hook mechanism; Xbox D3D runtime allocates descriptor heaps/committed memory through it (soft asserts `0x141cf336c`, `0x14247af2d`) | xmem `XMemAlloc/XMemFree` route through hooks; d3d12_xs does not allocate via XMemAlloc yet |
+| 22a | texture SRVs by VA (`+0x230`) point into title memory pools (the title stores texture data there, Xbox-tiled) | resolve to the implicit buffer over title memory; executor guarded (no VkImage over a buffer) | **open**: per-texture backend images + detile/upload via xg_xs `VispotXGDetileSubresource` |
 | 22 | list slots 71 (`+0x238`), 139 (`+0x458`, E_NOTIMPL -> soft assert), then title hang watchdog (`0x142215c35`, deliberate NULL write) | Xbox list vtable diverges from desktop above slot ~59; 0..81 are forwarded blindly | **next** |
 
 **Rendering status:** no frame yet. Every title pipeline is an UNTRANSLATED placeholder

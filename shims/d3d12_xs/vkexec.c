@@ -435,6 +435,21 @@ static void encode_buffer(vview *v, uint64_t va, uint64_t size) {
 
 /* Image view for binding `b` (0 sampled, 1 storage float, 2 storage r32ui). */
 static void encode_image(vview *v, ID3D12Resource *res, DXGI_FORMAT vf, UINT mip, UINT levels, UINT swz, int storage) {
+    /* Texture views by VA (+0x230) can resolve to the implicit buffer over title
+     * memory; its interop handle is a VkBuffer, never usable as a VkImage. */
+    {
+        D3D12_RESOURCE_DESC rd;
+        void **vt = *(void ***)res;
+        void *fn = abi_original(vt, 10);
+        ((D3D12_RESOURCE_DESC * (WINAPI *)(void *, D3D12_RESOURCE_DESC *))(fn ? fn : vt[10]))(res, &rd);
+        if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || rd.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN) {
+            static volatile LONG n;
+            if (vs_should_log(InterlockedIncrement(&n)))
+                vs_log("d3d12_xs: RDNA2 executor: image view over a buffer resource skipped (texture in title memory)");
+            return;
+        }
+        if (mip >= rd.MipLevels && rd.MipLevels) return;
+    }
     UINT64 handle = 0, off = 0;
     VkFormat rf = VK_FORMAT_UNDEFINED;
     if (FAILED(IOP(PFN_IopResInfo1, IOP_GET_RESOURCE_INFO1)(g.interop, res, &handle, &off, &rf)) || !handle) return;
