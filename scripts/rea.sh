@@ -20,6 +20,9 @@ cleanup() {
     [ -d "$d" ] || continue
     pgrep -f -- "$d" >/dev/null 2>&1 || rm -rf -- "$d"
   done
+  # REA hardcodes a small checkpoint-lease directory under /tmp; remove it
+  # when no Ghidra session is alive (nothing may persist outside the repo).
+  pgrep -f AnalyzeHeadless >/dev/null 2>&1 || rm -rf -- "/tmp/rea-ghidra-checkpoint-leases-$(id -u)"
 }
 trap cleanup EXIT
 # Analyzed programs are checkpointed so the (slow) first import of a large
