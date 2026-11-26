@@ -1,6 +1,6 @@
 # VIspot Architectural Foundation — Version 1.0 (Frozen)
 
-> **Status**: **Foundation v1.0 (Frozen)**. Engineering principles, subsystem responsibilities, hard rules, licensing boundaries, and quality gates are locked. Provisional and blocked technical choices remain **explicitly adaptable** to empirical evidence collected at early roadmap gates.
+> **Status**: **Foundation v1.0 (Frozen)**, extended with a first-class offline shader precompilation and GPU pipeline cache warming subsystem. Engineering principles, subsystem responsibilities, hard rules, licensing boundaries, and quality gates are locked. Provisional and blocked technical choices remain **explicitly adaptable** to empirical evidence collected at early roadmap gates.
 
 ---
 
@@ -42,21 +42,49 @@
 |            |         |-- xg_xs.dll       (TilingBackend/addrlib)  |
 |            |         |-- XCRDAPI.dll     (Generic DirectStorage)  |
 |            |         |-- d3d12_xs.dll    (D3D12Backend)           |
-|            |         |     +-- ShaderTranslator -> .cache/shaders |
+|            |         |     +-- ShaderTranslator <-> .cache/shaders|
+|            |         |     +-- vkd3d-proton.cache / VkPipelineCache
 |            |         |-- xgameruntime / libHttpClient / WS2_32    |
 |            |         |     (Fail-closed offline & .cache/saves)   |
 |            |         +-- AcpHal / chad / xapu / GameInput         |
++-------------------------------------------------------------------+
+| Offline Precompiler & Cache Warmer (`vispot precompile`)          |
+|  +-- RO scan (`shaders.rpf`, FidelityFX, BVH) -> `vispot-rdna2` / |
+|      `dxil-spirv` -> `spirv-val` -> headless Vulkan `VkPipelineCache`
+|      + runtime miss capture persisted in `.cache/pipelines/`      |
 +-------------------------------------------------------------------+
 ```
 
 - **Filesystem Ownership**:
   - `VISPOT_GAME_DIR`: **Strictly read-only** (`O_RDONLY`), resolved via `vispot::resolve_game_dir()`. Zero writes, copies, or bulk archive unpacking.
-  - `.cache/`: Owns all mutable runtime state (`wineprefix/`, `shaders/`, `pipelines/`, `saves/`, `logs/`), gitignored.
+  - `.cache/`: Owns all mutable runtime and driver cache state (`wineprefix/`, `shaders/`, `pipelines/`, `driver/`, `saves/`, `logs/`), gitignored. Launcher sets `VKD3D_SHADER_CACHE_PATH`, `__GL_SHADER_DISK_CACHE_PATH`, `MESA_SHADER_CACHE_DIR`, and `XDG_CACHE_HOME` inside `.cache/` so driver/runtime caches never spill into `$HOME`.
 - **Frozen Subsystem Contracts**:
   - `ShaderTranslator`: `(blob: &[u8], reflection: &ShaderMetadata) -> Result<TranslatedSpirv, ShaderError>`. Allows `vispot-rdna2`, `dxil-spirv`, or native FSR replacements per shader/middleware without modifying `d3d12_xs` core.
   - `PhysicalMemoryBackend`: Abstracts `xmem.dll` virtual reservation, commit, and scatter-aliasing (`VirtualAlloc2`/`MapViewOfFile3` primary; `memfd_create`/`mmap` Unixlib fallback).
   - `D3D12Backend`: Abstracts `d3d12_xs.dll` over `vkd3d-proton` (with dynamic discrete-first GPU selection and `VK_EXT_memory_budget` residency management) or an alternate Vulkan backend if the `vkd3d-proton` PoC fails.
   - `XCRDAPI.dll` (`DStorageGetFactory`): Generic GDK async file-range reader decoupled from `RPF9` internals, reusable for future GDK titles.
+
+---
+
+## 3a. Offline Shader Precompilation & GPU Pipeline Cache Warming Subsystem
+
+To eliminate runtime shader compilation stalls and loading hitches without adding unnecessary dependencies or databases, VIspot treats offline precompilation and runtime miss capture as a unified two-tier caching pipeline stored inside `.cache/`:
+
+1. **Discovery, Translation, Optimization & Validation (Pre-Launch)**:
+   - Scans all accessible read-only shader sources in `VISPOT_GAME_DIR`: `shaders.rpf` (via `vispot-rpf` in-memory TOC), `amd_fidelityfx_upscaler_xbox.dll` (`29` `FSPX`/`ACCC` shaders), `XboxBvhBuilder.dll` (`52` SM 6.5 `DXIL` shaders via `dxil-spirv`), and embedded exe `DXBC` blobs.
+   - Translates RDNA2 -> SPIR-V (`vispot-rdna2`) / DXIL -> SPIR-V (`dxil-spirv`), applies lightweight SPIR-V optimization, validates every shader with `spirv-val --target-env vulkan1.3`, and persists validated modules + `PSV0`/`RTS0` binding metadata in `.cache/shaders/` via atomic write-then-rename.
+2. **Native Vulkan Pipeline Precompilation & VKD3D-Proton Reuse**:
+   - **Pre-launch warming**: Opens a headless Vulkan 1.3 device on the dynamically selected GPU and precompiles all discoverable compute pipelines (`FSPX`/`ACCC` + `shaders.rpf` compute shaders with intact `RTS0` layouts) and statically discoverable graphics pipeline states into `.cache/pipelines/` (`VkPipelineCache` serialized via `vkGetPipelineCacheData`) and `vkd3d-proton`'s native cache (`VKD3D_SHADER_CACHE_PATH=.cache/pipelines/`).
+   - **Runtime miss capture & persistence**: Graphics PSO state permutations whose RTV/DSV formats, blend/rasterizer states, or dynamic states are only known at runtime are compiled on first encounter via `vkd3d-proton`'s cache (`vkd3d-proton.cache` + `VkPipelineCache`) and persisted immediately (both the driver cache and a compact PSO state record in `.cache/pipelines/`) so subsequent launches prewarm or hit them immediately without stuttering.
+3. **Parallel, Incremental, Resumable & Hardware-Adaptive Execution**:
+   - Worker concurrency scales dynamically from `available_parallelism()` and available host memory/`VK_EXT_memory_budget`.
+   - Atomic `.tmp -> final` writes plus a lightweight append/checkpoint manifest enable instant resume after interruption and skip already-valid shaders/PSOs on incremental runs. Single-shader errors are logged and skipped without aborting the batch.
+4. **Automatic Cache Invalidation**:
+   - **SPIR-V cache key**: `(game_content_fingerprint, shader_hash, rts0_hash, translator_abi_version, spirv_target_env)`.
+   - **Driver pipeline cache key**: `(vendorID, deviceID, driverVersion, pipelineCacheUUID, vkd3d_proton_commit_sha, pipeline_config_hash)`.
+   - Any mismatch in game content, GPU, Vulkan driver, translator version, or pipeline configuration automatically invalidates and rebuilds only the affected cache tier.
+5. **Observability (`vispot precompile`)**:
+   - Reports real-time progress (`completed / total`, throughput), cache statistics (hits, newly translated, driver-precompiled, runtime-captured misses, disk footprint), invalidation causes, and per-shader failure reports (source container, shader hash, stage, diagnostic) in `.cache/logs/`.
 
 ---
 
@@ -70,7 +98,7 @@
 | Licensing & reuse matrix (`wine` `LGPL-2.1+`, `gamescope` `BSD-2`, `vkd3d-proton` `LGPL-2.1+`, `dxil-spirv`/`addrlib` `MIT`, `rspirv` `MIT`/`Apache-2.0`) | **Verified** | Verified upstream licenses; zero `GPL-2.0+` (`shadPS4`) or `LGPL-3.0` (`WinDurango`) code copied. | Complete. |
 | `wine-11.20` + `/dev/ntsync` + `WINEDLLPATH` host | **Provisional** | Verified installed (`winewayland.so`, `VirtualAlloc2`, `MapViewOfFile3`, `/dev/ntsync`). | Steps 3 & 6: adapt if Wine memory/ABI blocks boot. |
 | `gamescope` nested crash wall (`--display-mode=gamescope\|wayland`) | **Provisional** | Installed with WSI layer; NVIDIA/Hyprland sync behavior untested. | Step 3: benchmark vs direct `winewayland.so`. |
-| Clean-room `vispot-rdna2` (`RDNA2 -> SPIR-V` + `PSV0`/`RTS0`) | **Provisional** | `FSPX` + `gfx1030` validated; semantic fidelity unverified. | Step 2: `spirv-val` + headless Vulkan compute parity. |
+| `vispot-rdna2` + `XboxBvhBuilder` (`dxil-spirv`) offline shader precompilation & validation | **Provisional** | `FSPX` + `gfx1030` validated; SM 6.5 DXIL in `XboxBvhBuilder.dll`; `VKD3D_SHADER_CACHE_PATH` + `VkPipelineCache` standard. | Steps 2 & 7: verify `spirv-val`, headless Vulkan precompile (`VkPipelineCache`), and `vkd3d-proton` cache sharing. |
 | Minimal-patch `vkd3d-proton` SPIR-V injection | **Provisional** | `dxil-spirv` + `VK_KHR_acceleration_structure` present; `RTS0` binding hook unprototyped. | Step 7 PoC: switch/wrap if upstream coupling is brittle. |
 | `xmem` (`VirtualAlloc2`/`MapViewOfFile3`) & `xg_xs` (`Mesa addrlib`) | **Provisional** | Wine exports verified; scatter-aliasing & invoked `XG` tiling modes unknown. | Steps 5–6: swap to `memfd` Unixlib or skip `addrlib` if linear-only. |
 | `shaders.rpf` (`RPF9`) in-archive shader container format | **Blocked** | `9FPR` header + parser offsets (`0x140fc15d9`, `0x141fb1a19`) located; payload encrypted/compressed. | Step 1: decode `RPF9` TOC & sample blobs in memory. |
@@ -83,8 +111,9 @@
 - **Observed Host Baseline** *(informational only, never hardcoded in code)*: `13th Gen Intel Core i5-13450HX` (16 threads), `GPU0` Intel UHD (`0x8086:0xa78b`, Mesa `26.2.5`), `GPU1` NVIDIA RTX 3050 6GB Laptop (`0x10de:0x25ec`, driver `615.78.8.0`, Vulkan `1.4.351`), Hyprland (`WAYLAND_DISPLAY=wayland-1`), kernel `7.2.15-4-omarchy` (`/dev/ntsync`).
 - **Acceptance Criteria**:
   1. **Correctness**: `cargo test` green; all translated shaders pass `spirv-val --target-env vulkan1.3` and headless Vulkan compute/graphics reference tests; zero silently dropped shaders.
-  2. **Stability & Isolation**: Hyprland/Xwayland remain unaffected on synthetic `SIGSEGV`/`SIGKILL` of the game; zero outbound network sockets.
-  3. **Playable Performance**: `1920x1080` configurable output targeting **`>= 60.0 FPS` desired (`<= 16.7 ms` median) and `>= 30.0 FPS` minimum (`<= 33.3 ms` median)** in **active in-world gameplay** (with full world streaming and all encountered shaders compiled), warm shader cache eliminating repeat compilation on revisited areas, and zero VRAM budget thrashing/OOM under `VK_EXT_memory_budget` (verified via `MangoHud` CSV telemetry).
+  2. **Precompilation & Cache Warming**: `vispot precompile` discovers, translates, validates, and precompiles all accessible shaders and statically discoverable pipelines before launch with progress, stats, failure reporting, resumability, and automatic invalidation; runtime PSO misses are persisted across launches and no driver/shader caches leak outside `.cache/`.
+  3. **Stability & Isolation**: Hyprland/Xwayland remain unaffected on synthetic `SIGSEGV`/`SIGKILL` of the game; zero outbound network sockets.
+  4. **Playable Performance**: `1920x1080` configurable output targeting **`>= 60.0 FPS` desired (`<= 16.7 ms` median) and `>= 30.0 FPS` minimum (`<= 33.3 ms` median)** in **active in-world gameplay** (with full world streaming and all encountered shaders compiled), pre-warmed shader/pipeline caches eliminating runtime compile stalls and loading delays, and zero VRAM budget thrashing/OOM under `VK_EXT_memory_budget` (verified via `MangoHud` CSV telemetry).
 - **Reproducible Builds**: Pinned `Cargo.lock` and exact commit SHAs for any external C/C++ submodules; all artifacts isolated inside `target/` and `.cache/`.
 
 ---

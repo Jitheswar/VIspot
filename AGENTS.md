@@ -1,6 +1,6 @@
 # AGENTS.md — VIspot
 
-> **Architectural Foundation v1.0 (Frozen)**: Engineering principles, subsystem boundaries, hard rules, licensing constraints, and quality requirements are frozen ([analysis/architecture.md](file:///home/jitheswar/Projects/VIspot/analysis/architecture.md)). Provisional and blocked technical choices remain adaptable to empirical evidence at their roadmap gates.
+> **Architectural Foundation v1.0 (Frozen)**: Engineering principles, subsystem boundaries, hard rules, licensing constraints, and quality requirements are frozen ([analysis/architecture.md](file:///home/jitheswar/Projects/VIspot/analysis/architecture.md)), extended with offline shader precompilation and GPU pipeline cache warming. Provisional and blocked technical choices remain adaptable to empirical evidence at their roadmap gates.
 
 ## Project Goal & Architecture
 
@@ -19,19 +19,23 @@ Because Xbox Series X|S uses an AMD Zen 2 x86-64 CPU, **no CPU translation or re
 3. **Clean-Room RDNA2 Shader Translation (`vispot-rdna2`: `RDNA2 -> SPIR-V`)** *(Provisional)*:
    - Main game and FidelityFX shaders ship as native Scarlett RDNA2 (`gfx1030`) binaries (`ACCC`/`FSPX` v1 with ISA at `sec[2]+0x24`, stripped `DXIL`+`NOBC`+`PRIV`, and `RPF9`-packed `shaders.rpf`), not portable DXIL/DXBC.
    - **Licensing Rule**: `shadPS4` is `GPL-2.0+` — **never copy `shadPS4` source code**. Implement `vispot-rdna2` cleanly (`MIT`/`Apache-2.0`) using `rspirv`, intact `DXBC` `PSV0`/`RTS0`/`ISG1`/`OSG1` reflection, and offline-only `LLVM AMDGPU` (`Apache-2.0 WITH LLVM-exception`) decoding tests (never link LLVM at runtime).
-   - Validate emitted shaders with both `spirv-val --target-env vulkan1.3` **and** headless Vulkan compute/graphics reference tests, caching SPIR-V + `VkPipelineCache` in `.cache/shaders/`.
+   - Validate emitted shaders with both `spirv-val --target-env vulkan1.3` **and** headless Vulkan compute/graphics reference tests, caching SPIR-V + `VkPipelineCache` in `.cache/shaders/` and `.cache/pipelines/`.
    - Behind the `ShaderTranslator` trait, `amd_fidelityfx_upscaler_xbox.dll` can translate via `vispot-rdna2` or route to native PC FidelityFX FSR 2/3.
-4. **Xbox Memory, Tiling, Runtime & Generic DirectStorage (`xmem`, `xg_xs`, `XCRDAPI`, `xgameruntime`)**:
+4. **Offline Shader Precompilation & GPU Pipeline Cache Warming (`vispot precompile`)**:
+   - **Pre-Launch Warming**: Discovers all accessible shaders (`shaders.rpf`, `amd_fidelityfx_upscaler_xbox.dll`, `XboxBvhBuilder.dll`, embedded `DXBC` blobs) read-only from `VISPOT_GAME_DIR`, translates/optimizes/validates them in parallel (`available_parallelism()`-scaled), and precompiles discoverable compute and static graphics pipelines through the native Vulkan driver into `.cache/pipelines/` (`VkPipelineCache`) and `vkd3d-proton`'s cache (`VKD3D_SHADER_CACHE_PATH=.cache/pipelines/`).
+   - **Resumable, Invalidation-Safe & Self-Contained**: Uses atomic write-then-rename + checkpoint manifest for resume/incremental runs, reports progress, cache stats, and per-shader failures, and invalidates automatically on game content, GPU/driver (`vendorID`, `deviceID`, `driverVersion`, `pipelineCacheUUID`), translator ABI, or pipeline-config changes.
+   - **Runtime Miss Capture & Zero Home Spillover**: Runtime-only PSO permutations discovered during gameplay are compiled once via `vkd3d-proton` and persisted to `.cache/pipelines/` for subsequent launches. Launcher sets `VKD3D_SHADER_CACHE_PATH`, `__GL_SHADER_DISK_CACHE_PATH`, `MESA_SHADER_CACHE_DIR`, and `XDG_CACHE_HOME` inside `.cache/` so zero driver caches leak outside the repo.
+5. **Xbox Memory, Tiling, Runtime & Generic DirectStorage (`xmem`, `xg_xs`, `XCRDAPI`, `xgameruntime`)**:
    - `xmem.dll` *(Provisional)*: `PhysicalMemoryBackend` implemented via `VirtualAlloc2` + `MapViewOfFile3` (`MEM_REPLACE_PLACEHOLDER`) (clean-room; do not copy `LGPL-3.0` `WinDurango` code), with a Linux `memfd_create`/`mmap` Unixlib fallback if needed.
    - `xg_xs.dll` *(Provisional)*: Integrates `Mesa src/amd/addrlib` (`MIT`, commit-pinned) only if non-linear `gfx10` tiling modes are invoked at boot; otherwise clean-room linear/pitch math.
    - `XCRDAPI.dll` (`DStorageGetFactory`): **Generic GDK DirectStorage shim** decoupled from `vispot-rpf` (reusable for future GDK games), scaling worker threads dynamically from `available_parallelism()` and reading `VISPOT_GAME_DIR` read-only.
    - `vispot-rpf`: Standalone in-memory `RPF9` reader/analysis crate for `shaders.rpf` inspection without bulk extraction.
    - `xgameruntime.dll` (loaded via `LoadLibraryW`): GDK lifecycle/save/UI stubs backed by `.cache/saves/`.
-5. **Audio, Input & Guaranteed Offline Operation**:
+6. **Audio, Input & Guaranteed Offline Operation**:
    - `AcpHal.dll`, `chad.dll`, `xapu.dll` -> PipeWire / `FAudio` (`XAudio2_9.dll`); `GameInput.dll` (`Ordinal#1`) -> Wine `XInput`/RawInput or Linux `evdev`.
    - Stub `libHttpClient.GDK.dll`, `XCurl.dll`, `WINHTTP.dll`, `WS2_32.dll`, and PSM/Xbox Live/Store calls to fail closed offline with zero outbound sockets. **Never contact Microsoft or game servers.**
-6. **Target Quality & Performance (`1080p @ 60 FPS Desired / 30 FPS Minimum In-Game, Full Shaders`)**:
-   - Configurable output (default `1920x1080`) targeting **`>= 60.0 FPS` desired (`<= 16.7 ms` median)** and **`>= 30.0 FPS` minimum (`<= 33.3 ms` median)** in active in-world gameplay (not menus/cutscenes), with full world streaming, all encountered shaders translated and semantically validated, warm shader caching eliminating repeat compile stutter on revisited areas, and zero `VK_EXT_memory_budget` thrashing/OOM.
+7. **Target Quality & Performance (`1080p @ 60 FPS Desired / 30 FPS Minimum In-Game, Full Shaders`)**:
+   - Configurable output (default `1920x1080`) targeting **`>= 60.0 FPS` desired (`<= 16.7 ms` median)** and **`>= 30.0 FPS` minimum (`<= 33.3 ms` median)** in active in-world gameplay (not menus/cutscenes), with full world streaming, all encountered shaders translated and semantically validated, pre-warmed shader/pipeline caches (plus persisted runtime PSO misses) eliminating repeat compile stutter and loading delays, and zero `VK_EXT_memory_budget` thrashing/OOM.
 
 ---
 
@@ -103,8 +107,8 @@ Advance only when the prerequisite exit gate passes. Adapt or reorder steps if e
 
 1. **`RPF9` (`9FPR`) Reverse Engineering & In-Memory Reader (`vispot-rpf`)** *(Resolves Blocked `shaders.rpf`)*
    - *Gate*: Unit-tested in-memory TOC parser + decompressor verified on `shaders.rpf` headers/sample blobs (no bulk extraction); confirms exact in-archive shader container format.
-2. **Clean-Room RDNA2 (`gfx1030`) -> SPIR-V Shader Lifter (`vispot-rdna2`)** *(Validates Provisional Shader Architecture)*
-   - *Gate*: Translates `amd_fidelityfx_upscaler_xbox.dll`'s 29 `FSPX`/`ACCC` shaders + sample `shaders.rpf` shaders (zero GPL code), passes `spirv-val --target-env vulkan1.3` and headless Vulkan compute reference tests, and hits `.cache/shaders/`.
+2. **Clean-Room RDNA2 (`gfx1030`) -> SPIR-V Shader Lifter & Offline Precompiler (`vispot-rdna2` / `vispot precompile`)** *(Validates Provisional Shader Architecture)*
+   - *Gate*: Parallel, incremental, resumable offline precompiler translates `amd_fidelityfx_upscaler_xbox.dll`'s 29 `FSPX`/`ACCC` shaders + sample `shaders.rpf` shaders (and `XboxBvhBuilder.dll` DXIL via `dxil-spirv`) with zero GPL code, passes `spirv-val --target-env vulkan1.3` and headless Vulkan compute reference tests, prewarms `.cache/shaders/` + `.cache/pipelines/` (`VkPipelineCache`), invalidates cleanly on key mismatch, and reports progress/stats/failures.
 3. **Crash-Isolated Launcher (`vispot-launcher`: `wine-11.20` + `gamescope`/`winewayland.so` + `/dev/ntsync`)** *(Validates Provisional Host & Isolation)*
    - *Gate*: Launches a minimal `win64` test PE DLL via `WINEDLLPATH` inside `gamescope` (`DISPLAY` unset, `RLIMIT_CORE=0`, `.cache/wineprefix`, clean `SIGTERM`/`SIGKILL` containment) and benchmarks `gamescope` vs direct `winewayland.so` stability on Hyprland.
 4. **Offline Network & Runtime Stubs (`libHttpClient.GDK`, `XCurl`, `WINHTTP`, `WS2_32`, `xgameruntime`, `psm`)**
@@ -114,15 +118,15 @@ Advance only when the prerequisite exit gate passes. Adapt or reorder steps if e
 6. **Boot-to-First-GPU-Call Trace & `d3d12_xs` COM Surface Audit** *(Resolves Blocked `d3d12_xs` COM Delta)*
    - *Gate*: `game_scarlett_master.exe` executes read-only under `vispot-launcher` up to `D3D12XboxCreateDevice` / `DStorageGetFactory`, producing a complete ordered log of missing APIs, `GetProcAddress` probes, and `d3d12_xs` COM vtable calls.
 7. **`vkd3d-proton` Minimal-Hook PoC & `d3d12_xs.dll` Core** *(Validates Provisional `vkd3d-proton` Contract; depends on #2, #5, #6)*
-   - *Gate*: Commit-pinned `vkd3d-proton` proves minimal SPIR-V + `RTS0` injection renders cleanly on the dynamically ranked discrete GPU while respecting `VK_EXT_memory_budget`; `CreatePipelineStateX` + `VkPipelineCache` operational.
+   - *Gate*: Commit-pinned `vkd3d-proton` proves minimal SPIR-V + `RTS0` injection renders cleanly on the dynamically ranked discrete GPU while respecting `VK_EXT_memory_budget`; `VKD3D_SHADER_CACHE_PATH`, `__GL_SHADER_DISK_CACHE_PATH`, and `MESA_SHADER_CACHE_DIR` stay inside `.cache/`; `CreatePipelineStateX` + `VkPipelineCache` warm hits and runtime PSO miss persistence operational.
 8. **Generic `XCRDAPI.dll` (`DStorageGetFactory`) Async Streaming** *(depends on #7)*
    - *Gate*: Generic GDK DirectStorage worker pool (sized from `available_parallelism()`) + transfer queue streams `.rpf` byte ranges without blocking render threads.
-9. **Full RDNA2 Shader Coverage, `XboxBvhBuilder` & FidelityFX** *(depends on #2, #7)*
-   - *Gate*: All encountered in-world shaders translated and semantically validated; `XboxBvhBuilder.dll` validated via `dxil-spirv` + `VK_KHR_acceleration_structure`; FidelityFX upscaling verified at target resolution.
+9. **Full RDNA2 Shader Coverage, Precompile Corpus, `XboxBvhBuilder` & FidelityFX** *(depends on #2, #7)*
+   - *Gate*: `vispot precompile` warms all accessible game shaders & discoverable compute/graphics pipelines before launch; zero silently skipped shaders across in-world rendering; runtime PSO misses persist for subsequent launches; `XboxBvhBuilder.dll` validated via `dxil-spirv` + `VK_KHR_acceleration_structure`; FidelityFX upscaling verified at target resolution.
 10. **Audio & Video (`AcpHal`, `chad`, `xapu`, `XAudio2_9`, `Bink2Scarlett`, `MFPlat`)** *(depends on #6)*
     - *Gate*: PipeWire audio output + Bink/MF video playback verified without A/V desync or thread starvation.
 11. **Input (`GameInput.dll`) & Hardware-Adaptive Acceptance Profiling** *(depends on #8, #9, #10)*
-    - *Gate*: Active in-world gameplay verified at `1920x1080` with `MangoHud` CSV telemetry confirming **`>= 30.0 FPS` minimum (`<= 33.3 ms`)** and profiling toward **`60.0 FPS` desired (`<= 16.7 ms`)**, warm shader caching eliminating repeat compile stutter on revisited areas, zero silently skipped shaders, and stable VRAM within `VK_EXT_memory_budget`.
+    - *Gate*: Active in-world gameplay verified at `1920x1080` with `MangoHud` CSV telemetry confirming **`>= 30.0 FPS` minimum (`<= 33.3 ms`)** and profiling toward **`60.0 FPS` desired (`<= 16.7 ms`)**, pre-warmed + persisted shader/pipeline caches eliminating repeat compile stutter and loading delays on subsequent launches, zero driver caches outside `.cache/`, zero silently skipped shaders, and stable VRAM within `VK_EXT_memory_budget`.
 
 ---
 
