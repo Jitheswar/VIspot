@@ -1,0 +1,7 @@
+[package]
+name = "vispot"
+version = "0.1.0"
+edition = "2024"
+description = "VIspot: Native Linux compatibility and translation runtime for an Xbox Series X|S (GDK) game"
+
+[dependencies]

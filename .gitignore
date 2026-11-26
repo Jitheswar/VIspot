@@ -1,0 +1,8 @@
+.vispot.local
+target/
+.cache/
+*.exe
+*.dll
+*.rpf
+*.xvd
+*.bin
