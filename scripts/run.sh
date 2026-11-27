@@ -54,7 +54,10 @@ if [ "$(cat "$WINEPREFIX/.vispot-init" 2>/dev/null)" != "$prefix_version" ]; the
 fi
 ln -sfn "$game" "$WINEPREFIX/dosdevices/g:"
 shim_overrides=""
-for d in "$root"/target/win64-dlls/*.dll; do
+# VISPOT_DLL_DIR (e.g. a bisect worktree's target/win64-dlls) overrides the shim
+# DLL directory for this run; the symlinks are re-pointed on every run.
+dll_dir="${VISPOT_DLL_DIR:-$root/target/win64-dlls}"
+for d in "$dll_dir"/*.dll; do
   [ -e "$d" ] || continue
   b="$(basename "$d")"
   ln -sfn "$d" "$sys32/$b"
