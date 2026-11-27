@@ -136,7 +136,7 @@ struct vkx_heap {
     ID3D12Resource *gfx_mirror;
     uint32_t *gfx_map;
     uint64_t gfx_va;
-    volatile LONG gfx_ring_next; /* raw-table ring after the n heap slots (resource heaps) */
+    volatile LONG gfx_ring_next; /* per-draw data after the n heap slots (resource heaps) */
     ID3D12Resource *mirror;
     uint8_t *map;
     uint64_t mirror_va;
@@ -719,6 +719,7 @@ static int check_va_is_bda(ID3D12Resource *res, uint64_t va) {
  * become backend device addresses, T#s become {shader-visible index, class}. */
 #define GFX_RING_SLOTS 65536u
 #define GFX_RAW_TABLE_SLOTS 8u
+_Static_assert(GFX_RING_SLOTS % GFX_RAW_TABLE_SLOTS == 0, "raw table ring alignment");
 static int raw_readable(const void *p, size_t n) {
     MEMORY_BASIC_INFORMATION mbi;
     const uint8_t *a = p, *end = a + n;
@@ -764,7 +765,12 @@ static void raw_vsharp(uint32_t *w) {
                    f ? f[2] : -1, f ? f[3] : -1, f ? f[4] : -1, f ? f[5] : -1, f ? f[6] : -1, f ? f[7] : -1);
         }
     }
-    if (!t) return;
+    if (!t || (t >> 48)) {
+        /* A title VA that could not be imported is not a Vulkan BDA. Make
+         * this a zero-length view so lifted buffer accesses are suppressed. */
+        memset(w, 0, 4 * sizeof *w);
+        return;
+    }
     w[0] = (uint32_t)t;
     w[1] = (w[1] & 0xffff0000u) | (uint32_t)(t >> 32 & 0xffff);
 }
@@ -811,14 +817,18 @@ void vkx_raw_trace_submit(void) {
         vs_log("d3d12_xs:   @%#x %08x %08x %08x %08x %08x %08x %08x %08x", k * SLOT, src[8 * k], src[8 * k + 1],
                src[8 * k + 2], src[8 * k + 3], src[8 * k + 4], src[8 * k + 5], src[8 * k + 6], src[8 * k + 7]);
 }
+static uint64_t reserve_graphics_data(vkx_heap *h) {
+    uint32_t at = (uint32_t)InterlockedAdd(&h->gfx_ring_next, GFX_RAW_TABLE_SLOTS) - GFX_RAW_TABLE_SLOTS;
+    return ((uint64_t)h->n + at % GFX_RING_SLOTS) * SLOT;
+}
+
 /* Returns the mirror byte offset of the translated copy, or UINT64_MAX. */
 static uint64_t raw_table(vkx_heap *h, uint64_t va) {
     va = raw_cpu_of(va, GFX_RAW_TABLE_SLOTS * SLOT);
     const uint32_t *src = (const uint32_t *)(uintptr_t)va;
     if (!h->gfx_map || !va || va % 16) return UINT64_MAX;
-    uint32_t at = (uint32_t)InterlockedAdd(&h->gfx_ring_next, GFX_RAW_TABLE_SLOTS) - GFX_RAW_TABLE_SLOTS;
-    at %= GFX_RING_SLOTS - GFX_RAW_TABLE_SLOTS;
-    uint32_t *dst = h->gfx_map + ((uint64_t)h->n + at) * (SLOT / sizeof *dst);
+    uint64_t offset = reserve_graphics_data(h);
+    uint32_t *dst = h->gfx_map + offset / sizeof *dst;
     static volatile LONG images, missing, dumped;
     if (GetEnvironmentVariableA("VISPOT_RAW_TABLE_TRACE", NULL, 0) && InterlockedIncrement(&dumped) <= 3) {
         raw_trace_va = va;
@@ -859,7 +869,7 @@ static uint64_t raw_table(vkx_heap *h, uint64_t va) {
         }
         memcpy(dst + 8 * k, w, sizeof w);
     }
-    return ((uint64_t)h->n + at) * SLOT;
+    return offset;
 }
 
 static uint64_t materialize_gfx(vkx_heap *h) {
@@ -1354,6 +1364,7 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
     uint32_t pc[GFX_PUSH_WORDS] = {0};
     int need_heap[2] = {0};
     uint64_t raw_off[MAX_ROOT] = {0}; /* mirror offset + 1 of a translated raw table */
+    uint64_t constants_va[MAX_ROOT] = {0};
     for (UINT stage = 0; stage < 2; ++stage) {
         uint32_t *user = pc + 4 + stage * GFX_USER_WORDS;
         for (UINT reg = 0; reg < GFX_USER_WORDS; ++reg) {
@@ -1365,8 +1376,45 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
             const uint64_t arg = s->gfx_args[param].value;
             if (kind == GFX_ROOT_CBV || kind == GFX_ROOT_VSHARP) {
                 UINT words = kind == GFX_ROOT_VSHARP ? 4 : 2;
-                if (type < GFX_ARG_CBV || type > GFX_ARG_UAV || !arg || (arg >> 48) || reg + words > GFX_USER_WORDS)
+                uint64_t written = s->gfx_args[param].written;
+                if (type == GFX_ARG_CONSTANTS && written && reg + words <= GFX_USER_WORDS) {
+                    /* A shader can access a root-constant block through a
+                     * buffer binding. Snapshot its payload when recording. */
+                    UINT bytes = (64 - __builtin_clzll(written)) * sizeof(uint32_t);
+                    if (!constants_va[param]) {
+                        vkx_heap *h = s->gfx_heaps[0] ? s->gfx_heaps[0] : g.null_heap;
+                        if (!materialize_gfx(h)) return gfx_skip("root constant upload unavailable", param);
+                        uint64_t off = reserve_graphics_data(h);
+                        uint32_t *dst = h->gfx_map + off / sizeof *dst;
+                        _Static_assert(GFX_RAW_TABLE_SLOTS * SLOT >= 64 * sizeof(uint32_t), "root constant block size");
+                        memset(dst, 0, bytes);
+                        for (uint64_t mask = written; mask; mask &= mask - 1) {
+                            UINT bit = __builtin_ctzll(mask);
+                            dst[bit] = s->gfx_args[param].words[bit];
+                        }
+                        constants_va[param] = h->gfx_va + off;
+                    }
+                    uint64_t va = constants_va[param];
+                    if (va >> 48) return gfx_skip("root constant address out of range", param);
+                    user[reg] = (uint32_t)va;
+                    user[reg + 1] = (uint32_t)(va >> 32);
+                    if (words == 4) {
+                        user[reg + 2] = bytes;
+                        user[reg + 3] = 0x31016facu;
+                    }
+                    static volatile LONG uploads;
+                    VS_LOG_ONCE_PER_POW2(uploads, "d3d12_xs: hybrid root constant block (param %u, %u bytes)",
+                                        param, bytes);
+                    continue;
+                }
+                if (type < GFX_ARG_CBV || type > GFX_ARG_UAV || !arg || (arg >> 48) || reg + words > GFX_USER_WORDS) {
+                    static volatile LONG missing;
+                    VS_LOG_ONCE_PER_POW2(missing,
+                        "d3d12_xs: hybrid root argument param %u stage %u SGPR %u kind %u type %u value %#llx mask %#llx",
+                        param, stage, reg, kind, type, (unsigned long long)arg,
+                        (unsigned long long)s->gfx_args[param].written);
                     return gfx_skip("root address unavailable", param);
+                }
                 user[reg] = (uint32_t)arg;
                 user[reg + 1] = (uint32_t)(arg >> 32);
                 if (words == 4) {
