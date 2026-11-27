@@ -69,6 +69,8 @@ void desc_create_dsv(void *res, const D3D12_DEPTH_STENCIL_VIEW_DESC *d, uint64_t
 void desc_create_sampler(const D3D12_SAMPLER_DESC *d, uint64_t h);
 uint64_t desc_resolve_cpu(uint64_t h);
 void *desc_resource_of_cpu(uint64_t h);
+/* VA span touched by queue page-mapping updates (d3d12_xs.c); not imported as backend heaps. */
+extern volatile uint64_t page_view_lo, page_view_hi;
 uint32_t desc_format_of_cpu(uint64_t h);
 uint32_t desc_raw_texture_index(uint64_t gpu_start, ID3D12Resource *res);
 uint32_t desc_raw_view_index(uint64_t gpu_start, uint32_t id);

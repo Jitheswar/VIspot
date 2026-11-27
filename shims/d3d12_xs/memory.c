@@ -66,6 +66,10 @@ static heap_ent *heap_for(const uint8_t *va, uint64_t size) {
     for (unsigned i = 0; i < nheaps; i++)
         if (va >= heaps[i].base && va + size <= heaps[i].base + heaps[i].size) return &heaps[i];
     if (!dev13 || nheaps >= MAX_HEAPS) return NULL;
+    /* Pages mapped by the queue page-mapping update alias the streaming pool;
+     * importing them as backend host memory makes the NVIDIA driver fault
+     * (integer divide by zero). Keep the pre-mapping behaviour there. */
+    if ((uint64_t)(uintptr_t)va >= page_view_lo && (uint64_t)(uintptr_t)va < page_view_hi) return NULL;
     void *base = NULL;
     uint64_t len = 0;
     if (!(mapped_run && mapped_run(va, &base, &len))) {
@@ -162,7 +166,18 @@ static LONG texture_hook_index(void *res) {
 static uint64_t WINAPI res_gpu_va(void *res) {
     LONG i = texture_hook_index(res);
     uint64_t va = i >= 0 ? texture_hooks[i].gpu_va(res) : 0;
-    return va ? va : get_texture_placement(res).va;
+    if (!va) va = get_texture_placement(res).va;
+    if (!va) { /* a texture with no title memory: Xbox callers treat this as a CPU address */
+        static volatile LONG n;
+        LONG k = InterlockedIncrement(&n);
+        if (vs_should_log(k)) {
+            D3D12_RESOURCE_DESC d;
+            ((ID3D12Resource *)res)->lpVtbl->GetDesc((ID3D12Resource *)res, &d);
+            vs_log("d3d12_xs: GetGPUVirtualAddress of texture %p (%llux%u fmt %u) without title memory -> 0 #%ld caller=%p",
+                   res, (unsigned long long)d.Width, d.Height, d.Format, k, __builtin_return_address(0));
+        }
+    }
+    return va;
 }
 
 static HRESULT WINAPI res_map(void *res, UINT subresource, const D3D12_RANGE *read, void **data) {
@@ -171,8 +186,14 @@ static HRESULT WINAPI res_map(void *res, UINT subresource, const D3D12_RANGE *re
         void *ptr = (void *)(uintptr_t)placement.va;
         MEMORY_BASIC_INFORMATION mbi;
         if (!VirtualQuery(ptr, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
-            (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+            (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+            static volatile LONG n;
+            LONG k = InterlockedIncrement(&n);
+            if (vs_should_log(k))
+                vs_log("d3d12_xs: Map of placed texture %p at %p: memory not committed (state %#lx prot %#lx) #%ld caller=%p",
+                       res, ptr, (unsigned long)mbi.State, (unsigned long)mbi.Protect, k, __builtin_return_address(0));
             return E_INVALIDARG;
+        }
         if (data) *data = ptr;
         tex_watch_mapped(res);
         if (GetEnvironmentVariableA("VISPOT_TEXTURE_MAP_TRACE", NULL, 0))
@@ -180,7 +201,15 @@ static HRESULT WINAPI res_map(void *res, UINT subresource, const D3D12_RANGE *re
         return S_OK;
     }
     LONG i = texture_hook_index(res);
-    return i >= 0 ? texture_hooks[i].map(res, subresource, read, data) : E_FAIL;
+    HRESULT hr = i >= 0 ? texture_hooks[i].map(res, subresource, read, data) : E_FAIL;
+    if (FAILED(hr) || (data && !*data)) {
+        static volatile LONG n;
+        LONG k = InterlockedIncrement(&n);
+        if (vs_should_log(k))
+            vs_log("d3d12_xs: Map of texture %p sub %u failed %#lx #%ld caller=%p", res, subresource,
+                   (unsigned long)hr, k, __builtin_return_address(0));
+    }
+    return hr;
 }
 
 static void WINAPI res_unmap(void *res, UINT subresource, const D3D12_RANGE *written) {
