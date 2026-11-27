@@ -28,6 +28,16 @@ export WINEPREFIX="$c/wineprefix"
 # queue here, bounded by VISPOT_RUN_LOCK_WAIT seconds (default 1200).
 exec 9>"$c/run/run.lock"
 flock -w "${VISPOT_RUN_LOCK_WAIT:-1200}" 9 || { echo "run.sh: another title run holds the lock" >&2; exit 75; }
+# A wineserver left over from the previous run (it lingers after exit) keeps
+# that run's desktop process. After a --headless run (WAYLAND_DISPLAY unset)
+# that desktop has no display driver, and the title's CreateWindowExA fails
+# ("nodrv_CreateWindow"), so renderer init fails and the title faults at
+# 0x145EB24BF. Every run therefore starts a fresh server (bounded wait).
+# VISPOT_KEEP_WINESERVER=1 skips this (diagnostics only).
+if [ "${VISPOT_KEEP_WINESERVER:-0}" != 1 ]; then
+  wineserver -k 9>&- >/dev/null 2>&1 || true
+  timeout 30 wineserver -w 9>&- >/dev/null 2>&1 || true
+fi
 # Shim DLLs are symlinked into the private prefix's system32 (Wine only
 # consults WINEDLLPATH for names that already exist there).
 sys32="$WINEPREFIX/drive_c/windows/system32"
