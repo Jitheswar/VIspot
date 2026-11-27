@@ -34,6 +34,7 @@ typedef struct {
     uint64_t used[CHUNK_PAGES / 64];
     uint64_t dirty[CHUNK_PAGES / 64]; /* page has been handed out before */
     uint32_t nfree;
+    uint8_t **mapped_at;         /* VISPOT_XMEM_ALIAS_LOG: last VA each page was mapped at */
 } chunk_t;
 
 typedef struct {
@@ -68,6 +69,35 @@ static int resolve(void) {
         return 0;
     }
     return 1;
+}
+
+/* Diagnostics: VISPOT_XMEM_ALIAS_LOG=1 logs pages mapped at a second VA while
+ * still mapped at the first (legal on Xbox, but a sign of overlapping pools). */
+static int alias_log = -1;
+static void note_mapped(uint64_t pfn, uint8_t *va, void *caller) {
+    if (alias_log < 0) {
+        char v[4];
+        DWORD n = GetEnvironmentVariableA("VISPOT_XMEM_ALIAS_LOG", v, sizeof v);
+        alias_log = n == 1 && v[0] == '1';
+    }
+    if (!alias_log) return;
+    chunk_t *c = chunks[pfn / CHUNK_PAGES];
+    if (!c->mapped_at) c->mapped_at = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CHUNK_PAGES * sizeof *c->mapped_at);
+    if (!c->mapped_at) return;
+    uint8_t **slot = &c->mapped_at[pfn % CHUNK_PAGES];
+    static volatile LONG aliases;
+    if (*slot && *slot != va) {
+        LONG n = InterlockedIncrement(&aliases);
+        if (n <= 32 || vs_should_log(n))
+            vs_log("xmem: alias #%ld: page %#llx mapped at %p, still mapped at %p (caller %p)", n,
+                   (unsigned long long)pfn, (void *)va, (void *)*slot, caller);
+    }
+    *slot = va;
+}
+static void note_unmapped(uint64_t pfn, uint8_t *va) {
+    if (alias_log <= 0 || pfn / CHUNK_PAGES >= nchunks) return;
+    chunk_t *c = chunks[pfn / CHUNK_PAGES];
+    if (c->mapped_at && c->mapped_at[pfn % CHUNK_PAGES] == va) c->mapped_at[pfn % CHUNK_PAGES] = NULL;
 }
 
 static region_t *find_region(const uint8_t *va, uint64_t *idx);
@@ -301,6 +331,7 @@ static int map_run(region_t *r, uint64_t idx, uint64_t pfn, uint64_t n) {
         r->spans[si].len = 1;
         r->spans[si].view = 1;
         r->slot[idx] = (uint32_t)pfn;
+        for (uint64_t k = 0; k < n; k++) note_mapped(pfn + k, va + k * PG, __builtin_return_address(0));
         for (uint64_t k = 1; k < n; k++) {
             if (!span_insert(r, (uint32_t)(si + k), (uint32_t)(idx + k), 1, 1)) return 0;
             r->slot[idx + k] = (uint32_t)(pfn + k);
@@ -313,7 +344,10 @@ static int map_run(region_t *r, uint64_t idx, uint64_t pfn, uint64_t n) {
         return 0;
     }
     r->spans[si].view = 1;
-    for (uint64_t k = 0; k < n; k++) r->slot[idx + k] = (uint32_t)(pfn + k);
+    for (uint64_t k = 0; k < n; k++) {
+        r->slot[idx + k] = (uint32_t)(pfn + k);
+        note_mapped(pfn + k, va + k * PG, __builtin_return_address(0));
+    }
     return 1;
 }
 
@@ -325,7 +359,10 @@ static int unmap_span(region_t *r, uint32_t si) {
         return 0;
     }
     sp->view = 0;
-    for (uint32_t k = 0; k < sp->len; k++) r->slot[sp->start + k] = SLOT_UNSPLIT;
+    for (uint32_t k = 0; k < sp->len; k++) {
+        note_unmapped(r->slot[sp->start + k], r->base + (uint64_t)(sp->start + k) * PG);
+        r->slot[sp->start + k] = SLOT_UNSPLIT;
+    }
     return 1;
 }
 

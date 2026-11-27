@@ -472,6 +472,21 @@ static HRESULT execute_read(const ds_command *cmd) {
         hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     dealloc(compressed);
 
+    /* Diagnostics: VISPOT_XCRD_TRACE=1 logs every request (destination, file
+     * offset, sizes, result, first destination bytes). Off by default. */
+    static int trace = -1;
+    if (trace < 0) {
+        char v[4];
+        DWORD n = GetEnvironmentVariableA("VISPOT_XCRD_TRACE", v, sizeof v);
+        trace = n == 1 && v[0] == '1';
+    }
+    if (trace) {
+        const unsigned char *d = r->destination;
+        vs_log(DLL "!trace %ls+%#llx src=%u -> dst=%p..%p (%u) zlib=%d hr=%#lx [%02x%02x%02x%02x %02x%02x%02x%02x]",
+               cmd->file ? cmd->file->path : L"(memory)", (unsigned long long)r->offset, r->source_size,
+               r->destination, (char *)r->destination + r->destination_size, r->destination_size, zlib,
+               (unsigned long)hr, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+    }
     if (SUCCEEDED(hr) && cmd->file && vs_verbose()) {
         VS_LOG_ONCE_PER_POW2(reads, DLL "!Read(%ls, offset=%#llx, source=%u, destination=%u) -> S_OK",
             cmd->file->path, (unsigned long long)r->offset, r->source_size, r->destination_size);

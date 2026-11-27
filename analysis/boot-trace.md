@@ -50,9 +50,10 @@ Reproduce: `shims/build.sh && scripts/run.sh --timeout 150 2>&1 | grep vispot` (
 | 25 | Xbox fence slot 12 `UINT64 *GetCompletedValueAddress()`; title spins on it with MONITORX/MWAITX (Zen-only) | fences wrapped (`shims/d3d12_xs/fence.c`): watcher mirrors the completed value via SetEventOnCompletion; MONITORX/MWAITX emulated | done |
 | 26 | queue slot 16 = `Signal(fence, value)` (title evidence) -> Xbox-only 11/12, desktop 11..18 at 13..20 | queue map corrected; tests use Xbox slots | done |
 | 27 | list 72 `(va,0,0,1)` timestamp, 74 `(va,7,value,1)` 64-bit write, 71 32-bit marker into CPU memory | recorded per list, applied when the submission's internal fence completes | done |
-| 28 | first PresentX (black: draws are placeholders); then NULL program pointer in pipeline-key hash `0x140b5a5d0` from `0x140032764` | | **next** |
+| 28 | first PresentX (black: draws are placeholders); then NULL program pointer in pipeline-key hash `0x140b5a5d0` from `0x140032764` | The context reset `0x144e8a7b3` runs. The immediate draw's pass bind `0x1454793f0`, called from `0x14012494e` via `0x140b39840`, copies a NULL entry from the immediate effect's program table. 129 of 131 program builds failed with E_NOINTERFACE: stage bytes were not DXBC. The stage blob's 64 KiB physical page was also mapped 16:1 at neighbouring VAs. Xbox physical page numbers are 4 KiB frames. The title packs them as `n >> 4` and maps `index << 4` at `0x140f2c470`. xmem returned consecutive integers. | fixed: xmem exports frame numbers (page × 16). 502/502 program builds succeed, and the run reaches PresentX ≥11 (black: graphics PSOs untranslated). [Details](graphics-program-binding.md) |
+| 29 | `acphal.dll!ApuCreateHeap(0x1c700000, 0x226e00, …)` unimplemented -> E_NOTIMPL, soft asserts `0x1443ad94e`, `0x1443a657e`, `0x1425a4ca0`, `0x142425df4` (audio thread), then `AV write 0xfc4` at `0x1457f9a81` <- `0x142426a2b` <- `0x1421b8f3e` <- `0x140063e78` | | **next**: ACP heap (audio roadmap #10) |
 
-**Rendering status:** One black frame reached the display path. Most title graphics
+**Rendering status:** About a dozen black frames reach the display path (window screenshot: black client area). Most title graphics
 pipelines remain untranslated placeholders. Sustained title presentation and visible
 gameplay imagery remain unverified.
 

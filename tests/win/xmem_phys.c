@@ -1,6 +1,7 @@
 /* xmem physical-page regression test (MIT OR Apache-2.0).
  * Exercises xmem.dll exports: MEM_PHYSICAL reserve, allocate, map, alias via
- * scatter, remap, unmap, free, reuse zeroing, and MEM_PHYSICAL|MEM_COMMIT. */
+ * scatter, remap, unmap, free, reuse zeroing, MEM_PHYSICAL|MEM_COMMIT, and the
+ * 4 KiB frame numbering the title packs as frame >> 4 (0x140f2c470). */
 #include <windows.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -27,6 +28,8 @@ int main(void) {
     CHECK(r, "24 GiB MEM_PHYSICAL reserve");
     uint64_t n = 8, p[8];
     CHECK(al(0x280, &n, p) && n == 8, "allocate 8 pages");
+    for (int i = 0; i < 8; i++) CHECK(!(p[i] & 15), "page numbers are 4 KiB frames (multiples of 16)");
+    for (int i = 1; i < 8; i++) CHECK((p[i] >> 4) != (p[0] >> 4), "distinct pages keep distinct frame >> 4");
     CHECK(map(r, 8, p), "map 8 pages");
     for (int i = 0; i < 8 * PG; i += 4096) CHECK(r[i] == 0, "fresh pages zeroed");
     memset(r, 0x42, 8 * PG);

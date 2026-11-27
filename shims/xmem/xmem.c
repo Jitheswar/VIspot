@@ -7,7 +7,9 @@
  * Physical-page APIs are traced stubs until the boot trace shows their use.
  */
 #include "vispot_shim.h"
+#include <ctype.h>
 #include <malloc.h>
+#include <tlhelp32.h>
 #include "physmem.h"
 
 #define MEM_PHYSICAL_ 0x00400000u
@@ -124,6 +126,8 @@ static uint32_t sanitize_protect(uint32_t protect) {
 /* Observed ABI (call sites in the title): (addr, size, allocType, attributes,
  * protect) where protect carries PAGE_GRAPHICS_* bits above 0x7ff, e.g.
  * 0x22004 = PAGE_READWRITE | GRAPHICS_READWRITE(0x2000) | GRAPHICS_COHERENT(0x20000). */
+static void watch_alloc(void *p);
+
 __declspec(dllexport) void *XMemVirtualAlloc(void *addr, uint64_t size, uint32_t type,
                                              uint64_t attrs, uint32_t protect) {
     static volatile LONG calls;
@@ -148,6 +152,7 @@ __declspec(dllexport) void *XMemVirtualAlloc(void *addr, uint64_t size, uint32_t
         VS_INFO("xmem: XMemVirtualAlloc(%p, %#llx, type=%#x, attrs=%#llx, prot=%#x) -> %p "
                 "(placeholder)", addr, (unsigned long long)size, type,
                 (unsigned long long)attrs, protect, p);
+        watch_alloc(p);
         return p;
     }
     uint32_t t = type & (MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN);
@@ -156,6 +161,7 @@ __declspec(dllexport) void *XMemVirtualAlloc(void *addr, uint64_t size, uint32_t
     void *p = VirtualAlloc(addr, (SIZE_T)size, t, pr);
     (void)calls; VS_INFO("xmem: XMemVirtualAlloc(%p, %#llx, type=%#x, attrs=%#llx, prot=%#x) -> %p (err=%lu)",
                          addr, (unsigned long long)size, type, (unsigned long long)attrs, protect, p, p ? 0ul : GetLastError());
+    watch_alloc(p);
     return p;
 }
 
@@ -174,9 +180,36 @@ __declspec(dllexport) SIZE_T XMemVirtualQuery(const void *addr, MEMORY_BASIC_INF
 #define LOG_FIRST(name, ...) do { static volatile LONG n_; \
     if (InterlockedIncrement(&n_) <= 4) vs_log("xmem: " name __VA_ARGS__); } while (0)
 
+/* Xbox page numbers are 4 KiB frame numbers: a 64 KiB page is the frame of
+ * its first 4 KiB, a multiple of 16. The title depends on it. The scatter mapper
+ * at 0x140f2c470 keeps 21-bit indices (number >> 4) and passes index << 4 back.
+ * Consecutive integers would fold 16 distinct pages into one and alias them.
+ * physmem keeps 64 KiB page indices internally, so only the exports convert. */
+#define FRAMES_PER_PAGE_SHIFT 4
+
+/* Converts title frame numbers to internal page indices (NULL stays NULL). */
+static uint64_t *to_pages(const uint64_t *frames, uint64_t count, uint64_t *local, size_t nlocal) {
+    if (!frames) return NULL;
+    uint64_t *pages = count <= nlocal ? local : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)(count * sizeof *pages));
+    if (!pages) return NULL;
+    static volatile LONG unaligned;
+    for (uint64_t k = 0; k < count; k++) {
+        if ((frames[k] & ((1u << FRAMES_PER_PAGE_SHIFT) - 1)) && InterlockedIncrement(&unaligned) <= 4)
+            vs_log("xmem: frame %#llx is not 64 KiB aligned (using its page)", (unsigned long long)frames[k]);
+        pages[k] = frames[k] >> FRAMES_PER_PAGE_SHIFT;
+    }
+    return pages;
+}
+
+static void free_pages_copy(uint64_t *pages, const uint64_t *local) {
+    if (pages && pages != local) HeapFree(GetProcessHeap(), 0, pages);
+}
+
 __declspec(dllexport) BOOL XMemAllocatePhysicalPages(uint64_t attrs, uint64_t *count, uint64_t *pfns) {
     uint64_t want = count ? *count : 0;
     BOOL ok = phys_alloc_pages(count, pfns);
+    if (count && pfns)
+        for (uint64_t k = 0; k < *count; k++) pfns[k] <<= FRAMES_PER_PAGE_SHIFT;
     LOG_FIRST("XMemAllocatePhysicalPages", "(attrs=%#llx, count=%llu) -> %d (got %llu, in use %llu)",
               (unsigned long long)attrs, (unsigned long long)want, ok,
               (unsigned long long)(count ? *count : 0), (unsigned long long)phys_pages_in_use());
@@ -185,8 +218,10 @@ __declspec(dllexport) BOOL XMemAllocatePhysicalPages(uint64_t attrs, uint64_t *c
 
 /* Observed (title @0x142473133): XMemFreePhysicalPages(numberOfPages, pageArray). */
 __declspec(dllexport) BOOL XMemFreePhysicalPages(uint64_t count, const uint64_t *pfns) {
-    uint64_t n = count;
-    BOOL ok = phys_free_pages(&n, pfns);
+    uint64_t local[64], n = count;
+    uint64_t *pages = to_pages(pfns, count, local, 64);
+    BOOL ok = pages && phys_free_pages(&n, pages);
+    free_pages_copy(pages, local);
     LOG_FIRST("XMemFreePhysicalPages", "(count=%llu, pfns=%p) -> %d (freed %llu) caller=%p",
               (unsigned long long)count, (const void *)pfns, ok, (unsigned long long)n,
               __builtin_return_address(0));
@@ -194,7 +229,10 @@ __declspec(dllexport) BOOL XMemFreePhysicalPages(uint64_t count, const uint64_t 
 }
 
 __declspec(dllexport) BOOL XMemMapPhysicalPages(void *va, uint64_t count, const uint64_t *pfns) {
-    BOOL ok = phys_map(va, count, pfns);
+    uint64_t local[64];
+    uint64_t *pages = to_pages(pfns, count, local, 64);
+    BOOL ok = (!pfns || pages) && phys_map(va, count, pages);
+    free_pages_copy(pages, local);
     LOG_FIRST("XMemMapPhysicalPages", "(%p, %llu, %p) -> %d caller=%p", va, (unsigned long long)count,
               (const void *)pfns, ok, __builtin_return_address(0));
     return ok;
@@ -202,7 +240,10 @@ __declspec(dllexport) BOOL XMemMapPhysicalPages(void *va, uint64_t count, const 
 
 __declspec(dllexport) BOOL XMemMapPhysicalPagesScatter(void *const *vas, uint64_t count,
                                                        const uint64_t *pfns) {
-    BOOL ok = phys_map_scatter(vas, count, pfns);
+    uint64_t local[64];
+    uint64_t *pages = to_pages(pfns, count, local, 64);
+    BOOL ok = (!pfns || pages) && phys_map_scatter(vas, count, pages);
+    free_pages_copy(pages, local);
     LOG_FIRST("XMemMapPhysicalPagesScatter", "(%p, %llu, %p) -> %d caller=%p", (const void *)vas,
               (unsigned long long)count, (const void *)pfns, ok, __builtin_return_address(0));
     return ok;
@@ -305,6 +346,12 @@ static void frame_name(DWORD64 pc, char *out, size_t n) {
     }
 }
 
+static int readable_qword(uint64_t a) {
+    MEMORY_BASIC_INFORMATION mbi;
+    return a && VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
+           !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+}
+
 static LONG CALLBACK fault_report(EXCEPTION_POINTERS *ep) {
     EXCEPTION_RECORD *er = ep->ExceptionRecord;
     int cxx = er->ExceptionCode == 0xe06d7363u; /* MSVC C++ throw */
@@ -331,19 +378,25 @@ static LONG CALLBACK fault_report(EXCEPTION_POINTERS *ep) {
         vs_log("fault:   rax in %s, rcx in %s", ra, rc);
     }
     log_backtrace("fault", c, 24);
-    /* Diagnostics: VISPOT_FAULT_PEEK=addr[,addr...] (hex) logs the qword at each. */
+    /* Diagnostics: VISPOT_FAULT_PEEK=addr[,addr...] (hex) logs the qword at each.
+     * A chain addr>off[>off...] follows pointers: a = [a] + off at each step. */
     char peek[512];
     DWORD pn = GetEnvironmentVariableA("VISPOT_FAULT_PEEK", peek, sizeof peek);
     if (pn && pn < sizeof peek) {
         for (char *t = strtok(peek, ","); t; t = strtok(NULL, ",")) {
-            uint64_t a = strtoull(t, NULL, 16);
-            MEMORY_BASIC_INFORMATION mbi;
-            if (a && VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
-                !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-                vs_log("fault:   peek [%#llx] = %#llx", (unsigned long long)a,
+            char *end;
+            uint64_t a = strtoull(t, &end, 16);
+            int ok = 1;
+            while (ok && *end == '>') {
+                uint64_t off = strtoull(end + 1, &end, 16);
+                ok = readable_qword(a);
+                if (ok) a = *(volatile uint64_t *)(uintptr_t)a + off;
+            }
+            if (ok && readable_qword(a))
+                vs_log("fault:   peek %s [%#llx] = %#llx", t, (unsigned long long)a,
                        (unsigned long long)*(volatile uint64_t *)(uintptr_t)a);
             else
-                vs_log("fault:   peek [%#llx] unreadable", (unsigned long long)a);
+                vs_log("fault:   peek %s [%#llx] unreadable", t, (unsigned long long)a);
         }
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -367,15 +420,205 @@ static void log_backtrace(const char *tag, CONTEXT c, int depth) {
     }
 }
 
+/* Opt-in per-thread x64 hardware breakpoints. VISPOT_WATCH accepts up to four
+ * comma-separated hex addresses. The suffix is a write width (1, 2, 4, 8,
+ * default 8), r for an 8-byte read/write watch, or x for execution. An address
+ * vN+off is relative to the Nth (0-based) XMemVirtualAlloc result and re-arms
+ * all threads once resolved. Exec hits also dump qwords behind rcx/rdx/r8/rbx/r15.
+ * VISPOT_WATCH_BT=N sets how many hits per watch log a backtrace (default 8).
+ * Off unless VISPOT_WATCH is set. No title instructions are patched. */
+static struct {
+    DWORD64 address;
+    unsigned width;
+    int access;        /* 1: read/write watch (DR7 RW=11) instead of write-only */
+    int alloc;         /* vN+off: resolve against the Nth XMemVirtualAlloc result (1-based; 0 = absolute) */
+    DWORD64 offset;
+    volatile LONG64 last;
+    volatile LONG hits;
+} watches[4];
+static unsigned watch_count;
+static LONG watch_backtraces = 8; /* VISPOT_WATCH_BT: hits per watch that log a backtrace */
+static DWORD64 watch_control;
+
+static LONG CALLBACK report_watch(EXCEPTION_POINTERS *ep) {
+    CONTEXT *c = ep->ContextRecord;
+    unsigned mask = (1u << watch_count) - 1;
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !(c->Dr6 & mask))
+        return EXCEPTION_CONTINUE_SEARCH;
+    for (unsigned i = 0; i < watch_count; i++) {
+        if (!(c->Dr6 & (1u << i))) continue;
+        if (!watches[i].width) c->EFlags |= 0x10000; /* RF: resume at the watched instruction. */
+        LONG hits = InterlockedIncrement(&watches[i].hits);
+        if (hits > 1024 && !vs_should_log(hits)) continue;
+        DWORD64 address = watches[i].address;
+        vs_log("watch: %s %#llx #%ld rip=%#llx rax=%#llx rbx=%#llx rcx=%#llx rdx=%#llx rdi=%#llx rsi=%#llx "
+               "r8=%#llx r9=%#llx r12=%#llx r13=%#llx r14=%#llx r15=%#llx",
+               !watches[i].width ? "exec" : watches[i].access ? "access" : "write", address, hits, c->Rip, c->Rax, c->Rbx,
+               c->Rcx, c->Rdx, c->Rdi, c->Rsi, c->R8, c->R9, c->R12, c->R13, c->R14, c->R15);
+        if (!watches[i].width) { /* exec: qwords behind the argument registers (6 for rcx, else 2) */
+            DWORD64 regs[5] = { c->Rcx, c->Rdx, c->R8, c->Rbx, c->R15 };
+            static const char names[5][4] = { "rcx", "rdx", "r8", "rbx", "r15" };
+            for (int r = 0; r < 5; r++) {
+                int n = r ? 2 : 6;
+                DWORD64 q[6];
+                if (regs[r] < 0x10000 || !readable_qword(regs[r]) || !readable_qword(regs[r] + 8 * n - 8)) continue;
+                memcpy(q, (void *)(uintptr_t)regs[r], 8 * n);
+                if (n == 2)
+                    vs_log("watch:   [%s] %#llx %#llx", names[r], q[0], q[1]);
+                else
+                    vs_log("watch:   [%s] %#llx %#llx %#llx %#llx %#llx %#llx", names[r], q[0], q[1], q[2], q[3], q[4], q[5]);
+            }
+        }
+        if (watches[i].width) {
+            DWORD64 value = 0;
+            if (ReadProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)address, &value,
+                                  watches[i].width, NULL)) {
+                DWORD64 previous = InterlockedExchange64(&watches[i].last, value);
+                vs_log("watch:   value %#llx -> %#llx", previous, value);
+            }
+        }
+        if (hits <= watch_backtraces) log_backtrace("watch", *c, 8);
+    }
+    c->Dr6 &= ~(DWORD64)mask;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static BOOL set_debug_registers(HANDLE thread) {
+    CONTEXT c = { .ContextFlags = CONTEXT_DEBUG_REGISTERS, .Dr7 = watch_control };
+    c.Dr0 = watches[0].address;
+    c.Dr1 = watches[1].address;
+    c.Dr2 = watches[2].address;
+    c.Dr3 = watches[3].address;
+    /* wineserver applies debug registers via ptrace; it can transiently refuse. */
+    for (int tries = 0; !SetThreadContext(thread, &c); tries++) {
+        if (tries == 20) return FALSE;
+        Sleep(5);
+    }
+    return TRUE;
+}
+
+static void arm_watch(void) {
+    if (!set_debug_registers(GetCurrentThread()))
+        vs_log("watch: SetThreadContext failed (%lu)", GetLastError());
+}
+
+/* Applies the current registers to every other thread of the process too. */
+static void arm_watch_all(void) {
+    arm_watch();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te = { .dwSize = sizeof te };
+    DWORD pid = GetCurrentProcessId(), self = GetCurrentThreadId();
+    unsigned armed = 0, failed = 0;
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
+        HANDLE t = OpenThread(THREAD_SET_CONTEXT | THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE,
+                              te.th32ThreadID);
+        if (!t) { failed++; continue; }
+        if (SuspendThread(t) != (DWORD)-1) {
+            if (set_debug_registers(t)) armed++; else failed++;
+            ResumeThread(t);
+        } else failed++;
+        CloseHandle(t);
+    }
+    CloseHandle(snap);
+    vs_log("watch: re-armed %u other threads (%u failed)", armed, failed);
+}
+
+static void init_watch(void) {
+    char list[128];
+    DWORD n = GetEnvironmentVariableA("VISPOT_WATCH", list, sizeof list);
+    if (!n) return;
+    if (n >= sizeof list) goto invalid;
+    char bt[16];
+    DWORD btn = GetEnvironmentVariableA("VISPOT_WATCH_BT", bt, sizeof bt);
+    if (btn && btn < sizeof bt) watch_backtraces = strtol(bt, NULL, 10);
+    const char *p = list;
+    do {
+        char *end;
+        if (watch_count == 4) goto invalid;
+        int alloc = 0;
+        if (*p == 'v') { /* vN+off: relative to the Nth XMemVirtualAlloc result (0-based) */
+            alloc = (int)strtoul(p + 1, &end, 10) + 1;
+            if (end == p + 1 || *end != '+') goto invalid;
+            p = end + 1;
+        }
+        if (!isxdigit((unsigned char)*p)) goto invalid;
+        DWORD64 address = strtoull(p, &end, 16);
+        p = end;
+        unsigned width = 8;
+        int access = 0;
+        if (*p == ':') {
+            p++;
+            if (*p == 'x') width = 0;
+            else if (*p == 'r') access = 1; /* 8-byte read/write */
+            else if (*p == '1' || *p == '2' || *p == '4' || *p == '8') width = *p - '0';
+            else goto invalid;
+            p++;
+        }
+        if ((!address && !alloc) || (width && address % width) || (*p && *p != ',')) goto invalid;
+        unsigned i = watch_count++;
+        watches[i].width = width;
+        watches[i].access = access;
+        DWORD64 kind = width ? (access ? 3 : 1) | ((width == 8 ? 2 : width - 1) << 2) : 0;
+        watch_control |= kind << (16 + 4 * i);
+        if (alloc) { /* armed by watch_alloc once the allocation exists */
+            watches[i].alloc = alloc;
+            watches[i].offset = address;
+            continue;
+        }
+        watches[i].address = address;
+        watch_control |= 1ull << (2 * i);
+        if (width) {
+            DWORD64 value = 0;
+            ReadProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)address, &value, width, NULL);
+            watches[i].last = value;
+        }
+    } while (*p++ == ',');
+    if (AddVectoredExceptionHandler(1, report_watch)) {
+        arm_watch();
+        vs_log("watch: enabled %u hardware breakpoints", watch_count);
+        return;
+    }
+    vs_log("watch: could not install exception handler");
+    watch_count = 0;
+    return;
+
+invalid:
+    vs_log("watch: invalid VISPOT_WATCH (expected up to four hex addresses with optional :1, :2, :4, :8 or :x)");
+    watch_count = 0;
+}
+
+/* Resolves vN+off watches. Threads created later arm at DLL_THREAD_ATTACH;
+ * already-running threads other than the caller keep the old registers. */
+static void watch_alloc(void *p) {
+    static volatile LONG allocs;
+    if (!watch_count) return;
+    LONG n = InterlockedIncrement(&allocs);
+    int changed = 0;
+    for (unsigned i = 0; i < watch_count; i++) {
+        if (watches[i].alloc != n || !p) continue;
+        watches[i].address = (DWORD64)(uintptr_t)p + watches[i].offset;
+        watch_control |= 1ull << (2 * i);
+        changed = 1;
+        vs_log("watch: v%ld+%#llx resolved to %#llx", n - 1, (unsigned long long)watches[i].offset,
+               (unsigned long long)watches[i].address);
+    }
+    if (changed) arm_watch_all();
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
-        DisableThreadLibraryCalls(inst);
         char v[4];
         DWORD n = GetEnvironmentVariableA("VISPOT_SKIP_INT3", v, sizeof v);
         if (!(n == 1 && v[0] == '0')) AddVectoredExceptionHandler(1, skip_int3);
         AddVectoredExceptionHandler(1, fault_report);
         n = GetEnvironmentVariableA("VISPOT_EMULATE_AMD", v, sizeof v);
         if (!(n == 1 && v[0] == '0')) AddVectoredExceptionHandler(1, emulate_amd);
+        init_watch();
+        if (!watch_count) DisableThreadLibraryCalls(inst);
+    } else if (reason == DLL_THREAD_ATTACH && watch_count) {
+        arm_watch();
     }
     return TRUE;
 }
