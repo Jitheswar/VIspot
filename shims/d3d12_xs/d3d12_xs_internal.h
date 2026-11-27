@@ -24,6 +24,7 @@ void cpuw_submit(void *backend_queue, UINT n, void *const *lists);
 /* memory.c */
 void mem_init(void *real_device);
 uint64_t mem_translate_va(uint64_t va);
+uint64_t mem_translate_vertex_va(uint64_t va, UINT size);
 uint64_t mem_buffer_delta(void *res, uint64_t *width);
 #ifdef __d3d12_h__
 ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base);

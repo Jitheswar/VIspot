@@ -1,6 +1,7 @@
 # Boot Trace (Roadmap Step 6, in progress)
 
-Reproduce: `shims/build.sh && scripts/run.sh --timeout 150 2>&1 | grep vispot` (windowed; opens on the first free Hyprland workspace). Windows-side tests: `tests/win/run.sh`.
+Reproduce with `mkdir -p .cache/logs && shims/build.sh && timeout 180 scripts/run.sh --timeout 150 > .cache/logs/boot.log 2>&1`.
+Windowed runs open on Hyprland workspace 5 by default. Windows-side tests run with `tests/win/run.sh`.
 (sandbox: game dir read-only bind mount, `--unshare-net`, prefix in `.cache/wineprefix`).
 
 ## Key findings
@@ -54,11 +55,18 @@ Reproduce: `shims/build.sh && scripts/run.sh --timeout 150 2>&1 | grep vispot` (
 | 29 | `acphal.dll!ApuCreateHeap(0x1c700000, 0x226e00, …)` unimplemented -> E_NOTIMPL, soft asserts `0x1443ad94e`, `0x1443a657e`, `0x1425a4ca0`, `0x142425df4` (audio thread), then `AV write 0xfc4` at `0x1457f9a81` <- `0x142426a2b` <- `0x1421b8f3e` <- `0x140063e78` | | done (APU heap/SHAPE contexts/IAcpHal, XApu, XDsp accepted; software mixer path): ACP heap (audio roadmap #10) |
 | 30 | Xbox-only DXGI formats 118 D16_UNORM_S8_UINT / 119 / 120 (2560x1440 depth) -> size UINT64_MAX, allocation assert `0x140344196` | xg_xs: 16-bit depth + stencil plane; backend: R24G8_TYPELESS resource, D24S8 / R24X8 / X24G8 views | done |
 | 31 | memset into NULL global grids (`0x145ebea10`): their allocator `0x144fd2940` reads a texture's GPU VA through ID3D12Resource slot 11; desktop returns 0 for textures | placed textures record their title VA; backend slot 11 wrapped to report it (Xbox GPU VA = title VA) | done |
-| 32 | read through `0xffffffffffffffff` at `0x141335dcb` (from `0x140186424`) after soft asserts `0x14131a2ad`, `0x144dcbc9d`; vkd3d rejects Xbox primitive topology 0x11 | | **next** |
+| 32 | Stream initialization faults at `0x1413360a3` (or during cleanup at `0x141335dcb`). Another run faulted in the heap free list at `0x14538d68e`. | Desktop `ID3D12Resource::Map` returned `E_INVALIDARG` for a linear title placement backed by a separate desktop image. The title's scratch path computed a zero-byte allocation for internal format `0x0a` and copied 4 KiB into it. A write watch caught the fill at `0x14550e613` replacing the stream object's vtable pointer with two `1.0f` values. The resulting noncanonical indirect call was reported as a read at `0xffffffffffffffff`. | Placed linear textures with one mip and one slice now map to their CPU-visible title placement. The Xbox smoke test checks the mapped pointer and a write through it. `VISPOT_TEXTURE_MAP_TRACE=1` traces the direct path. |
+| 33 | The title passes raw vertex-buffer VAs in committed CPU memory to Xbox list slot 48. | The first observed view had a 16-byte stride and a size of 1,179,648 bytes. vkd3d bound a null VA because the memory had no registered backend buffer. | The shim imports the containing run on demand and reuses one implicit buffer per heap. The vertex VA warning disappeared on capped title runs after this change. |
+| 34 | `XApuGetResultCount` returned `E_NOTIMPL`; the title used it directly as a loop count. | The routine at `0x144eaa840` checks only for zero before iterating. The baseline reached at least 2,147,483,648 calls to `XApuDequeueResult`. | The software-only channel reports zero pending results. The streaming or heap crash still occurs with this fix. |
+| 35 | Graphics PSO variant request at device slot 55 falls back to a complete slot 86 stream when the output is null. | `VISPOT_PSO_STREAM_TRACE=1` checks for 0x2b0-byte streams and logs the first four base and fallback tag sequences. Observed tags: `00 01 02 03 04 05 08 09 0a 15 11 0c 0e 0f 10`. | Slot 55 returns `E_NOTIMPL` and clears the out parameter. Slot 86 returns aligned placeholders with zeroed state. Command lists disable inline recording on creation and reset. [PSO ABI details](pso-stream.md) |
 
-**Rendering status:** About a dozen black frames reach the display path (window screenshot: black client area). Most title graphics
-pipelines remain untranslated placeholders. Sustained title presentation and visible
-gameplay imagery remain unverified.
+**Rendering status:** A 150-second run logged at least 3,720 presents after the
+Map fix, with no streaming fault or missing vertex VA warning. The workspace 5
+capture showed a black 1920×1080 client area. Graphics PSOs remain untranslated
+placeholders, and CPU texture writes still need upload to their Vulkan images.
+Topology `0x11` is [rectangle list](pso-stream.md#rectangle-list-topology).
+The shim sets valid triangle-list state while draws use placeholders; actual
+rectangle coverage requires geometry expansion before rasterization.
 
 ### xgameruntime interfaces seen so far (provider / iface → slots used)
 

@@ -30,6 +30,56 @@ static ID3D12Resource *make_buffer(ID3D12Device *dev, D3D12_HEAP_TYPE type, UINT
 
 typedef HRESULT(WINAPI *PFN_XboxCreate)(void *, const void *, REFIID, void **);
 
+static int check_linear_texture_map(ID3D12Device *dev) {
+    typedef HRESULT(WINAPI *PFN_Place)(void *, UINT64, const D3D12_RESOURCE_DESC *,
+                                      UINT, const D3D12_CLEAR_VALUE *, REFIID, void **);
+    UINT32 *memory = VirtualAlloc(NULL, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!memory) { printf("FAIL allocate title texture memory\n"); return 1; }
+    UINT64 va = (UINT64)(uintptr_t)memory;
+    D3D12_RESOURCE_DESC desc = {
+        .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 64, .Height = 4,
+        .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+        .SampleDesc.Count = 1, .Layout = 0x100,
+    };
+    ID3D12Resource *texture = NULL;
+    PFN_Place place = (PFN_Place)(*(void ***)dev)[133];
+    CHECK(place(dev, va, &desc, D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void **)&texture));
+    D3D12_RANGE none = {0, 0};
+    UINT32 *mapped = NULL;
+    CHECK(ID3D12Resource_Map(texture, 0, &none, (void **)&mapped));
+    if (mapped != memory || ID3D12Resource_GetGPUVirtualAddress(texture) != va) {
+        printf("FAIL linear texture Map and GetGPUVirtualAddress must return the title placement\n");
+        return 1;
+    }
+    *mapped = 0x12345678;
+    ID3D12Resource_Unmap(texture, 0, NULL);
+    if (*memory != 0x12345678) { printf("FAIL linear texture write\n"); return 1; }
+    ID3D12Resource_Release(texture);
+    VirtualFree(memory, 0, MEM_RELEASE);
+    return 0;
+}
+
+static int check_pso_fallback(ID3D12Device *dev) {
+    typedef HRESULT(WINAPI *PFN_Stream)(void *, const D3D12_PIPELINE_STATE_STREAM_DESC *, REFIID, void **);
+    typedef HRESULT(WINAPI *PFN_Variant)(void *, void *, UINT, const void *, REFIID, void **);
+    void **slots = *(void ***)dev;
+    uint64_t stream[0x2b0 / sizeof(uint64_t)] = {0};
+    D3D12_PIPELINE_STATE_STREAM_DESC desc = {sizeof stream, stream};
+    ID3D12PipelineState *pso = NULL;
+    CHECK(((PFN_Stream)slots[86])(dev, &desc, &IID_ID3D12PipelineState, (void **)&pso));
+    const uint8_t empty[32] = {0};
+    if (!pso || ((uintptr_t)pso & 15) || memcmp((const char *)pso + 0x10, empty, sizeof empty)) {
+        printf("FAIL Xbox PSO fallback state alignment or contents\n"); return 1;
+    }
+    void *variant = pso;
+    HRESULT hr = ((PFN_Variant)slots[55])(dev, pso, 0, NULL, &IID_ID3D12PipelineState, &variant);
+    if (hr != E_NOTIMPL || variant) {
+        printf("FAIL Xbox PSO variant must leave a null output for stream fallback\n"); return 1;
+    }
+    ID3D12PipelineState_Release(pso);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int xbox = argc > 1 && !strcmp(argv[1], "--xbox");
     vs_xbox_list = xbox;
@@ -76,6 +126,8 @@ int main(int argc, char **argv) {
             printf("FAIL title descriptor heap getters (n=%u cpu=%llx gpu=%llx)\n", got.NumDescriptors,
                    (unsigned long long)cpu, (unsigned long long)gpu); return 1; }
         printf("PASS title-ABI struct returns (heap props, desc heap desc/cpu/gpu handles)\n");
+        if (check_linear_texture_map(dev)) return 1;
+        if (check_pso_fallback(dev)) return 1;
     } else {
         CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_12_0, &IID_ID3D12Device, (void **)&dev));
     }

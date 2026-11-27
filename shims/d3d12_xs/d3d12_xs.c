@@ -282,6 +282,13 @@ static HRESULT WINAPI dev_create_fence(void *obj, UINT64 init, D3D12_FENCE_FLAGS
 }
 
 static void WINAPI list_set_pso(void *obj, void *pso);
+static void disable_inline_recording(void *obj) {
+    char *body = obj;
+    *(uint64_t *)(body + 0x18) = 0;
+    *(uint64_t *)(body + 0x28) = 0;
+    *(uint64_t *)(body + 0x30) = 0;
+}
+
 /* List slot 10: Reset(allocator, initialPSO). The initial PSO goes through
  * list_set_pso so placeholder/translated pipelines never reach the backend. */
 static HRESULT WINAPI list_reset(void *obj, void *alloc, void *pso) {
@@ -289,6 +296,7 @@ static HRESULT WINAPI list_reset(void *obj, void *alloc, void *pso) {
     HRESULT hr = ((HRESULT(WINAPI *)(void *, void *, void *))(*(void ***)real)[10])(real, unwrap_alloc(alloc), NULL);
     cpuw_reset(obj);
     if (FAILED(hr)) return hr;
+    disable_inline_recording(obj);
     if (pso) { list_set_pso(obj, pso); return hr; }
     vs_xmeta *m = vs_meta(obj);
     if (m->flags & LIST_FLAG_RDNA2_PSO) vkx_list_set_pso(obj, NULL);
@@ -391,10 +399,24 @@ static void WINAPI list_ia_set_index_buffer(void *obj, const D3D12_INDEX_BUFFER_
 static void WINAPI list_ia_set_vertex_buffers(void *obj, UINT first, UINT n, const D3D12_VERTEX_BUFFER_VIEW *v) {
     D3D12_VERTEX_BUFFER_VIEW t[32];
     if (v && n <= 32) {
-        for (UINT i = 0; i < n; i++) { t[i] = v[i]; t[i].BufferLocation = mem_translate_va(t[i].BufferLocation); }
+        for (UINT i = 0; i < n; i++) {
+            t[i] = v[i];
+            t[i].BufferLocation = mem_translate_vertex_va(t[i].BufferLocation, t[i].SizeInBytes);
+        }
         v = t;
     }
     ID3D12GraphicsCommandList_IASetVertexBuffers((ID3D12GraphicsCommandList *)vs_real(obj), first, n, v);
+}
+
+static void WINAPI list_ia_set_topology(void *obj, D3D12_PRIMITIVE_TOPOLOGY topology) {
+    if (topology == 0x11) {
+        static volatile LONG calls;
+        if (InterlockedIncrement(&calls) == 1)
+            vs_log("UNIMPL d3d12_xs.dll!IASetPrimitiveTopology: RECTLIST geometry expansion pending");
+        /* Use a valid backend state while graphics PSOs are placeholders. */
+        topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    }
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology((ID3D12GraphicsCommandList *)vs_real(obj), topology);
 }
 
 /* Copies address placed buffers by resource offset: apply the backend start shift. */
@@ -423,6 +445,7 @@ static void WINAPI list_copy_resource(void *obj, ID3D12Resource *dst, ID3D12Reso
 static void *wrap_list(void *real, int type) {
     void *l = vs_xobj_new("d3d12_xs.dll", list_type_name(type), real, 26, LIST_BODY);
     if (l) {
+        disable_inline_recording(l);
         vs_xmeta *m = vs_meta(l);
         m->user = (void *)list_type_name; /* tag for is_xlist */
         for (unsigned x = XL_SHIFT_FIRST; x <= XL_SHIFT_LAST; x++) m->slots[x] = vs_fwd_table[x - XL_SHIFT];
@@ -433,6 +456,7 @@ static void *wrap_list(void *real, int type) {
         m->slots[15] = (void *)list_copy_buffer_region;
         m->slots[16] = (void *)list_copy_texture_region;
         m->slots[17] = (void *)list_copy_resource;
+        m->slots[20] = (void *)list_ia_set_topology;
         m->slots[25] = (void *)list_set_pso;
         m->slots[28 + XL_SHIFT] = (void *)list_set_descriptor_heaps;
         m->slots[46 + XL_SHIFT] = (void *)list_om_set_render_targets;
@@ -620,7 +644,10 @@ static int is_placeholder_pso(void *o) {
 }
 
 static void *placeholder_pso(const char *kind, const void *code, size_t len) {
-    void *p = vs_xobj_new("d3d12_xs.dll", "ID3D12PipelineStateX(untranslated)", NULL, 0, 0x100);
+    /* VirtualAlloc and the metadata offset align the object. The title loads
+     * 32 bytes at +0x10 before deciding to take the list's vtable fallback. */
+    _Static_assert(VS_XMETA_SIZE % 16 == 0, "Xbox PSO alignment");
+    void *p = vs_xobj_new("d3d12_xs.dll", "ID3D12PipelineStateX(untranslated)", NULL, 0, 0x30 - sizeof(void *));
     if (!p) return NULL;
     vs_xmeta *m = vs_meta(p);
     m->user = (void *)untranslated_tag;
@@ -676,30 +703,44 @@ static HRESULT WINAPI dev_create_compute_pso(void *obj, const D3D12_COMPUTE_PIPE
 /* Device +0x2b0 (slot 86): CreatePipelineState(D3D12_PIPELINE_STATE_STREAM_DESC
  * {SizeInBytes, pStream}, riid = IID_ID3D12PipelineState, out). Streams carry
  * native RDNA2 shaders: placeholder until vispot-rdna2 emits SPIR-V. */
+static _Thread_local int trace_variant_fallback;
 static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_STATE_STREAM_DESC *d, const GUID *iid,
                                               void **out) {
     if (!out || !d) return E_INVALIDARG;
+    if (d->SizeInBytes == 0x2b0 && d->pPipelineStateSubobjectStream &&
+        GetEnvironmentVariableA("VISPOT_PSO_STREAM_TRACE", NULL, 0)) {
+        static volatile LONG calls[2];
+        int fallback = trace_variant_fallback;
+        trace_variant_fallback = 0;
+        if (InterlockedIncrement(&calls[fallback]) <= 4) {
+            /* The full graphics stream's tag offsets, from analysis/pso-stream.md. */
+            static const unsigned offsets[] = {0, 0x10, 0x28, 0x40, 0x58, 0x70, 0x88, 0x1d8,
+                                               0x1e0, 0x210, 0x250, 0x260, 0x278, 0x280, 0x2a8};
+            uint32_t tags[ARRAYSIZE(offsets)];
+            const uint8_t *stream = d->pPipelineStateSubobjectStream;
+            for (unsigned i = 0; i < ARRAYSIZE(offsets); i++)
+                memcpy(&tags[i], stream + offsets[i], sizeof tags[i]);
+            vs_log("d3d12_xs: slot 86 graphics stream%s tags: %02x %02x %02x %02x %02x %02x %02x %02x "
+                   "%02x %02x %02x %02x %02x %02x %02x",
+                   fallback ? " after slot 55" : "",
+                   tags[0], tags[1], tags[2], tags[3], tags[4], tags[5], tags[6], tags[7],
+                   tags[8], tags[9], tags[10], tags[11], tags[12], tags[13], tags[14]);
+        }
+    }
     *out = placeholder_pso("stream(+0x2b0)", d->pPipelineStateSubobjectStream, d->SizeInBytes);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
-/* Device +0x1b8 (slot 55): (mem, kind, desc, IID_ID3D12PipelineState, out); the
- * title's bulk pipeline creation (hundreds at boot). `mem` is title memory
- * (likely PSO storage), kind 1/2. Layout under investigation: first calls are
- * dumped; placeholder PSOs until the shader location in `desc` is confirmed. */
-static HRESULT WINAPI dev_create_pso_x55(void *obj, const uint8_t *mem, UINT kind, const uint8_t *desc, const GUID *iid,
+/* Device slot 55 requests a variant of an existing PSO. The title tests the
+ * output pointer and builds a complete slot 86 stream if no variant exists. */
+static HRESULT WINAPI dev_create_pso_x55(void *obj, void *base, UINT count, const void *overrides, const GUID *iid,
                                          void **out) {
     if (!out) return E_INVALIDARG;
-    static volatile LONG n;
-    LONG k = InterlockedIncrement(&n);
-    if (k <= 3 || (k <= 6 && kind != 1)) {
-        vs_log("d3d12_xs: CreatePipelineStateX55 #%ld mem=%p kind=%u desc=%p", k, (const void *)mem, kind,
-               (const void *)desc);
-        if (desc) { hexlog("  x55 desc", desc, 64); hexlog("  x55 desc+64", desc + 64, 64); }
-        if (mem) hexlog("  x55 mem", mem, 64);
-    }
-    *out = placeholder_pso(kind == 1 ? "x55 kind 1" : "x55 kind 2", NULL, 0);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    *out = NULL;
+    if (GetEnvironmentVariableA("VISPOT_PSO_STREAM_TRACE", NULL, 0)) trace_variant_fallback = 1;
+    static volatile LONG calls;
+    VS_LOG_ONCE_PER_POW2(calls, "UNIMPL d3d12_xs.dll!CreatePipelineStateX[55] (%u overrides): requesting full stream", count);
+    return E_NOTIMPL;
 }
 
 /* Device +0x218 (slot 67): Xbox pipeline creation (desc, IID_ID3D12PipelineState, out);

@@ -29,7 +29,12 @@ typedef BOOL(WINAPI *PFN_MappedRun)(const void *, void **, uint64_t *);
 static const GUID IID_Device13_ = {0x14eecffc, 0x4df8, 0x40f7, {0xa1, 0x18, 0x5c, 0x81, 0x6f, 0x45, 0x69, 0x5e}};
 #define DEVICE13_OPEN_HEAP_FROM_ADDRESS1 81 /* ID3D12Device..Device13 vtable slot */
 
-typedef struct { uint8_t *base; uint64_t size; ID3D12Heap *heap; } heap_ent;
+typedef struct {
+    uint8_t *base;
+    uint64_t size;
+    ID3D12Heap *heap;
+    ID3D12Resource *implicit;
+} heap_ent;
 typedef struct { uint64_t va, size, gpu; ID3D12Resource *res; int buffer; } range_ent;
 /* Placed buffers whose title offset is not 64 KiB aligned start `delta` bytes
  * early in the backend; resource-relative offsets are shifted by it. */
@@ -83,7 +88,7 @@ static heap_ent *heap_for(const uint8_t *va, uint64_t size) {
                (unsigned long long)len, (unsigned long)hr);
         return NULL;
     }
-    heaps[nheaps] = (heap_ent){(uint8_t *)base, len, h};
+    heaps[nheaps] = (heap_ent){.base = base, .size = len, .heap = h};
     VS_INFO("d3d12_xs: imported title memory %p+%#llx as heap %p", base, (unsigned long long)len, (void *)h);
     return &heaps[nheaps++];
 }
@@ -96,70 +101,119 @@ static void add_range(uint64_t va, uint64_t size, uint64_t gpu, ID3D12Resource *
     nranges++;
 }
 
-uint64_t mem_translate_va(uint64_t va) {
-    AcquireSRWLockShared(&lock);
-    uint64_t out = va;
+/* Caller holds lock. */
+static const range_ent *range_at_or_before(uint64_t va) {
     unsigned lo = 0, hi = nranges;
     while (lo < hi) { /* last range with start <= va */
         unsigned mid = (lo + hi) / 2;
         if (ranges[mid].va <= va) lo = mid + 1; else hi = mid;
     }
-    if (lo > 0) {
-        range_ent *r = &ranges[lo - 1];
-        if (va < r->va + r->size && r->buffer) out = r->gpu + (va - r->va);
-    }
+    return lo ? &ranges[lo - 1] : NULL;
+}
+
+static uint64_t translate_buffer_range(uint64_t va, uint64_t size) {
+    AcquireSRWLockShared(&lock);
+    const range_ent *r = range_at_or_before(va);
+    uint64_t out = va;
+    if (r && r->buffer && size <= r->size && va - r->va <= r->size - size)
+        out = r->gpu + (va - r->va);
     ReleaseSRWLockShared(&lock);
     return out;
 }
 
-/* ---- Xbox GPU VAs for textures ---------------------------------------------
- * On Xbox every resource's GPU VA is its title-memory VA; the title reads it via
- * ID3D12Resource::GetGPUVirtualAddress (slot 11) for textures too (e.g. to place
- * dependent buffers). Desktop returns 0 for textures, so placed textures record
- * their title VA and the backend's slot 11 is wrapped to report it. */
-#define MAX_TEX_VA 32768
-typedef struct { void *res; uint64_t va; } tex_va_ent;
-static tex_va_ent tex_vas[MAX_TEX_VA];
-static volatile LONG ntex_vas;
-typedef uint64_t(WINAPI *PFN_GpuVa)(void *);
-static struct { void **vtbl; PFN_GpuVa orig; } va_hooks[4];
-static volatile LONG nva_hooks;
+uint64_t mem_translate_va(uint64_t va) {
+    return translate_buffer_range(va, 1);
+}
 
-static uint64_t tex_va_lookup(void *res) {
-    LONG n = ntex_vas < MAX_TEX_VA ? ntex_vas : MAX_TEX_VA;
-    for (LONG i = n - 1; i >= 0; i--)
-        if (tex_vas[i].res == res) return tex_vas[i].va;
-    return 0;
+/* ---- Xbox placed textures --------------------------------------------------
+ * The title owns the CPU-visible placement even when the desktop image lives
+ * in a separate Vulkan allocation. Keep that placement with the COM object so
+ * a recycled backend pointer cannot inherit an old title VA. */
+static const GUID texture_placement_id = {0xc5d27df6, 0xa0b7, 0x47ca, {0xa1, 0xf5, 0x75, 0xd7, 0xd3, 0x0d, 0xc0, 0x18}};
+typedef struct { uint64_t va; uint64_t cpu_map; } texture_placement;
+typedef uint64_t(WINAPI *PFN_GpuVa)(void *);
+typedef HRESULT(WINAPI *PFN_Map)(void *, UINT, const D3D12_RANGE *, void **);
+typedef void(WINAPI *PFN_Unmap)(void *, UINT, const D3D12_RANGE *);
+static struct {
+    void **vtbl;
+    PFN_Map map;
+    PFN_Unmap unmap;
+    PFN_GpuVa gpu_va;
+} texture_hooks[4];
+static volatile LONG ntexture_hooks;
+
+static texture_placement get_texture_placement(ID3D12Resource *res) {
+    texture_placement placement = {0};
+    UINT size = sizeof placement;
+    if (FAILED(ID3D12Resource_GetPrivateData(res, &texture_placement_id, &size, &placement)))
+        return (texture_placement){0};
+    return placement;
 }
+
+static LONG texture_hook_index(void *res) {
+    void **vt = *(void ***)res;
+    for (LONG i = 0; i < ntexture_hooks; i++)
+        if (texture_hooks[i].vtbl == vt) return i;
+    return -1;
+}
+
 static uint64_t WINAPI res_gpu_va(void *res) {
-    void **vt = *(void ***)res;
-    for (LONG i = 0; i < nva_hooks; i++)
-        if (va_hooks[i].vtbl == vt) {
-            uint64_t v = va_hooks[i].orig(res);
-            return v ? v : tex_va_lookup(res);
-        }
-    return tex_va_lookup(res);
+    LONG i = texture_hook_index(res);
+    uint64_t va = i >= 0 ? texture_hooks[i].gpu_va(res) : 0;
+    return va ? va : get_texture_placement(res).va;
 }
-static void hook_gpu_va(void *res) {
-    void **vt = *(void ***)res;
-    for (LONG i = 0; i < nva_hooks; i++) if (va_hooks[i].vtbl == vt) return;
-    if (vt[11] == (void *)res_gpu_va || nva_hooks >= 4) return;
-    LONG i = nva_hooks;
-    va_hooks[i].vtbl = vt;
-    va_hooks[i].orig = (PFN_GpuVa)vt[11];
-    MemoryBarrier();
-    nva_hooks = i + 1;
-    DWORD old;
-    if (VirtualProtect(&vt[11], sizeof(void *), PAGE_READWRITE, &old)) {
-        InterlockedExchangePointer(&vt[11], (void *)res_gpu_va);
-        VirtualProtect(&vt[11], sizeof(void *), old, &old);
-        vs_log("d3d12_xs: resource vtbl %p slot 11 (GetGPUVirtualAddress) reports title VAs for textures", (void *)vt);
+
+static HRESULT WINAPI res_map(void *res, UINT subresource, const D3D12_RANGE *read, void **data) {
+    texture_placement placement = get_texture_placement(res);
+    if (placement.cpu_map && subresource == 0) {
+        void *ptr = (void *)(uintptr_t)placement.va;
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery(ptr, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+            return E_INVALIDARG;
+        if (data) *data = ptr;
+        if (GetEnvironmentVariableA("VISPOT_TEXTURE_MAP_TRACE", NULL, 0))
+            vs_log("d3d12_xs: Map linear placed texture %p -> title memory %p", res, ptr);
+        return S_OK;
     }
+    LONG i = texture_hook_index(res);
+    return i >= 0 ? texture_hooks[i].map(res, subresource, read, data) : E_FAIL;
 }
-static void record_tex_va(void *res, uint64_t va) {
-    hook_gpu_va(res);
-    LONG i = InterlockedIncrement(&ntex_vas) - 1;
-    if (i < MAX_TEX_VA) tex_vas[i] = (tex_va_ent){res, va};
+
+static void WINAPI res_unmap(void *res, UINT subresource, const D3D12_RANGE *written) {
+    /* Title memory persists across Map/Unmap. Upload to the backend image is a
+     * separate operation from CPU mapping. */
+    if (subresource == 0 && get_texture_placement(res).cpu_map) return;
+    LONG i = texture_hook_index(res);
+    if (i >= 0) texture_hooks[i].unmap(res, subresource, written);
+}
+
+/* Caller holds lock. */
+static void record_tex_va(ID3D12Resource *res, uint64_t va, const D3D12_RESOURCE_DESC *desc) {
+    /* Only expose the base of single-subresource linear placements. Other
+     * layouts need subresource addressing and, for tiled images, detiling. */
+    const UINT xbox_linear = 0x100; /* XG_LAYOUT_SWIZZLED | ADDR_SW_LINEAR */
+    texture_placement placement = {va,
+        (desc->Layout == xbox_linear || desc->Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR) &&
+        desc->MipLevels == 1 && desc->DepthOrArraySize == 1 &&
+        !(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)};
+    if (FAILED(ID3D12Resource_SetPrivateData(res, &texture_placement_id, sizeof placement, &placement)))
+        return;
+    if (texture_hook_index(res) >= 0 || ntexture_hooks >= (LONG)ARRAYSIZE(texture_hooks)) return;
+
+    void **vt = *(void ***)res;
+    DWORD old;
+    if (!VirtualProtect(&vt[8], 4 * sizeof(void *), PAGE_READWRITE, &old)) return;
+    LONG i = ntexture_hooks;
+    texture_hooks[i].vtbl = vt;
+    texture_hooks[i].map = (PFN_Map)vt[8];
+    texture_hooks[i].unmap = (PFN_Unmap)vt[9];
+    texture_hooks[i].gpu_va = (PFN_GpuVa)vt[11];
+    InterlockedIncrement(&ntexture_hooks);
+    InterlockedExchangePointer(&vt[8], (void *)res_map);
+    InterlockedExchangePointer(&vt[9], (void *)res_unmap);
+    InterlockedExchangePointer(&vt[11], (void *)res_gpu_va);
+    VirtualProtect(&vt[8], 4 * sizeof(void *), old, &old);
 }
 
 /* Device +0x428 (slot 133). */
@@ -225,7 +279,7 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
                 vs_log("d3d12_xs: texture fmt %d %llux%u: flags %#x unsupported by backend, retried with %#x -> %#lx",
                        d.Format, (unsigned long long)d.Width, d.Height, was, d.Flags, (unsigned long)hr);
         }
-        if (SUCCEEDED(hr)) record_tex_va(res, va);
+        if (SUCCEEDED(hr)) record_tex_va(res, va, desc);
     }
     if (SUCCEEDED(hr)) {
         uint64_t size = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? d.Width : 0;
@@ -256,27 +310,30 @@ out:
  * Xbox lets titles view any GPU-visible VA without creating a resource; on a
  * miss, the containing allocation/run is imported and covered by an implicit
  * buffer resource. */
-static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t *base);
+static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t size, uint64_t *base);
 
 ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base) {
     ID3D12Resource *r0 = NULL;
     AcquireSRWLockShared(&lock);
-    unsigned l0 = 0, h0 = nranges;
-    while (l0 < h0) { unsigned m = (l0 + h0) / 2; if (ranges[m].va <= va) l0 = m + 1; else h0 = m; }
-    if (l0 > 0 && (va == ranges[l0 - 1].va || va < ranges[l0 - 1].va + ranges[l0 - 1].size)) {
-        r0 = ranges[l0 - 1].res;
-        *base = ranges[l0 - 1].va;
+    const range_ent *r = range_at_or_before(va);
+    if (r && (va == r->va || va - r->va < r->size)) {
+        r0 = r->res;
+        *base = r->va;
     }
     ReleaseSRWLockShared(&lock);
     if (r0) return r0;
-    return mem_device ? implicit_buffer(mem_device, va, base) : NULL;
+    return mem_device ? implicit_buffer(mem_device, va, 1, base) : NULL;
 }
 
-static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t *base) {
+static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t size, uint64_t *base) {
     AcquireSRWLockExclusive(&lock);
     ID3D12Resource *res = NULL;
-    heap_ent *h = heap_for((const uint8_t *)va, 1);
+    heap_ent *h = heap_for((const uint8_t *)va, size);
     if (h) {
+        *base = (uint64_t)h->base;
+        res = h->implicit;
+    }
+    if (h && !res) {
         D3D12_RESOURCE_DESC d = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = h->size, .Height = 1,
                                  .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
                                  .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
@@ -284,8 +341,8 @@ static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t
         HRESULT hr = ID3D12Device_CreatePlacedResource(real, h->heap, 0, &d, D3D12_RESOURCE_STATE_COMMON, NULL,
                                                        &IID_ID3D12Resource, (void **)&res);
         if (SUCCEEDED(hr)) {
+            h->implicit = res;
             add_range((uint64_t)h->base, h->size, ID3D12Resource_GetGPUVirtualAddress(res), res, 1);
-            *base = (uint64_t)h->base;
             VS_INFO("d3d12_xs: implicit buffer over title memory %p+%#llx for va %#llx", (void *)h->base,
                     (unsigned long long)h->size, (unsigned long long)va);
         } else {
@@ -296,6 +353,22 @@ static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t
     }
     ReleaseSRWLockExclusive(&lock);
     return res;
+}
+
+uint64_t mem_translate_vertex_va(uint64_t va, UINT size) {
+    if (!va || !size || va > UINT64_MAX - size) return va;
+    uint64_t gpu = translate_buffer_range(va, size);
+    if (gpu != va || !mem_device) return gpu;
+
+    /* Xbox allows IA views directly over committed CPU memory. Real backend
+     * GPU VAs that have no CPU mapping pass through to the backend. */
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((const void *)(uintptr_t)va, &mbi, sizeof mbi) ||
+        mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+        return va;
+    uint64_t base;
+    ID3D12Resource *res = implicit_buffer(mem_device, va, size, &base);
+    return res ? ID3D12Resource_GetGPUVirtualAddress(res) + (va - base) : gpu;
 }
 
 
