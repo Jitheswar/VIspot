@@ -56,16 +56,32 @@ the archive were unavailable from the request.
 ## Title verification
 
 The `ds-verified` run used the eight scripted A presses and captured the
-setup screen at 165 seconds. It processed 18,405 contiguous reads and
-627 paged reads. All contiguous reads and 500 of 501 paged zlib reads
-returned `S_OK`. All 126 BCPack requests returned `E_NOTIMPL` after the
-zero fill.
+setup screen at 165 seconds. It produced all eight requested captures,
+and the run wrapper reported `run rc=1` at shutdown. The shim processed
+18,405 contiguous reads and 627 paged reads. All contiguous reads and
+500 of 501 paged zlib reads returned `S_OK`. All 126 BCPack requests
+returned `E_NOTIMPL` after the zero fill.
 
 The remaining zlib request returned `ERROR_INVALID_DATA`. The 1,731-byte
 stream at `data/ttdb/maps/ttdb_maps_5_7.ttpf+0x543d6c00` independently
 inflates to 16 KiB with a valid trailer. The request declares 4 KiB at
 offset 4 KiB in its first page. The shim rejects the size mismatch before
 writing the destination. The setup screenshot still shows missing glyphs.
+
+## Regression tests
+
+`tests/win/run.sh` passed all 13 tests. The paged request test checks
+that queued requests retain the frame list, that raw and zlib payloads
+scatter across non-contiguous pages, and that partial writes preserve
+surrounding bytes. It also checks corrupt zlib, invalid frames, and the
+BCPack zero fill. The xmem test checks enumeration and write coherence
+across two aliases of the same physical page.
+
+`cargo check --locked` passed offline. The scoped `cargo test --locked`
+run passed 60 tests with five ignored by default. Four `title_corpus`
+tests were filtered out because their fixture reads the whole
+`shaders.rpf` archive. The bounded title run above exercises the actual
+file-backed DirectStorage queue.
 
 ## BCPack software path
 
@@ -93,8 +109,8 @@ framing, entropy tables, how the stream restores BC endpoints and indices,
 and how it orders the resulting BC blocks. The decoder needs exact byte
 agreement on whole and partial pages before testing texture upload. It also
 needs fixtures for malformed input, output bounds, and any zlib/BCPack
-combination that uses the intermediate size. A BC texture decoder that
-returns pixels would not implement this input format.
+combination that uses the intermediate size. Its output must preserve the
+original BC blocks for upload.
 
 Sources include the title's PE import inventory in [imports.txt](imports.txt),
 REA `inspect-pe-imports` and `inspect-native-exports` results from the
