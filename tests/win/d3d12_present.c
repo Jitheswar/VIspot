@@ -9,6 +9,53 @@
 #define REQUIRE(cond) do { if (!(cond)) { \
     printf("FAIL %s (line %d)\n", #cond, __LINE__); return 1; } } while (0)
 
+static int test_page_mappings(ID3D12Device *device) {
+    enum { page = 65536, pool_pages = 3, destination_pages = 6 };
+    typedef void *(WINAPI *alloc_fn)(void *, UINT64, UINT, UINT64, UINT);
+    typedef struct { UINT kind, first, count; } range;
+    typedef struct { UINT64 va; UINT count, pad; const range *ranges; } record;
+    typedef HRESULT (WINAPI *update_fn)(ID3D12CommandQueue *, UINT, const record *, BYTE *, UINT, UINT);
+    HMODULE xmem = LoadLibraryW(L"xmem.dll");
+    REQUIRE(xmem);
+    alloc_fn alloc = (alloc_fn)(void *)GetProcAddress(xmem, "XMemVirtualAlloc");
+    REQUIRE(alloc);
+    BYTE *pool = alloc(NULL, pool_pages * page, 0x20403000, 0x181, PAGE_READWRITE);
+    BYTE *destination = alloc(NULL, destination_pages * page, 0x20403000, 0x181, PAGE_READWRITE);
+    REQUIRE(pool && destination);
+    pool[0] = 11;
+    pool[page] = 22;
+    pool[2 * page] = 33;
+    destination[4 * page] = 44;
+    destination[5 * page] = 55;
+
+    const D3D12_COMMAND_QUEUE_DESC qd = {.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+    ID3D12CommandQueue *queue = NULL;
+    CHECK(ID3D12Device_CreateCommandQueue(device, &qd, &IID_ID3D12CommandQueue, (void **)&queue));
+    update_fn update = (update_fn)(*(void ***)queue)[31];
+    const range ranges[] = {{0, 0, 2}, {1, 2, 2}, {3, 0, 1}, {2, 0, 1}};
+    const record batch = {(UINT64)(uintptr_t)destination, ARRAYSIZE(ranges), 0, ranges};
+    CHECK(update(queue, 1, &batch, pool, pool_pages, 0));
+    REQUIRE(destination[0] == 11 && destination[page] == 22);
+    REQUIRE(destination[2 * page] == 33 && destination[3 * page] == 33);
+    /* The same physical byte has different virtual addresses. Reload each
+     * alias after writing it instead of reusing a previous C load. */
+    volatile BYTE *shared_destination = destination;
+    const volatile BYTE *shared_pool = pool;
+    shared_destination[2 * page] = 66;
+    REQUIRE(shared_pool[2 * page] == 66 && shared_destination[3 * page] == 66);
+    REQUIRE(destination[4 * page] == 44);
+    MEMORY_BASIC_INFORMATION unmapped;
+    REQUIRE(VirtualQuery(destination + 5 * page, &unmapped, sizeof unmapped) && unmapped.State == MEM_RESERVE);
+
+    const range invalid_ranges[] = {{0, 1, 1}, {0, 2, 2}};
+    const record invalid = {(UINT64)(uintptr_t)destination, ARRAYSIZE(invalid_ranges), 0, invalid_ranges};
+    REQUIRE(update(queue, 1, &invalid, pool, pool_pages, 0) == E_INVALIDARG);
+    REQUIRE(destination[0] == 11);
+    ID3D12CommandQueue_Release(queue);
+    printf("PASS D3D12.X queue page mappings\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const BOOL timing_only = argc > 1 && !strcmp(argv[1], "--timing-only");
@@ -43,8 +90,9 @@ int main(int argc, char **argv) {
     REQUIRE(token > previous);
     printf("PASS D3D12.X frame events\n");
     if (timing_only) {
+        int result = test_page_mappings(device);
         ID3D12Device_Release(device);
-        return 0;
+        return result;
     }
 
     WNDCLASSW wc = {.lpfnWndProc = DefWindowProcW, .hInstance = GetModuleHandleW(NULL),

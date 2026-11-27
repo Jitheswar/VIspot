@@ -241,26 +241,44 @@ static HRESULT WINAPI queue_wait(void *q, void *f, UINT64 v) {
 
 /* Queue +0xf8 (Xbox slot 31): GPU page-mapping update. Title evidence
  * (FUN_140f2c470): after mapping its streaming pool's CPU view with
- * XMemMapPhysicalPagesScatter it calls (count, records, pool, flags, 0), where
- * pool is the VA registered through device +0x250 and each 24-byte record is
- * {u64 gpuVa, u32 rangeCount, u32 pad, ranges*}; each 12-byte range is
- * {u32 op, u32 poolPage, u32 pageCount}: op 1 maps pageCount 64 KiB pages at
- * the record's next VA onto consecutive pool pages, op 2 unmaps pageCount
- * pages. GPU and CPU share these VAs (Bink decodes straight into textures
- * placed there), so the pages are aliased in the CPU view too. */
-typedef struct { uint64_t va; uint32_t nranges, pad; const uint32_t *ranges; } page_map_record;
+ * XMemMapPhysicalPagesScatter it calls (count, records, pool, poolPages, 0).
+ * The pool VA and its page count match the registration at device +0x250.
+ * The destination is also CPU-visible (e.g. Bink writes into placed
+ * textures there). Alias its 64 KiB pages to the pool's physical pages. */
+enum { PAGE_MAP_CONSECUTIVE, PAGE_MAP_REPEAT, PAGE_MAP_UNMAP, PAGE_MAP_SKIP };
+typedef struct { uint32_t kind, first, count; } page_map_range;
+typedef struct { uint64_t va; uint32_t nranges, pad; const page_map_range *ranges; } page_map_record;
+_Static_assert(sizeof(page_map_range) == 12 && sizeof(page_map_record) == 24, "Xbox page mapping ABI");
 volatile uint64_t page_view_lo = UINT64_MAX, page_view_hi;
-static BOOL(WINAPI *xmem_alias)(void *, const void *, uint64_t);
 static HRESULT WINAPI queue_update_page_mappings(void *q, UINT count, const page_map_record *recs, uint8_t *pool,
-                                                 UINT flags, UINT64 reserved) {
+                                                 UINT pool_pages, UINT flags) {
     static volatile LONG calls, failures;
-    if (!xmem_alias) {
-        HMODULE x = GetModuleHandleA("xmem.dll");
-        xmem_alias = x ? (void *)GetProcAddress(x, "VispotXMemAliasPages") : NULL;
-        if (!xmem_alias) return E_NOTIMPL;
+    HMODULE xmem = GetModuleHandleA("xmem.dll");
+    BOOL (WINAPI *alias)(void *, const void *, uint64_t) =
+        xmem ? (void *)GetProcAddress(xmem, "VispotXMemAliasPages") : NULL;
+    if (!alias) return E_NOTIMPL;
+
+    const uint64_t page_size = 0x10000;
+    if (count && !recs) return E_INVALIDARG;
+    for (UINT i = 0; i < count; i++) {
+        uint64_t va = recs[i].va;
+        if (va % page_size || (recs[i].nranges && !recs[i].ranges)) return E_INVALIDARG;
+        for (UINT k = 0; k < recs[i].nranges; k++) {
+            const page_map_range *r = &recs[i].ranges[k];
+            uint64_t size = r->count * page_size;
+            if (r->kind > PAGE_MAP_SKIP || size > UINT64_MAX - va) return E_INVALIDARG;
+            if (r->count && r->kind <= PAGE_MAP_REPEAT) {
+                UINT pages = r->kind == PAGE_MAP_REPEAT ? 1 : r->count;
+                if (!pool || (uintptr_t)pool % page_size || r->first >= pool_pages || pages > pool_pages - r->first ||
+                    (r->first + (uint64_t)pages) * page_size > UINTPTR_MAX - (uintptr_t)pool)
+                    return E_INVALIDARG;
+            }
+            va += size;
+        }
     }
-    const uint64_t PAGE = 0x10000;
-    uint64_t mapped = 0, unmapped = 0;
+
+    uint64_t mapped = 0, repeated = 0, unmapped = 0, skipped = 0;
+    HRESULT result = S_OK;
     for (UINT i = 0; i < count; i++) {
         uint8_t *va = (uint8_t *)(uintptr_t)recs[i].va;
         if (recs[i].va < page_view_lo) {
@@ -271,26 +289,48 @@ static HRESULT WINAPI queue_update_page_mappings(void *q, UINT count, const page
                 if (lo < page_view_lo) page_view_lo = lo;
             } else page_view_lo = recs[i].va;
         }
-        for (uint32_t k = 0; k < recs[i].nranges; k++) {
-            const uint32_t *r = recs[i].ranges + 3 * k;
+        for (UINT k = 0; k < recs[i].nranges; k++) {
+            const page_map_range *r = &recs[i].ranges[k];
+            if (!r->count) continue;
             BOOL ok = TRUE;
-            if (r[0] == 1) { ok = xmem_alias(va, pool + (uint64_t)r[1] * PAGE, r[2]); mapped += r[2]; }
-            else if (r[0] == 2) { ok = xmem_alias(va, NULL, r[2]); unmapped += r[2]; }
-            else {
-                static volatile LONG bad;
-                VS_LOG_ONCE_PER_POW2(bad, "UNIMPL d3d12_xs.dll!{ID3D12CommandQueueX}[31] range op %u", r[0]);
+            switch (r->kind) {
+            case PAGE_MAP_CONSECUTIVE:
+                ok = alias(va, pool + r->first * page_size, r->count);
+                if (ok) mapped += r->count;
+                break;
+            case PAGE_MAP_REPEAT:
+                for (UINT j = 0; j < r->count; j++) {
+                    if (!alias(va + j * page_size, pool + r->first * page_size, 1)) {
+                        ok = FALSE;
+                        break;
+                    }
+                    ++repeated;
+                }
+                break;
+            case PAGE_MAP_UNMAP:
+                ok = alias(va, NULL, r->count);
+                if (ok) unmapped += r->count;
+                break;
+            case PAGE_MAP_SKIP:
+                skipped += r->count;
+                break;
             }
-            if (!ok) VS_LOG_ONCE_PER_POW2(failures, "d3d12_xs: page mapping at %p x%u failed", va, r[2]);
-            va += (uint64_t)r[2] * PAGE;
+            if (!ok) {
+                result = E_FAIL;
+                VS_LOG_ONCE_PER_POW2(failures, "d3d12_xs: page mapping at %p x%u failed (kind %u)",
+                                    va, r->count, r->kind);
+            }
+            va += r->count * page_size;
         }
         if ((uint64_t)(uintptr_t)va > page_view_hi) page_view_hi = (uint64_t)(uintptr_t)va;
     }
     LONG n = InterlockedIncrement(&calls);
     if (vs_should_log(n))
-        vs_log("d3d12_xs: queue page mappings #%ld: %u records, %llu pages mapped, %llu unmapped (pool %p, flags %#x)", n,
-               count, (unsigned long long)mapped, (unsigned long long)unmapped, (void *)pool, flags);
-    (void)q; (void)reserved;
-    return S_OK;
+        vs_log("d3d12_xs: queue page mappings #%ld: %u records, %llu consecutive, %llu repeated, %llu unmapped, %llu skipped"
+               " (pool %p, %u pages, flags %#x)", n, count, (unsigned long long)mapped, (unsigned long long)repeated,
+               (unsigned long long)unmapped, (unsigned long long)skipped, (void *)pool, pool_pages, flags);
+    (void)q;
+    return result;
 }
 
 static void *wrap_queue(void *real) {
