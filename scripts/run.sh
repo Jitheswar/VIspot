@@ -24,6 +24,10 @@ done
 c="$root/.cache"
 mkdir -p "$c"/{wineprefix,pipelines,shaders,driver,saves,logs,run,xdg}
 export WINEPREFIX="$c/wineprefix"
+# One title run at a time (shared prefix, wineserver and GPU): parallel agents
+# queue here, bounded by VISPOT_RUN_LOCK_WAIT seconds (default 1200).
+exec 9>"$c/run/run.lock"
+flock -w "${VISPOT_RUN_LOCK_WAIT:-1200}" 9 || { echo "run.sh: another title run holds the lock" >&2; exit 75; }
 # Shim DLLs are symlinked into the private prefix's system32 (Wine only
 # consults WINEDLLPATH for names that already exist there).
 sys32="$WINEPREFIX/drive_c/windows/system32"
