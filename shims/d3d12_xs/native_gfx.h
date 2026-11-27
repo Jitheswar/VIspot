@@ -13,6 +13,11 @@ const uint64_t *ngfx_desc(uint32_t serial);
  * cached, owned by the cache), or NULL with *why set. */
 ID3D12PipelineState *ngfx_resolve(uint32_t serial, UINT nrt, const DXGI_FORMAT rtv[8], DXGI_FORMAT dsv,
                                   const char **why);
+/* RECTLIST (0x11) draw over title vertex buffer `vb` (slot 0): writes two
+ * triangles per rectangle to an upload ring; returns the new vertex count (0:
+ * not expandable) and the replacement view. */
+UINT ngfx_expand_rects(uint32_t serial, const D3D12_VERTEX_BUFFER_VIEW *vb, UINT count, UINT first,
+                       D3D12_VERTEX_BUFFER_VIEW *out);
 /* Exposed for tests. */
 int ngfx_code_digest(uint64_t va, uint64_t len, uint8_t d[16]);
 void ngfx_decode_blend(uint32_t cb_blend_control, D3D12_RENDER_TARGET_BLEND_DESC *rt);

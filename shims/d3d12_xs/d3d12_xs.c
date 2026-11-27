@@ -431,12 +431,15 @@ static void WINAPI list_ia_set_vertex_buffers(void *obj, UINT first, UINT n, con
     ID3D12GraphicsCommandList_IASetVertexBuffers((ID3D12GraphicsCommandList *)vs_real(obj), first, n, v);
 }
 
+static _Thread_local void *rectlist_list; /* list whose current topology is RECTLIST */
 static void WINAPI list_ia_set_topology(void *obj, D3D12_PRIMITIVE_TOPOLOGY topology) {
+    if (topology == 0x11) rectlist_list = obj;
+    else if (rectlist_list == obj) rectlist_list = NULL;
     if (topology == 0x11) {
         static volatile LONG calls;
         if (InterlockedIncrement(&calls) == 1)
-            vs_log("UNIMPL d3d12_xs.dll!IASetPrimitiveTopology: RECTLIST geometry expansion pending");
-        /* Degrade each three-vertex rectangle to one triangle. */
+            vs_log("d3d12_xs: RECTLIST topology: expanded for slot-57 draws, else degraded to one triangle");
+        /* Draws expand rectangles where possible (list_draw); else one triangle. */
         topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     }
     ID3D12GraphicsCommandList_IASetPrimitiveTopology((ID3D12GraphicsCommandList *)vs_real(obj), topology);
@@ -1209,6 +1212,19 @@ static void trace_present_draw(void *obj, const char *kind, UINT count, UINT fir
 static void WINAPI list_draw(void *obj, UINT a, UINT b, UINT c, UINT d) {
     trace_present_draw(obj, "DrawInstanced", a, c);
     if (skip_draw(obj)) return;
+    D3D12_VERTEX_BUFFER_VIEW rect;
+    UINT n;
+    if (rectlist_list == obj && (vs_meta(obj)->flags & LIST_FLAG_NATIVE57) &&
+        (n = ngfx_expand_rects(xnative_last_serial, &last_vb_title, a, c, &rect))) {
+        ID3D12GraphicsCommandList *real = (ID3D12GraphicsCommandList *)vs_real(obj);
+        ID3D12GraphicsCommandList_IASetVertexBuffers(real, 0, 1, &rect);
+        ID3D12GraphicsCommandList_DrawInstanced(real, n, b, 0, d);
+        ID3D12GraphicsCommandList_IASetVertexBuffers(real, 0, 1, &last_vb_backend);
+        vkx_graphics_end(obj, real);
+        static volatile LONG k;
+        VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: RECTLIST draw expanded #%ld (%u -> %u vertices)", k, a, n);
+        return;
+    }
     ID3D12GraphicsCommandList_DrawInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d);
     vkx_graphics_end(obj, vs_real(obj));
 }

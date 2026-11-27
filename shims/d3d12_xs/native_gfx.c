@@ -290,3 +290,97 @@ ID3D12PipelineState *ngfx_resolve(uint32_t serial, UINT nrt, const DXGI_FORMAT r
                SUCCEEDED(hr) ? "created" : "FAILED", k, nrt, nrt ? rtv[0] : 0, dsv, g->nel, *why);
     return SUCCEEDED(hr) ? pso : NULL;
 }
+
+/* ---- RECTLIST expansion -----------------------------------------------------
+ * Xbox D3D_PRIMITIVE_TOPOLOGY 0x11 (rectangle list): three vertices per
+ * rectangle; the fourth corner is v3 = v0 + v2 - v1 (component-wise, per
+ * attribute). Each rectangle becomes two triangles (v0 v1 v2, v0 v2 v3) in a
+ * persistently mapped upload ring. */
+#define RECT_RING_BYTES (32u << 20)
+static ID3D12Resource *rect_ring;
+static uint8_t *rect_map;
+static uint64_t rect_gpu;
+static volatile LONG64 rect_next;
+
+/* v3 for one attribute of `fmt` (desktop DXGI) at byte offset `off`. */
+static void rect_corner(DXGI_FORMAT fmt, const uint8_t *v0, const uint8_t *v1, const uint8_t *v2, uint8_t *v3,
+                        UINT off, UINT stride) {
+    UINT nf = 0, nb = 0;
+    switch (fmt) {
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: nf = 4; break;
+    case DXGI_FORMAT_R32G32B32_FLOAT: nf = 3; break;
+    case DXGI_FORMAT_R32G32_FLOAT: nf = 2; break;
+    case DXGI_FORMAT_R32_FLOAT: nf = 1; break;
+    case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM: nb = 4; break;
+    default: break; /* other formats: v0's value */
+    }
+    for (UINT i = 0; i < nf && off + 4 * (i + 1) <= stride; i++) {
+        float a, b, c, r;
+        memcpy(&a, v0 + off + 4 * i, 4);
+        memcpy(&b, v1 + off + 4 * i, 4);
+        memcpy(&c, v2 + off + 4 * i, 4);
+        r = a + c - b;
+        memcpy(v3 + off + 4 * i, &r, 4);
+    }
+    for (UINT i = 0; i < nb && off + i < stride; i++) {
+        int r = (int)v0[off + i] + v2[off + i] - v1[off + i];
+        v3[off + i] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
+    }
+}
+
+UINT ngfx_expand_rects(uint32_t serial, const D3D12_VERTEX_BUFFER_VIEW *vb, UINT count, UINT first,
+                       D3D12_VERTEX_BUFFER_VIEW *out) {
+    ngfx *g = ng && serial < NGFX_MAX ? ng[serial] : NULL;
+    if (!g || g->prepared <= 0 || !vb || !vb->BufferLocation || !vb->StrideInBytes || count < 3 || !ng_dev) return 0;
+    UINT stride = vb->StrideInBytes, rects = count / 3;
+    for (UINT i = 0; i < g->nel; i++)
+        if (g->el[i].InputSlot != 0 || g->el[i].InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA) return 0;
+    uint64_t src_bytes = (uint64_t)(first + 3 * rects) * stride, need = (uint64_t)6 * rects * stride;
+    if (src_bytes > vb->SizeInBytes || need > RECT_RING_BYTES / 4) return 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)vb->BufferLocation;
+    if (!VirtualQuery(src, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
+        (const uint8_t *)mbi.BaseAddress + mbi.RegionSize < src + src_bytes)
+        return 0;
+    if (!rect_ring) {
+        const D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_UPLOAD};
+        const D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = RECT_RING_BYTES,
+                                        .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+                                        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        ID3D12Resource *r = NULL;
+        void *m = NULL;
+        if (FAILED(ID3D12Device_CreateCommittedResource(ng_dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource,
+                                                        (void **)&r)) ||
+            FAILED(ID3D12Resource_Map(r, 0, NULL, &m))) {
+            if (r) ID3D12Resource_Release(r);
+            return 0;
+        }
+        if (InterlockedCompareExchangePointer((void **)&rect_ring, r, NULL)) {
+            ID3D12Resource_Release(r);
+        } else {
+            rect_map = m;
+            rect_gpu = ID3D12Resource_GetGPUVirtualAddress(r);
+        }
+    }
+    if (!rect_map) return 0;
+    uint64_t at = (uint64_t)InterlockedAdd64(&rect_next, (LONG64)((need + 255) & ~255ull)) - ((need + 255) & ~255ull);
+    at %= RECT_RING_BYTES - need;
+    at &= ~255ull;
+    uint8_t *dst = rect_map + at;
+    src += (uint64_t)first * stride;
+    for (UINT r = 0; r < rects; r++) {
+        const uint8_t *v0 = src + (3 * r) * stride, *v1 = v0 + stride, *v2 = v1 + stride;
+        uint8_t *o = dst + (uint64_t)6 * r * stride, *v3 = o + 5 * stride;
+        memcpy(o, v0, stride);
+        memcpy(o + stride, v1, stride);
+        memcpy(o + 2 * stride, v2, stride);
+        memcpy(o + 3 * stride, v0, stride);
+        memcpy(o + 4 * stride, v2, stride);
+        memcpy(v3, v0, stride);
+        for (UINT i = 0; i < g->nel; i++)
+            rect_corner(mem_format_to_desktop(g->el[i].Format), v0, v1, v2, v3, g->el[i].AlignedByteOffset, stride);
+    }
+    *out = (D3D12_VERTEX_BUFFER_VIEW){rect_gpu + at, (UINT)need, stride};
+    return 6 * rects;
+}

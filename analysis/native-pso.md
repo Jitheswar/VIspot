@@ -107,6 +107,24 @@ the heap slots of the graphics mirror:
 - V# bases → backend device addresses;
 - T#s → `{index, class}`.
 
+### RECTLIST
+
+The UI passes draw with Xbox topology `0x11`: three vertices per rectangle.
+The fourth corner is `v3 = v0 + v2 - v1`, applied per attribute.
+
+For slot-57 draws over a CPU-readable slot-0 vertex buffer, `native_gfx.c`
+rewrites each rectangle as two triangles in a 32 MB upload ring, using the
+PSO's decoded input layout. Other RECTLIST draws are still degraded to a
+single triangle.
+
+### Result (tranche 7, ~170 s run)
+
+- All slot-57 draws execute: ≥32,768 executed, 0 skipped.
+- All present-target draws execute.
+- The present probe reads 99.93% non-zero.
+- Workspace-5 screenshots are 96.96% non-black: the title's dark UI
+  background with the "ACCOUNT PICKER (Y)" prompt.
+
 ### Scalar buffer range
 
 The title's CBV V#s carry a stride (16) with `num_records` in elements. RDNA2
