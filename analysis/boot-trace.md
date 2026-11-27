@@ -60,13 +60,20 @@ Windowed runs open on Hyprland workspace 5 by default. Windows-side tests run wi
 | 34 | `XApuGetResultCount` returned `E_NOTIMPL`; the title used it directly as a loop count. | The routine at `0x144eaa840` checks only for zero before iterating. The baseline reached at least 2,147,483,648 calls to `XApuDequeueResult`. | The software-only channel reports zero pending results. The streaming or heap crash still occurs with this fix. |
 | 35 | Graphics PSO variant request at device slot 55 falls back to a complete slot 86 stream when the output is null. | `VISPOT_PSO_STREAM_TRACE=1` checks for 0x2b0-byte streams and logs the first four base and fallback tag sequences. Observed tags: `00 01 02 03 04 05 08 09 0a 15 11 0c 0e 0f 10`. | Slot 55 returns `E_NOTIMPL` and clears the out parameter. Slot 86 returns aligned placeholders with zeroed state. Command lists disable inline recording on creation and reset. [PSO ABI details](pso-stream.md) |
 
-**Rendering status:** A 150-second run logged at least 3,720 presents after the
-Map fix, with no streaming fault or missing vertex VA warning. The workspace 5
-capture showed a black 1920×1080 client area. Graphics PSOs remain untranslated
-placeholders, and CPU texture writes still need upload to their Vulkan images.
+| 36 | Every frame clears the 3840x2160 present image, then draws into it only with slot-57 native graphics PSOs (`VISPOT_PRESENT_PROBE=1` readback, present-target tracing). | Slot-57 translation (05e8ca2, e8b8588, d803b4c) gives the first visible frame: the account picker. | implemented |
+| 37 | XUser sign-in (xgameruntime XUser provider slots 13/19) and GameInput `IGameInput[9]` (device callbacks). | offline local user (c00e635); GameInput v0 with keyboard-to-pad and XInput (88f0c06); `VISPOT_INPUT_SCRIPT` timed presses for test runs (c7da857). | implemented |
+| 38 | After pressing A, Bink2Scarlett workers write through NULL (`Bink2Scarlett.dll+0xc4b1`). The plane textures (`FUN_14442f760` -> lock `FUN_145121690` -> `Map`) are placed in the streaming pool's GPU view, whose pages are mapped only through queue `+0xf8` (slot 31): `(count, {u64 va, u32 n, ranges*}, pool)`, with 12-byte ranges `{op 1 map / 2 unmap, poolPage, count}`. The CPU view is mapped by `XMemMapPhysicalPagesScatter` in `FUN_140f2c470`. | GPU-view pages are aliased onto the pool's physical pages (30a4781); that span is not imported as backend host memory, because the NVIDIA driver faults with an integer divide by zero. | implemented |
+| 39 | `insertq` (SSE4a, AMD only) at `0x1402E7FF1` and, hot, at `0x14455BAC7` -> #UD on Intel. | EXTRQ/INSERTQ are emulated in xmem (e456d09), with tests/win `xmem_sse4a`. | emulated |
+| 40 | DirectStorage requests with destination pages (`0x200001` zlib, `0x20000a` BCPack) return `E_NOTIMPL`. | delegated | open |
+
+**Rendering status (2026-11-27, c7da857):** With scripted A presses the title plays
+the Bink intro, shows the first-run setup screens (UI text size, subtitles,
+brightness, finish setup), and reaches a 3D scene at about 165 s. Remaining defects:
+- 3D geometry is distorted.
+- Most text glyphs are missing.
+- Some draws are skipped (slot 57 about 24%, slot 86 about 40%, plus all slot-67 compute).
+Reproduce with `VISPOT_INPUT_SCRIPT="55:A,62:A,70:A,80:A,95:A,110:A,125:A,140:A" target/nav-run.sh NAME 170 50 75 105 140 165`.
 Topology `0x11` is [rectangle list](pso-stream.md#rectangle-list-topology).
-The shim sets valid triangle-list state while draws use placeholders; actual
-rectangle coverage requires geometry expansion before rasterization.
 
 ### xgameruntime interfaces seen so far (provider / iface → slots used)
 

@@ -111,6 +111,14 @@ INSERT DELETE HOME END PGUP PGDN CAPSLOCK MINUS EQUALS COMMA PERIOD SLASH
 SEMICOLON QUOTE LBRACKET RBRACKET BACKSLASH GRAVE`, or `0xNN`. Bad entries are
 logged and ignored.
 
+## Scripted input (test runs)
+
+`VISPOT_INPUT_SCRIPT="SECS:BUTTON[:MS],..."` holds BUTTON on the virtual
+keyboard gamepad for MS milliseconds (default 200), starting SECS seconds after
+`gameinput.dll` loads. BUTTON is a gamepad target name from the key map (`A`, `B`,
+`MENU`, `DDOWN`, ...). Example: `"55:A,62:A,90:DDOWN:150"`. Automated runs use it to
+drive menus without sending host input or changing window focus.
+
 ## Tests
 
 `tests/win/gameinput_smoke.c` (run by `tests/win/run.sh` as `gameinput` and
