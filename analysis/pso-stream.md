@@ -61,3 +61,14 @@ The seven inline DWORDs are opaque Xbox recording data. Their field/register map
 ## Rectangle-list topology
 
 `0x11` at list slot 20 is Scarlett **rectangle list**. At `0x140032562–0x1400325ba` the title takes the topology from `ctx+0x1237d`, preserves `0x11` for the vtable fallback, and uses a table lookup for the inline form. It also retains `0x11` as its own pipeline-key class at `0x140032520` before the slot 86 builder's class lookup. These are distinct from the PSO's `PRIMITIVE_TOPOLOGY_TYPE` field. AMD identifies hardware topology 17 as `RECTLIST`. The desktop IA enum has no rectangle-list entry. A triangle backend needs rectangle expansion or equivalent rasterization preserving the three supplied vertices' coverage and interpolation. Forwarding the numeric value or issuing one ordinary triangle per three vertices loses rectangle coverage. [AMD primitive encodings](https://docs.amd.com/api/khub/documents/c5~stBbUxira9BW5SLTS8Q/content) · [Title boot observation](boot-trace.md)
+
+## Runtime observation (d3d12_xs decoder, `shims/d3d12_xs/pso_stream.c`)
+
+A capped boot decodes every slot 86 stream in the 15-tag layout (20 streams in 120 s).
+All observed VS/PS stages are `DXBC` containers with chunks `SFI0,ISG1,OSG1,PSV0,HASH,DXIL,PRIV`
+(no `ACCC`), about 1 KiB each, and **their `DXIL` chunks carry no LLVM bitcode** (`BC C0 DE`
+absent). The backend therefore cannot compile them through dxil-spirv; the native code must be
+found through the `PRIV` lookup (title `FSSM` packages, `crates/vispot-rdna2/src/fssm.rs`) and
+translated. Observed: no mesh/amplification streams yet, topology class 3 (triangle), input
+layouts of 0-2 elements, RT formats 26/28/29/87, DSV 0 or 20. `VISPOT_GFX_BACKEND=1` attempts
+backend creation from the decoded stream (useful once SPIR-V injection lands).

@@ -1,0 +1,33 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
+/* Xbox (Scarlett) slot-86 graphics PSO stream: 0x2b0 bytes, 15 fixed subobjects
+ * (analysis/pso-stream.md). Decoded into desktop-shaped fields for translation. */
+#ifndef VS_PSO_STREAM_H
+#define VS_PSO_STREAM_H
+#include <d3d12.h>
+#include <stdint.h>
+
+enum { XPSO_VS, XPSO_PS, XPSO_DS, XPSO_HS, XPSO_GS, XPSO_STAGES };
+
+typedef struct {
+    void *root_signature;                 /* Xbox/backend root signature object */
+    D3D12_SHADER_BYTECODE stage[XPSO_STAGES];
+    int mesh, amplification;              /* VS slot tagged MS (0x18), HS slot tagged AS (0x17) */
+    D3D12_BLEND_DESC blend;
+    UINT sample_mask;
+    D3D12_RASTERIZER_DESC raster;
+    uint8_t depth_stencil1[0x38];         /* D3D12_DEPTH_STENCIL_DESC1 */
+    DXGI_SAMPLE_DESC samples;
+    D3D12_INPUT_LAYOUT_DESC input_layout; /* elements point into title memory (call-scoped) */
+    UINT topology_type;
+    UINT num_rts;
+    DXGI_FORMAT rtv[8];
+    DXGI_FORMAT dsv;
+} xbox_gfx_pso;
+
+/* Returns 0 if the stream is not the expected 15-tag layout. */
+int pso_stream_decode(const void *stream, size_t size, xbox_gfx_pso *out);
+/* One-line summary (stages, container FourCCs, formats) for logs. */
+void pso_stream_describe(const xbox_gfx_pso *p, char *buf, size_t n);
+int pso_dxil_has_bitcode(const D3D12_SHADER_BYTECODE *b);
+void pso_stream_to_desktop(const xbox_gfx_pso *p, D3D12_GRAPHICS_PIPELINE_STATE_DESC *d);
+#endif

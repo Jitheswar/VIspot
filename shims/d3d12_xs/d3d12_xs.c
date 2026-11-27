@@ -21,6 +21,7 @@
 #include "d3d12_xs_internal.h"
 #include "vkexec.h"
 #include "present.h"
+#include "pso_stream.h"
 
 /* Struct-returning slots: Xbox titles pass (ret, this, ...); see abi.c. */
 VS_FWDSWAP(26) VS_FWDRET8(43)
@@ -726,26 +727,43 @@ static _Thread_local int trace_variant_fallback;
 static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_STATE_STREAM_DESC *d, const GUID *iid,
                                               void **out) {
     if (!out || !d) return E_INVALIDARG;
-    if (d->SizeInBytes == 0x2b0 && d->pPipelineStateSubobjectStream &&
-        GetEnvironmentVariableA("VISPOT_PSO_STREAM_TRACE", NULL, 0)) {
-        static volatile LONG calls[2];
-        int fallback = trace_variant_fallback;
-        trace_variant_fallback = 0;
-        if (InterlockedIncrement(&calls[fallback]) <= 4) {
-            /* The full graphics stream's tag offsets, from analysis/pso-stream.md. */
-            static const unsigned offsets[] = {0, 0x10, 0x28, 0x40, 0x58, 0x70, 0x88, 0x1d8,
-                                               0x1e0, 0x210, 0x250, 0x260, 0x278, 0x280, 0x2a8};
-            uint32_t tags[ARRAYSIZE(offsets)];
-            const uint8_t *stream = d->pPipelineStateSubobjectStream;
-            for (unsigned i = 0; i < ARRAYSIZE(offsets); i++)
-                memcpy(&tags[i], stream + offsets[i], sizeof tags[i]);
-            vs_log("d3d12_xs: slot 86 graphics stream%s tags: %02x %02x %02x %02x %02x %02x %02x %02x "
-                   "%02x %02x %02x %02x %02x %02x %02x",
-                   fallback ? " after slot 55" : "",
-                   tags[0], tags[1], tags[2], tags[3], tags[4], tags[5], tags[6], tags[7],
-                   tags[8], tags[9], tags[10], tags[11], tags[12], tags[13], tags[14]);
+    xbox_gfx_pso x;
+    static volatile LONG decoded, bad;
+    if (pso_stream_decode(d->pPipelineStateSubobjectStream, d->SizeInBytes, &x)) {
+        LONG k = InterlockedIncrement(&decoded);
+        if (k <= 8 || vs_should_log(k)) {
+            char line[1024];
+            pso_stream_describe(&x, line, sizeof line);
+            vs_log("d3d12_xs: graphics PSO stream #%ld%s: %s", k, trace_variant_fallback ? " (after slot 55)" : "", line);
         }
+        /* The title's graphics stages are DXBC with a DXIL chunk (no ACCC): when the
+         * DXIL carries bitcode, the backend can compile the pipeline directly
+         * (VISPOT_GFX_BACKEND=1 while this path is being validated). */
+        char v[4];
+        int vs_bc = pso_dxil_has_bitcode(&x.stage[XPSO_VS]), ps_bc = pso_dxil_has_bitcode(&x.stage[XPSO_PS]);
+        if (k <= 8 || vs_should_log(k)) vs_log("d3d12_xs:   DXIL bitcode: VS %d PS %d", vs_bc, ps_bc);
+        if (GetEnvironmentVariableA("VISPOT_GFX_BACKEND", v, sizeof v) == 1 && v[0] == '1' && !x.mesh &&
+            !x.amplification) {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC g;
+            pso_stream_to_desktop(&x, &g);
+            for (int i = 0; i < 8; i++) g.RTVFormats[i] = mem_format_to_desktop(g.RTVFormats[i]);
+            g.DSVFormat = mem_format_to_desktop(g.DSVFormat);
+            HRESULT hr = ID3D12Device_CreateGraphicsPipelineState((ID3D12Device *)vs_real(obj), &g,
+                                                                   &IID_ID3D12PipelineState, out);
+            static volatile LONG ok, fail;
+            if (SUCCEEDED(hr)) {
+                LONG n = InterlockedIncrement(&ok);
+                if (vs_should_log(n)) vs_log("d3d12_xs: graphics PSO #%ld compiled by the backend (DXIL)", n);
+                trace_variant_fallback = 0;
+                return hr;
+            }
+            LONG n = InterlockedIncrement(&fail);
+            if (vs_should_log(n)) vs_log("d3d12_xs: backend graphics PSO failed %#lx [%ld failed]", (unsigned long)hr, n);
+        }
+    } else if (vs_should_log(InterlockedIncrement(&bad))) {
+        vs_log("d3d12_xs: slot 86 stream of %zu B not in the known 15-tag layout", (size_t)d->SizeInBytes);
     }
+    trace_variant_fallback = 0;
     *out = placeholder_pso("stream(+0x2b0)", d->pPipelineStateSubobjectStream, d->SizeInBytes);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
