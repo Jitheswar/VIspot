@@ -394,6 +394,31 @@ pub fn ps_vgpr_count(ena: u32) -> u32 {
         .sum()
 }
 
+/// 16-byte shader digest from the first two prologue triples (FSSM code
+/// carries two; resident native code carries a third, marker triple). The
+/// encoding is that of [`crate::accc::Prologue`].
+pub fn code_digest(code: &[u8]) -> Option<[u8; 16]> {
+    let w = |i: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(
+            code.get(4 * i..4 * i + 4)?.try_into().ok()?,
+        ))
+    };
+    let mut d = [0u8; 16];
+    for h in 0..2 {
+        let (w0, w1, w2) = (w(3 * h)?, w(3 * h + 1)?, w(3 * h + 2)?);
+        if w0 >> 16 != 0xd580 || (w1 >> 18 & 0x1ff) != 0xff {
+            return None;
+        }
+        let o = 8 * h;
+        d[o] = w0 as u8;
+        d[o + 1] = (w0 >> 8) as u8;
+        d[o + 2] = w1 as u8;
+        d[o + 3] = (w1 >> 9) as u8;
+        d[o + 4..o + 8].copy_from_slice(&w2.to_le_bytes());
+    }
+    Some(d)
+}
+
 /// Byte length of the leading hash prologue (`v_nop_e64` + literal, 12 bytes each).
 pub fn prologue_len(code: &[u8]) -> usize {
     let mut at = 0;

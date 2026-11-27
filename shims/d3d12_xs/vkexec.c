@@ -136,6 +136,7 @@ struct vkx_heap {
     ID3D12Resource *gfx_mirror;
     uint32_t *gfx_map;
     uint64_t gfx_va;
+    volatile LONG gfx_ring_next; /* raw-table ring after the n heap slots (resource heaps) */
     ID3D12Resource *mirror;
     uint8_t *map;
     uint64_t mirror_va;
@@ -641,14 +642,9 @@ vkx_heap *vkx_heap_create(uint64_t gpu_start, uint32_t n, int sampler) {
 /* Graphics uses a separate shadow because compute ABI v1 expects raw V#s
  * even for structured views. Shader-visible D3D12 heaps still own the images
  * and samplers; this buffer contains only native buffer descriptors/indices. */
-static void write_gfx_slot(vkx_heap *h, uint32_t index, uint32_t id) {
-    uint32_t *dst = h->gfx_map + (uint64_t)index * (SLOT / sizeof *dst);
+/* Graphics-ABI slot for view `v` whose image (if any) is at shader-visible `index`. */
+static void gfx_slot_of_view(const vview *v, uint32_t index, uint32_t *dst) {
     memset(dst, 0, SLOT);
-    if (h->sampler) {
-        if (id) dst[0] = index;
-        return;
-    }
-    const vview *v = id ? view_get(id, 0) : NULL;
     if (!v) return;
     if (v->image) {
         dst[0] = index;
@@ -662,6 +658,15 @@ static void write_gfx_slot(vkx_heap *h, uint32_t index, uint32_t id) {
         dst[2] /= stride;
         dst[3] &= ~(3u << 28); /* structured OOB: index + byte offset */
     }
+}
+static void write_gfx_slot(vkx_heap *h, uint32_t index, uint32_t id) {
+    uint32_t *dst = h->gfx_map + (uint64_t)index * (SLOT / sizeof *dst);
+    memset(dst, 0, SLOT);
+    if (h->sampler) {
+        if (id) dst[0] = index;
+        return;
+    }
+    gfx_slot_of_view(id ? view_get(id, 0) : NULL, index, dst);
 }
 
 /* Writes slot `index` of a live heap. Caller holds h->lk. */
@@ -707,13 +712,172 @@ static int check_va_is_bda(ID3D12Resource *res, uint64_t va) {
     return va == bda;
 }
 
+/* Raw descriptor tables: the title may point a root descriptor table at
+ * hardware descriptors it wrote into its own memory (per-frame rings) rather
+ * than at a descriptor heap. Each use is copied into a ring after the heap
+ * slots of the graphics mirror and translated to the graphics ABI: V# bases
+ * become backend device addresses, T#s become {shader-visible index, class}. */
+#define GFX_RING_SLOTS 65536u
+#define GFX_RAW_TABLE_SLOTS 8u
+static int raw_readable(const void *p, size_t n) {
+    MEMORY_BASIC_INFORMATION mbi;
+    const uint8_t *a = p, *end = a + n;
+    while (a < end) {
+        if (!VirtualQuery(a, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+            return 0;
+        a = (const uint8_t *)mbi.BaseAddress + mbi.RegionSize;
+    }
+    return 1;
+}
+/* The title binds raw tables (and may build V#s) at a GPU alias of its CPU
+ * memory: gpu = cpu + delta, delta in a title global (RE: FUN_140032130
+ * reads it at image offset 0x75e73b0 after filling the table on the CPU).
+ * The alias pages are not the written ones in this emulation; use the CPU VA. */
+static uint64_t title_gpu_delta(void) {
+    static uint64_t *p;
+    static int checked;
+    if (!checked) {
+        const uint8_t *base = (const uint8_t *)GetModuleHandleA(NULL);
+        const IMAGE_NT_HEADERS64 *nt = base ? (const IMAGE_NT_HEADERS64 *)(base + ((const IMAGE_DOS_HEADER *)base)->e_lfanew) : NULL;
+        if (nt && nt->OptionalHeader.SizeOfImage > 0x75e73b8u && nt->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64)
+            p = (uint64_t *)(base + 0x75e73b0u);
+        checked = 1;
+    }
+    return p ? *(volatile uint64_t *)p : 0;
+}
+static uint64_t translate_any_alias(uint64_t va) {
+    uint64_t t = mem_translate_va(va), b;
+    if (t != va) return t;
+    uint64_t d = title_gpu_delta();
+    if (d && va > d && raw_readable((const void *)(uintptr_t)(va - d), 1)) va -= d;
+    if (!raw_readable((const void *)(uintptr_t)va, 1)) return 0;
+    if (!mem_resource_at(va, &b)) return 0; /* imports the title memory around it */
+    t = mem_translate_va(va);
+    return t != va ? t : 0;
+}
+static void raw_vsharp(uint32_t *w) {
+    uint64_t base = w[0] | (uint64_t)(w[1] & 0xffff) << 32;
+    if (!base) return;
+    uint64_t t = translate_any_alias(base);
+    if (GetEnvironmentVariableA("VISPOT_RAW_TABLE_TRACE", NULL, 0)) {
+        static volatile LONG n;
+        if (InterlockedIncrement(&n) <= 6) {
+            const float *f = raw_readable((const void *)(uintptr_t)base, 64) ? (const float *)(uintptr_t)base : NULL;
+            vs_log("d3d12_xs: raw V# %08x %08x %08x %08x base %#llx -> %#llx; data %g %g %g %g | %g %g %g %g", w[0], w[1],
+                   w[2], w[3], (unsigned long long)base, (unsigned long long)t, f ? f[0] : -1, f ? f[1] : -1,
+                   f ? f[2] : -1, f ? f[3] : -1, f ? f[4] : -1, f ? f[5] : -1, f ? f[6] : -1, f ? f[7] : -1);
+        }
+    }
+    if (!t) return;
+    w[0] = (uint32_t)t;
+    w[1] = (w[1] & 0xffff0000u) | (uint32_t)(t >> 32 & 0xffff);
+}
+static volatile uint64_t raw_trace_va;
+static uint64_t title_gpu_delta(void);
+/* VISPOT_RAW_TABLE_TRACE=2: write-protect the ring around a raw table and log
+ * the first writers (RIP, address); each faulting page is unprotected again. */
+static uint64_t wp_lo, wp_hi;
+static LONG CALLBACK raw_wp_handler(EXCEPTION_POINTERS *e) {
+    EXCEPTION_RECORD *r = e->ExceptionRecord;
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->NumberParameters < 2 || r->ExceptionInformation[0] != 1)
+        return EXCEPTION_CONTINUE_SEARCH;
+    uint64_t a = r->ExceptionInformation[1];
+    if (a < wp_lo || a >= wp_hi) return EXCEPTION_CONTINUE_SEARCH;
+    static volatile LONG n;
+    if (InterlockedIncrement(&n) <= 16)
+        vs_log("d3d12_xs: raw-table ring write at %#llx by rip %p", (unsigned long long)a, (void *)e->ContextRecord->Rip);
+    DWORD old;
+    VirtualProtect((void *)(uintptr_t)(a & ~0xfffull), 0x1000, PAGE_READWRITE, &old);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void raw_trace_protect(uint64_t va) {
+    static volatile LONG once;
+    char v[4];
+    if (GetEnvironmentVariableA("VISPOT_RAW_TABLE_TRACE", v, sizeof v) != 1 || v[0] != '2' || InterlockedExchange(&once, 1))
+        return;
+    wp_lo = (va & ~0xffffull) - 0x100000;
+    wp_hi = wp_lo + 0x400000;
+    AddVectoredExceptionHandler(1, raw_wp_handler);
+    for (uint64_t p = wp_lo; p < wp_hi; p += 0x1000) {
+        DWORD old;
+        VirtualProtect((void *)(uintptr_t)p, 0x1000, PAGE_READONLY, &old);
+    }
+    vs_log("d3d12_xs: raw-table ring %#llx..%#llx write-protected", (unsigned long long)wp_lo, (unsigned long long)wp_hi);
+}
+void vkx_raw_trace_submit(void) {
+    static volatile LONG n;
+    uint64_t va = raw_trace_va;
+    if (!va || InterlockedIncrement(&n) > 3) return;
+    const uint64_t delta = title_gpu_delta();
+    vs_log("d3d12_xs: title gpu-cpu delta %#llx -> cpu %#llx", (unsigned long long)delta,
+           (unsigned long long)(va - delta));
+    if (raw_readable((const void *)(uintptr_t)(va - delta), 128)) va -= delta;
+    const uint32_t *src = (const uint32_t *)(uintptr_t)va;
+    vs_log("d3d12_xs: raw table %#llx at submit:", (unsigned long long)va);
+    for (uint32_t k = 0; k < 4; k++)
+        vs_log("d3d12_xs:   @%#x %08x %08x %08x %08x %08x %08x %08x %08x", k * SLOT, src[8 * k], src[8 * k + 1],
+               src[8 * k + 2], src[8 * k + 3], src[8 * k + 4], src[8 * k + 5], src[8 * k + 6], src[8 * k + 7]);
+}
+/* Returns the mirror byte offset of the translated copy, or UINT64_MAX. */
+static uint64_t raw_table(vkx_heap *h, uint64_t va) {
+    uint64_t delta = title_gpu_delta();
+    if (delta && va > delta && raw_readable((const void *)(uintptr_t)(va - delta), GFX_RAW_TABLE_SLOTS * SLOT)) va -= delta;
+    const uint32_t *src = (const uint32_t *)(uintptr_t)va;
+    if (!h->gfx_map || va % 16 || !raw_readable(src, GFX_RAW_TABLE_SLOTS * SLOT)) return UINT64_MAX;
+    uint32_t at = (uint32_t)InterlockedAdd(&h->gfx_ring_next, GFX_RAW_TABLE_SLOTS) - GFX_RAW_TABLE_SLOTS;
+    at %= GFX_RING_SLOTS - GFX_RAW_TABLE_SLOTS;
+    uint32_t *dst = h->gfx_map + ((uint64_t)h->n + at) * (SLOT / sizeof *dst);
+    static volatile LONG images, missing, dumped;
+    if (GetEnvironmentVariableA("VISPOT_RAW_TABLE_TRACE", NULL, 0) && InterlockedIncrement(&dumped) <= 3) {
+        raw_trace_va = va;
+        raw_trace_protect(va);
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((void *)(uintptr_t)va, &mbi, sizeof mbi))
+            vs_log("d3d12_xs: raw table %#llx: allocation base %p, region %p+%#llx, type %#lx, protect %#lx",
+                   (unsigned long long)va, mbi.AllocationBase, mbi.BaseAddress, (unsigned long long)mbi.RegionSize,
+                   (unsigned long)mbi.Type, (unsigned long)mbi.Protect);
+        vs_log("d3d12_xs: raw table %#llx:", (unsigned long long)va);
+        for (uint32_t k = 0; k < GFX_RAW_TABLE_SLOTS; k++)
+            vs_log("d3d12_xs:   +%#x %08x %08x %08x %08x %08x %08x %08x %08x", k * SLOT, src[8 * k], src[8 * k + 1],
+                   src[8 * k + 2], src[8 * k + 3], src[8 * k + 4], src[8 * k + 5], src[8 * k + 6], src[8 * k + 7]);
+    }
+    for (uint32_t k = 0; k < GFX_RAW_TABLE_SLOTS; k++) {
+        uint32_t w[8], id;
+        memcpy(w, src + 8 * k, sizeof w);
+        if (desc_rec_id(w, &id)) { /* a VIspot view record copied by the title */
+            const vview *v = view_get(id, 0);
+            uint32_t index = v && v->image ? desc_raw_view_index(h->gpu_start, id) : 0;
+            gfx_slot_of_view(index == UINT32_MAX ? NULL : v, index, w);
+            if (v && v->image && index != UINT32_MAX) InterlockedIncrement(&images);
+        } else if (w[3] >> 28 >= 8) { /* T#: TYPE 8..15 (1D..2D-MSAA array) */
+            uint64_t tva = ((uint64_t)(w[1] & 0xff) << 32 | w[0]) << 8;
+            ID3D12Resource *res = mem_texture_at(tva);
+            uint32_t index = res ? desc_raw_texture_index(h->gpu_start, res) : UINT32_MAX;
+            memset(w, 0, sizeof w);
+            if (index != UINT32_MAX) {
+                w[0] = index; /* class 0: float */
+                InterlockedIncrement(&images);
+            } else if (vs_should_log(InterlockedIncrement(&missing))) {
+                vs_log("d3d12_xs: raw-table T# base %#llx: no texture placed there [%ld resolved]",
+                       (unsigned long long)tva, (long)images);
+            }
+        } else {
+            raw_vsharp(w);
+            raw_vsharp(w + 4);
+        }
+        memcpy(dst + 8 * k, w, sizeof w);
+    }
+    return ((uint64_t)h->n + at) * SLOT;
+}
+
 static uint64_t materialize_gfx(vkx_heap *h) {
     if (!h) return 0;
     AcquireSRWLockExclusive(&h->lk);
     if (!h->gfx_va) {
         const D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_UPLOAD};
         const D3D12_RESOURCE_DESC buffer = {
-            .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = (uint64_t)h->n * SLOT,
+            .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+            .Width = ((uint64_t)h->n + (h->sampler ? 0 : GFX_RING_SLOTS)) * SLOT,
             .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         };
@@ -1132,6 +1296,12 @@ static void WINAPI gfx_set_root(void *list, ID3D12RootSignature *root) {
 
 static void WINAPI gfx_set_table(void *list, UINT param, D3D12_GPU_DESCRIPTOR_HANDLE gpu) {
     lstate *s = list_state(list, 1);
+    if (GetEnvironmentVariableA("VISPOT_RAW_TABLE_TRACE", NULL, 0) && gpu.ptr && gpu.ptr < 0x200000000ull) {
+        static volatile LONG k;
+        if (InterlockedIncrement(&k) <= 6)
+            vs_log("d3d12_xs: SetGraphicsRootDescriptorTable(%u, %#llx) outside heaps, caller %p", param,
+                   (unsigned long long)gpu.ptr, __builtin_return_address(0));
+    }
     if (s && param < MAX_ROOT) {
         s->gfx_args[param].type = GFX_ARG_TABLE;
         s->gfx_args[param].value = gpu.ptr;
@@ -1191,6 +1361,7 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
     if (!s || !s->gfx.root) return 1;
     uint32_t pc[GFX_PUSH_WORDS] = {0};
     int need_heap[2] = {0};
+    uint64_t raw_off[MAX_ROOT] = {0}; /* mirror offset + 1 of a translated raw table */
     for (UINT stage = 0; stage < 2; ++stage) {
         uint32_t *user = pc + 4 + stage * GFX_USER_WORDS;
         for (UINT reg = 0; reg < GFX_USER_WORDS; ++reg) {
@@ -1213,8 +1384,24 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
             } else {
                 UINT sampler = kind == GFX_SAMPLER_TABLE;
                 vkx_heap *heap = s->gfx_heaps[sampler];
-                if (type != GFX_ARG_TABLE || !heap || arg < heap->gpu_start)
+                if (type == GFX_ARG_TABLE && heap && !sampler &&
+                    (arg < heap->gpu_start || arg >= heap->gpu_start + (uint64_t)heap->n * SLOT)) {
+                    /* Raw table in title memory (one translation per param per draw). */
+                    if (!materialize_gfx(heap)) return gfx_skip("descriptor mirror unavailable", param);
+                    if (raw_off[param % MAX_ROOT] == 0) raw_off[param % MAX_ROOT] = raw_table(heap, arg) + 1;
+                    if (raw_off[param % MAX_ROOT] == 0) return gfx_skip("raw descriptor table unreadable", param);
+                    user[reg] = (uint32_t)(raw_off[param % MAX_ROOT] - 1);
+                    need_heap[0] = 1;
+                    continue;
+                }
+                if (type != GFX_ARG_TABLE || !heap || arg < heap->gpu_start) {
+                    static volatile LONG k;
+                    if (vs_should_log(InterlockedIncrement(&k)))
+                        vs_log("d3d12_xs: hybrid table param %u: arg type %u value %#llx, heap %p (gpu %#llx), root %p",
+                               param, type, (unsigned long long)arg, (void *)heap,
+                               heap ? (unsigned long long)heap->gpu_start : 0ull, (void *)s->gfx_root);
                     return gfx_skip("descriptor table unavailable", param);
+                }
                 uint64_t byte = arg - heap->gpu_start;
                 if (byte % SLOT || byte / SLOT >= heap->n || byte >= (1ull << 31))
                     return gfx_skip("descriptor table outside shadow heap", param);
@@ -1229,7 +1416,7 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
         if (!va) return gfx_skip("descriptor mirror unavailable", i);
         pc[2 * i] = (uint32_t)va;
         pc[2 * i + 1] = (uint32_t)(va >> 32);
-        pc[4 + 2 * GFX_USER_WORDS + i] = s->gfx_heaps[i]->n * SLOT;
+        pc[4 + 2 * GFX_USER_WORDS + i] = (s->gfx_heaps[i]->n + (i ? 0 : GFX_RING_SLOTS)) * SLOT;
     }
     ID3D12GraphicsCommandList_SetGraphicsRootSignature(real, s->gfx.root);
     ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(real, 0, GFX_PUSH_WORDS, pc, 0);

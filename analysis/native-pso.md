@@ -51,35 +51,68 @@ Execution goes through `vkexec.c` (ABI 2):
 2. `vr2_translate_parts` builds `Accc::from_parts` and translates it.
 3. The SPIR-V cache digest is the code digest with the HwState and bindings folded in.
 
-## Slot 57 (graphics): 13 u64 (not translated yet)
+## Slot 57 (graphics): 13 u64 (translated since tranche 7)
 
 ```text
 [0] root signature
 [1] register state* [2] 0x17c / 0x184
 [3] interface*      [4] 0xbc
-[5] VS code VA      [6] size        (0, 0 in some PSOs: PS-only pipeline)
-[7] VS bindings*    [8] 16 + 32n    (header: version 2, payload, code dwords, packed count)
-[9] PS code VA      [10] size
-[11] PS bindings*   [12] 16 + 32n
+[5] PS code VA      [6] size        (0, 0: depth-only pipeline, no PS)
+[7] PS bindings*    [8] 16 + 32n    (header: version 2, payload, code dwords, packed count)
+[9] VS code VA      [10] size
+[11] VS bindings*   [12] 16 + 32n
 ```
 
-What is known about the blocks:
+(Tranche 6 had the two stages swapped; the code digests settle the order.)
 
-- **Register state:** ident `0x4005d808`.
-  - Per-stage `SPI_SHADER_PGM_RSRC1/2`-like words: `0x082c03xx` (VS), `0x022cc3xx` (PS).
-  - 8 × `0xe5040504` (CB_BLEND*_CONTROL-like) and 16 × u16 per-MRT words.
-  - Further raster/depth words that are not decoded.
-- **Interface:** the stage interface / input layout, with `POSITION`, `COLOR` and
-  `TEXCOORD` semantic strings at `+0x50` and later.
-- **Binding records:** 32 bytes each, after a 16-byte header (the compute
-  header is 24 bytes). Record tags are `0x41`/`0x42`/`0x43` as in ACCC.
+- **The blocks are transient.** The title reuses the state, interface and
+  binding blocks after the call, so the shim copies them at creation. The code
+  stays resident.
+- **The stages are `shaders.rpf` programs.** Each code's hash-prologue digest
+  (first two `v_nop` triples) equals the FSSM stage digest of one rpf
+  container. `title::build_index` maps all 17,030 digests in about 0.5 s, and
+  `vr2_title_open` / `vr2_title_dxbc` read the matching DXBC in memory. Both
+  stages then go through the slot-86 hybrid path (`pso_stream_create_graphics`).
+- **Interface block = input layout.** u32 count at `+0x4c`, then per element
+  `{u32 name length incl. NUL, name, u32 semantic index, DXGI format, slot,
+  byte offset, class, step}`, unaligned. Example: POSITION R32G32B32_FLOAT +0,
+  COLOR R8G8B8A8_UNORM +12, TEXCOORD R32G32_FLOAT +16.
+- **Register block (0x184 bytes).** `CB_BLEND0..7_CONTROL` at `+0xd0`, e.g.
+  `0xe5010501` = ONE / INV_SRC_ALPHA, separate alpha, enabled. Raster and depth
+  are not decoded yet; the defaults are no cull and depth off.
+- **Render-target formats are not in the descriptor.** The backend PSO is
+  created at the first draw for the bound RTV/DSV formats (`native_gfx.c`),
+  then cached per format set.
 
-Translating slot 57 needs:
-- a `GraphicsProgram` built from these blocks (VS export / PS interpolant
-  linkage, `SPI_PS_INPUT_ENA`, MRT export formats);
-- D3D12 state (blend, raster, depth) decoded from the register block;
-- pipeline creation deferred to draw time, because render-target formats are
-  not in the descriptor.
+### Raw descriptor tables
+
+For these pipelines the title binds root descriptor tables that are **not in a
+descriptor heap**. `FUN_140032130` allocates a table from a per-frame ring in
+its own memory (`FUN_142484aa0`) and fills it on the CPU (`FUN_144d9efc0`).
+It then binds `cpu + DAT_1475e73b0`.
+
+That global is `shader-visible heap GPU start − CPU start`, which is 0 on
+Xbox. Here it is `0x200000000 − 0xEC2A0000`, so the bound address must be
+mapped back to the CPU pointer.
+
+The table holds:
+- VIspot view records the title copied there (`'VSDV'`, view id);
+- raw V#s, whose bases are title CPU VAs;
+- possibly raw T#s.
+
+`vkexec.c raw_table` translates each use into a 64K-slot ring that follows
+the heap slots of the graphics mirror:
+- view records → the graphics-ABI slot of that view, with images given a
+  reserved shader-visible slot (the top 4,096 slots of the shadow heap);
+- V# bases → backend device addresses;
+- T#s → `{index, class}`.
+
+### Scalar buffer range
+
+The title's CBV V#s carry a stride (16) with `num_records` in elements. RDNA2
+`s_buffer_load` uses `num_records × stride` bytes when the stride is nonzero.
+The emitter and the interpreter used to check `num_records` as bytes, which
+zeroed the VS matrix and clipped every triangle.
 
 ## Title compute corpus
 

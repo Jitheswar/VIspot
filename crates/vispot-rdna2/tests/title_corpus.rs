@@ -378,3 +378,33 @@ fn title_cs_translate_and_validate() {
     // Coverage floor (raise as coverage grows; regressions fail).
     assert!(pct >= 30.0, "coverage regression");
 }
+
+/// The digest index (`title::build_index`) covers the archive and every
+/// sampled entry reads back to a container whose stage carries that digest.
+#[test]
+fn title_digest_index_resolves() {
+    let Some(file) = title::read_archive() else {
+        eprintln!("SKIP: game files not available");
+        return;
+    };
+    let t = std::time::Instant::now();
+    let idx = title::build_index(&file);
+    println!("{} digests indexed in {:.1?}", idx.len(), t.elapsed());
+    assert!(idx.len() > 15_000);
+    let path = vispot_rdna2::corpus::game_dir()
+        .unwrap()
+        .join(title::SHADERS_RPF);
+    for e in idx.iter().step_by(idx.len() / 64) {
+        let dxbc = title::read_record(&path, e).expect("record reads back");
+        let c = Container::parse(&dxbc).unwrap();
+        let raw = title::fssm_bytes(&c).unwrap();
+        let f = Fssm::parse(&raw).unwrap();
+        let found = f
+            .stages
+            .iter()
+            .map(|s| s.code)
+            .chain(f.compute.as_ref().map(|c| c.code))
+            .any(|code| vispot_rdna2::fssm::code_digest(code) == Some(e.digest));
+        assert!(found, "entry at {:#x} does not carry its digest", e.offset);
+    }
+}

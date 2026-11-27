@@ -52,4 +52,5 @@ int vkx_dispatch(void *list, void *real_list, unsigned x, unsigned y, unsigned z
  * 37 SetComputeRootConstantBufferView) into a wrapped list's vtable; they
  * record and forward to the backend. */
 void vkx_hook_list_slots(void **slots, unsigned shift);
+void vkx_raw_trace_submit(void);
 #endif

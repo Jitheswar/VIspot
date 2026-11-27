@@ -1089,7 +1089,13 @@ impl Ctx<'_> {
                 vals.push(self.mem.read32(addr + 4 * d)?);
             }
         } else {
-            let (a, _, num, _) = self.vsharp(w, base);
+            let (a, stride, num, _) = self.vsharp(w, base);
+            // num_records bytes, or num_records * stride with a stride (spirv.rs).
+            let num = if stride != 0 {
+                num.wrapping_mul(stride)
+            } else {
+                num
+            };
             for d in 0..count as u32 {
                 let o = off.wrapping_add(4 * d);
                 vals.push(if o < num {

@@ -148,6 +148,11 @@ static int read_rec(const uint8_t *p, uint32_t *id) {
 /* Copies view `id` into the shadow slot if it differs. Caller holds lock. */
 static void shadow_update(dheap_t *h, uint32_t index, uint32_t id) {
     if (!h->shadow_gpu || index >= h->shadow_n || h->slot_view[index] == id) return;
+    if (h->slot_view[index] == UINT32_MAX) { /* reserved for raw-table textures */
+        static volatile LONG n;
+        if (InterlockedIncrement(&n) <= 4) vs_log("d3d12_xs: WARNING title view in reserved raw-table slot %u", index);
+        return;
+    }
     D3D12_CPU_DESCRIPTOR_HANDLE dst = {(SIZE_T)(h->shadow_cpu + (uint64_t)index * inc[h->desc.Type])};
     D3D12_CPU_DESCRIPTOR_HANDLE src = {(SIZE_T)staging_handle(id)};
     if (!src.ptr || (int)id_type[id] != (int)h->desc.Type) return;
@@ -257,25 +262,29 @@ typedef enum { V_CBV, V_SRV, V_UAV, V_RTV, V_DSV, V_SAMPLER } view_kind;
 static const int kind_type[] = {0, 0, 0, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
                                 D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER};
 
-static uint8_t *id_kind;
-static void note_view_resource(uint32_t id, view_kind k, void *res) {
+static uint8_t *id_kind, *id_fmt; /* id_fmt: DXGI format of RTV/DSV views */
+static void note_view_resource(uint32_t id, view_kind k, void *res, uint32_t fmt) {
     AcquireSRWLockExclusive(&lock);
     if (id >= id_res_cap) {
         uint32_t cap = id_res_cap ? id_res_cap * 2 : 1u << 16;
         while (cap <= id) cap *= 2;
         void **a = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap * sizeof *a);
         uint8_t *kk = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap);
-        if (!a || !kk) { ReleaseSRWLockExclusive(&lock); return; }
+        uint8_t *ff = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap);
+        if (!a || !kk || !ff) { ReleaseSRWLockExclusive(&lock); return; }
         if (id_res) {
             memcpy(a, id_res, id_res_cap * sizeof *a);
             memcpy(kk, id_kind, id_res_cap);
+            memcpy(ff, id_fmt, id_res_cap);
             HeapFree(GetProcessHeap(), 0, id_res);
             HeapFree(GetProcessHeap(), 0, id_kind);
+            HeapFree(GetProcessHeap(), 0, id_fmt);
         }
-        id_res = a; id_kind = kk; id_res_cap = cap;
+        id_res = a; id_kind = kk; id_fmt = ff; id_res_cap = cap;
     }
     id_res[id] = res;
     id_kind[id] = (uint8_t)k;
+    id_fmt[id] = (uint8_t)fmt;
     ReleaseSRWLockExclusive(&lock);
 }
 
@@ -288,6 +297,72 @@ void *desc_resource_of_cpu(uint64_t h) {
     if (heap_of(h, &index) && read_rec((const uint8_t *)(uintptr_t)h, &id) && id < id_res_cap) r = id_res[id];
     ReleaseSRWLockShared(&lock);
     return r;
+}
+
+/* Raw descriptor tables (title memory, vkexec.c raw_table) reference views
+ * that are not in a shader-visible heap slot: view records the title copied
+ * there, or T#s of placed textures. Each gets a slot in the top
+ * DESC_RAW_SLOTS slots of the shader-visible CBV/SRV/UAV shadow heap starting
+ * at `gpu_start`, once per view / resource. Returns UINT32_MAX if unavailable. */
+#define DESC_RAW_SLOTS 4096u
+static uint32_t raw_slot(uint64_t gpu_start, uint64_t key, ID3D12Resource *res, uint32_t id) {
+    static struct { uint64_t key; uint32_t index; } map[DESC_RAW_SLOTS * 2];
+    static uint32_t used;
+    static SRWLOCK lk = SRWLOCK_INIT;
+    dheap_t *h = NULL;
+    AcquireSRWLockShared(&lock);
+    for (uint32_t i = 0; i < nheaps && !h; i++)
+        if (heaps[i]->shadow_gpu == gpu_start && heaps[i]->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) h = heaps[i];
+    uint64_t src = id ? staging_handle(id) : 0;
+    ReleaseSRWLockShared(&lock);
+    if (!h || !key || h->shadow_n <= DESC_RAW_SLOTS || (id && !src)) return UINT32_MAX;
+    uint32_t k = (uint32_t)((key >> 3) * 0x9e3779b97f4a7c15ull >> 40) % (DESC_RAW_SLOTS * 2), out = UINT32_MAX;
+    AcquireSRWLockExclusive(&lk);
+    for (uint32_t n = 0; n < DESC_RAW_SLOTS * 2; n++, k = (k + 1) % (DESC_RAW_SLOTS * 2)) {
+        if (map[k].key == key) { out = map[k].index; break; }
+        if (map[k].key) continue;
+        if (used >= DESC_RAW_SLOTS) break;
+        uint32_t index = h->shadow_n - DESC_RAW_SLOTS + used++;
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = {(SIZE_T)(h->shadow_cpu + (uint64_t)index * inc[h->desc.Type])};
+        if (id) ID3D12Device_CopyDescriptorsSimple(dev, 1, dst, (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)src},
+                                                   D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        else ID3D12Device_CreateShaderResourceView(dev, res, NULL, dst);
+        AcquireSRWLockExclusive(&lock);
+        h->slot_view[index] = UINT32_MAX; /* not a title view */
+        ReleaseSRWLockExclusive(&lock);
+        map[k].key = key;
+        map[k].index = out = index;
+        static volatile LONG logged;
+        if (InterlockedIncrement(&logged) <= 4 || used == DESC_RAW_SLOTS)
+            vs_log("d3d12_xs: raw-table %s %#llx -> shader-visible slot %u (%u of %u reserved)", id ? "view" : "texture",
+                   (unsigned long long)(id ? id : key), index, used, DESC_RAW_SLOTS);
+        break;
+    }
+    ReleaseSRWLockExclusive(&lk);
+    return out;
+}
+uint32_t desc_raw_texture_index(uint64_t gpu_start, ID3D12Resource *res) {
+    return res ? raw_slot(gpu_start, (uint64_t)(uintptr_t)res, res, 0) : UINT32_MAX;
+}
+uint32_t desc_raw_view_index(uint64_t gpu_start, uint32_t id) {
+    return id ? raw_slot(gpu_start, 1ull << 63 | id, NULL, id) : UINT32_MAX;
+}
+/* View id of a VIspot view record (32-byte slot) the title copied anywhere. */
+int desc_rec_id(const void *p, uint32_t *id) {
+    AcquireSRWLockShared(&lock);
+    int ok = read_rec(p, id);
+    ReleaseSRWLockShared(&lock);
+    return ok;
+}
+
+/* DXGI format of the RTV/DSV view recorded at a title CPU handle (0 if unknown). */
+uint32_t desc_format_of_cpu(uint64_t h) {
+    uint32_t id, index, f = 0;
+    if (!h) return 0;
+    AcquireSRWLockShared(&lock);
+    if (heap_of(h, &index) && read_rec((const uint8_t *)(uintptr_t)h, &id) && id < id_res_cap) f = id_fmt[id];
+    ReleaseSRWLockShared(&lock);
+    return f;
 }
 
 /* Logs how many SRV/UAV/RTV views exist for a resource. */
@@ -319,7 +394,19 @@ static void create_view(view_kind k, const void *a, const void *b, const void *c
     case V_SAMPLER: ID3D12Device_CreateSampler(dev, a, s); break;
     }
     if (k <= V_UAV) vkx_view_created(id, (int)k, a, b, c);
-    if (k == V_SRV || k == V_UAV || k == V_RTV) note_view_resource(id, k, (void *)a);
+    if (k == V_SRV || k == V_UAV || k == V_RTV || k == V_DSV) {
+        /* RTV/DSV: the view format (or the resource's), for draw-time pipelines. */
+        uint32_t fmt = 0;
+        if ((k == V_RTV || k == V_DSV) && a) {
+            fmt = b ? (uint32_t)((const D3D12_RENDER_TARGET_VIEW_DESC *)b)->Format : 0;
+            if (!fmt) {
+                D3D12_RESOURCE_DESC rd;
+                ((ID3D12Resource *)a)->lpVtbl->GetDesc((ID3D12Resource *)a, &rd);
+                fmt = (uint32_t)rd.Format;
+            }
+        }
+        note_view_resource(id, k, (void *)a, fmt);
+    }
     if (!h) {
         static volatile LONG n;
         if (InterlockedIncrement(&n) <= 8)

@@ -346,6 +346,16 @@ out:
  * buffer resource. */
 static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t size, uint64_t *base);
 
+/* Texture placed exactly at title VA `va` (a T# base), or NULL. */
+ID3D12Resource *mem_texture_at(uint64_t va) {
+    ID3D12Resource *r0 = NULL;
+    AcquireSRWLockShared(&lock);
+    const range_ent *r = range_at_or_before(va);
+    if (r && r->va == va && !r->buffer) r0 = r->res;
+    ReleaseSRWLockShared(&lock);
+    return r0;
+}
+
 ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base) {
     ID3D12Resource *r0 = NULL;
     AcquireSRWLockShared(&lock);

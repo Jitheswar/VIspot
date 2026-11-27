@@ -13,8 +13,8 @@
 //! device +0x1c8 (slot 57), graphics, 13 words:
 //!   [0] root signature   [1,2] graphics register state (0x17c / 0x184)
 //!   [3,4] stage interface / input layout (0xbc)
-//!   [5,6] VS code (may be absent: 0, 0)         [7,8] VS bindings
-//!   [9,10] PS code       [11,12] PS bindings
+//!   [5,6] PS code (absent: 0, 0 = depth-only)   [7,8] PS bindings
+//!   [9,10] VS code       [11,12] VS bindings
 //! ```
 //!
 //! The compute parts are exactly the bodies of the `FSPX` sections of an
@@ -98,7 +98,8 @@ impl ComputeDesc {
     }
 }
 
-/// Device `+0x1c8` (slot 57) descriptor (layout only; not translated yet).
+/// Device `+0x1c8` (slot 57) descriptor; the host translates it in
+/// `shims/d3d12_xs/native_gfx.c` (stages looked up in `shaders.rpf` by digest).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphicsDesc {
     pub root_signature: u64,
@@ -122,10 +123,10 @@ impl GraphicsDesc {
             root_signature: w[0],
             state: Span::at(w, 1),
             interface: Span::at(w, 3),
-            vs_code: Span::at(w, 5),
-            vs_bindings: Span::at(w, 7),
-            ps_code: Span::at(w, 9),
-            ps_bindings: Span::at(w, 11),
+            ps_code: Span::at(w, 5),
+            ps_bindings: Span::at(w, 7),
+            vs_code: Span::at(w, 9),
+            vs_bindings: Span::at(w, 11),
         };
         if d.state.is_empty() || d.state.len > MAX_META || d.interface.len != Self::INTERFACE_BYTES
         {
@@ -140,8 +141,8 @@ impl GraphicsDesc {
                 return Err("bindings size");
             }
         }
-        if d.ps_code.is_empty() {
-            return Err("no pixel shader");
+        if d.vs_code.is_empty() {
+            return Err("no vertex shader");
         }
         Ok(d)
     }
@@ -198,7 +199,7 @@ mod tests {
 
     #[test]
     fn graphics_descriptor_decodes() {
-        // Shape of a logged slot-57 descriptor, then one without a VS.
+        // Shape of a logged slot-57 descriptor, then a depth-only one (no PS).
         let mut w = [
             0xcf7e_a4c0,
             0x05b3_e614,
@@ -215,11 +216,11 @@ mod tests {
             0xb0,
         ];
         let d = GraphicsDesc::parse(&w).unwrap();
-        assert_eq!(d.vs_bindings.len, 0xd0);
-        assert_eq!((d.ps_bindings.len - 16) / 32, 5);
+        assert_eq!(d.ps_bindings.len, 0xd0);
+        assert_eq!((d.vs_bindings.len - 16) / 32, 5);
         w[5] = 0;
         w[6] = 0;
-        assert!(GraphicsDesc::parse(&w).unwrap().vs_code.is_empty());
+        assert!(GraphicsDesc::parse(&w).unwrap().ps_code.is_empty());
         w[9] = 0;
         assert!(GraphicsDesc::parse(&w).is_err());
     }

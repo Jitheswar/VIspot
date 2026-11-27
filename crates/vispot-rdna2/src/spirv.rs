@@ -1673,7 +1673,13 @@ impl<'a> E<'a> {
                 }
             }
         } else if i.name.starts_with("s_buffer_load") {
-            let (a, _, num, _) = self.vsharp(base)?;
+            // Scalar buffer range: num_records bytes, or num_records * stride
+            // bytes when the V# has a stride (title CBVs carry stride 16).
+            let (a, stride, num, _) = self.vsharp(base)?;
+            let z = self.u(0);
+            let strided = self.bin(Op::INotEqual, stride, z)?;
+            let bytes = self.bin(Op::IMul, num, stride)?;
+            let num = self.sel(self.t.u32, strided, bytes, num)?;
             for d in 0..count {
                 let c4 = self.u(4 * d as u32);
                 let o = self.bin(Op::IAdd, off, c4)?;

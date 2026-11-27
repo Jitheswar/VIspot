@@ -24,6 +24,8 @@
 //!                         const void *code, size_t code_len, const void *bindings, size_t bindings_len,
 //!                         int ftz32, const char *cache_dir, vr2_module **out);
 //! int vr2_native_compute_desc(const uint64_t *words, size_t n, uint64_t parts[8]); /* layout check */
+//! int64_t vr2_title_open(const char *shaders_rpf);   /* digest index, once */
+//! uint8_t *vr2_title_dxbc(const uint8_t digest[16], size_t *len); /* free: vr2_free_vspv */
 //! uint32_t vr2_stage(const vr2_module *);     /* 0 compute, 1 vertex, 2 fragment */
 //! int vr2_io(const vr2_module *, uint32_t i, vr2_io *); /* interface variables */
 //! ```
@@ -897,6 +899,85 @@ pub unsafe extern "C" fn vr2_native_compute_desc(
         Err(e) => {
             set_error(format!("native compute descriptor: {e}"));
             0
+        }
+    }
+}
+
+/// Title shader index: digest of a stage program -> its `shaders.rpf` record.
+struct TitleIndex {
+    path: std::path::PathBuf,
+    map: std::collections::HashMap<[u8; 16], vispot_rdna2::title::IndexEntry>,
+}
+static TITLE_INDEX: std::sync::OnceLock<Option<TitleIndex>> = std::sync::OnceLock::new();
+
+/// Indexes `shaders.rpf` at `rpf_path` (read-only; the archive is read into
+/// memory once and dropped). Idempotent; the first call's path wins. Returns
+/// the number of distinct digests, or -1.
+///
+/// # Safety
+/// `rpf_path` must be a NUL-terminated UTF-8 path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_title_open(rpf_path: *const c_char) -> i64 {
+    if rpf_path.is_null() {
+        return -1;
+    }
+    let Ok(path) = unsafe { CStr::from_ptr(rpf_path) }.to_str() else {
+        return -1;
+    };
+    let path = std::path::PathBuf::from(path);
+    let idx = TITLE_INDEX.get_or_init(|| {
+        let r = std::panic::catch_unwind(|| {
+            let file = std::fs::read(&path).ok()?;
+            let map = vispot_rdna2::title::build_index(&file)
+                .into_iter()
+                .map(|e| (e.digest, e))
+                .collect();
+            Some(TitleIndex {
+                path: path.clone(),
+                map,
+            })
+        });
+        r.ok().flatten()
+    });
+    match idx {
+        Some(i) => i.map.len() as i64,
+        None => {
+            set_error("title shader archive unreadable".into());
+            -1
+        }
+    }
+}
+
+/// The DXBC container whose stage program carries `digest` (16 bytes), read
+/// and inflated in memory. Free with `vr2_free_vspv`; NULL if unknown.
+///
+/// # Safety
+/// `digest` must point to 16 readable bytes and `len` to a writable `usize`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_title_dxbc(digest: *const u8, len: *mut usize) -> *mut u8 {
+    if digest.is_null() || len.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe { *len = 0 };
+    let d: [u8; 16] = unsafe { std::slice::from_raw_parts(digest, 16) }
+        .try_into()
+        .unwrap();
+    let Some(Some(idx)) = TITLE_INDEX.get() else {
+        set_error("title shader index not open".into());
+        return std::ptr::null_mut();
+    };
+    let Some(e) = idx.map.get(&d) else {
+        set_error("digest not in shaders.rpf".into());
+        return std::ptr::null_mut();
+    };
+    match vispot_rdna2::title::read_record(&idx.path, e) {
+        Some(v) => {
+            unsafe { *len = v.len() };
+            Box::into_raw(v.into_boxed_slice()).cast::<u8>()
+        }
+        None => {
+            set_error("shaders.rpf record unreadable".into());
+            std::ptr::null_mut()
         }
     }
 }

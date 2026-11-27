@@ -126,6 +126,81 @@ pub fn shader_kind(c: &Container<'_>) -> Option<u16> {
     Some((u32::from_le_bytes(d.data.get(0..4)?.try_into().ok()?) >> 16) as u16)
 }
 
+/// Digest index entry: the hash-prologue digest of a container's stage
+/// program and where its packed record lives. Lets a host find the DXBC of
+/// a shader it only has as resident native code (`native.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexEntry {
+    pub digest: [u8; 16],
+    pub offset: u64,
+    pub packed: u32,
+    pub unpacked: u32,
+}
+
+/// Indexes every stage program (graphics stages and CS) of every record.
+/// Inflates all records once, in parallel.
+pub fn build_index(file: &[u8]) -> Vec<IndexEntry> {
+    let recs = scan(file);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut out: Vec<IndexEntry> = std::thread::scope(|sc| {
+        let hs: Vec<_> = recs
+            .chunks(recs.len().div_ceil(threads).max(1))
+            .map(|chunk| {
+                sc.spawn(move || {
+                    let mut v = vec![];
+                    for rec in chunk {
+                        let Some(dxbc) = rec.inflate() else { continue };
+                        let Ok(c) = Container::parse(&dxbc) else {
+                            continue;
+                        };
+                        let Ok(raw) = fssm_bytes(&c) else { continue };
+                        let Ok(f) = crate::fssm::Fssm::parse(&raw) else {
+                            continue;
+                        };
+                        let codes = f
+                            .stages
+                            .iter()
+                            .map(|s| s.code)
+                            .chain(f.compute.as_ref().map(|c| c.code));
+                        for code in codes {
+                            if let Some(digest) = crate::fssm::code_digest(code) {
+                                v.push(IndexEntry {
+                                    digest,
+                                    offset: rec.offset as u64,
+                                    packed: rec.packed.len() as u32,
+                                    unpacked: rec.unpacked_size as u32,
+                                });
+                            }
+                        }
+                    }
+                    v
+                })
+            })
+            .collect();
+        hs.into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    out.sort_by_key(|e| (e.digest, e.offset));
+    out.dedup_by_key(|e| e.digest);
+    out
+}
+
+/// Reads and inflates one indexed record from the archive (read-only, in memory).
+pub fn read_record(path: &std::path::Path, e: &IndexEntry) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(e.offset + 12)).ok()?;
+    let mut packed = vec![0; e.packed as usize];
+    f.read_exact(&mut packed).ok()?;
+    PackedRecord {
+        offset: e.offset as usize,
+        packed: &packed,
+        unpacked_size: e.unpacked as usize,
+    }
+    .inflate()
+}
+
 /// Reads `shaders.rpf` (read-only, whole file in memory) or `None`.
 pub fn read_archive() -> Option<Vec<u8>> {
     crate::corpus::read_game_file(SHADERS_RPF)
@@ -134,6 +209,32 @@ pub fn read_archive() -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_round_trips_and_reads_records() {
+        let dxbc = crate::dxbc::tests::build(&[(b"SFI0", &[0; 8])]);
+        let packed = miniz_oxide::deflate::compress_to_vec(&dxbc, 6);
+        let mut file = vec![0x55u8; 5];
+        file.extend(RECORD_MAGIC);
+        file.extend((packed.len() as u32).to_le_bytes());
+        file.extend((dxbc.len() as u32).to_le_bytes());
+        file.extend(&packed);
+        let e = IndexEntry {
+            digest: [9; 16],
+            offset: 5,
+            packed: packed.len() as u32,
+            unpacked: dxbc.len() as u32,
+        };
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("title-index-test-{}.bin", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+        let got = read_record(&path, &e);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(got, Some(dxbc));
+        // A record without FSSM is not indexed.
+        assert!(build_index(&file).is_empty());
+    }
 
     #[test]
     fn scans_and_inflates_a_synthetic_record() {
