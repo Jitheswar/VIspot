@@ -66,6 +66,8 @@ Windowed runs open on Hyprland workspace 5 by default. Windows-side tests run wi
 | 39 | `insertq` (SSE4a, AMD only) at `0x1402E7FF1` and, hot, at `0x14455BAC7` -> #UD on Intel. | EXTRQ/INSERTQ are emulated in xmem (e456d09), with tests/win `xmem_sse4a`. | emulated |
 | 40 | DirectStorage requests with destination pages (`0x200001` zlib, `0x20000a` BCPack) return `E_NOTIMPL`. | delegated | open |
 
+| 41 | Intermittent fault at `0x145EB24BF`, a NULL `DAT_1475df128`, seen in 18 logs. Renderer init `FUN_142478440` returned false (soft assert `0x1419F4F58`) because `CreateWindowExA` failed with Wine `nodrv_CreateWindow`. Cause: the wineserver from a preceding `--headless` run, which had `WAYLAND_DISPLAY` unset, was still alive with its display-less desktop. | `scripts/run.sh` starts a fresh wineserver for every run (7545b67). Without the fix, a headless run followed by a windowed run reproduces the crash; with it, both test pairs were clean. | fixed |
+
 **Rendering status (2026-11-27, c7da857):** With scripted A presses the title plays
 the Bink intro, shows the first-run setup screens (UI text size, subtitles,
 brightness, finish setup), and reaches a 3D scene at about 165 s. Remaining defects:
