@@ -118,6 +118,7 @@ static void WINAPI list_draw_indexed(void *, UINT, UINT, UINT, INT, UINT);
 static void WINAPI list_dispatch(void *, UINT, UINT, UINT);
 #define LIST_FLAG_UNTRANSLATED_PSO 1ull
 #define LIST_FLAG_GRAPHICS_PSO 4ull
+#define LIST_FLAG_PRESENT_RT 8ull /* a render target is a presented image (tracing) */
 #define LIST_FLAG_RDNA2_PSO 2ull /* translated compute PSO (vkexec.c); dispatches run it */
 static void WINAPI list_set_pso(void *, void *);
 static void WINAPI list_execute_indirect(void *, void *, UINT, void *, UINT64, void *, UINT64);
@@ -445,6 +446,10 @@ static void WINAPI list_copy_buffer_region(void *obj, ID3D12Resource *dst, UINT6
 static void WINAPI list_copy_texture_region(void *obj, const D3D12_TEXTURE_COPY_LOCATION *dst, UINT x, UINT y, UINT z,
                                             const D3D12_TEXTURE_COPY_LOCATION *src, const D3D12_BOX *box) {
     D3D12_TEXTURE_COPY_LOCATION d = *dst, s = *src;
+    if (present_is_source(d.pResource)) {
+        static volatile LONG k;
+        VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: present target written by CopyTextureRegion from %p", s.pResource);
+    }
     if (d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) d.PlacedFootprint.Offset += mem_buffer_delta(d.pResource, NULL);
     if (s.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) s.PlacedFootprint.Offset += mem_buffer_delta(s.pResource, NULL);
     ID3D12GraphicsCommandList_CopyTextureRegion((ID3D12GraphicsCommandList *)vs_real(obj), &d, x, y, z, &s, box);
@@ -452,6 +457,10 @@ static void WINAPI list_copy_texture_region(void *obj, const D3D12_TEXTURE_COPY_
 static void WINAPI list_copy_resource(void *obj, ID3D12Resource *dst, ID3D12Resource *src) {
     uint64_t dw = 0, sw = 0, dd = mem_buffer_delta(dst, &dw), sd = mem_buffer_delta(src, &sw);
     ID3D12GraphicsCommandList *l = (ID3D12GraphicsCommandList *)vs_real(obj);
+    if (present_is_source(dst)) {
+        static volatile LONG k;
+        VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: present target written by CopyResource from %p", src);
+    }
     if (dd || sd) /* never touch the shifted prefix */
         ID3D12GraphicsCommandList_CopyBufferRegion(l, dst, dd, src, sd, dw ? dw : sw);
     else
@@ -1066,7 +1075,20 @@ static int skip_work(void *obj) {
     if (vs_should_log(n)) vs_log("d3d12_xs: skipped %ld draws/dispatches with untranslated pipelines", n);
     return 1;
 }
+static int skip_draw_inner(void *obj);
 static int skip_draw(void *obj) {
+    int skip = skip_draw_inner(obj);
+    if (vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT) {
+        static volatile LONG done, skipped;
+        LONG k = InterlockedIncrement(skip ? &skipped : &done);
+        if (vs_should_log(k))
+            vs_log("d3d12_xs: draw into present target %s #%ld (native slot %d, slot86=%d)", skip ? "SKIPPED" : "executed", k,
+                   (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) ? xnative_last_slot : 0,
+                   !!(vs_meta(obj)->flags & LIST_FLAG_GRAPHICS_PSO));
+    }
+    return skip;
+}
+static int skip_draw_inner(void *obj) {
     static volatile LONG submitted, skipped;
     if (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) xnative_count(1);
     const int trace = GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0) != 0;
@@ -1222,6 +1244,15 @@ static void WINAPI list_om_set_render_targets(void *obj, UINT n, const D3D12_CPU
     for (UINT i = 0; i < n && i < 8; i++)
         r[i].ptr = (SIZE_T)desc_resolve_cpu(single ? rtv[0].ptr + (SIZE_T)i * 32 : rtv[i].ptr);
     if (dsv) d.ptr = (SIZE_T)desc_resolve_cpu(dsv->ptr);
+    vs_meta(obj)->flags &= ~LIST_FLAG_PRESENT_RT;
+    for (UINT i = 0; i < n && i < 8; i++) {
+        void *res = desc_resource_of_cpu(single ? rtv[0].ptr + (SIZE_T)i * 32 : rtv[i].ptr);
+        if (present_is_source(res)) {
+            static volatile LONG k;
+            VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: present target %p bound as RTV %u of %u", res, i, n);
+            vs_meta(obj)->flags |= LIST_FLAG_PRESENT_RT;
+        }
+    }
     ID3D12GraphicsCommandList_OMSetRenderTargets((ID3D12GraphicsCommandList *)vs_real(obj), n < 8 ? n : 8,
                                                  n ? r : NULL, FALSE, dsv ? &d : NULL);
 }
@@ -1233,6 +1264,11 @@ static void WINAPI list_clear_dsv(void *obj, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D1
 }
 static void WINAPI list_clear_rtv(void *obj, D3D12_CPU_DESCRIPTOR_HANDLE h, const FLOAT *color, UINT nr,
                                   const D3D12_RECT *rects) {
+    if (present_is_source(desc_resource_of_cpu(h.ptr))) {
+        static volatile LONG k;
+        VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: present target cleared (%g %g %g %g)", color ? color[0] : 0.0,
+                             color ? color[1] : 0.0, color ? color[2] : 0.0, color ? color[3] : 0.0);
+    }
     h.ptr = (SIZE_T)desc_resolve_cpu(h.ptr);
     ID3D12GraphicsCommandList_ClearRenderTargetView((ID3D12GraphicsCommandList *)vs_real(obj), h, color, nr, rects);
 }

@@ -173,7 +173,75 @@ typedef struct {
     HRESULT submission_error;
     UINT64 first_present_ms;
     UINT64 presents;
+    /* VISPOT_PRESENT_PROBE=1: every 120th present also copies the source into
+     * a readback buffer; the next present logs how much of it is non-zero. */
+    ID3D12Resource *probe;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT probe_fp;
+    UINT probe_rows;
+    BOOL probe_pending;
 } presenter;
+
+static BOOL present_probe_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        char v[4];
+        DWORD n = GetEnvironmentVariableA("VISPOT_PRESENT_PROBE", v, sizeof v);
+        enabled = n && n < sizeof v && v[0] != '0';
+    }
+    return enabled;
+}
+
+/* Logs the non-zero fraction of the last probed source (RGBA8-class formats:
+ * any byte of a pixel's RGB nonzero counts), plus a few sample pixels. */
+static void probe_report(presenter *p) {
+    if (!p->probe_pending) return;
+    p->probe_pending = FALSE;
+    BYTE *data = NULL;
+    D3D12_RANGE range = {0, (SIZE_T)p->probe_fp.Footprint.RowPitch * p->probe_rows};
+    if (FAILED(ID3D12Resource_Map(p->probe, 0, &range, (void **)&data)) || !data) return;
+    const UINT w = p->probe_fp.Footprint.Width, h = p->probe_rows;
+    UINT64 nonzero = 0, total = 0;
+    UINT32 first = 0, centre = 0;
+    for (UINT y = 0; y < h; y += 4) {
+        const UINT32 *row = (const UINT32 *)(data + (SIZE_T)y * p->probe_fp.Footprint.RowPitch);
+        for (UINT x = 0; x < w; x += 4) {
+            total++;
+            if (row[x] & 0x00ffffffu) { nonzero++; if (!first) first = row[x]; }
+        }
+    }
+    centre = ((const UINT32 *)(data + (SIZE_T)(h / 2) * p->probe_fp.Footprint.RowPitch))[w / 2];
+    D3D12_RANGE none = {0, 0};
+    ID3D12Resource_Unmap(p->probe, 0, &none);
+    vs_log("d3d12_xs: present probe #%llu %ux%u fmt=%u nonzero=%.3f%% centre=%#x first_nonzero=%#x",
+           (unsigned long long)p->presents, w, h, p->probe_fp.Footprint.Format,
+           total ? 100.0 * nonzero / total : 0.0, centre, first);
+}
+
+static void probe_record(presenter *p, ID3D12Resource *source, const D3D12_BOX *region) {
+    D3D12_RESOURCE_DESC desc;
+    source->lpVtbl->GetDesc(source, &desc);
+    if (!p->probe) {
+        ID3D12Device *device = NULL;
+        if (FAILED(ID3D12Resource_GetDevice(source, &IID_ID3D12Device, (void **)&device))) return;
+        UINT64 bytes = 0;
+        ID3D12Device_GetCopyableFootprints(device, &desc, 0, 1, 0, &p->probe_fp, &p->probe_rows, NULL, &bytes);
+        D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC buf = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes, .Height = 1,
+                                   .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+                                   .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        HRESULT hr = ID3D12Device_CreateCommittedResource(device, &heap, D3D12_HEAP_FLAG_NONE, &buf,
+                                                          D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+                                                          &IID_ID3D12Resource, (void **)&p->probe);
+        ID3D12Device_Release(device);
+        if (FAILED(hr)) { vs_log("d3d12_xs: present probe buffer failed %#lx", (unsigned long)hr); return; }
+    }
+    if (p->probe_fp.Footprint.Width != desc.Width || p->probe_fp.Footprint.Format != desc.Format) return;
+    D3D12_TEXTURE_COPY_LOCATION dst = {p->probe, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {.PlacedFootprint = p->probe_fp}};
+    D3D12_TEXTURE_COPY_LOCATION src = {source, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = 0}};
+    (void)region;
+    ID3D12GraphicsCommandList_CopyTextureRegion(p->list, &dst, 0, 0, 0, &src, NULL);
+    p->probe_pending = TRUE;
+}
 
 static UINT output_dimension(const char *key, UINT fallback) {
     char value[16];
@@ -286,6 +354,7 @@ static HRESULT wait_for_copy(presenter *p) {
     }
     if (completed < p->submitted) return WAIT_TIMEOUT_HR;
     release_copy_resources(p);
+    if (completed != UINT64_MAX) probe_report(p);
     return completed == UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
 }
 
@@ -298,6 +367,7 @@ static void destroy_presenter(presenter *p) {
     if (p->swapchain) IDXGISwapChain3_Release(p->swapchain);
     if (p->completion) CloseHandle(p->completion);
     if (p->fence) ID3D12Fence_Release(p->fence);
+    if (p->probe) ID3D12Resource_Release(p->probe);
     if (p->list) ID3D12GraphicsCommandList_Release(p->list);
     if (p->allocator) ID3D12CommandAllocator_Release(p->allocator);
     HeapFree(GetProcessHeap(), 0, p);
@@ -323,6 +393,8 @@ static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12R
         D3D12_TEXTURE_COPY_LOCATION dst = {target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = 0}};
         D3D12_TEXTURE_COPY_LOCATION src = {source, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = 0}};
         ID3D12GraphicsCommandList_CopyTextureRegion(p->list, &dst, 0, 0, 0, &src, region);
+        if (present_probe_enabled() && (p->presents % 120 == 119 || p->presents < 3))
+            probe_record(p, source, region);
         for (UINT i = 0; i < 2; i++) {
             barriers[i].Transition.StateBefore = barriers[i].Transition.StateAfter;
             barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
@@ -360,7 +432,23 @@ static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12R
     return hr;
 }
 
+static void *volatile present_sources[4];
+int present_is_source(const void *res) {
+    for (int i = 0; i < 4; i++)
+        if (res && present_sources[i] == res) return 1;
+    return 0;
+}
+static void note_present_source(ID3D12Resource *source) {
+    if (present_is_source(source)) return;
+    for (int i = 0; i < 4; i++)
+        if (!InterlockedCompareExchangePointer((void *volatile *)&present_sources[i], source, NULL)) {
+            desc_log_views_of(source);
+            return;
+        }
+}
+
 static HRESULT present_plane(void *obj, ID3D12Resource *source, const RECT *rect) {
+    note_present_source(source);
     D3D12_RESOURCE_DESC desc;
     source->lpVtbl->GetDesc(source, &desc);
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 ||

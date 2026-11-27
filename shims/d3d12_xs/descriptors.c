@@ -60,6 +60,8 @@ static uint32_t nheaps;
 static volatile LONG next_id = 1;
 /* view id -> staging index (ids are dense, per process); grows on demand. */
 static uint32_t *id_stage, *id_type, id_cap;
+static void **id_res;   /* resource each RTV/UAV/SRV view was made for (diagnostics) */
+static uint32_t id_res_cap;
 
 static int shader_visible(const D3D12_DESCRIPTOR_HEAP_DESC *d) {
     return (d->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
@@ -255,6 +257,49 @@ typedef enum { V_CBV, V_SRV, V_UAV, V_RTV, V_DSV, V_SAMPLER } view_kind;
 static const int kind_type[] = {0, 0, 0, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
                                 D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER};
 
+static uint8_t *id_kind;
+static void note_view_resource(uint32_t id, view_kind k, void *res) {
+    AcquireSRWLockExclusive(&lock);
+    if (id >= id_res_cap) {
+        uint32_t cap = id_res_cap ? id_res_cap * 2 : 1u << 16;
+        while (cap <= id) cap *= 2;
+        void **a = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap * sizeof *a);
+        uint8_t *kk = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap);
+        if (!a || !kk) { ReleaseSRWLockExclusive(&lock); return; }
+        if (id_res) {
+            memcpy(a, id_res, id_res_cap * sizeof *a);
+            memcpy(kk, id_kind, id_res_cap);
+            HeapFree(GetProcessHeap(), 0, id_res);
+            HeapFree(GetProcessHeap(), 0, id_kind);
+        }
+        id_res = a; id_kind = kk; id_res_cap = cap;
+    }
+    id_res[id] = res;
+    id_kind[id] = (uint8_t)k;
+    ReleaseSRWLockExclusive(&lock);
+}
+
+/* Resource of the view recorded at a title CPU handle (NULL if unknown). */
+void *desc_resource_of_cpu(uint64_t h) {
+    uint32_t id, index;
+    void *r = NULL;
+    if (!h) return NULL;
+    AcquireSRWLockShared(&lock);
+    if (heap_of(h, &index) && read_rec((const uint8_t *)(uintptr_t)h, &id) && id < id_res_cap) r = id_res[id];
+    ReleaseSRWLockShared(&lock);
+    return r;
+}
+
+/* Logs how many SRV/UAV/RTV views exist for a resource. */
+void desc_log_views_of(void *res) {
+    unsigned n[6] = {0};
+    AcquireSRWLockShared(&lock);
+    for (uint32_t i = 0; i < id_res_cap; i++)
+        if (id_res[i] == res) n[id_kind[i]]++;
+    ReleaseSRWLockShared(&lock);
+    vs_log("d3d12_xs: present source %p has views: SRV %u UAV %u RTV %u", res, n[V_SRV], n[V_UAV], n[V_RTV]);
+}
+
 /* Creates the backend view in staging and writes the record into `dst`. */
 static void create_view(view_kind k, const void *a, const void *b, const void *c, uint64_t dst) {
     int t = kind_type[k];
@@ -274,6 +319,7 @@ static void create_view(view_kind k, const void *a, const void *b, const void *c
     case V_SAMPLER: ID3D12Device_CreateSampler(dev, a, s); break;
     }
     if (k <= V_UAV) vkx_view_created(id, (int)k, a, b, c);
+    if (k == V_SRV || k == V_UAV || k == V_RTV) note_view_resource(id, k, (void *)a);
     if (!h) {
         static volatile LONG n;
         if (InterlockedIncrement(&n) <= 8)
