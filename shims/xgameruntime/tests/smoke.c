@@ -132,6 +132,29 @@ static void test_async(Queue *queue) {
     assert(completions == 2 && cleaned == 2);
 }
 
+typedef struct {
+    const char *name, *display_name;
+    uint32_t blob_count;
+    uint64_t total_size;
+    int64_t modified;
+    bool needs_sync;
+} ContainerInfo;
+
+static bool count_container(const ContainerInfo *info, void *context) {
+    assert(!strcmp(info->name, "profile/slot") && info->blob_count == 1 &&
+           info->total_size == sizeof "offline" && info->modified > 1600000000);
+    ++*(unsigned *)context;
+    return true;
+}
+
+typedef struct { const char *name; uint32_t size; } BlobInfo;
+
+static bool count_blob(const BlobInfo *info, void *context) {
+    assert(!strcmp(info->name, "state") && info->size == sizeof "offline");
+    ++*(unsigned *)context;
+    return true;
+}
+
 static void test_save(Query query, Queue *queue) {
     typedef HRESULT (*Add)(vs_tracer *, unsigned, AsyncBlock *);
     typedef HRESULT (*HandleResult)(vs_tracer *, AsyncBlock *, void **);
@@ -163,6 +186,16 @@ static void test_save(Query query, Queue *queue) {
     SLOT(save, 24, CloseHandleSlot)(save, update);
     SLOT(save, 17, CloseHandleSlot)(save, container);
     OK(SLOT(save, 11, Open)(save, provider_handle, "profile/slot", &container));
+    typedef HRESULT (*EnumByName)(vs_tracer *, void *, const char *, void *,
+                                  bool (*)(const ContainerInfo *, void *));
+    typedef HRESULT (*EnumBlobs)(vs_tracer *, void *, void *, bool (*)(const BlobInfo *, void *));
+    unsigned containers = 0, blobs = 0;
+    OK(SLOT(save, 13, EnumByName)(save, provider_handle, "PROFILE", &containers, count_container));
+    assert(containers == 1);
+    OK(SLOT(save, 13, EnumByName)(save, provider_handle, "other", &containers, count_container));
+    assert(containers == 1);
+    OK(SLOT(save, 16, EnumBlobs)(save, container, &blobs, count_blob));
+    assert(blobs == 1);
     const char *names[] = {"State"};
     uint32_t count = 1;
     union { Blob blob; uint8_t bytes[128]; } data;
@@ -183,6 +216,98 @@ static void test_save(Query query, Queue *queue) {
     SLOT(user, 4, CloseHandleSlot)(user, account);
 }
 
+static void test_user(Query query, Queue *queue) {
+    typedef HRESULT (*Add)(vs_tracer *, unsigned, AsyncBlock *);
+    typedef HRESULT (*HandleResult)(vs_tracer *, AsyncBlock *, void **);
+    typedef HRESULT (*U64)(vs_tracer *, void *, uint64_t *);
+    typedef HRESULT (*Find)(vs_tracer *, uint64_t, void **);
+    typedef HRESULT (*Flag)(vs_tracer *, void *, bool *);
+    typedef HRESULT (*Enum)(vs_tracer *, void *, unsigned *);
+    typedef int (*Compare)(vs_tracer *, void *, void *);
+    typedef HRESULT (*Privilege)(vs_tracer *, void *, unsigned, unsigned, bool *, unsigned *);
+    typedef HRESULT (*Tag)(vs_tracer *, void *, unsigned, size_t, char *, size_t *);
+    static const GUID tag_id = {0xcef4fac0, 0x7676, 0x4a94, {0xa1,0x19,0x4c,0x43,0xf9,0xeb,0x5b,0x74}};
+
+    vs_tracer *user, *tags;
+    OK(query(&user_id, &user_id, (void **)&user));
+    OK(query(&user_id, &tag_id, (void **)&tags));
+    AsyncBlock block = {.queue = queue};
+    void *account = NULL, *found = NULL;
+    OK(SLOT(user, 7, Add)(user, 1 /* AddDefaultUserSilently */, &block));
+    assert(SLOT(task, 16, Dispatch)(task, queue, 0, 0));
+    OK(SLOT(user, 8, HandleResult)(user, &block, &account));
+    assert(account);
+
+    unsigned state = 99, age = 99, reason = 99;
+    OK(SLOT(user, 14, Enum)(user, account, &state));
+    assert(state == 0); /* SignedIn */
+    bool guest = true, allowed = false;
+    OK(SLOT(user, 13, Flag)(user, account, &guest));
+    assert(!guest);
+    OK(SLOT(user, 19, Enum)(user, account, &age));
+    assert(age == 3); /* Adult */
+
+    uint64_t local = 0, xuid = 0;
+    OK(SLOT(user, 9, U64)(user, account, &local));
+    OK(SLOT(user, 10, Find)(user, local, &found));
+    assert(found == account);
+    OK(SLOT(user, 11, U64)(user, account, &xuid));
+    assert(xuid);
+    found = NULL;
+    OK(SLOT(user, 12, Find)(user, xuid, &found));
+    assert(found == account);
+    assert(SLOT(user, 5, Compare)(user, account, account) == 0);
+
+    OK(SLOT(user, 20, Privilege)(user, account, 0, 254 /* Multiplayer */, &allowed, &reason));
+    assert(!allowed && reason == 2);
+    OK(SLOT(user, 20, Privilege)(user, account, 0, 198 /* GameDvr */, &allowed, &reason));
+    assert(allowed && reason == 0);
+
+    char tag[32];
+    size_t used = 0;
+    OK(SLOT(tags, 3, Tag)(tags, account, 0, sizeof tag, tag, &used));
+    assert(!strcmp(tag, "Player") && used == sizeof "Player");
+    assert(SLOT(tags, 3, Tag)(tags, account, 0, 3, tag, &used) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+
+    /* Handles other than the local user are rejected. */
+    assert(SLOT(user, 14, Enum)(user, &state, &state) == E_HANDLE);
+}
+
+static void composite_work(void *context, bool canceled) {
+    assert(!canceled);
+    ++*(unsigned *)context;
+}
+
+static void test_composite(Queue *queue) {
+    typedef HRESULT (*GetPort)(vs_tracer *, Queue *, unsigned, void **);
+    typedef HRESULT (*Composite)(vs_tracer *, void *, void *, Queue **);
+    typedef HRESULT (*Submit)(vs_tracer *, Queue *, unsigned, DWORD, void *, QueueCallback);
+    typedef HRESULT (*Terminate)(vs_tracer *, Queue *, bool, void *, void (*)(void *));
+    void *work = NULL, *completion = NULL;
+    OK(SLOT(task, 14, GetPort)(task, queue, 0, &work));
+    OK(SLOT(task, 14, GetPort)(task, queue, 1, &completion));
+    assert(work && completion && work != completion);
+    assert(SLOT(task, 13, Composite)(task, NULL, completion, &(Queue *){0}) == E_INVALIDARG);
+    Queue *composite;
+    OK(SLOT(task, 13, Composite)(task, work, completion, &composite));
+    void *forwarded = NULL;
+    OK(SLOT(task, 14, GetPort)(task, composite, 0, &forwarded));
+    assert(forwarded == work);
+
+    unsigned ran = 0, terminated = 0;
+    OK(SLOT(task, 19, Submit)(task, composite, 0, 0, &ran, composite_work));
+    OK(SLOT(task, 19, Submit)(task, composite, 1, 0, &ran, composite_work));
+    /* Work lands on the manual ports of the original queue. */
+    assert(SLOT(task, 16, Dispatch)(task, queue, 0, 0));
+    assert(SLOT(task, 16, Dispatch)(task, composite, 1, 0));
+    assert(ran == 2);
+    OK(SLOT(task, 22, Terminate)(task, composite, false, &terminated, on_terminated));
+    assert(SLOT(task, 19, Submit)(task, composite, 0, 0, &ran, composite_work) == E_ABORT);
+    assert(SLOT(task, 16, Dispatch)(task, queue, 1, 0));
+    assert(terminated == 1);
+    SLOT(task, 17, Close)(task, composite);
+}
+
 int main(void) {
     HMODULE library = LoadLibraryW(L"xgameruntime.dll");
     assert(library);
@@ -194,6 +319,8 @@ int main(void) {
     test_queue(queue);
     test_async(queue);
     test_save(query, queue);
+    test_user(query, queue);
+    test_composite(queue);
 
     unsigned canceled = 0, terminated = 0;
     typedef HRESULT (*Submit)(vs_tracer *, Queue *, unsigned, DWORD, void *, QueueCallback);
@@ -205,6 +332,6 @@ int main(void) {
     assert(SLOT(task, 16, Dispatch)(task, queue, 1, 0));
     assert(canceled == 1 && terminated == 1);
     SLOT(task, 17, Close)(task, queue);
-    puts("xgameruntime queue, async, local user and saves passed");
+    puts("xgameruntime queue, composite, async, signed-in local user and saves passed");
     return 0;
 }

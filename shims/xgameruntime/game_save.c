@@ -543,6 +543,120 @@ static HRESULT read_result(vs_tracer *iface, AsyncBlock *block, size_t capacity,
     return hr;
 }
 
+typedef struct {
+    const char *name, *display_name;
+    uint32_t blob_count;
+    uint64_t total_size;
+    int64_t modified; /* time_t */
+    bool needs_sync;
+} ContainerInfo;
+
+typedef struct {
+    const char *name;
+    uint32_t size;
+} BlobInfo;
+
+typedef bool (*ContainerCallback)(const ContainerInfo *, void *);
+typedef bool (*BlobCallback)(const BlobInfo *, void *);
+
+static int hex_digit(WCHAR c) {
+    return c >= L'0' && c <= L'9' ? c - L'0' : c >= L'a' && c <= L'f' ? c - L'a' + 10 : -1;
+}
+
+/* Walks the hex-encoded container files below one provider directory.
+ * Names come back in their stored, lowercase form. Returns false once the
+ * title's callback asks to stop. */
+static bool enumerate_dir(WCHAR *path, char *name, size_t used, const char *prefix,
+                          ContainerCallback callback, void *context) {
+    size_t base = wcslen(path);
+    if (base + 4 >= XGR_PATH_CAP) return true;
+    wcscpy(path + base, L"\\*");
+    WIN32_FIND_DATAW found;
+    HANDLE find = FindFirstFileW(path, &found);
+    path[base] = 0;
+    if (find == INVALID_HANDLE_VALUE) return true;
+    bool more = true;
+    do {
+        const WCHAR *entry = found.cFileName;
+        size_t length = wcslen(entry);
+        bool dir = found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+        if (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        size_t digits = dir ? length : length > 4 && !_wcsicmp(entry + length - 4, L".vsg")
+                                       ? length - 4 : 0;
+        if (!digits || digits % 2 || used + digits / 2 > ContainerMax ||
+            base + 1 + length >= XGR_PATH_CAP) continue;
+        size_t at = used;
+        bool valid = true;
+        for (size_t i = 0; i < digits && valid; i += 2) {
+            int hi = hex_digit(entry[i]), lo = hex_digit(entry[i + 1]);
+            valid = hi >= 0 && lo >= 0 && (hi || lo);
+            if (valid) name[at++] = (char)(hi << 4 | lo);
+        }
+        if (!valid) continue;
+        name[at] = 0;
+        path[base] = L'\\';
+        wcscpy(path + base + 1, entry);
+        if (dir) {
+            more = enumerate_dir(path, name, at, prefix, callback, context);
+        } else if (!_strnicmp(name, prefix, strlen(prefix))) {
+            Blob *blobs;
+            if (SUCCEEDED(read_container(path, &blobs))) {
+                ContainerInfo info = {.name = name, .display_name = name};
+                for (Blob *blob = blobs; blob; blob = blob->next) {
+                    ++info.blob_count;
+                    info.total_size += blob->size;
+                }
+                free_blobs(blobs);
+                ULARGE_INTEGER time = {.LowPart = found.ftLastWriteTime.dwLowDateTime,
+                                       .HighPart = found.ftLastWriteTime.dwHighDateTime};
+                info.modified = time.QuadPart / 10000000 - 11644473600ll;
+                more = callback(&info, context);
+            }
+        }
+        path[base] = 0;
+    } while (more && FindNextFileW(find, &found));
+    FindClose(find);
+    return more;
+}
+
+static HRESULT enumerate_by_name(vs_tracer *iface, SaveProvider *provider, const char *prefix,
+                                 void *context, ContainerCallback callback) {
+    if (!provider || provider->kind != ProviderHandle || !callback) return E_INVALIDARG;
+    if (!prefix) prefix = "";
+    WCHAR *path = malloc(XGR_PATH_CAP * sizeof *path);
+    char *name = malloc(ContainerMax + 1);
+    if (!path || !name) {
+        free(path);
+        free(name);
+        return E_OUTOFMEMORY;
+    }
+    wcscpy(path, provider->path);
+    enumerate_dir(path, name, 0, prefix, callback, context);
+    VS_INFO("xgameruntime: XGameSaveEnumerateContainerInfoByName(\"%s\")", prefix);
+    free(path);
+    free(name);
+    return S_OK;
+}
+
+static HRESULT enumerate_all(vs_tracer *iface, SaveProvider *provider, void *context,
+                             ContainerCallback callback) {
+    return enumerate_by_name(iface, provider, "", context, callback);
+}
+
+static HRESULT enumerate_blobs(vs_tracer *iface, SaveContainer *container, void *context,
+                               BlobCallback callback) {
+    if (!container || container->kind != ContainerHandle || !callback) return E_INVALIDARG;
+    Blob *blobs;
+    HRESULT hr = read_container(container->path, &blobs);
+    if (FAILED(hr)) return hr;
+    for (Blob *blob = blobs; blob; blob = blob->next) {
+        BlobInfo info = {blob->name, blob->size};
+        if (!callback(&info, context)) break;
+    }
+    free_blobs(blobs);
+    return S_OK;
+}
+
 void install_saves(vs_tracer *iface) {
     iface->slots[3] = initialize_provider;
     iface->slots[4] = initialize_async;
@@ -550,6 +664,9 @@ void install_saves(vs_tracer *iface) {
     iface->slots[6] = close_provider;
     iface->slots[9] = quota;
     iface->slots[11] = create_container;
+    iface->slots[13] = enumerate_by_name;
+    iface->slots[14] = enumerate_all;
+    iface->slots[16] = enumerate_blobs;
     iface->slots[17] = close_container;
     iface->slots[20] = read_blob_data;
     iface->slots[21] = read_async;

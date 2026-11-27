@@ -29,6 +29,8 @@ struct Queue {
     bool terminating, done, termination_claimed, pulling_delayed;
     TerminatedCallback terminated;
     void *termination_context;
+    /* Composite queues forward each port to a port of another queue. */
+    Port *target[2];
 };
 
 struct Task {
@@ -77,6 +79,8 @@ Queue *queue_retain(Queue *queue) {
 
 void queue_release(Queue *queue) {
     if (!queue || InterlockedDecrement(&queue->refs)) return;
+    for (unsigned i = 0; i < 2; ++i)
+        if (queue->target[i]) queue_release(queue->target[i]->owner);
     while (queue->monitors) {
         Monitor *monitor = queue->monitors;
         queue->monitors = monitor->next;
@@ -262,6 +266,14 @@ static void CALLBACK timer_ready(PTP_CALLBACK_INSTANCE instance, void *context, 
 HRESULT queue_submit(Queue *queue, unsigned index, DWORD delay, void *context,
                      QueueCallback callback) {
     if (!queue || index > 1 || !callback) return E_INVALIDARG;
+    if (queue->target[index]) {
+        AcquireSRWLockShared(&queue->lock);
+        bool terminating = queue->terminating;
+        ReleaseSRWLockShared(&queue->lock);
+        if (terminating) return E_ABORT;
+        Port *port = queue->target[index];
+        return queue_submit(port->owner, port->index, delay, context, callback);
+    }
     Task *task = calloc(1, sizeof *task);
     if (!task) return E_OUTOFMEMORY;
     task->queue = queue;
@@ -311,6 +323,45 @@ static HRESULT task_create(vs_tracer *iface, unsigned work, unsigned completion,
     return S_OK;
 }
 
+/* A port handle is the address of the port inside its (retained) queue. */
+static HRESULT task_get_port(vs_tracer *iface, Queue *queue, unsigned port, Port **out) {
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!queue || port > 1) return E_INVALIDARG;
+    *out = queue->target[port] ? queue->target[port] : &queue->ports[port];
+    return S_OK;
+}
+
+static HRESULT task_create_composite(vs_tracer *iface, Port *work, Port *completion, Queue **out) {
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!work || !completion) return E_INVALIDARG;
+    Queue *queue = new_queue(Manual, Manual);
+    if (!queue) return E_OUTOFMEMORY;
+    queue->target[0] = work;
+    queue->target[1] = completion;
+    queue_retain(work->owner);
+    queue_retain(completion->owner);
+    *out = queue;
+    VS_INFO("xgameruntime: XTaskQueueCreateComposite(%p:%u, %p:%u) -> %p", work->owner,
+            work->index, completion->owner, completion->index, queue);
+    return S_OK;
+}
+
+static void composite_terminated(void *context, bool canceled) {
+    Queue *queue = context;
+    AcquireSRWLockExclusive(&queue->lock);
+    TerminatedCallback callback = queue->terminated;
+    void *termination_context = queue->termination_context;
+    ReleaseSRWLockExclusive(&queue->lock);
+    if (callback) callback(termination_context);
+    AcquireSRWLockExclusive(&queue->lock);
+    queue->done = true;
+    WakeAllConditionVariable(&queue->changed);
+    ReleaseSRWLockExclusive(&queue->lock);
+    queue_release(queue);
+}
+
 static HRESULT task_duplicate(vs_tracer *iface, Queue *queue, Queue **out) {
     if (!out) return E_POINTER;
     *out = queue_retain(queue);
@@ -321,6 +372,10 @@ static HRESULT task_duplicate(vs_tracer *iface, Queue *queue, Queue **out) {
 
 static bool task_dispatch(vs_tracer *iface, Queue *queue, unsigned port, DWORD timeout) {
     if (!queue || port > 1) return false;
+    if (queue->target[port]) {
+        Port *target = queue->target[port];
+        return task_dispatch(iface, target->owner, target->index, timeout);
+    }
     queue_retain(queue);
     bool ran = dispatch(queue, port, timeout);
     queue_release(queue);
@@ -478,6 +533,23 @@ static HRESULT task_terminate(vs_tracer *iface, Queue *queue, bool wait, void *c
     queue->termination_context = context;
     queue->terminated = callback;
     queue->terminating = true;
+    if (queue->target[1]) {
+        /* Work already forwarded belongs to the target queues; the composite
+         * only stops accepting submissions and reports on its completion port. */
+        ReleaseSRWLockExclusive(&queue->lock);
+        Port *port = queue->target[1];
+        queue_retain(queue);
+        HRESULT hr = queue_submit(port->owner, port->index, 0, queue, composite_terminated);
+        if (FAILED(hr)) composite_terminated(queue, true);
+        if (wait) {
+            AcquireSRWLockExclusive(&queue->lock);
+            while (!queue->done)
+                SleepConditionVariableSRW(&queue->changed, &queue->lock, INFINITE, 0);
+            ReleaseSRWLockExclusive(&queue->lock);
+        }
+        queue_release(queue);
+        return S_OK;
+    }
     Task *delayed = queue->delayed;
     queue->delayed = NULL;
     queue->pulling_delayed = delayed != NULL;
@@ -551,6 +623,8 @@ static void task_set_process(vs_tracer *iface, Queue *queue) {
 
 void install_queue(vs_tracer *iface) {
     iface->slots[12] = task_create;
+    iface->slots[13] = task_create_composite;
+    iface->slots[14] = task_get_port;
     iface->slots[15] = task_duplicate;
     iface->slots[16] = task_dispatch;
     iface->slots[17] = task_close;

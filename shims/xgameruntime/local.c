@@ -546,7 +546,16 @@ static HRESULT mount_path(vs_tracer *iface, void *handle, size_t size, char *out
 
 static void mount_close(vs_tracer *iface, void *handle) {}
 
+/* One deterministic offline profile, signed in from process start. The XUID is
+ * a fixed local value with a non-Live prefix; it never reaches a network. */
 static char local_user;
+#define LOCAL_ID 1ull
+#define LOCAL_XUID 0x0009000000000001ull
+#define GAMERTAG "Player"
+
+/* Logs the first call and every power of two afterwards (verbose runs). */
+#define USER_TRACE(t, slot, ...) do { LONG n_ = InterlockedIncrement(&(t)->calls[slot]); \
+        if (vs_should_log(n_)) VS_INFO(__VA_ARGS__); } while (0)
 
 bool runtime_is_local_user(const void *user) {
     return user == &local_user;
@@ -565,6 +574,8 @@ static HRESULT add_provider(AsyncOp op, ProviderData *data) {
 }
 
 static HRESULT add_user(vs_tracer *iface, unsigned options, AsyncBlock *block) {
+    USER_TRACE(iface, 7, "xgameruntime: XUserAddAsync(options=%#x) -> local user \"" GAMERTAG "\"",
+               options);
     if ((options & ~7u) || (options & 3u) == 3u || (options & 5u) == 5u)
         return E_INVALIDARG;
     return async_begin(block, NULL, &user_add_identity, add_provider);
@@ -573,53 +584,103 @@ static HRESULT add_user(vs_tracer *iface, unsigned options, AsyncBlock *block) {
 static HRESULT add_user_result(vs_tracer *iface, AsyncBlock *block, void **out) {
     if (!out) return E_POINTER;
     *out = NULL;
-    return async_result(block, &user_add_identity, sizeof *out, out, NULL);
+    HRESULT hr = async_result(block, &user_add_identity, sizeof *out, out, NULL);
+    USER_TRACE(iface, 8, "xgameruntime: XUserAddResult -> %#lx %p", (unsigned long)hr, *out);
+    return hr;
 }
 
 static HRESULT duplicate_user(vs_tracer *iface, void *user, void **out) {
     if (!out) return E_POINTER;
     *out = user == &local_user ? user : NULL;
+    USER_TRACE(iface, 3, "xgameruntime: XUserDuplicateHandle(%p)", user);
     return *out ? S_OK : E_HANDLE;
 }
 
 static void close_user(vs_tracer *iface, void *user) {}
 
+/* XUserCompare returns an ordering, not an HRESULT. */
+static int compare_users(vs_tracer *iface, void *a, void *b) {
+    return a == b ? 0 : (uintptr_t)a < (uintptr_t)b ? -1 : 1;
+}
+
 static HRESULT user_local_id(vs_tracer *iface, void *user, uint64_t *out) {
     if (!out) return E_POINTER;
     *out = 0;
     if (user != &local_user) return E_HANDLE;
-    *out = 1;
+    *out = LOCAL_ID;
     return S_OK;
 }
 
 static HRESULT find_local_user(vs_tracer *iface, uint64_t id, void **out) {
     if (!out) return E_POINTER;
-    *out = id == 1 ? &local_user : NULL;
+    *out = id == LOCAL_ID ? &local_user : NULL;
     return *out ? S_OK : HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
 }
 
 static HRESULT find_xuid(vs_tracer *iface, uint64_t id, void **out) {
     if (!out) return E_POINTER;
-    *out = NULL;
-    return OFFLINE;
+    *out = id == LOCAL_XUID ? &local_user : NULL;
+    return *out ? S_OK : HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
 }
 
 static HRESULT user_xuid(vs_tracer *iface, void *user, uint64_t *out) {
     if (!out) return E_POINTER;
     *out = 0;
-    return user == &local_user ? OFFLINE : E_HANDLE;
+    if (user != &local_user) return E_HANDLE;
+    *out = LOCAL_XUID;
+    USER_TRACE(iface, 11, "xgameruntime: XUserGetId -> %#llx", (unsigned long long)*out);
+    return S_OK;
 }
+
+static HRESULT user_is_guest(vs_tracer *iface, void *user, bool *out) {
+    if (!out) return E_POINTER;
+    *out = false;
+    USER_TRACE(iface, 13, "xgameruntime: XUserGetIsGuest -> false");
+    return user == &local_user ? S_OK : E_HANDLE;
+}
+
+enum { SignedIn, SigningOut, SignedOut };
 
 static HRESULT user_state(vs_tracer *iface, void *user, unsigned *out) {
     if (!out) return E_POINTER;
-    *out = 2; /* SignedOut */
-    return user == &local_user ? S_OK : E_HANDLE;
+    *out = SignedOut;
+    if (user != &local_user) return E_HANDLE;
+    *out = SignedIn;
+    USER_TRACE(iface, 14, "xgameruntime: XUserGetState -> SignedIn");
+    return S_OK;
+}
+
+enum { AgeUnknown, AgeChild, AgeTeen, AgeAdult };
+
+static HRESULT user_age_group(vs_tracer *iface, void *user, unsigned *out) {
+    if (!out) return E_POINTER;
+    *out = AgeUnknown;
+    if (user != &local_user) return E_HANDLE;
+    *out = AgeAdult;
+    USER_TRACE(iface, 19, "xgameruntime: XUserGetAgeGroup -> Adult");
+    return S_OK;
 }
 
 static HRESULT gamertag(vs_tracer *iface, void *user, unsigned component, size_t size,
                        char *out, size_t *used) {
     if (user != &local_user || component > 3) return E_INVALIDARG;
-    return str_result(component == 2 ? "" : "VIspot", size, out, used);
+    /* Classic, modern and unique modern forms are the same; no #suffix. */
+    HRESULT hr = str_result(component == 2 ? "" : GAMERTAG, size, out, used);
+    USER_TRACE(iface, 3, "xgameruntime: XUserGetGamertag(%u) -> %#lx", component, (unsigned long)hr);
+    return hr;
+}
+
+/* XUserPrivilege values that need no online service or other players. */
+static bool offline_privilege(unsigned privilege) {
+    switch (privilege) {
+    case 196: /* ManageProfilePrivacy */
+    case 198: /* GameDvr */
+    case 209: /* CloudSavedGames: backed by local storage */
+    case 247: /* UserGeneratedContent (local) */
+        return true;
+    default: /* Multiplayer, parties, sessions, crossplay, communications, social. */
+        return false;
+    }
 }
 
 static HRESULT check_privilege(vs_tracer *iface, void *user, unsigned options,
@@ -627,7 +688,12 @@ static HRESULT check_privilege(vs_tracer *iface, void *user, unsigned options,
     if (!allowed) return E_POINTER;
     *allowed = false;
     if (reason) *reason = UINT32_MAX;
-    return user == &local_user ? S_OK : E_HANDLE;
+    if (user != &local_user) return E_HANDLE;
+    *allowed = offline_privilege(privilege);
+    if (reason) *reason = *allowed ? 0 /* None */ : 2 /* Restricted */;
+    USER_TRACE(iface, 20, "xgameruntime: XUserCheckPrivilege(%u) -> %s", privilege,
+               *allowed ? "allowed" : "restricted");
+    return S_OK;
 }
 
 static HRESULT token_async(vs_tracer *iface, void *user, unsigned options, const char *method,
@@ -677,13 +743,16 @@ bool install_local(vs_tracer *t, uint64_t os_version) {
     } else if (MATCH("01acd177-91f9-4763-a38e-ccbb55ce32e0", "01acd177-91f9-4763-a38e-ccbb55ce32e0")) {
         t->slots[3] = duplicate_user;
         t->slots[4] = close_user;
+        t->slots[5] = compare_users;
         t->slots[7] = add_user;
         t->slots[8] = add_user_result;
         t->slots[9] = user_local_id;
         t->slots[10] = find_local_user;
         t->slots[11] = user_xuid;
         t->slots[12] = find_xuid;
+        t->slots[13] = user_is_guest;
         t->slots[14] = user_state;
+        t->slots[19] = user_age_group;
         t->slots[20] = check_privilege;
         t->slots[23] = token_async;
         t->slots[24] = token_size;
