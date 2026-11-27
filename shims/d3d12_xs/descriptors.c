@@ -189,6 +189,10 @@ D3D12_GPU_DESCRIPTOR_HANDLE desc_resolve_gpu(D3D12_GPU_DESCRIPTOR_HANDLE h) {
     return h;
 }
 
+void desc_record_graphics_heap(void *list, void *obj) {
+    if (desc_is_heap(obj)) vkx_graphics_heap(list, ((dheap_t *)vs_meta(obj)->user)->vkx);
+}
+
 HRESULT desc_create_heap(const D3D12_DESCRIPTOR_HEAP_DESC *desc, void **out) {
     if (!desc || !out) return E_INVALIDARG;
     *out = NULL;
@@ -220,7 +224,7 @@ HRESULT desc_create_heap(const D3D12_DESCRIPTOR_HEAP_DESC *desc, void **out) {
         h->slot_view = VirtualAlloc(NULL, (SIZE_T)h->shadow_n * sizeof(uint32_t), MEM_RESERVE | MEM_COMMIT,
                                     PAGE_READWRITE);
         if (!h->slot_view) { hr = E_OUTOFMEMORY; goto fail; }
-        if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) h->vkx = vkx_heap_create(h->shadow_gpu, h->shadow_n);
+        h->vkx = vkx_heap_create(h->shadow_gpu, h->shadow_n, desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     }
     h->wrapper = vs_xobj_new("d3d12_xs.dll", "ID3D12DescriptorHeapX", h->shadow, 8, 0x100);
     if (!h->wrapper) { hr = E_OUTOFMEMORY; goto fail; }

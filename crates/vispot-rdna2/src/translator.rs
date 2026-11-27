@@ -229,7 +229,7 @@ pub fn translate_graphics_stage(
     opts: crate::spirv::EmitOptions,
     cache_dir: Option<&std::path::Path>,
 ) -> Result<GraphicsTranslation, ShaderError> {
-    Ok(translate_graphics(dxbc, vs_dxbc, opts, cache_dir, None)?.0)
+    Ok(translate_graphics(dxbc, vs_dxbc, opts, cache_dir, None, false)?.0)
 }
 
 /// Translates the given stage for VSPV injection. Layout-dependent output is
@@ -241,7 +241,16 @@ pub fn translate_graphics_vkd3d(
     root: &crate::rts0::RootSignature,
     layout: crate::spirv::Vkd3dLayout,
 ) -> Result<(GraphicsTranslation, Vec<[u32; 6]>), ShaderError> {
-    translate_graphics(dxbc, vs_dxbc, opts, None, Some((root, layout)))
+    translate_graphics(dxbc, vs_dxbc, opts, None, Some((root, layout)), false)
+}
+
+/// Translates a title stage with ABI v1 memory semantics and VSPV descriptors.
+pub fn translate_graphics_hybrid(
+    dxbc: &[u8],
+    vs_dxbc: Option<&[u8]>,
+    opts: crate::spirv::EmitOptions,
+) -> Result<(GraphicsTranslation, Vec<[u32; 6]>), ShaderError> {
+    translate_graphics(dxbc, vs_dxbc, opts, None, None, true)
 }
 
 fn translate_graphics(
@@ -250,6 +259,7 @@ fn translate_graphics(
     opts: crate::spirv::EmitOptions,
     cache_dir: Option<&std::path::Path>,
     vkd3d: Option<(&crate::rts0::RootSignature, crate::spirv::Vkd3dLayout)>,
+    hybrid: bool,
 ) -> Result<(GraphicsTranslation, Vec<[u32; 6]>), ShaderError> {
     let c = Container::parse(dxbc)?;
     let mut p = GraphicsProgram::from_container(&c)?;
@@ -300,6 +310,7 @@ fn translate_graphics(
                         psv.as_ref().map_or(&[], |p| p.resources.as_slice()),
                     )
                 }
+                None if hybrid => crate::spirv::emit_hybrid(&fe, opts),
                 None => crate::spirv::emit(&fe, opts).map(|e| (e, vec![])),
             }
             .map_err(ShaderError::Emit)?;

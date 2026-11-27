@@ -25,6 +25,7 @@
 #include "vs_xobj.h"
 #include "d3d12_xs_internal.h"
 #include "vkexec.h"
+#include "pso_stream.h"
 
 #define SLOT 32u
 #define MAX_ROOT 64u
@@ -99,6 +100,7 @@ typedef struct {
     uint32_t w[8];               /* AMD slot image (V# for buffer views) */
     VkImageView view[3];         /* abi.rs bindings 0 sampled, 1 storage, 2 storage r32ui */
     VkImageLayout layout[3];
+    uint32_t image_class, image, structured_stride;
 } vview;
 #define VCHUNK 65536u
 static vview *vchunk[65536];
@@ -124,7 +126,10 @@ struct vkx_heap {
     uint32_t n;
     uint32_t *slot_id; /* view id per slot */
     SRWLOCK lk;
-    int live, failed;
+    int live, failed, sampler;
+    ID3D12Resource *gfx_mirror;
+    uint32_t *gfx_map;
+    uint64_t gfx_va;
     ID3D12Resource *mirror;
     uint8_t *map;
     uint64_t mirror_va;
@@ -138,7 +143,7 @@ static vkx_heap *heap_for(uint64_t gpu) {
     LONG n = nheaps;
     for (LONG i = 0; i < n; i++) {
         vkx_heap *h = heaps[i];
-        if (h && h != g.null_heap && gpu >= h->gpu_start && gpu < h->gpu_start + (uint64_t)h->n * g.inc) return h;
+        if (h && !h->sampler && h != g.null_heap && gpu >= h->gpu_start && gpu < h->gpu_start + (uint64_t)h->n * g.inc) return h;
     }
     return NULL;
 }
@@ -148,6 +153,12 @@ typedef struct {
     void *list;
     void *pso;
     uint64_t table[MAX_ROOT], cbv[MAX_ROOT];
+    ID3D12RootSignature *gfx_root;
+    gfx_hybrid gfx;
+    vkx_heap *gfx_heaps[2];
+    struct { uint64_t value, written; uint32_t words[64]; unsigned type; } gfx_args[MAX_ROOT];
+    int gfx_active;
+
 } lstate;
 static lstate **lmap;
 static uint32_t lcap, lcount;
@@ -371,7 +382,7 @@ void vkx_init(void *real_device) {
     if (r == VK_SUCCESS) r = g.vkCreatePipelineCache(g.vk, &pci, NULL, &g.pcache);
     if (r != VK_SUCCESS) { vs_log("d3d12_xs: RDNA2 executor: layout creation failed (%d)", r); return; }
     g.ok = 1;
-    g.null_heap = vkx_heap_create(0, 1);
+    g.null_heap = vkx_heap_create(0, 1, 0);
     vs_log("d3d12_xs: RDNA2 executor ready (translator ABI %u, SPIR-V cache %s)", VR2_ABI,
            g.cache_dir[0] ? g.cache_dir : "(none)");
 }
@@ -463,6 +474,23 @@ static void encode_buffer(vview *v, uint64_t va, uint64_t size) {
     v->w[3] = 0x31016facu; /* abi.rs RAW_VSHARP_WORD3 */
 }
 
+static void classify_gfx_image(vview *v, DXGI_FORMAT vf) {
+    v->image = 1;
+    switch (vf) {
+    case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32B32_UINT:
+    case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16G16_UINT:
+    case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R8G8_UINT:
+    case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R10G10B10A2_UINT:
+        v->image_class = 1; break;
+    case DXGI_FORMAT_R32_SINT: case DXGI_FORMAT_R32G32_SINT: case DXGI_FORMAT_R32G32B32_SINT:
+    case DXGI_FORMAT_R32G32B32A32_SINT: case DXGI_FORMAT_R16_SINT: case DXGI_FORMAT_R16G16_SINT:
+    case DXGI_FORMAT_R16G16B16A16_SINT: case DXGI_FORMAT_R8_SINT: case DXGI_FORMAT_R8G8_SINT:
+    case DXGI_FORMAT_R8G8B8A8_SINT:
+        v->image_class = 2; break;
+    default: break;
+    }
+}
+
 /* Image view for binding `b` (0 sampled, 1 storage float, 2 storage r32ui). */
 static void encode_image(vview *v, ID3D12Resource *res, DXGI_FORMAT vf, UINT mip, UINT levels, UINT swz, int storage) {
     /* Texture views by VA (+0x230) can resolve to the implicit buffer over title
@@ -547,17 +575,24 @@ void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const
         const D3D12_SHADER_RESOURCE_VIEW_DESC *d = b;
         if (!res) return; /* null descriptor: zero V# (num_records 0) */
         if (!d) {
-            if (res_is_tex2d(res, &df)) encode_image(v, res, df, 0, (UINT)-1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
+            if (res_is_tex2d(res, &df)) {
+                classify_gfx_image(v, df);
+                encode_image(v, res, df, 0, (UINT)-1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
+            }
             else unsupported_view("SRV(default)", -1);
         } else if (d->ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
             UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride
                           : (d->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4 : fmt_bytes(d->Format);
             encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + d->Buffer.FirstElement * stride,
                           (uint64_t)d->Buffer.NumElements * stride);
-        } else if (d->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
-            encode_image(v, res, d->Format, d->Texture2D.MostDetailedMip, d->Texture2D.MipLevels,
+            v->structured_stride = d->Buffer.StructureByteStride;
+        } else {
+            classify_gfx_image(v, d->Format);
+            if (d->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D)
+                encode_image(v, res, d->Format, d->Texture2D.MostDetailedMip, d->Texture2D.MipLevels,
                          d->Shader4ComponentMapping, 0);
-        } else unsupported_view("SRV", d->ViewDimension);
+            else unsupported_view("SRV", d->ViewDimension);
+        }
     } else if (kind == 2) {
         const D3D12_UNORDERED_ACCESS_VIEW_DESC *d = c;
         if (!res) return;
@@ -569,18 +604,23 @@ void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const
                           : (d->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) ? 4 : fmt_bytes(d->Format);
             encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + d->Buffer.FirstElement * stride,
                           (uint64_t)d->Buffer.NumElements * stride);
-        } else if (d->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D) {
-            encode_image(v, res, d->Format, d->Texture2D.MipSlice, 1, 0, 1);
-        } else unsupported_view("UAV", d->ViewDimension);
+            v->structured_stride = d->Buffer.StructureByteStride;
+        } else {
+            classify_gfx_image(v, d->Format);
+            if (d->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D)
+                encode_image(v, res, d->Format, d->Texture2D.MipSlice, 1, 0, 1);
+            else unsupported_view("UAV", d->ViewDimension);
+        }
     }
 }
 
 /* ---- heap mirrors ---------------------------------------------------------- */
-vkx_heap *vkx_heap_create(uint64_t gpu_start, uint32_t n) {
+vkx_heap *vkx_heap_create(uint64_t gpu_start, uint32_t n, int sampler) {
     if (!g.ok || !n) return NULL;
     vkx_heap *h = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *h);
     if (!h) return NULL;
     h->gpu_start = gpu_start;
+    h->sampler = sampler;
     h->n = n;
     InitializeSRWLock(&h->lk);
     h->slot_id = VirtualAlloc(NULL, (SIZE_T)n * sizeof(uint32_t), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -589,6 +629,32 @@ vkx_heap *vkx_heap_create(uint64_t gpu_start, uint32_t n) {
     if (k >= (LONG)(sizeof heaps / sizeof heaps[0])) { InterlockedDecrement(&nheaps); return h; }
     heaps[k] = h;
     return h;
+}
+
+/* Graphics uses a separate shadow because compute ABI v1 expects raw V#s
+ * even for structured views. Shader-visible D3D12 heaps still own the images
+ * and samplers; this buffer contains only native buffer descriptors/indices. */
+static void write_gfx_slot(vkx_heap *h, uint32_t index, uint32_t id) {
+    uint32_t *dst = h->gfx_map + (uint64_t)index * (SLOT / sizeof *dst);
+    memset(dst, 0, SLOT);
+    if (h->sampler) {
+        if (id) dst[0] = index;
+        return;
+    }
+    const vview *v = id ? view_get(id, 0) : NULL;
+    if (!v) return;
+    if (v->image) {
+        dst[0] = index;
+        dst[1] = v->image_class;
+        return;
+    }
+    memcpy(dst, v->w, SLOT);
+    const uint32_t stride = v->structured_stride;
+    if (stride && stride < (1u << 14)) {
+        dst[1] |= stride << 16;
+        dst[2] /= stride;
+        dst[3] &= ~(3u << 28); /* structured OOB: index + byte offset */
+    }
 }
 
 /* Writes slot `index` of a live heap. Caller holds h->lk. */
@@ -618,6 +684,7 @@ void vkx_heap_slot(vkx_heap *h, uint32_t index, uint32_t id) {
     AcquireSRWLockExclusive(&h->lk);
     h->slot_id[index] = id;
     if (h->live) write_slot(h, index, id);
+    if (h->gfx_map) write_gfx_slot(h, index, id);
     ReleaseSRWLockExclusive(&h->lk);
 }
 
@@ -631,6 +698,37 @@ static int check_va_is_bda(ID3D12Resource *res, uint64_t va) {
     vs_log("d3d12_xs: RDNA2 executor: GetGPUVirtualAddress %#llx vs buffer device address %#llx -> %s",
            (unsigned long long)va, (unsigned long long)bda, va == bda ? "identical" : "MISMATCH");
     return va == bda;
+}
+
+static uint64_t materialize_gfx(vkx_heap *h) {
+    if (!h) return 0;
+    AcquireSRWLockExclusive(&h->lk);
+    if (!h->gfx_va) {
+        const D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_UPLOAD};
+        const D3D12_RESOURCE_DESC buffer = {
+            .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = (uint64_t)h->n * SLOT,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        };
+        ID3D12Resource *resource = NULL;
+        HRESULT hr = ID3D12Device_CreateCommittedResource(g.dev, &heap, D3D12_HEAP_FLAG_NONE, &buffer,
+            D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&resource);
+        uint32_t *map = NULL;
+        if (SUCCEEDED(hr)) hr = ID3D12Resource_Map(resource, 0, NULL, (void **)&map);
+        if (SUCCEEDED(hr)) {
+            uint64_t va = ID3D12Resource_GetGPUVirtualAddress(resource);
+            if (check_va_is_bda(resource, va)) {
+                h->gfx_mirror = resource;
+                h->gfx_map = map;
+                h->gfx_va = va;
+                for (uint32_t i = 0; i < h->n; ++i) write_gfx_slot(h, i, h->slot_id[i]);
+            }
+        }
+        if (resource && !h->gfx_va) ID3D12Resource_Release(resource);
+    }
+    uint64_t va = h->gfx_va;
+    ReleaseSRWLockExclusive(&h->lk);
+    return va;
 }
 
 static int materialize(vkx_heap *h) {
@@ -817,8 +915,193 @@ static void WINAPI rs_cbv(void *obj, UINT p, D3D12_GPU_VIRTUAL_ADDRESS va) {
     if (s && p < MAX_ROOT) s->cbv[p] = va;
     ID3D12GraphicsCommandList_SetComputeRootConstantBufferView((ID3D12GraphicsCommandList *)vs_real(obj), p, va);
 }
+enum { GFX_ARG_TABLE = 1, GFX_ARG_CBV, GFX_ARG_SRV, GFX_ARG_UAV, GFX_ARG_CONSTANTS };
+
+void vkx_graphics_reset(void *list) {
+    lstate *s = list_state(list, 0);
+    if (!s) return;
+    s->gfx_root = NULL;
+    s->gfx_active = 0;
+    s->gfx = (gfx_hybrid){0};
+    memset(s->gfx_heaps, 0, sizeof s->gfx_heaps);
+    memset(s->gfx_args, 0, sizeof s->gfx_args);
+}
+
+void vkx_graphics_clear_heaps(void *list) {
+    lstate *s = list_state(list, 0);
+    if (s) memset(s->gfx_heaps, 0, sizeof s->gfx_heaps);
+}
+
+void vkx_graphics_heap(void *list, vkx_heap *heap) {
+    if (!heap) return;
+    lstate *s = list_state(list, 1);
+    if (s) s->gfx_heaps[!!heap->sampler] = heap;
+}
+
+void vkx_graphics_set_pso(void *list, ID3D12PipelineState *pso) {
+    lstate *s = list_state(list, pso != NULL);
+    if (!s) return;
+    s->gfx = (gfx_hybrid){0};
+    if (pso) pso_get_hybrid(pso, &s->gfx);
+}
+
+int vkx_graphics_has_hybrid(void *list) {
+    lstate *s = list_state(list, 0);
+    return s && s->gfx.root;
+}
+
+static void WINAPI gfx_set_root(void *list, ID3D12RootSignature *root) {
+    lstate *s = list_state(list, 1);
+    if (s && s->gfx_root != root) {
+        s->gfx_root = root;
+        memset(s->gfx_args, 0, sizeof s->gfx_args);
+    }
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature((ID3D12GraphicsCommandList *)vs_real(list), root);
+}
+
+static void WINAPI gfx_set_table(void *list, UINT param, D3D12_GPU_DESCRIPTOR_HANDLE gpu) {
+    lstate *s = list_state(list, 1);
+    if (s && param < MAX_ROOT) {
+        s->gfx_args[param].type = GFX_ARG_TABLE;
+        s->gfx_args[param].value = gpu.ptr;
+    }
+    ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable((ID3D12GraphicsCommandList *)vs_real(list), param,
+        desc_resolve_gpu(gpu));
+}
+
+static void WINAPI gfx_set_constants(void *list, UINT param, UINT count, const void *src, UINT off) {
+    lstate *s = list_state(list, 1);
+    if (s && param < MAX_ROOT && off < 64 && count && count <= 64 - off) {
+        if (s->gfx_args[param].type != GFX_ARG_CONSTANTS) s->gfx_args[param].written = 0;
+        s->gfx_args[param].type = GFX_ARG_CONSTANTS;
+        memcpy(s->gfx_args[param].words + off, src, count * sizeof(uint32_t));
+        uint64_t mask = UINT64_MAX >> (64 - count);
+        s->gfx_args[param].written |= mask << off;
+    }
+    ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants((ID3D12GraphicsCommandList *)vs_real(list), param, count, src, off);
+}
+
+static void WINAPI gfx_set_constant(void *list, UINT param, UINT value, UINT off) {
+    gfx_set_constants(list, param, 1, &value, off);
+}
+
+static void gfx_forward_va(ID3D12GraphicsCommandList *real, UINT param, uint64_t va, unsigned type) {
+    switch (type) {
+    case GFX_ARG_CBV: ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(real, param, va); break;
+    case GFX_ARG_SRV: ID3D12GraphicsCommandList_SetGraphicsRootShaderResourceView(real, param, va); break;
+    case GFX_ARG_UAV: ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(real, param, va); break;
+    }
+}
+
+static void gfx_set_va(void *list, UINT param, uint64_t va, unsigned type) {
+    lstate *s = list_state(list, 1);
+    va = mem_translate_va(va);
+    if (s && param < MAX_ROOT) {
+        s->gfx_args[param].type = type;
+        s->gfx_args[param].value = va;
+    }
+    gfx_forward_va(vs_real(list), param, va, type);
+}
+
+static void WINAPI gfx_set_cbv(void *list, UINT param, uint64_t va) { gfx_set_va(list, param, va, GFX_ARG_CBV); }
+static void WINAPI gfx_set_srv(void *list, UINT param, uint64_t va) { gfx_set_va(list, param, va, GFX_ARG_SRV); }
+static void WINAPI gfx_set_uav(void *list, UINT param, uint64_t va) { gfx_set_va(list, param, va, GFX_ARG_UAV); }
+
+static int gfx_skip(const char *reason, UINT param) {
+    static volatile LONG skipped;
+    LONG k = InterlockedIncrement(&skipped);
+    if (vs_should_log(k) || GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0))
+        vs_log("d3d12_xs: hybrid draw skipped #%ld (%s, root param %u)", k, reason, param);
+    return 0;
+}
+
+int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
+    lstate *s = list_state(list, 0);
+    if (!s || !s->gfx.root) return 1;
+    uint32_t pc[GFX_PUSH_WORDS] = {0};
+    int need_heap[2] = {0};
+    for (UINT stage = 0; stage < 2; ++stage) {
+        uint32_t *user = pc + 4 + stage * GFX_USER_WORDS;
+        for (UINT reg = 0; reg < GFX_USER_WORDS; ++reg) {
+            gfx_sgpr binding = s->gfx.stage[stage][reg];
+            if (!binding.kind_plus_one) continue;
+            unsigned kind = binding.kind_plus_one - 1;
+            unsigned param = binding.root_param;
+            const unsigned type = s->gfx_args[param].type;
+            const uint64_t arg = s->gfx_args[param].value;
+            if (kind == GFX_ROOT_CBV || kind == GFX_ROOT_VSHARP) {
+                UINT words = kind == GFX_ROOT_VSHARP ? 4 : 2;
+                if (type < GFX_ARG_CBV || type > GFX_ARG_UAV || !arg || (arg >> 48) || reg + words > GFX_USER_WORDS)
+                    return gfx_skip("root address unavailable", param);
+                user[reg] = (uint32_t)arg;
+                user[reg + 1] = (uint32_t)(arg >> 32);
+                if (words == 4) {
+                    user[reg + 2] = type == GFX_ARG_CBV ? 65536 : UINT32_MAX;
+                    user[reg + 3] = 0x31016facu; /* raw V# */
+                }
+            } else {
+                UINT sampler = kind == GFX_SAMPLER_TABLE;
+                vkx_heap *heap = s->gfx_heaps[sampler];
+                if (type != GFX_ARG_TABLE || !heap || arg < heap->gpu_start)
+                    return gfx_skip("descriptor table unavailable", param);
+                uint64_t byte = arg - heap->gpu_start;
+                if (byte % SLOT || byte / SLOT >= heap->n || byte >= (1ull << 31))
+                    return gfx_skip("descriptor table outside shadow heap", param);
+                user[reg] = (uint32_t)byte | (sampler ? 0x80000000u : 0);
+                need_heap[sampler] = 1;
+            }
+        }
+    }
+    for (UINT i = 0; i < 2; ++i) {
+        if (!need_heap[i]) continue;
+        uint64_t va = materialize_gfx(s->gfx_heaps[i]);
+        if (!va) return gfx_skip("descriptor mirror unavailable", i);
+        pc[2 * i] = (uint32_t)va;
+        pc[2 * i + 1] = (uint32_t)(va >> 32);
+        pc[4 + 2 * GFX_USER_WORDS + i] = s->gfx_heaps[i]->n * SLOT;
+    }
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(real, s->gfx.root);
+    ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(real, 0, GFX_PUSH_WORDS, pc, 0);
+    for (UINT i = 0; i < 2; ++i) {
+        if (s->gfx_heaps[i])
+            ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(real, i + 1,
+                (D3D12_GPU_DESCRIPTOR_HANDLE){s->gfx_heaps[i]->gpu_start});
+    }
+    s->gfx_active = 1;
+    return 1;
+}
+
+void vkx_graphics_end(void *list, ID3D12GraphicsCommandList *real) {
+    lstate *s = list_state(list, 0);
+    if (!s || !s->gfx_active) return;
+    s->gfx_active = 0;
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(real, s->gfx_root);
+    if (!s->gfx_root) return;
+    for (UINT i = 0; i < MAX_ROOT; ++i) {
+        unsigned type = s->gfx_args[i].type;
+        uint64_t arg = s->gfx_args[i].value;
+        if (type == GFX_ARG_TABLE)
+            ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(real, i,
+                desc_resolve_gpu((D3D12_GPU_DESCRIPTOR_HANDLE){arg}));
+        else if (type == GFX_ARG_CONSTANTS) {
+            for (uint64_t mask = s->gfx_args[i].written; mask; mask &= mask - 1) {
+                UINT word = __builtin_ctzll(mask);
+                ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstant(real, i, s->gfx_args[i].words[word], word);
+            }
+        } else if (type)
+            gfx_forward_va(real, i, arg, type);
+    }
+}
+
 /* `shift`: Xbox list slot = desktop slot + shift for this range. */
 void vkx_hook_list_slots(void **slots, unsigned shift) {
+    slots[30 + shift] = (void *)gfx_set_root;
+    slots[32 + shift] = (void *)gfx_set_table;
+    slots[34 + shift] = (void *)gfx_set_constant;
+    slots[36 + shift] = (void *)gfx_set_constants;
+    slots[38 + shift] = (void *)gfx_set_cbv;
+    slots[40 + shift] = (void *)gfx_set_srv;
+    slots[42 + shift] = (void *)gfx_set_uav;
     slots[31 + shift] = (void *)rs_table; /* SetComputeRootDescriptorTable */
     slots[37 + shift] = (void *)rs_cbv;   /* SetComputeRootConstantBufferView */
 }

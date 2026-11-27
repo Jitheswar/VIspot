@@ -1363,6 +1363,10 @@ fn slot86_fixture() {
                 .unwrap();
         assert!(relocations.is_empty());
         validate(&t.emitted.words);
+        let (t, relocations) =
+            vispot_rdna2::translator::translate_graphics_hybrid(bytes, link, opts).unwrap();
+        assert!(relocations.is_empty());
+        validate(&t.emitted.words);
     }
 
     let vf = graphics_frontend(&vp).unwrap();

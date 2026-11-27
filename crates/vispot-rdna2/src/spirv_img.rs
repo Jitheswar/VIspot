@@ -56,6 +56,14 @@ impl<'a> E<'a> {
         kind: ImageKind,
         descriptor: Option<vkd3d::Descriptor>,
     ) -> R<(Word, Word)> {
+        let descriptor = descriptor.or_else(|| {
+            self.hybrid.then_some(vkd3d::Descriptor {
+                kind: if kind.storage { 3 } else { 2 },
+                space: 0,
+                register: 0,
+                flags: 10,
+            })
+        });
         if let Some(&v) = self.img_vars.get(&(kind, descriptor)) {
             return Ok(v);
         }
@@ -114,6 +122,17 @@ impl<'a> E<'a> {
         }
         let ra = self.b.type_runtime_array(self.t.sampler);
         let p = self.b.type_pointer(None, StorageClass::UniformConstant, ra);
+        if self.hybrid {
+            let descriptor = vkd3d::Descriptor {
+                kind: 4,
+                space: 0,
+                register: 0,
+                flags: 10,
+            };
+            let id = self.vkd3d_variable(p, StorageClass::UniformConstant, descriptor);
+            self.sampler_heap_var = id;
+            return id;
+        }
         let id = self.b.id();
         let inst = SInst::new(
             Op::Variable,
@@ -142,13 +161,13 @@ impl<'a> E<'a> {
         let p = self.b.type_pointer(None, StorageClass::UniformConstant, it);
         let ip = self.b.access_chain(p, None, var, [index]).map_err(berr)?;
         if kind.storage {
-            if descriptor.is_some() {
+            if descriptor.is_some() || self.hybrid {
                 self.vkd3d_nonuniform(ip, Capability::StorageImageArrayNonUniformIndexing);
             }
             return Ok((ip, it));
         }
         let img = self.b.load(it, None, ip, None, vec![]).map_err(berr)?;
-        if descriptor.is_some() {
+        if descriptor.is_some() || self.hybrid {
             self.vkd3d_nonuniform(img, Capability::SampledImageArrayNonUniformIndexing);
         }
         Ok((img, it))
@@ -175,11 +194,32 @@ impl<'a> E<'a> {
             let psamp = self
                 .b
                 .type_pointer(None, StorageClass::UniformConstant, self.t.sampler);
-            let sic = self.u(si);
-            let sp = self
-                .b
-                .access_chain(psamp, None, self.samplers_var, [sic])
-                .map_err(berr)?;
+            let sp = if self.hybrid {
+                if let Some(&var) = self.hybrid_samplers.get(si as usize) {
+                    var
+                } else {
+                    let space =
+                        if self.gfx.as_ref().unwrap().stage == crate::translator::Stage::Vertex {
+                            1
+                        } else {
+                            2
+                        };
+                    let descriptor = vkd3d::Descriptor {
+                        kind: 4,
+                        space,
+                        register: si,
+                        flags: 2,
+                    };
+                    let var = self.vkd3d_variable(psamp, StorageClass::UniformConstant, descriptor);
+                    self.hybrid_samplers.push(var);
+                    var
+                }
+            } else {
+                let sic = self.u(si);
+                self.b
+                    .access_chain(psamp, None, self.samplers_var, [sic])
+                    .map_err(berr)?
+            };
             return self
                 .b
                 .load(self.t.sampler, None, sp, None, vec![])
@@ -198,9 +238,14 @@ impl<'a> E<'a> {
             .b
             .access_chain(psamp, None, heap, [index])
             .map_err(berr)?;
-        self.b
+        let sampler = self
+            .b
             .load(self.t.sampler, None, sp, None, vec![])
-            .map_err(berr)
+            .map_err(berr)?;
+        if self.hybrid {
+            self.vkd3d_nonuniform(sampler, Capability::SampledImageArrayNonUniformIndexing);
+        }
+        Ok(sampler)
     }
 
     /// Graphics MIMG.
@@ -369,7 +414,7 @@ impl<'a> E<'a> {
             let smp = self.sampler_for(i, k)?;
             let sit = self.b.type_sampled_image(it);
             let simg = self.b.sampled_image(sit, None, img, smp).map_err(berr)?;
-            if descriptor.is_some() {
+            if descriptor.is_some() || self.hybrid {
                 self.vkd3d_nonuniform(simg, Capability::SampledImageArrayNonUniformIndexing);
             }
             let fragment = self
@@ -500,7 +545,7 @@ impl<'a> E<'a> {
             let smp = self.sampler_for(i, k)?;
             let sit = self.b.type_sampled_image(it);
             let simg = self.b.sampled_image(sit, None, img, smp).map_err(berr)?;
-            if descriptor.is_some() {
+            if descriptor.is_some() || self.hybrid {
                 self.vkd3d_nonuniform(simg, Capability::SampledImageArrayNonUniformIndexing);
             }
             let v2 = self.t.v2f32;

@@ -48,6 +48,7 @@ pub const VR2_BIND_STATIC_SAMPLER: u32 = 3;
 pub const VR2_BIND_OTHER: u32 = 4;
 pub const VR2_BIND_CBV_TABLE: u32 = 5;
 pub const VR2_BIND_ROOT_VSHARP: u32 = 6;
+pub const VR2_BIND_SAMPLER_TABLE: u32 = 7;
 
 /// One graphics interface variable (`spirv::IoVar`).
 #[repr(C)]
@@ -92,6 +93,7 @@ pub struct Vr2Binding {
     pub dimension: u32,
 }
 
+#[derive(Clone)]
 pub struct Vr2Module {
     emitted: Emitted,
     info: Vr2Info,
@@ -106,6 +108,7 @@ fn binding_of(b: &vispot_rdna2::accc::HwBinding) -> Vr2Binding {
             (BindingClass::RootCbv, _) => VR2_BIND_ROOT_CBV,
             (BindingClass::StaticSampler, _) => VR2_BIND_STATIC_SAMPLER,
             (_, 0x302) => VR2_BIND_CBV_TABLE,
+            (_, 0x301) => VR2_BIND_SAMPLER_TABLE,
             (_, 0x2 | 0x100) if b.dwords == 4 => VR2_BIND_ROOT_VSHARP,
             _ => VR2_BIND_OTHER,
         },
@@ -621,6 +624,129 @@ pub unsafe extern "C" fn vr2_translate_vspv(
         }
         Err(_) => {
             set_error("panic in VSPV translator".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+type HybridResult = Result<(Vec<u8>, Vr2Module), String>;
+#[derive(Default)]
+struct HybridCache {
+    entries: std::collections::HashMap<u64, std::sync::Arc<HybridResult>>,
+    bytes: usize,
+}
+static HYBRID_CACHE: std::sync::LazyLock<std::sync::Mutex<HybridCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Emits a VSPV container plus the ABI v1 bindings and static samplers.
+///
+/// # Safety
+/// Input spans must be readable and output pointers must be writable. Free
+/// the returned bytecode with `vr2_free_vspv` and the metadata with `vr2_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_translate_vspv_hybrid(
+    dxbc: *const u8,
+    len: usize,
+    vs: *const u8,
+    vs_len: usize,
+    flags: u32,
+    rt_uint: u32,
+    rt_sint: u32,
+    size: *mut usize,
+    meta: *mut *mut Vr2Module,
+) -> *mut u8 {
+    if dxbc.is_null() || size.is_null() || meta.is_null() {
+        set_error("null hybrid argument".into());
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        *size = 0;
+        *meta = std::ptr::null_mut();
+    }
+    let blob = unsafe { std::slice::from_raw_parts(dxbc, len) };
+    let link = (!vs.is_null()).then(|| unsafe { std::slice::from_raw_parts(vs, vs_len) });
+    use std::hash::{Hash, Hasher};
+    let mut fingerprint = std::hash::DefaultHasher::new();
+    (blob, link, flags, rt_uint, rt_sint).hash(&mut fingerprint);
+    let key = fingerprint.finish();
+    let cached = HYBRID_CACHE.lock().unwrap().entries.get(&key).cloned();
+    let result = match cached {
+        Some(result) => Ok(result),
+        None => {
+            let result = std::panic::catch_unwind(|| -> HybridResult {
+                let opts = EmitOptions {
+                    ftz32: flags & 1 != 0,
+                    rt_uint: rt_uint as u8,
+                    rt_sint: rt_sint as u8,
+                };
+                let (mut t, reloc) =
+                    vispot_rdna2::translator::translate_graphics_hybrid(blob, link, opts)
+                        .map_err(|e| e.to_string())?;
+                let container = Container::parse(blob).map_err(|e| e.to_string())?;
+                let bytes = pack_vspv(&container, &t.emitted.words, &reloc)
+                    .ok_or("hybrid container too large")?;
+                t.emitted.words = vec![]; // this API returns bytecode separately
+                let bindings: Vec<_> = t.bindings.iter().map(binding_of).collect();
+                let e = &t.emitted;
+                let info = Vr2Info {
+                    local_size: e.local_size,
+                    subgroup_size: e.subgroup_size,
+                    wave_size: e.wave_size,
+                    lanes_per_invocation: e.lanes_per_invocation,
+                    lds_bytes: e.lds_bytes,
+                    user_sgprs: t.user_sgprs as u32,
+                    nbindings: bindings.len() as u32,
+                    nsamplers: e.samplers.len() as u32,
+                    from_cache: 0,
+                    fourcc: [0; 8],
+                };
+                Ok((
+                    bytes,
+                    Vr2Module {
+                        emitted: t.emitted,
+                        info,
+                        bindings,
+                    },
+                ))
+            });
+            result.map(|result| {
+                let result = std::sync::Arc::new(result);
+                let bytes = match result.as_ref() {
+                    Ok((code, metadata)) => {
+                        code.len()
+                            + 24 * metadata.bindings.len()
+                            + 64 * metadata.emitted.samplers.len()
+                    }
+                    Err(error) => error.len(),
+                };
+                let mut cache = HYBRID_CACHE.lock().unwrap();
+                if cache.entries.len() < 4096
+                    && cache.bytes + bytes <= 64 * 1024 * 1024
+                    && !cache.entries.contains_key(&key)
+                {
+                    cache.entries.insert(key, result.clone());
+                    cache.bytes += bytes;
+                }
+                result
+            })
+        }
+    };
+    match result {
+        Ok(result) => match result.as_ref() {
+            Ok((bytes, module)) => {
+                unsafe {
+                    *size = bytes.len();
+                    *meta = Box::into_raw(Box::new(module.clone()));
+                }
+                Box::into_raw(bytes.clone().into_boxed_slice()).cast::<u8>()
+            }
+            Err(err) => {
+                set_error(err.clone());
+                std::ptr::null_mut()
+            }
+        },
+        Err(_) => {
+            set_error("panic in hybrid translator".into());
             std::ptr::null_mut()
         }
     }

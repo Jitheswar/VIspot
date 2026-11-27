@@ -15,7 +15,14 @@ void vkx_init(void *real_device);
 uint32_t vkx_vspv_flags(void);
 typedef struct vkx_heap vkx_heap;
 /* Shader-visible CBV_SRV_UAV shadow heap (gpu_start = backend GPU handle start). */
-vkx_heap *vkx_heap_create(uint64_t gpu_start, uint32_t n);
+vkx_heap *vkx_heap_create(uint64_t gpu_start, uint32_t n, int sampler);
+void vkx_graphics_heap(void *list, vkx_heap *heap);
+void vkx_graphics_clear_heaps(void *list);
+void vkx_graphics_set_pso(void *list, ID3D12PipelineState *pso);
+int vkx_graphics_has_hybrid(void *list);
+void vkx_graphics_reset(void *list);
+int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real);
+void vkx_graphics_end(void *list, ID3D12GraphicsCommandList *real);
 /* View `id` created: kind 0 CBV, 1 SRV, 2 UAV; (a, b, c) as desc_create_* got them. */
 void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const void *c);
 /* Shadow slot `index` of `h` now holds view `id`. */

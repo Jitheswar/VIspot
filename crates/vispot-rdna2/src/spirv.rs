@@ -170,6 +170,10 @@ struct E<'a> {
     img_vars: HashMap<(abi::ImageKind, Option<vkd3d::Descriptor>), (Word, Word)>,
     vkd3d: Option<vkd3d::Lowering<'a>>,
     root_pc: Word,
+    hybrid: bool,
+    hybrid_samplers: Vec<Word>,
+    sampler_window: Word,
+    mirror_bytes: [Word; 2],
     relocations: Vec<(Word, vkd3d::Descriptor)>,
     vkd3d_buffers: HashMap<vkd3d::Descriptor, Word>,
     sampler_heap_var: Word,
@@ -1549,18 +1553,56 @@ impl<'a> E<'a> {
                 return Ok(());
             }
             let lo = self.rd_s(base)?;
-            let addr = if self.vkd3d.is_none() && self.window_fetch.contains(&k) {
-                let a = self.add64(self.window, lo)?;
-                self.add64(a, off)?
+            let fetch = self.vkd3d.is_none() && self.window_fetch.contains(&k);
+            if fetch && self.hybrid {
+                let bit = self.u(0x8000_0000);
+                let tag = self.bin(Op::BitwiseAnd, lo, bit)?;
+                let sampler = self.nz(tag)?;
+                let mask = self.u(0x7fff_ffff);
+                let base = self.bin(Op::BitwiseAnd, lo, mask)?;
+                let window = self.sel(self.t.u64, sampler, self.sampler_window, self.window)?;
+                let limit = self.sel(
+                    self.t.u32,
+                    sampler,
+                    self.mirror_bytes[1],
+                    self.mirror_bytes[0],
+                )?;
+                let base = self.op(Op::UConvert, self.t.u64, &[base])?;
+                let offset = self.add64(base, off)?;
+                let limit = self.op(Op::UConvert, self.t.u64, &[limit])?;
+                for d in 0..count {
+                    let c = self.u(4 * d as u32);
+                    let at = self.add64(offset, c)?;
+                    let four = self.u(4);
+                    let end = self.add64(at, four)?;
+                    let ok = self.bin(Op::ULessThanEqual, end, limit)?;
+                    vals.push(
+                        self.if_load(ok, 1, |e| {
+                            let addr = e.bin(Op::IAdd, window, at)?;
+                            Ok(vec![e.psb_load(addr)?])
+                        })?[0],
+                    );
+                }
             } else {
-                let hi = self.rd_s(base + 1)?;
-                let a = self.u64_of(lo, hi)?;
-                self.add64(a, off)?
-            };
-            for d in 0..count {
-                let c = self.u(4 * d as u32);
-                let a = self.add64(addr, c)?;
-                vals.push(self.psb_load(a)?);
+                let base = if fetch {
+                    self.add64(self.window, lo)?
+                } else {
+                    let hi = self.rd_s(base + 1)?;
+                    self.u64_of(lo, hi)?
+                };
+                let addr = self.add64(base, off)?;
+                for d in 0..count {
+                    let c = self.u(4 * d as u32);
+                    let a = self.add64(addr, c)?;
+                    if self.hybrid {
+                        let zero = self.u(0);
+                        let zero = self.op(Op::UConvert, self.t.u64, &[zero])?;
+                        let valid = self.bin(Op::INotEqual, base, zero)?;
+                        vals.push(self.if_load(valid, 1, |e| Ok(vec![e.psb_load(a)?]))?[0]);
+                    } else {
+                        vals.push(self.psb_load(a)?);
+                    }
+                }
             }
         } else if i.name.starts_with("s_buffer_load") {
             let (a, _, num, _) = self.vsharp(base)?;
@@ -3690,7 +3732,7 @@ pub(crate) fn f16_bits(x: f32) -> u16 {
 
 /// Translates a front-end result to a SPIR-V compute module.
 pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
-    Ok(emit_impl(fe, opts, None)?.0)
+    Ok(emit_impl(fe, opts, None, false)?.0)
 }
 
 /// Emits a VS/PS and the VSPV descriptor relocation records for its live root signature.
@@ -3711,13 +3753,22 @@ pub(crate) fn emit_vkd3d_reflected(
     resources: &[crate::psv0::PsvResource],
 ) -> Result<(Emitted, Vec<[u32; 6]>), EmitError> {
     let lowering = vkd3d::Lowering::new(root, fe, layout)?.with_resources(resources);
-    emit_impl(fe, opts, Some(lowering))
+    emit_impl(fe, opts, Some(lowering), false)
+}
+
+/// Uses the graphics ABI v1 push data and relocates only Vulkan descriptors.
+pub(crate) fn emit_hybrid(
+    fe: &Frontend,
+    opts: EmitOptions,
+) -> Result<(Emitted, Vec<[u32; 6]>), EmitError> {
+    emit_impl(fe, opts, None, true)
 }
 
 fn emit_impl<'a>(
     fe: &'a Frontend,
     opts: EmitOptions,
     vkd3d: Option<vkd3d::Lowering<'a>>,
+    hybrid: bool,
 ) -> Result<(Emitted, Vec<[u32; 6]>), EmitError> {
     let hw = &fe.accc.hw;
     let wave64 = !hw.wave32();
@@ -3811,7 +3862,15 @@ fn emit_impl<'a>(
         let cn = b.constant_bit32(u32t, 2 * abi::GFX_MAX_USER_SGPRS as u32);
         let arr = b.type_array(u32t, cn);
         b.decorate(arr, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
-        let st = b.type_struct([u64t, u64t, arr]);
+        let st = if hybrid {
+            let st = b.type_struct([u64t, u64t, arr, u32t, u32t]);
+            for (member, offset) in [(3, abi::GFX_PC_SIZE), (4, abi::GFX_PC_SIZE + 4)] {
+                b.member_decorate(st, member, Decoration::Offset, [SOp::LiteralBit32(offset)]);
+            }
+            st
+        } else {
+            b.type_struct([u64t, u64t, arr])
+        };
         for (m, off) in [
             (0, abi::GFX_PC_TABLE_WINDOW),
             (1, abi::GFX_PC_VA_MAP),
@@ -3854,7 +3913,7 @@ fn emit_impl<'a>(
     // Bindless arrays.
     let mut imgs = [0; 3];
     let mut samplers_var = 0;
-    if vkd3d.is_none() {
+    if vkd3d.is_none() && !hybrid {
         for (k, (ty, binding)) in [
             (img_sampled, abi::BINDING_SAMPLED),
             (img_storage, abi::BINDING_STORAGE),
@@ -3998,6 +4057,10 @@ fn emit_impl<'a>(
         sampler_heap_var: 0,
         vkd3d,
         root_pc: pcv,
+        hybrid,
+        hybrid_samplers: vec![],
+        sampler_window: 0,
+        mirror_bytes: [0; 2],
         relocations: vec![],
         vkd3d_buffers: HashMap::new(),
     };
@@ -4064,6 +4127,20 @@ fn emit_impl<'a>(
             e.b.access_chain(e.t.ptr_pc_u64, None, pcv, [c1])
                 .map_err(berr)?;
         e.window = e.b.load(u64t, None, pw, None, vec![]).map_err(berr)?;
+    }
+    if hybrid {
+        let member = e.u(1);
+        let pw =
+            e.b.access_chain(e.t.ptr_pc_u64, None, pcv, [member])
+                .map_err(berr)?;
+        e.sampler_window = e.b.load(u64t, None, pw, None, vec![]).map_err(berr)?;
+        for i in 0..2 {
+            let member = e.u(3 + i as u32);
+            let ptr =
+                e.b.access_chain(pc_u32, None, pcv, [member])
+                    .map_err(berr)?;
+            e.mirror_bytes[i] = e.b.load(u32t, None, ptr, None, vec![]).map_err(berr)?;
+        }
     }
     for (axis, sg) in hw.rsrc2.system_sgprs().tgid.iter().enumerate() {
         if graphics {
@@ -4144,7 +4221,7 @@ fn emit_impl<'a>(
 
     let local = hw.threads[0] as u32 / if wave64 && !graphics { 2 } else { 1 };
     let mut iface = vec![pcv, bi_sid];
-    if e.vkd3d.is_none() {
+    if e.vkd3d.is_none() && !hybrid {
         iface.push(samplers_var);
         iface.extend(imgs);
     } else {
@@ -4159,10 +4236,10 @@ fn emit_impl<'a>(
         }
         Some(g) => {
             iface.extend(g.iface.iter().copied());
-            if e.vkd3d.is_none() {
+            if e.vkd3d.is_none() && !hybrid {
                 iface.extend(e.img_vars.values().map(|v| v.0));
             }
-            if e.sampler_heap_var != 0 {
+            if e.sampler_heap_var != 0 && !hybrid {
                 iface.push(e.sampler_heap_var);
             }
             if g.stage == crate::translator::Stage::Vertex {

@@ -60,6 +60,7 @@ void desc_init(void *real_device);
 HRESULT desc_create_heap(const D3D12_DESCRIPTOR_HEAP_DESC *desc, void **out);
 int desc_is_heap(void *obj);
 void *desc_backend_heap(void *obj);
+void desc_record_graphics_heap(void *list, void *obj);
 void desc_create_cbv(const D3D12_CONSTANT_BUFFER_VIEW_DESC *d, uint64_t h);
 void desc_create_srv(void *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *d, uint64_t h);
 void desc_create_uav(void *res, void *ctr, const D3D12_UNORDERED_ACCESS_VIEW_DESC *d, uint64_t h);

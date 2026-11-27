@@ -121,6 +121,27 @@ void pso_stream_to_desktop(const xbox_gfx_pso *p, D3D12_GRAPHICS_PIPELINE_STATE_
  * follows its COM lifetime and is copied when the title's blob goes away. */
 const GUID pso_root_blob_key = {0x8449fd71, 0x169b, 0x482b, {0xa1, 0xbb, 0x26, 0x06, 0xb1, 0x09, 0x8c, 0x97}};
 
+static const GUID hybrid_data_key = {0xcde606c3, 0x517e, 0x4fb5, {0xac, 0x95, 0x54, 0x26, 0x71, 0x5f, 0x68, 0x01}};
+static const GUID hybrid_root_key = {0xcde606c3, 0x517e, 0x4fb5, {0xac, 0x95, 0x54, 0x26, 0x71, 0x5f, 0x68, 0x02}};
+typedef struct vr2_module vr2_module;
+typedef struct {
+    uint32_t local_size[3], subgroup, wave, lanes, lds, user_sgprs, nbindings, nsamplers, cached, fourcc[8];
+} vr2_info;
+typedef struct {
+    uint32_t kind, sgpr, param, reg, table_offset, dimension;
+} vr2_binding;
+static uint8_t *(*translate_hybrid)(const void *, size_t, const void *, size_t, uint32_t,
+                                    uint32_t, uint32_t, size_t *, vr2_module **);
+static void (*hybrid_info)(const vr2_module *, vr2_info *);
+static int (*hybrid_binding)(const vr2_module *, uint32_t, vr2_binding *);
+static int (*hybrid_sampler)(const vr2_module *, uint32_t, uint32_t *);
+static void (*hybrid_free)(vr2_module *);
+
+HRESULT pso_get_hybrid(ID3D12PipelineState *pso, gfx_hybrid *data) {
+    UINT size = sizeof *data;
+    return ID3D12PipelineState_GetPrivateData(pso, &hybrid_data_key, &size, data);
+}
+
 static uint8_t *(*translate_vspv)(const void *, size_t, const void *, size_t, const void *, size_t,
                                   uint32_t, uint32_t, uint32_t, size_t *);
 static void (*free_vspv)(void *, size_t);
@@ -132,8 +153,120 @@ static BOOL CALLBACK load_vspv(PINIT_ONCE once, PVOID param, PVOID *context) {
         translate_vspv = (void *)GetProcAddress(dll, "vr2_translate_vspv");
         free_vspv = (void *)GetProcAddress(dll, "vr2_free_vspv");
         last_error = (void *)GetProcAddress(dll, "vr2_last_error");
+        translate_hybrid = (void *)GetProcAddress(dll, "vr2_translate_vspv_hybrid");
+        hybrid_info = (void *)GetProcAddress(dll, "vr2_info");
+        hybrid_binding = (void *)GetProcAddress(dll, "vr2_binding");
+        hybrid_sampler = (void *)GetProcAddress(dll, "vr2_sampler");
+        hybrid_free = (void *)GetProcAddress(dll, "vr2_free");
     }
     return TRUE;
+}
+
+static D3D12_TEXTURE_ADDRESS_MODE sampler_address(unsigned word) {
+    static const D3D12_TEXTURE_ADDRESS_MODE modes[] = {
+        D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+        D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+        D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+    };
+    return word < sizeof modes / sizeof *modes ? modes[word] : D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+}
+
+/* Most stream variants share their synthesized root layout. Retain one
+ * reference per cached layout so pipeline creation can reuse it. */
+typedef struct {
+    ID3D12Device *device;
+    ID3D12RootSignature *root;
+    UINT count;
+    D3D12_STATIC_SAMPLER_DESC samplers[64];
+} hybrid_root_entry;
+static hybrid_root_entry root_cache[64];
+static SRWLOCK root_cache_lock = SRWLOCK_INIT;
+
+static HRESULT make_hybrid_root(ID3D12Device *device, vr2_module *const modules[2], gfx_hybrid *data) {
+    D3D12_STATIC_SAMPLER_DESC samplers[64];
+    UINT n = 0;
+    for (UINT stage = 0; stage < 2; ++stage) {
+        if (!modules[stage]) continue;
+        vr2_info info;
+        hybrid_info(modules[stage], &info);
+        if (info.nsamplers > sizeof samplers / sizeof *samplers - n) return E_NOTIMPL;
+        for (UINT i = 0; i < info.nbindings; ++i) {
+            vr2_binding b;
+            if (!hybrid_binding(modules[stage], i, &b)) return E_INVALIDARG;
+            if (b.kind == GFX_STATIC_SAMPLER || b.kind == GFX_OTHER) continue;
+            if (b.sgpr >= GFX_USER_WORDS || b.param >= 64) return E_INVALIDARG;
+            gfx_sgpr *slot = &data->stage[stage][b.sgpr];
+            if (slot->kind_plus_one && slot->root_param != b.param) return E_NOTIMPL;
+            slot->root_param = b.param;
+            slot->kind_plus_one = b.kind + 1;
+        }
+        for (UINT i = 0; i < info.nsamplers; ++i) {
+            uint32_t w[4];
+            if (!hybrid_sampler(modules[stage], i, w)) return E_INVALIDARG;
+            D3D12_FILTER_TYPE mag = (w[2] >> 20 & 3) == 1 ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
+            D3D12_FILTER_TYPE min = (w[2] >> 22 & 3) == 1 ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
+            D3D12_FILTER_TYPE mip = (w[2] >> 26 & 3) == 2 ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
+            samplers[n++] = (D3D12_STATIC_SAMPLER_DESC){
+                .Filter = D3D12_ENCODE_BASIC_FILTER(min, mag, mip, D3D12_FILTER_REDUCTION_TYPE_STANDARD),
+                .AddressU = sampler_address(w[0] & 7), .AddressV = sampler_address(w[0] >> 3 & 7),
+                .AddressW = sampler_address(w[0] >> 6 & 7), .MaxAnisotropy = 1,
+                .ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS, .MaxLOD = D3D12_FLOAT32_MAX,
+                .ShaderRegister = i, .RegisterSpace = stage + 1,
+                .ShaderVisibility = stage ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX,
+            };
+        }
+    }
+    uint64_t key = (uintptr_t)device ^ n;
+    const uint8_t *layout_bytes = (const uint8_t *)samplers;
+    size_t layout_size = n * sizeof *samplers;
+    for (size_t i = 0; i < layout_size; ++i) key = (key ^ layout_bytes[i]) * 1099511628211ull;
+    hybrid_root_entry *entry = &root_cache[key % (sizeof root_cache / sizeof *root_cache)];
+    AcquireSRWLockShared(&root_cache_lock);
+    if (entry->root && entry->device == device && entry->count == n &&
+        !memcmp(entry->samplers, samplers, layout_size)) {
+        data->root = entry->root;
+        ID3D12RootSignature_AddRef(data->root);
+    }
+    ReleaseSRWLockShared(&root_cache_lock);
+    if (data->root) return S_OK;
+
+    const D3D12_DESCRIPTOR_RANGE ranges[] = {
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT32_MAX, 0, 0, 0},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT32_MAX, 0, 0, 0},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, UINT32_MAX, 0, 0, 0},
+    };
+    const D3D12_ROOT_PARAMETER parameters[] = {
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, GFX_PUSH_WORDS}},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {2, ranges}},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, ranges + 2}},
+    };
+    const D3D12_ROOT_SIGNATURE_DESC desc = {
+        .NumParameters = 3, .pParameters = parameters, .NumStaticSamplers = n, .pStaticSamplers = samplers,
+        .Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+    };
+    HMODULE backend = GetModuleHandleA("d3d12.dll");
+    typedef HRESULT (WINAPI *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob **, ID3DBlob **);
+    serialize_fn serialize = backend ? (void *)GetProcAddress(backend, "D3D12SerializeRootSignature") : NULL;
+    if (!serialize) return E_NOTIMPL;
+    ID3DBlob *blob = NULL;
+    HRESULT hr = serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL);
+    if (SUCCEEDED(hr)) {
+        hr = ID3D12Device_CreateRootSignature(device, 0, ID3D10Blob_GetBufferPointer(blob),
+            ID3D10Blob_GetBufferSize(blob), &IID_ID3D12RootSignature, (void **)&data->root);
+        ID3D10Blob_Release(blob);
+    }
+    if (SUCCEEDED(hr)) {
+        AcquireSRWLockExclusive(&root_cache_lock);
+        ID3D12RootSignature *evicted = entry->root;
+        entry->root = data->root;
+        ID3D12RootSignature_AddRef(entry->root);
+        entry->device = device;
+        entry->count = n;
+        memcpy(entry->samplers, samplers, layout_size);
+        ReleaseSRWLockExclusive(&root_cache_lock);
+        if (evicted) ID3D12RootSignature_Release(evicted);
+    }
+    return hr;
 }
 
 static int format_int_class(DXGI_FORMAT f) {
@@ -211,6 +344,8 @@ HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
     void *bytecode[2] = {NULL, NULL};
     size_t size[2] = {0, 0};
     HRESULT hr;
+    gfx_hybrid hybrid = {0};
+    BOOL use_hybrid = !(GetEnvironmentVariableA("VISPOT_GFX_BACKEND", env, sizeof env) == 1 && env[0] == '1');
     if (native_vs) {
         const uint32_t flags = vkx_vspv_flags();
         if (!(flags & 8)) {
@@ -223,6 +358,32 @@ HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
             *why = "VSPV translator unavailable";
             return E_NOTIMPL;
         }
+        if (use_hybrid) {
+            if (!translate_hybrid || !hybrid_info || !hybrid_binding || !hybrid_sampler || !hybrid_free) {
+                *why = "hybrid translator unavailable";
+                return E_NOTIMPL;
+            }
+            vr2_module *modules[2] = {NULL, NULL};
+            bytecode[0] = translate_hybrid(g.VS.pShaderBytecode, g.VS.BytecodeLength, NULL, 0,
+                flags, rt_uint, rt_sint, &size[0], &modules[0]);
+            if (bytecode[0] && native_ps)
+                bytecode[1] = translate_hybrid(g.PS.pShaderBytecode, g.PS.BytecodeLength,
+                    g.VS.pShaderBytecode, g.VS.BytecodeLength, flags, rt_uint, rt_sint, &size[1], &modules[1]);
+            if (!bytecode[0] || (native_ps && !bytecode[1])) {
+                *why = last_error();
+                hr = E_NOTIMPL;
+            } else {
+                *why = "hybrid root signature";
+                hr = make_hybrid_root(device, modules, &hybrid);
+            }
+            for (UINT i = 0; i < 2; ++i) if (modules[i]) hybrid_free(modules[i]);
+            if (FAILED(hr)) {
+                free_vspv(bytecode[0], size[0]);
+                free_vspv(bytecode[1], size[1]);
+                return hr;
+            }
+            g.pRootSignature = hybrid.root;
+        } else {
         UINT len = 0;
         hr = ID3D12RootSignature_GetPrivateData(g.pRootSignature, &pso_root_blob_key, &len, NULL);
         if (FAILED(hr) || !len) {
@@ -249,12 +410,25 @@ HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
             free_vspv(bytecode[0], size[0]);
             return FAILED(hr) ? hr : E_NOTIMPL;
         }
+        }
         g.VS = (D3D12_SHADER_BYTECODE){bytecode[0], size[0]};
         if (native_ps) g.PS = (D3D12_SHADER_BYTECODE){bytecode[1], size[1]};
     }
 
     *why = "backend CreateGraphicsPipelineState";
     hr = ID3D12Device_CreateGraphicsPipelineState(device, &g, &IID_ID3D12PipelineState, (void **)out);
+    if (hybrid.root) {
+        if (SUCCEEDED(hr)) {
+            *why = "hybrid PSO metadata";
+            hr = ID3D12PipelineState_SetPrivateDataInterface(*out, &hybrid_root_key, (IUnknown *)hybrid.root);
+            if (SUCCEEDED(hr)) hr = ID3D12PipelineState_SetPrivateData(*out, &hybrid_data_key, sizeof hybrid, &hybrid);
+            if (FAILED(hr)) {
+                ID3D12PipelineState_Release(*out);
+                *out = NULL;
+            }
+        }
+        ID3D12RootSignature_Release(hybrid.root);
+    }
     if (native_vs) {
         free_vspv(bytecode[0], size[0]);
         free_vspv(bytecode[1], size[1]);

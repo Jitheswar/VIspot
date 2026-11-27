@@ -314,6 +314,7 @@ static HRESULT WINAPI list_reset(void *obj, void *alloc, void *pso) {
     if (FAILED(hr)) return hr;
     tex_reset_journal(&vs_meta(obj)->texture_ops);
     disable_inline_recording(obj);
+    vkx_graphics_reset(obj);
     vs_meta(obj)->flags &= ~LIST_FLAG_GRAPHICS_PSO;
     if (pso) { list_set_pso(obj, pso); return hr; }
     vs_xmeta *m = vs_meta(obj);
@@ -399,21 +400,13 @@ static HRESULT WINAPI list_reset_x(void *obj, void *alloc, uint64_t a2, uint64_t
     return list_reset(obj, alloc, NULL);
 }
 
-static void WINAPI list_root_gfx_table(void *obj, UINT param, D3D12_GPU_DESCRIPTOR_HANDLE gpu) {
-    ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable((ID3D12GraphicsCommandList *)vs_real(obj), param,
-                                                             desc_resolve_gpu(gpu));
-}
-
 /* Root views and IA buffer views carry title GPU VAs: translate to backend VAs. */
 typedef void(WINAPI *PFN_RootVA)(void *, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
 #define ROOT_VA(name, dslot) \
     static void WINAPI name(void *obj, UINT p, D3D12_GPU_VIRTUAL_ADDRESS va) { \
         void *r = vs_real(obj); ((PFN_RootVA)(*(void ***)r)[dslot])(r, p, mem_translate_va(va)); }
-ROOT_VA(list_root_gfx_cbv, 38)
 ROOT_VA(list_root_cs_srv, 39)
-ROOT_VA(list_root_gfx_srv, 40)
 ROOT_VA(list_root_cs_uav, 41)
-ROOT_VA(list_root_gfx_uav, 42)
 static void WINAPI list_ia_set_index_buffer(void *obj, const D3D12_INDEX_BUFFER_VIEW *v) {
     D3D12_INDEX_BUFFER_VIEW t;
     if (v) { t = *v; t.BufferLocation = mem_translate_va(t.BufferLocation); v = &t; }
@@ -500,12 +493,8 @@ static void *wrap_list(void *real, int type) {
         m->slots[48 + XL_SHIFT] = (void *)list_clear_rtv;       /* provisional */
         m->slots[49 + XL_SHIFT] = (void *)list_clear_uav_uint;  /* provisional */
         m->slots[50 + XL_SHIFT] = (void *)list_clear_uav_float; /* provisional */
-        m->slots[32 + XL_SHIFT] = (void *)list_root_gfx_table;
-        m->slots[38 + XL_SHIFT] = (void *)list_root_gfx_cbv;
         m->slots[39 + XL_SHIFT] = (void *)list_root_cs_srv;
-        m->slots[40 + XL_SHIFT] = (void *)list_root_gfx_srv;
         m->slots[41 + XL_SHIFT] = (void *)list_root_cs_uav;
-        m->slots[42 + XL_SHIFT] = (void *)list_root_gfx_uav;
         m->slots[43 + XL_SHIFT] = (void *)list_ia_set_index_buffer;
         m->slots[44 + XL_SHIFT] = (void *)list_ia_set_vertex_buffers;
         m->slots[61] = (void *)list_execute_indirect;
@@ -933,10 +922,22 @@ static const char placeholder_sig_tag[] = "placeholder-sig";
 static int is_placeholder_sig(void *o) {
     return o && *(void ***)o == vs_meta(o)->slots && vs_meta(o)->user == (void *)placeholder_sig_tag;
 }
+static const GUID draw_only_signature_key = {0x40956b09, 0xce2f, 0x4abd, {0xb9, 0x75, 0xd1, 0x92, 0xc4, 0x54, 0x89, 0xa2}};
+
 static HRESULT WINAPI dev_create_command_signature(void *obj, const D3D12_COMMAND_SIGNATURE_DESC *d, void *rs,
                                                    const GUID *iid, void **out) {
     HRESULT hr = ID3D12Device_CreateCommandSignature((ID3D12Device *)vs_real(obj), d, rs, iid, out);
-    if (SUCCEEDED(hr) || !out || !d) return hr;
+    if (SUCCEEDED(hr)) {
+        if (out && *out && d && d->NumArgumentDescs == 1 &&
+            (d->pArgumentDescs[0].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ||
+             d->pArgumentDescs[0].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)) {
+            const UINT draw_only = 1;
+            ID3D12CommandSignature_SetPrivateData((ID3D12CommandSignature *)*out, &draw_only_signature_key,
+                                                  sizeof draw_only, &draw_only);
+        }
+        return hr;
+    }
+    if (!out || !d) return hr;
     char types[128] = "";
     size_t o = 0;
     for (UINT i = 0; i < d->NumArgumentDescs && o + 8 < sizeof types; i++)
@@ -967,6 +968,7 @@ static HRESULT WINAPI dev_create_graphics_pso(void *obj, const D3D12_GRAPHICS_PI
 static void WINAPI list_set_pso(void *obj, void *pso) {
     vs_xmeta *m = vs_meta(obj);
     m->flags &= ~LIST_FLAG_GRAPHICS_PSO;
+    vkx_graphics_set_pso(obj, NULL);
     /* The separate vkexec compute PSOs only run through list_dispatch. */
     if (vkx_is_pso(pso)) { m->flags |= LIST_FLAG_RDNA2_PSO | LIST_FLAG_UNTRANSLATED_PSO; vkx_list_set_pso(obj, pso); return; }
     if (m->flags & LIST_FLAG_RDNA2_PSO) { m->flags &= ~LIST_FLAG_RDNA2_PSO; vkx_list_set_pso(obj, NULL); }
@@ -977,6 +979,7 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
         VS_LOG_ONCE_PER_POW2(binds, "d3d12_xs: slot 86 graphics PSO bind (list=%p)", obj);
         m->flags |= LIST_FLAG_GRAPHICS_PSO;
         pso = vs_real(pso);
+        vkx_graphics_set_pso(obj, pso);
     }
     ID3D12GraphicsCommandList_SetPipelineState((ID3D12GraphicsCommandList *)m->real, pso);
 }
@@ -989,7 +992,7 @@ static int skip_work(void *obj) {
 static int skip_draw(void *obj) {
     static volatile LONG submitted, skipped;
     const int trace = GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0) != 0;
-    if (skip_work(obj)) {
+    if (skip_work(obj) || !vkx_graphics_begin(obj, vs_real(obj))) {
         LONG n = InterlockedIncrement(&skipped);
         if (vs_should_log(n) || trace) vs_log("d3d12_xs: direct draws skipped #%ld", n);
         return 1;
@@ -1001,11 +1004,14 @@ static int skip_draw(void *obj) {
     return 0;
 }
 static void WINAPI list_draw(void *obj, UINT a, UINT b, UINT c, UINT d) {
-    if (!skip_draw(obj)) ID3D12GraphicsCommandList_DrawInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d);
+    if (skip_draw(obj)) return;
+    ID3D12GraphicsCommandList_DrawInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d);
+    vkx_graphics_end(obj, vs_real(obj));
 }
 static void WINAPI list_draw_indexed(void *obj, UINT a, UINT b, UINT c, INT d, UINT e) {
-    if (!skip_draw(obj))
-        ID3D12GraphicsCommandList_DrawIndexedInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d, e);
+    if (skip_draw(obj)) return;
+    ID3D12GraphicsCommandList_DrawIndexedInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d, e);
+    vkx_graphics_end(obj, vs_real(obj));
 }
 static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
     if (vs_meta(obj)->flags & LIST_FLAG_RDNA2_PSO) { vkx_dispatch(obj, vs_real(obj), x, y, z); return; }
@@ -1014,11 +1020,19 @@ static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
 static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *args, UINT64 off, void *cnt, UINT64 coff) {
     static volatile LONG submitted, skipped;
     const BOOL trace = GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0) != 0;
-    const BOOL unsupported = is_placeholder_sig(sig);
-    if (unsupported || skip_work(obj)) {
+    BOOL unsupported = !sig || is_placeholder_sig(sig);
+    if (!unsupported && vkx_graphics_has_hybrid(obj)) {
+        UINT draw_only = 0, size = sizeof draw_only;
+        /* A title signature that writes root arguments cannot use the
+         * synthesized root layout and would invalidate the shadow state. */
+        unsupported = FAILED(ID3D12CommandSignature_GetPrivateData((ID3D12CommandSignature *)sig,
+                             &draw_only_signature_key, &size, &draw_only)) || !draw_only;
+    }
+    const BOOL untranslated = !unsupported && skip_work(obj);
+    if (unsupported || untranslated || !vkx_graphics_begin(obj, vs_real(obj))) {
         LONG k = InterlockedIncrement(&skipped);
         if (vs_should_log(k) || trace)
-            vs_log("d3d12_xs: indirect skips #%ld (%s)", k, unsupported ? "unsupported signature" : "untranslated PSO");
+            vs_log("d3d12_xs: indirect skips #%ld (%s)", k, unsupported ? "unsupported signature" : untranslated ? "untranslated PSO" : "hybrid root arguments");
         return;
     }
     LONG k = InterlockedIncrement(&submitted);
@@ -1026,6 +1040,7 @@ static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *arg
         vs_log("d3d12_xs: indirect submissions #%ld (max commands %u, slot86=%d)", k, n,
                !!(vs_meta(obj)->flags & LIST_FLAG_GRAPHICS_PSO));
     ID3D12GraphicsCommandList_ExecuteIndirect((ID3D12GraphicsCommandList *)vs_real(obj), sig, n, args, off, cnt, coff);
+    vkx_graphics_end(obj, vs_real(obj));
 }
 
 /* Device +0x3f8 (slot 127): matches desktop ID3D12Device10::CreateCommittedResource3
@@ -1114,7 +1129,11 @@ static void WINAPI dev_copy_descriptors_simple(void *obj, UINT n, D3D12_CPU_DESC
 /* ---- Command-list methods taking descriptor heaps / CPU handles -------- */
 static void WINAPI list_set_descriptor_heaps(void *obj, UINT n, void *const *hs) {
     void *b[4] = {0};
-    for (UINT i = 0; i < n && i < 4; i++) b[i] = desc_backend_heap(hs[i]);
+    vkx_graphics_clear_heaps(obj);
+    for (UINT i = 0; i < n && i < 4; i++) {
+        b[i] = desc_backend_heap(hs[i]);
+        desc_record_graphics_heap(obj, hs[i]);
+    }
     ID3D12GraphicsCommandList_SetDescriptorHeaps((ID3D12GraphicsCommandList *)vs_real(obj), n < 4 ? n : 4,
                                                  (ID3D12DescriptorHeap *const *)b);
 }

@@ -12,10 +12,10 @@ pub struct Vkd3dLayout {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Descriptor {
-    kind: u32,
-    space: u32,
-    register: u32,
-    flags: u32,
+    pub(super) kind: u32,
+    pub(super) space: u32,
+    pub(super) register: u32,
+    pub(super) flags: u32,
 }
 
 #[derive(Clone, Copy)]

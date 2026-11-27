@@ -32,5 +32,19 @@ int pso_dxil_has_bitcode(const D3D12_SHADER_BYTECODE *b);
 void pso_stream_to_desktop(const xbox_gfx_pso *p, D3D12_GRAPHICS_PIPELINE_STATE_DESC *d);
 HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
                                   ID3D12PipelineState **out, const char **why);
+/* ABI v1 graphics data plus two mirror lengths: resource BDA, sampler BDA,
+ * VS user[24], PS user[24], resource bytes, sampler bytes. Slots in the
+ * synthetic root are constants, the resource heap, and the sampler heap. */
+enum { GFX_USER_WORDS = 24, GFX_PUSH_WORDS = 54 };
+enum { GFX_SRV_TABLE, GFX_UAV_TABLE, GFX_ROOT_CBV, GFX_STATIC_SAMPLER,
+       GFX_OTHER, GFX_CBV_TABLE, GFX_ROOT_VSHARP, GFX_SAMPLER_TABLE };
+typedef struct {
+    uint8_t kind_plus_one, root_param;
+} gfx_sgpr;
+typedef struct {
+    ID3D12RootSignature *root;
+    gfx_sgpr stage[2][GFX_USER_WORDS];
+} gfx_hybrid;
+HRESULT pso_get_hybrid(ID3D12PipelineState *pso, gfx_hybrid *data);
 extern const GUID pso_root_blob_key;
 #endif
