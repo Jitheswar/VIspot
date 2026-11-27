@@ -107,7 +107,10 @@ pub fn translate(
     }
     let meta = ShaderMetadata::from_container(&c).map_err(|e| (VR2_PARSE_ERROR, e.to_string()))?;
     let fe = frontend(&c).map_err(|e| (VR2_UNSUPPORTED, e.to_string()))?;
-    let opts = EmitOptions { ftz32 };
+    let opts = EmitOptions {
+        ftz32,
+        ..Default::default()
+    };
     let cache = cache_dir.and_then(|d| ShaderCache::open(d).ok());
     let key = meta.hash.map(|h| ShaderCache::key(&h, opts));
     let mut from_cache = 0;

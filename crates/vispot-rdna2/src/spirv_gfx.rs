@@ -1,0 +1,728 @@
+//! Graphics stages (vertex / pixel) of the SPIR-V emitter.
+//!
+//! * VS: hardware VGPR inputs v0 = VertexIndex, v3 = InstanceIndex - BaseInstance.
+//!   The fetch-shader call ([`crate::translator::VERTEX_FETCH`]) writes each
+//!   FSSM fetch record's VGPRs from a vertex input at `Location = signature
+//!   register`. `exp pos0` -> Position, `pos1/pos2` -> Clip/CullDistance,
+//!   `exp paramN` -> output `Location = register of param N`.
+//! * PS: VGPR inputs follow `SPI_PS_INPUT_ENA` packing; `v_interp_*` reads the
+//!   input variable of the attribute slot (`Location = signature register`)
+//!   whose decoration (smooth / noperspective / centroid / sample / flat)
+//!   comes from the I/J VGPR pair the code uses. `exp mrtN` -> output
+//!   `Location N`; `exp mrtz` x -> FragDepth. A final `exp .. done vm`
+//!   demotes lanes outside EXEC (discard).
+
+use super::*;
+use crate::fssm::{FetchRecord, ParamKind};
+use crate::sig::{CompType, Element, sv};
+use crate::translator::{GraphicsStage, Stage};
+
+/// Scalar class of an interface variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IoType {
+    Float,
+    Uint,
+    Sint,
+}
+
+/// Interpolation of a PS input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Interp {
+    Smooth,
+    NoPerspective,
+    Flat,
+}
+
+/// Where an interface variable sits, for pipeline construction (d3d12_xs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IoKind {
+    /// Vertex attribute (`VkVertexInputAttributeDescription::location`).
+    VertexInput,
+    VertexOutput,
+    PixelInput,
+    /// Colour attachment `location`.
+    PixelOutput,
+}
+
+/// One user-defined interface variable of a translated graphics stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IoVar {
+    pub kind: IoKind,
+    pub location: u32,
+    /// Components the shader reads/writes (bit mask, xyzw).
+    pub mask: u8,
+    pub ty: IoType,
+    pub interp: Interp,
+    pub centroid: bool,
+    pub sample: bool,
+}
+
+impl IoVar {
+    /// Compact text form for the cache metadata.
+    pub fn encode(&self) -> String {
+        let k = match self.kind {
+            IoKind::VertexInput => 0,
+            IoKind::VertexOutput => 1,
+            IoKind::PixelInput => 2,
+            IoKind::PixelOutput => 3,
+        };
+        let t = match self.ty {
+            IoType::Float => 0,
+            IoType::Uint => 1,
+            IoType::Sint => 2,
+        };
+        let i = match self.interp {
+            Interp::Smooth => 0,
+            Interp::NoPerspective => 1,
+            Interp::Flat => 2,
+        };
+        format!(
+            "{k},{},{},{t},{i},{},{}",
+            self.location, self.mask, self.centroid as u8, self.sample as u8
+        )
+    }
+
+    pub fn decode(s: &str) -> Option<Self> {
+        let n: Vec<u32> = s
+            .split(',')
+            .map(|x| x.parse().ok())
+            .collect::<Option<_>>()?;
+        if n.len() != 7 {
+            return None;
+        }
+        Some(IoVar {
+            kind: [
+                IoKind::VertexInput,
+                IoKind::VertexOutput,
+                IoKind::PixelInput,
+                IoKind::PixelOutput,
+            ]
+            .get(n[0] as usize)
+            .copied()?,
+            location: n[1],
+            mask: n[2] as u8,
+            ty: [IoType::Float, IoType::Uint, IoType::Sint]
+                .get(n[3] as usize)
+                .copied()?,
+            interp: [Interp::Smooth, Interp::NoPerspective, Interp::Flat]
+                .get(n[4] as usize)
+                .copied()?,
+            centroid: n[5] != 0,
+            sample: n[6] != 0,
+        })
+    }
+}
+
+/// Interface variables of a graphics stage.
+pub(super) struct Gfx {
+    pub stage: Stage,
+    pub iface: Vec<Word>,
+    pub io: Vec<IoVar>,
+    /// VS: fetch record -> (input variable, component type).
+    pub fetch: Vec<(FetchRecord, Word, IoType)>,
+    pub position: Word,
+    /// (variable, array length) of ClipDistance / CullDistance.
+    pub clip: Option<(Word, u32)>,
+    pub cull: Option<(Word, u32)>,
+    /// VS param index -> (output variable, type).
+    pub params: HashMap<u8, (Word, IoType)>,
+    /// PS attribute slot -> (input variable, type).
+    pub slots: HashMap<u8, (Word, IoType)>,
+    /// PS MRT index -> (output variable, type).
+    pub mrt: HashMap<u8, (Word, IoType)>,
+    pub depth: Option<Word>,
+    pub uses_demote: bool,
+}
+
+/// ENA bit -> VGPR count, in hardware packing order.
+const ENA_VGPRS: [u32; 16] = [2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+
+/// First VGPR of each enabled `SPI_PS_INPUT_ENA` field.
+pub(super) fn ps_vgpr_layout(ena: u32) -> [Option<u32>; 16] {
+    let mut out = [None; 16];
+    let mut next = 0;
+    for (bit, &n) in ENA_VGPRS.iter().enumerate() {
+        if ena >> bit & 1 != 0 {
+            out[bit] = Some(next);
+            next += n;
+        }
+    }
+    out
+}
+
+pub(super) fn ps_vgpr_count(ena: u32) -> u32 {
+    (0..16)
+        .filter(|b| ena >> b & 1 != 0)
+        .map(|b| ENA_VGPRS[b])
+        .sum()
+}
+
+fn io_type(c: CompType) -> IoType {
+    match c {
+        CompType::U32 => IoType::Uint,
+        CompType::I32 => IoType::Sint,
+        _ => IoType::Float,
+    }
+}
+
+/// Component type of signature register `reg` (all its elements must agree).
+fn reg_type(sig: &[Element], reg: u32) -> Result<IoType, String> {
+    let mut t = None;
+    for e in sig
+        .iter()
+        .filter(|e| e.register == reg && e.system_value == sv::UNDEFINED)
+    {
+        let x = io_type(e.comp);
+        if t.is_some_and(|y| y != x) {
+            return Err(format!("signature register {reg} mixes component types"));
+        }
+        t = Some(x);
+    }
+    Ok(t.unwrap_or(IoType::Float))
+}
+
+impl<'a> E<'a> {
+    fn io_vec_ty(&mut self, t: IoType) -> Word {
+        match t {
+            IoType::Float => self.t.v4f32,
+            IoType::Uint => self.t.v4u32,
+            IoType::Sint => {
+                let i = self.t.i32;
+                self.b.type_vector(i, 4)
+            }
+        }
+    }
+
+    fn io_scalar_ty(&self, t: IoType) -> Word {
+        match t {
+            IoType::Float => self.t.f32,
+            IoType::Uint => self.t.u32,
+            IoType::Sint => self.t.i32,
+        }
+    }
+
+    /// A module-scope `OpVariable` (rspirv would place it in the current block).
+    fn global_var(&mut self, ptr_ty: Word, sc: StorageClass) -> Word {
+        let id = self.b.id();
+        let inst = SInst::new(
+            Op::Variable,
+            Some(ptr_ty),
+            Some(id),
+            vec![SOp::StorageClass(sc)],
+        );
+        self.b.module_mut().types_global_values.push(inst);
+        id
+    }
+
+    fn io_var(&mut self, sc: StorageClass, t: IoType, location: u32) -> Word {
+        let vt = self.io_vec_ty(t);
+        let p = self.b.type_pointer(None, sc, vt);
+        let v = self.global_var(p, sc);
+        self.b
+            .decorate(v, Decoration::Location, [SOp::LiteralBit32(location)]);
+        v
+    }
+
+    fn builtin_var(&mut self, sc: StorageClass, ty: Word, bi: BuiltIn) -> Word {
+        let p = self.b.type_pointer(None, sc, ty);
+        let v = self.global_var(p, sc);
+        self.b.decorate(v, Decoration::BuiltIn, [SOp::BuiltIn(bi)]);
+        v
+    }
+
+    /// Creates the stage interface and initialises the input VGPRs. Called in
+    /// the entry block after register initialisation.
+    pub(super) fn gfx_setup(&mut self, g: &GraphicsStage) -> R<()> {
+        let mut gx = Gfx {
+            stage: g.stage,
+            iface: vec![],
+            io: vec![],
+            fetch: vec![],
+            position: 0,
+            clip: None,
+            cull: None,
+            params: HashMap::new(),
+            slots: HashMap::new(),
+            mrt: HashMap::new(),
+            depth: None,
+            uses_demote: false,
+        };
+        let bad = |what: String| EmitError::Unsupported { offset: 0, what };
+        match g.stage {
+            Stage::Vertex => {
+                let vs = g.vs.clone().unwrap_or_default();
+                // Hardware VGPRs: v0 VertexID, v3 InstanceID.
+                let i32t = self.t.i32;
+                let vi = self.builtin_var(StorageClass::Input, i32t, BuiltIn::VertexIndex);
+                let ii = self.builtin_var(StorageClass::Input, i32t, BuiltIn::InstanceIndex);
+                let bi = self.builtin_var(StorageClass::Input, i32t, BuiltIn::BaseInstance);
+                gx.iface.extend([vi, ii, bi]);
+                let v = self.b.load(i32t, None, vi, None, vec![]).map_err(berr)?;
+                let v = self.bc_u(v)?;
+                self.st(self.v[0][0], v)?;
+                let i = self.b.load(i32t, None, ii, None, vec![]).map_err(berr)?;
+                let b0 = self.b.load(i32t, None, bi, None, vec![]).map_err(berr)?;
+                let rel = self.b.i_sub(i32t, None, i, b0).map_err(berr)?;
+                let rel = self.bc_u(rel)?;
+                if self.v[0].len() > 3 {
+                    self.st(self.v[0][3], rel)?;
+                }
+                for f in &vs.fetch {
+                    let t = reg_type(&g.inputs, f.reg as u32).map_err(bad)?;
+                    let var = self.io_var(StorageClass::Input, t, f.reg as u32);
+                    gx.iface.push(var);
+                    gx.io.push(IoVar {
+                        kind: IoKind::VertexInput,
+                        location: f.reg as u32,
+                        mask: f.mask,
+                        ty: t,
+                        interp: Interp::Smooth,
+                        centroid: false,
+                        sample: false,
+                    });
+                    gx.fetch.push((*f, var, t));
+                }
+                let v4 = self.t.v4f32;
+                gx.position = self.builtin_var(StorageClass::Output, v4, BuiltIn::Position);
+                gx.iface.push(gx.position);
+                let ncomp = |svv: u32| -> u32 {
+                    g.outputs
+                        .iter()
+                        .filter(|e| e.system_value == svv)
+                        .map(|e| e.mask.count_ones())
+                        .sum()
+                };
+                for (svv, bi, slot) in [
+                    (sv::CLIP_DISTANCE, BuiltIn::ClipDistance, 0),
+                    (sv::CULL_DISTANCE, BuiltIn::CullDistance, 1),
+                ] {
+                    let n = ncomp(svv);
+                    if n == 0 {
+                        continue;
+                    }
+                    let f32t = self.t.f32;
+                    let cn = self.u(n);
+                    let arr = self.b.type_array(f32t, cn);
+                    let var = self.builtin_var(StorageClass::Output, arr, bi);
+                    gx.iface.push(var);
+                    if slot == 0 {
+                        gx.clip = Some((var, n));
+                    } else {
+                        gx.cull = Some((var, n));
+                    }
+                }
+                if g.outputs.iter().any(|e| {
+                    !matches!(
+                        e.system_value,
+                        sv::UNDEFINED | sv::POSITION | sv::CLIP_DISTANCE | sv::CULL_DISTANCE
+                    )
+                }) {
+                    return Err(bad(
+                        "VS system-value output other than position/clip/cull".into()
+                    ));
+                }
+                for p in &vs.params {
+                    if let ParamKind::Other(k) = p.kind {
+                        return Err(bad(format!("VS param kind {k}")));
+                    }
+                    let t = reg_type(&g.outputs, p.reg as u32).map_err(bad)?;
+                    let var = self.io_var(StorageClass::Output, t, p.reg as u32);
+                    gx.iface.push(var);
+                    let mask = g
+                        .outputs
+                        .iter()
+                        .filter(|e| e.register == p.reg as u32)
+                        .fold(0, |m, e| m | e.mask);
+                    gx.io.push(IoVar {
+                        kind: IoKind::VertexOutput,
+                        location: p.reg as u32,
+                        mask,
+                        ty: t,
+                        interp: Interp::Smooth,
+                        centroid: false,
+                        sample: false,
+                    });
+                    gx.params.insert(p.param, (var, t));
+                }
+            }
+            Stage::Pixel => {
+                let ps = g.ps.clone().unwrap_or_default();
+                let lay = ps_vgpr_layout(ps.input_ena);
+                // Interpolation per slot from the I/J VGPRs used.
+                let mut mode: HashMap<u8, (Interp, bool, bool)> = HashMap::new();
+                for i in &self.fe.insts {
+                    let Extra::Vintrp { attr, .. } = i.extra else {
+                        continue;
+                    };
+                    let m = if i.name == "v_interp_mov_f32" {
+                        (Interp::Flat, false, false)
+                    } else {
+                        let Some(Operand::Vreg { idx, .. }) = i.src.first() else {
+                            continue;
+                        };
+                        let ij = *idx as u32;
+                        let field = (0..7)
+                            .find(|&b| lay[b].is_some_and(|base| ij == base || ij == base + 1))
+                            .ok_or_else(|| {
+                                bad(format!(
+                                    "v_interp with I/J v{ij} outside the barycentric inputs"
+                                ))
+                            })?;
+                        match field {
+                            0 => (Interp::Smooth, false, true),
+                            1 => (Interp::Smooth, false, false),
+                            2 => (Interp::Smooth, true, false),
+                            4 => (Interp::NoPerspective, false, true),
+                            5 => (Interp::NoPerspective, false, false),
+                            6 => (Interp::NoPerspective, true, false),
+                            _ => return Err(bad("pull-model interpolation".into())),
+                        }
+                    };
+                    if let Some(old) = mode.insert(attr, m)
+                        && old != m
+                    {
+                        return Err(bad(format!(
+                            "attribute {attr} read with two interpolation modes"
+                        )));
+                    }
+                }
+                for r in &ps.interps {
+                    let t = reg_type(&g.inputs, r.reg as u32).map_err(bad)?;
+                    let (interp, centroid, sample) = mode.get(&r.slot).copied().unwrap_or((
+                        if t == IoType::Float {
+                            Interp::Smooth
+                        } else {
+                            Interp::Flat
+                        },
+                        false,
+                        false,
+                    ));
+                    let interp = if t != IoType::Float {
+                        Interp::Flat
+                    } else {
+                        interp
+                    };
+                    let var = self.io_var(StorageClass::Input, t, r.reg as u32);
+                    match interp {
+                        Interp::Flat => self.b.decorate(var, Decoration::Flat, []),
+                        Interp::NoPerspective => {
+                            self.b.decorate(var, Decoration::NoPerspective, [])
+                        }
+                        Interp::Smooth => {}
+                    }
+                    if centroid {
+                        self.b.decorate(var, Decoration::Centroid, []);
+                    }
+                    if sample {
+                        self.b.capability(Capability::SampleRateShading);
+                        self.b.decorate(var, Decoration::Sample, []);
+                    }
+                    gx.iface.push(var);
+                    gx.io.push(IoVar {
+                        kind: IoKind::PixelInput,
+                        location: r.reg as u32,
+                        mask: r.mask,
+                        ty: t,
+                        interp,
+                        centroid,
+                        sample,
+                    });
+                    gx.slots.insert(r.slot, (var, t));
+                }
+                // Position / face / coverage VGPRs.
+                let v4 = self.t.v4f32;
+                let need = |b: usize| lay[b];
+                if (8..12).any(|b| need(b).is_some()) {
+                    let fc = self.builtin_var(StorageClass::Input, v4, BuiltIn::FragCoord);
+                    gx.iface.push(fc);
+                    let f = self.b.load(v4, None, fc, None, vec![]).map_err(berr)?;
+                    for c in 0..4u32 {
+                        if let Some(r) = need(8 + c as usize) {
+                            let f32t = self.t.f32;
+                            let mut x =
+                                self.b.composite_extract(f32t, None, f, [c]).map_err(berr)?;
+                            if c == 3 {
+                                // Hardware POS_W is clip-space w; FragCoord.w is 1/w.
+                                let one = self.fc(1.0);
+                                x = self.bin(Op::FDiv, one, x)?;
+                            }
+                            let u = self.bc_u(x)?;
+                            self.st(self.v[0][r as usize], u)?;
+                        }
+                    }
+                }
+                if let Some(r) = need(12) {
+                    let bt = self.t.bool_;
+                    let ff = self.builtin_var(StorageClass::Input, bt, BuiltIn::FrontFacing);
+                    gx.iface.push(ff);
+                    let f = self.b.load(bt, None, ff, None, vec![]).map_err(berr)?;
+                    // Hardware FRONT_FACE: 1 for front-facing, 0 for back-facing.
+                    let u = self.b2u(f)?;
+                    self.st(self.v[0][r as usize], u)?;
+                }
+                if need(13).is_some()
+                    || need(15).is_some()
+                    || need(3).is_some()
+                    || need(7).is_some()
+                {
+                    return Err(bad(format!(
+                        "PS input VGPRs {:#x} (ancillary/fixed-point/pull-model/stipple)",
+                        ps.input_ena
+                    )));
+                }
+                if let Some(r) = need(14) {
+                    let i32t = self.t.i32;
+                    let c1 = self.u(1);
+                    let arr = self.b.type_array(i32t, c1);
+                    let sm = self.builtin_var(StorageClass::Input, arr, BuiltIn::SampleMask);
+                    self.b.decorate(sm, Decoration::Flat, []);
+                    gx.iface.push(sm);
+                    let pi = self.b.type_pointer(None, StorageClass::Input, i32t);
+                    let c0 = self.u(0);
+                    let p = self.b.access_chain(pi, None, sm, [c0]).map_err(berr)?;
+                    let m = self.b.load(i32t, None, p, None, vec![]).map_err(berr)?;
+                    let m = self.bc_u(m)?;
+                    self.st(self.v[0][r as usize], m)?;
+                }
+                // Outputs from the exports present in the code.
+                let mut mrts: HashMap<u8, u8> = HashMap::new();
+                let mut depth = false;
+                for i in &self.fe.insts {
+                    if let Extra::Exp { target, en, .. } = i.extra {
+                        match target {
+                            0..=7 => *mrts.entry(target).or_default() |= en,
+                            8 => {
+                                if en & !1 != 0 {
+                                    return Err(bad(format!(
+                                        "mrtz export mask {en:#x} (stencil/coverage)"
+                                    )));
+                                }
+                                depth |= en & 1 != 0;
+                            }
+                            9 => {}
+                            t => return Err(bad(format!("PS export target {t}"))),
+                        }
+                    }
+                }
+                let mut keys: Vec<_> = mrts.into_iter().collect();
+                keys.sort();
+                for (m, en) in keys {
+                    let t = if self.opts.rt_uint >> m & 1 != 0 {
+                        IoType::Uint
+                    } else if self.opts.rt_sint >> m & 1 != 0 {
+                        IoType::Sint
+                    } else {
+                        IoType::Float
+                    };
+                    let var = self.io_var(StorageClass::Output, t, m as u32);
+                    gx.iface.push(var);
+                    gx.io.push(IoVar {
+                        kind: IoKind::PixelOutput,
+                        location: m as u32,
+                        mask: en,
+                        ty: t,
+                        interp: Interp::Smooth,
+                        centroid: false,
+                        sample: false,
+                    });
+                    gx.mrt.insert(m, (var, t));
+                }
+                if depth {
+                    let f32t = self.t.f32;
+                    let d = self.builtin_var(StorageClass::Output, f32t, BuiltIn::FragDepth);
+                    gx.iface.push(d);
+                    gx.depth = Some(d);
+                }
+            }
+        }
+        self.gfx = Some(gx);
+        Ok(())
+    }
+
+    /// Stores component `c` of output vector variable `var`.
+    fn store_comp(&mut self, var: Word, t: IoType, c: u32, bits: Word) -> R<()> {
+        let st = self.io_scalar_ty(t);
+        let p = self.b.type_pointer(None, StorageClass::Output, st);
+        let cc = self.u(c);
+        let ptr = self.b.access_chain(p, None, var, [cc]).map_err(berr)?;
+        let v = if t == IoType::Uint {
+            bits
+        } else {
+            self.b.bitcast(st, None, bits).map_err(berr)?
+        };
+        self.b.store(ptr, v, None, vec![]).map_err(berr)
+    }
+
+    /// Export source values (u32 bits) for components 0..4 (None = disabled).
+    fn exp_values(&mut self, i: &Instruction, en: u8, compr: bool) -> R<[Option<Word>; 4]> {
+        let mut out = [None; 4];
+        if compr {
+            for c in 0..4usize {
+                if en >> c & 1 == 0 {
+                    continue;
+                }
+                let r = self.cval(&i.src[2 * (c / 2)], 0, false)?;
+                let f = self.h2f(r, c % 2 == 1)?;
+                out[c] = Some(self.bc_u(f)?);
+            }
+        } else {
+            for (c, o) in out.iter_mut().enumerate() {
+                if en >> c & 1 != 0 && i.src[c] != Operand::Off {
+                    *o = Some(self.cval(&i.src[c], 0, false)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn export(&mut self, i: &Instruction) -> R<()> {
+        let Extra::Exp {
+            target,
+            en,
+            compr,
+            done,
+            vm,
+        } = i.extra
+        else {
+            return unsup(i, "exp");
+        };
+        let stage = self.gfx.as_ref().map(|g| g.stage);
+        let act = self.active()?;
+        let vals = self.exp_values(i, en, compr)?;
+        let mut stores: Vec<(Word, IoType, u32, Word)> = vec![];
+        match (stage, target) {
+            (Some(Stage::Vertex), 12) => {
+                let pos = self.gfx.as_ref().unwrap().position;
+                for (c, v) in vals.iter().enumerate() {
+                    if let Some(v) = v {
+                        stores.push((pos, IoType::Float, c as u32, *v));
+                    }
+                }
+            }
+            (Some(Stage::Vertex), 13..=14) => {
+                let g = self.gfx.as_ref().unwrap();
+                let (clip, cull) = (g.clip, g.cull);
+                let nclip = clip.map_or(0, |c| c.1);
+                for (c, v) in vals.iter().enumerate() {
+                    let Some(v) = v else { continue };
+                    let d = 4 * (target as u32 - 13) + c as u32;
+                    let (var, k) = if d < nclip {
+                        (clip.unwrap().0, d)
+                    } else if let Some((cv, n)) = cull
+                        && d - nclip < n
+                    {
+                        (cv, d - nclip)
+                    } else {
+                        return unsup(i, "clip/cull distance export beyond the signature");
+                    };
+                    stores.push((var, IoType::Float, k, *v));
+                }
+            }
+            (Some(Stage::Vertex), 32..=63) => {
+                let Some(&(var, t)) = self.gfx.as_ref().unwrap().params.get(&(target - 32)) else {
+                    // Dummy export (a VS without parameter outputs still exports param0).
+                    return Ok(());
+                };
+                for (c, v) in vals.iter().enumerate() {
+                    if let Some(v) = v {
+                        stores.push((var, t, c as u32, *v));
+                    }
+                }
+            }
+            (Some(Stage::Pixel), 0..=7) => {
+                let &(var, t) = self.gfx.as_ref().unwrap().mrt.get(&target).unwrap();
+                for (c, v) in vals.iter().enumerate() {
+                    if let Some(v) = v {
+                        stores.push((var, t, c as u32, *v));
+                    }
+                }
+            }
+            (Some(Stage::Pixel), 8) => {
+                if let (Some(d), Some(v)) = (self.gfx.as_ref().unwrap().depth, vals[0]) {
+                    let f = self.bc_f(v)?;
+                    self.if_then(act, |e| e.b.store(d, f, None, vec![]).map_err(berr))?;
+                }
+            }
+            (Some(Stage::Pixel), 9) => {}
+            _ => return unsup(i, "export target for this stage"),
+        }
+        if !stores.is_empty() {
+            self.if_then(act, |e| {
+                for (var, t, c, v) in stores {
+                    e.store_comp(var, t, c, v)?;
+                }
+                Ok(())
+            })?;
+        }
+        if stage == Some(Stage::Pixel) && done && vm {
+            // Lanes outside EXEC at the final export are discarded.
+            let dead = self.lnot(act)?;
+            self.gfx.as_mut().unwrap().uses_demote = true;
+            self.if_then(dead, |e| {
+                let inst = SInst::new(Op::DemoteToHelperInvocation, None, None, vec![]);
+                e.b.insert_into_block(InsertPoint::End, inst).map_err(berr)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// `v_interp_*`: the interpolated (or flat) attribute value.
+    pub(super) fn vintrp(&mut self, i: &Instruction) -> R<()> {
+        let Extra::Vintrp { attr, chan, .. } = i.extra else {
+            return unsup(i, "interp");
+        };
+        let Some(&(var, t)) = self.gfx.as_ref().and_then(|g| g.slots.get(&attr)) else {
+            return unsup(i, "interpolant without an FSSM record");
+        };
+        if i.name == "v_interp_mov_f32" && !matches!(i.src.first(), Some(Operand::Int(_)) | None) {
+            // src0 selects P10 / P20 / P0; only P0 (2) is a plain flat read.
+        }
+        let st = self.io_scalar_ty(t);
+        let p = self.b.type_pointer(None, StorageClass::Input, st);
+        let cc = self.u(chan as u32);
+        let ptr = self.b.access_chain(p, None, var, [cc]).map_err(berr)?;
+        let x = self.b.load(st, None, ptr, None, vec![]).map_err(berr)?;
+        let bits = if t == IoType::Uint { x } else { self.bc_u(x)? };
+        let Some(Operand::Vreg { idx, .. }) = i.dst.first().copied() else {
+            return unsup(i, "interp destination");
+        };
+        let act = self.active()?;
+        let val = match i.name {
+            "v_interp_p2_f16" => {
+                let f = self.bc_f(bits)?;
+                let h = self.f2h(f)?;
+                let old = self.rd_v(idx as u32)?;
+                let hi = matches!(i.extra, Extra::Vintrp { high: true, .. });
+                let (o, w) = (self.u(if hi { 16 } else { 0 }), self.u(16));
+                self.op(Op::BitFieldInsert, self.t.u32, &[old, h, o, w])?
+            }
+            "v_interp_p1_f32" | "v_interp_p2_f32" | "v_interp_mov_f32" | "v_interp_p1ll_f16"
+            | "v_interp_p1lv_f16" => bits,
+            _ => return unsup(i, "interp op"),
+        };
+        self.wr_v_pred(idx as u32, val, act)
+    }
+
+    /// The fetch-shader call: vertex attributes into their VGPRs.
+    pub(super) fn vertex_fetch(&mut self) -> R<()> {
+        let fetch = self
+            .gfx
+            .as_ref()
+            .map(|g| g.fetch.clone())
+            .unwrap_or_default();
+        for (f, var, t) in fetch {
+            let vt = self.io_vec_ty(t);
+            let v = self.b.load(vt, None, var, None, vec![]).map_err(berr)?;
+            for c in 0..f.ncomp as u32 {
+                let st = self.io_scalar_ty(t);
+                let x = self.b.composite_extract(st, None, v, [c]).map_err(berr)?;
+                let bits = if t == IoType::Uint { x } else { self.bc_u(x)? };
+                let r = f.vgpr as u32 + c;
+                if (r as usize) < self.v[0].len() {
+                    self.st(self.v[0][r as usize], bits)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

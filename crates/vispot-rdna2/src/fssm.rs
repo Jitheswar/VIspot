@@ -1,0 +1,406 @@
+//! `FSSM` — the native program package of title shaders (from `XBCH`).
+//!
+//! Recovered empirically from the 26,503-container `shaders.rpf` corpus;
+//! every field below is cross-checked against the DXBC signatures and the
+//! code by `tests/title_corpus.rs` (see `analysis/rdna2-translator.md` §10).
+//! "Body" offsets are relative to package `+0x10`.
+//!
+//! ```text
+//! +0x00 'FSSM', u16 1, u16 1, u32 package size
+//! +0x10 u64 6                      hardware stage count
+//! +0x18 u64 stage[6]               body offset of each hardware stage record
+//!                                  (LS HS ES GS VS PS); 0xdeadbeefdeadbeef = absent
+//! stage record r (package offset):
+//!   r+0x00 u64 code offset (body)  r+0x08 u64 code size
+//!   r+0x14 u32 flags: [5] wave32, [2] fetch shader at s[4:5], [23:16] user SGPRs
+//!   r+0x30 u64 binding records (body) r+0x3c u32 binding count
+//!          (5 dwords each: kind, table dword offset, register, dimension,
+//!           dwords | user_sgpr << 8 | root_param << 16 — the ACCC layout)
+//!   VS: r+0x78  5-byte fetch records {6, sig register, mask, first VGPR, ncomp-1}
+//!       r+0x118 u32 fetch record count
+//!       r+0x11c 6-byte param records {6 | 7 clip | 8 cull, sig register, param, ..}
+//!       r+0x1dc u32 param count       r+0x1e0 u32 SPI_SHADER_PGM_RSRC2_VS
+//!   PS: r+0x78  8-byte interpolant records {6, sig register, mask, slot}{..}
+//!       r+0x178 u32 interpolant count  r+0x17c u32 SPI_SHADER_PGM_RSRC2_PS
+//!       r+0x188 u32 SPI_PS_INPUT_ENA   r+0x18c u32 DB_SHADER_CONTROL
+//!       r+0x190 u32 CB_SHADER_MASK
+//!       r+0x1a0 8 x MRT export block (404 bytes): u32 patch dword offset
+//!               (0xffffffff = MRT unused), then 10 variants (one per
+//!               SPI_SHADER_COL_FORMAT 0..9) of 10 dwords: 4 ALU dwords,
+//!               2 `exp` dwords, 4 padding.
+//! ```
+//!
+//! The stored PS code contains one variant at each patch site; the driver
+//! patches the variant matching the render-target format. The translator
+//! patches the lossless `32_ABGR` variant (9) and lets Vulkan convert.
+
+use crate::bytes::{Le, ParseError};
+use crate::isa::Decoder;
+
+pub const FSSM_MAGIC: u32 = u32::from_le_bytes(*b"FSSM");
+pub const ABSENT: u64 = 0xdead_beef_dead_beef;
+/// Body offsets are relative to this package offset.
+pub const BODY: usize = 0x10;
+/// `SPI_SHADER_COL_FORMAT` value of the full-precision 4 x 32-bit export.
+pub const COL_32_ABGR: usize = 9;
+
+/// Hardware stage slots of the stage table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HwStage {
+    Ls,
+    Hs,
+    Es,
+    Gs,
+    Vs,
+    Ps,
+}
+
+impl HwStage {
+    pub const ALL: [HwStage; 6] = [
+        HwStage::Ls,
+        HwStage::Hs,
+        HwStage::Es,
+        HwStage::Gs,
+        HwStage::Vs,
+        HwStage::Ps,
+    ];
+}
+
+/// A resource binding record (same fields as ACCC `HwBinding`).
+pub type Binding = crate::accc::HwBinding;
+
+/// VS fetch-shader record: attribute with signature register `reg` arrives in
+/// VGPRs `vgpr .. vgpr + ncomp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchRecord {
+    pub reg: u8,
+    pub mask: u8,
+    pub vgpr: u8,
+    pub ncomp: u8,
+}
+
+/// Kind of a VS export parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamKind {
+    Generic,
+    ClipDistance,
+    CullDistance,
+    Other(u8),
+}
+
+/// VS parameter export `param` carries output-signature register `reg`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParamRecord {
+    pub kind: ParamKind,
+    pub reg: u8,
+    pub param: u8,
+}
+
+/// PS interpolant record: attribute `slot` (the `v_interp` attr index) is
+/// input-signature register `reg`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterpRecord {
+    pub slot: u8,
+    pub reg: u8,
+    pub mask: u8,
+    /// Second record dword (interpolation flags; not needed for translation).
+    pub flags: u32,
+}
+
+/// One MRT's export patch block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MrtExport {
+    pub mrt: u8,
+    /// Byte offset of the patch site within the stage code.
+    pub patch_offset: usize,
+    /// Per `SPI_SHADER_COL_FORMAT` variant: 4 ALU dwords + 2 `exp` dwords.
+    pub variants: [[u32; 6]; 10],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VsInfo {
+    pub fetch_shader: bool,
+    pub fetch: Vec<FetchRecord>,
+    pub params: Vec<ParamRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PsInfo {
+    pub input_ena: u32,
+    pub db_shader_control: u32,
+    pub cb_shader_mask: u32,
+    pub interps: Vec<InterpRecord>,
+    pub mrts: Vec<MrtExport>,
+}
+
+/// One hardware stage program.
+#[derive(Debug, Clone)]
+pub struct StageProgram<'a> {
+    pub stage: HwStage,
+    /// Package offset of the stage record.
+    pub record: usize,
+    /// Code bytes (hash prologue + program + `s_code_end` padding).
+    pub code: &'a [u8],
+    pub wave32: bool,
+    pub user_sgprs: u8,
+    pub bindings: Vec<Binding>,
+    pub vs: Option<VsInfo>,
+    pub ps: Option<PsInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Fssm<'a> {
+    pub bytes: &'a [u8],
+    pub stages: Vec<StageProgram<'a>>,
+}
+
+fn binding_at(r: &Le, at: usize) -> Result<Binding, ParseError> {
+    let packed = r.u32(at + 16)?;
+    Ok(Binding {
+        kind: r.u32(at)?,
+        table_dword_offset: r.u32(at + 4)?,
+        register: r.u32(at + 8)?,
+        dimension: r.u32(at + 12)?,
+        dwords: packed as u8,
+        user_sgpr: (packed >> 8) as u8,
+        root_param: (packed >> 16) as u8,
+    })
+}
+
+impl<'a> Fssm<'a> {
+    pub fn parse(data: &'a [u8]) -> Result<Self, ParseError> {
+        let r = Le::new(data, "FSSM");
+        let magic = r.u32(0)?;
+        if magic != FSSM_MAGIC {
+            return Err(ParseError::BadMagic {
+                what: "FSSM",
+                found: magic,
+            });
+        }
+        if r.u32(4)? != 0x0101 || r.u64(0x10)? != 6 {
+            return Err(r.invalid(r.u32(4)? as u64));
+        }
+        let mut stages = vec![];
+        for (k, &stage) in HwStage::ALL.iter().enumerate() {
+            let p = r.u64(0x18 + 8 * k)?;
+            if p == ABSENT {
+                continue;
+            }
+            let rec = BODY + p as usize;
+            let off = r.u64(rec)? as usize;
+            let size = r.u64(rec + 8)? as usize;
+            let code = r.bytes(BODY + off, size)?;
+            let flags = r.u32(rec + 0x14)?;
+            let mut bindings = vec![];
+            if r.u64(rec + 0x30)? != ABSENT {
+                let base = BODY + r.u64(rec + 0x30)? as usize;
+                let n = r.u32(rec + 0x3c)? as usize;
+                if n > 256 {
+                    return Err(r.invalid(n as u64));
+                }
+                for i in 0..n {
+                    bindings.push(binding_at(&r, base + 20 * i)?);
+                }
+            }
+            let (mut vs, mut ps) = (None, None);
+            match stage {
+                HwStage::Vs | HwStage::Es => vs = Some(parse_vs(&r, rec, flags)?),
+                HwStage::Ps => ps = Some(parse_ps(&r, rec)?),
+                _ => {}
+            }
+            stages.push(StageProgram {
+                stage,
+                record: rec,
+                code,
+                wave32: flags & 0x20 != 0,
+                user_sgprs: (flags >> 16) as u8,
+                bindings,
+                vs,
+                ps,
+            });
+        }
+        Ok(Fssm {
+            bytes: data,
+            stages,
+        })
+    }
+
+    pub fn stage(&self, s: HwStage) -> Option<&StageProgram<'a>> {
+        self.stages.iter().find(|p| p.stage == s)
+    }
+}
+
+fn parse_vs(r: &Le, rec: usize, flags: u32) -> Result<VsInfo, ParseError> {
+    let nfetch = r.u32(rec + 0x118)? as usize;
+    let nparam = r.u32(rec + 0x1dc)? as usize;
+    if nfetch > 32 || nparam > 32 {
+        return Err(r.invalid((nfetch.max(nparam)) as u64));
+    }
+    let mut fetch = vec![];
+    for k in 0..nfetch {
+        let b = r.bytes(rec + 0x78 + 5 * k, 5)?;
+        if b[0] != 6 {
+            return Err(r.invalid(b[0] as u64));
+        }
+        fetch.push(FetchRecord {
+            reg: b[1],
+            mask: b[2],
+            vgpr: b[3],
+            ncomp: b[4] + 1,
+        });
+    }
+    let mut params = vec![];
+    for k in 0..nparam {
+        let b = r.bytes(rec + 0x11c + 6 * k, 6)?;
+        params.push(ParamRecord {
+            kind: match b[0] {
+                6 => ParamKind::Generic,
+                7 => ParamKind::ClipDistance,
+                8 => ParamKind::CullDistance,
+                o => ParamKind::Other(o),
+            },
+            reg: b[1],
+            param: b[2],
+        });
+    }
+    Ok(VsInfo {
+        fetch_shader: flags & 4 != 0,
+        fetch,
+        params,
+    })
+}
+
+fn parse_ps(r: &Le, rec: usize) -> Result<PsInfo, ParseError> {
+    let n = r.u32(rec + 0x178)? as usize;
+    if n > 32 {
+        return Err(r.invalid(n as u64));
+    }
+    let mut interps = vec![];
+    for k in 0..n {
+        let w0 = r.u32(rec + 0x78 + 8 * k)?;
+        interps.push(InterpRecord {
+            reg: (w0 >> 8) as u8,
+            mask: (w0 >> 16) as u8,
+            slot: (w0 >> 24) as u8,
+            flags: r.u32(rec + 0x7c + 8 * k)?,
+        });
+    }
+    let mut mrts = vec![];
+    for m in 0..8 {
+        let base = rec + 0x1a0 + 404 * m;
+        let patch = r.u32(base)?;
+        if patch == u32::MAX {
+            continue;
+        }
+        let mut variants = [[0u32; 6]; 10];
+        for (v, var) in variants.iter_mut().enumerate() {
+            for (k, w) in var.iter_mut().enumerate() {
+                *w = r.u32(base + 4 + 40 * v + 4 * k)?;
+            }
+        }
+        mrts.push(MrtExport {
+            mrt: m as u8,
+            patch_offset: 4 * patch as usize,
+            variants,
+        });
+    }
+    Ok(PsInfo {
+        input_ena: r.u32(rec + 0x188)?,
+        db_shader_control: r.u32(rec + 0x18c)?,
+        cb_shader_mask: r.u32(rec + 0x190)?,
+        interps,
+        mrts,
+    })
+}
+
+/// Byte length of the leading hash prologue (`v_nop_e64` + literal, 12 bytes each).
+pub fn prologue_len(code: &[u8]) -> usize {
+    let mut at = 0;
+    while at + 12 <= code.len() {
+        let w = u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(code[at + 4..at + 8].try_into().unwrap());
+        if w >> 16 != 0xd580 || (w1 >> 18 & 0x1ff) != 0xff {
+            break;
+        }
+        at += 12;
+    }
+    at
+}
+
+/// End (exclusive byte offset) of the code reachable from `start`, following
+/// branches; trailing inline data and padding are excluded.
+pub fn reachable_end(
+    code: &[u8],
+    start: usize,
+    wave64: bool,
+) -> Result<usize, crate::isa::DecodeError> {
+    let d = Decoder { wave64 };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut work = vec![start];
+    let mut end = start;
+    while let Some(mut at) = work.pop() {
+        while at < code.len() && seen.insert(at) {
+            let i = d.decode(code, at)?;
+            let next = at + i.size as usize;
+            end = end.max(next);
+            if let Some(t) = i.branch_target() {
+                work.push(t as usize);
+                if i.name == "s_branch" {
+                    break;
+                }
+            }
+            if i.is_terminator() || i.name == "s_setpc_b64" || i.name == "s_code_end" {
+                break;
+            }
+            at = next;
+        }
+    }
+    Ok(end)
+}
+
+impl StageProgram<'_> {
+    /// Executable code for translation: PS export sites patched with the
+    /// `32_ABGR` variant, the hash prologue removed and trailing padding cut.
+    /// Branch offsets are PC-relative, so stripping the prologue is
+    /// position-safe for the remaining program.
+    pub fn translation_code(&self) -> Result<Vec<u8>, ParseError> {
+        let mut code = self.code.to_vec();
+        if let Some(ps) = &self.ps {
+            for m in &ps.mrts {
+                let at = m.patch_offset;
+                if at + 24 > code.len() {
+                    return Err(ParseError::Invalid {
+                        what: "FSSM export patch offset",
+                        value: at as u64,
+                    });
+                }
+                for (k, w) in m.variants[COL_32_ABGR].iter().enumerate() {
+                    code[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+                }
+            }
+        }
+        let p = prologue_len(&code);
+        let end = reachable_end(&code, p, !self.wave32).map_err(|_| ParseError::Invalid {
+            what: "FSSM code decode",
+            value: 0,
+        })?;
+        Ok(code[p..end].to_vec())
+    }
+
+    /// True when the stored export site holds one of the variants (sanity check).
+    pub fn export_sites_consistent(&self) -> bool {
+        let Some(ps) = &self.ps else { return true };
+        ps.mrts.iter().all(|m| {
+            let Some(site) = self.code.get(m.patch_offset..m.patch_offset + 24) else {
+                return false;
+            };
+            let w: Vec<u32> = site
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            m.variants.iter().any(|v| v[..] == w[..])
+        })
+    }
+}

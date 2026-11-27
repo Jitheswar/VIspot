@@ -537,11 +537,11 @@ impl Decoder {
         let mut dst = vec![vdst];
         let (mut src, mut mods) = (vec![s0, s1], vec![m0, m1]);
         match name {
-            "v_fmamk_f32" | "v_fmamk_f16" => {
+            "v_fmamk_f32" | "v_fmamk_f16" | "v_madmk_f32" => {
                 src.insert(1, Operand::Literal(c.literal()?));
                 mods.insert(1, SrcMods::default());
             }
-            "v_fmaak_f32" | "v_fmaak_f16" => {
+            "v_fmaak_f32" | "v_fmaak_f16" | "v_madak_f32" => {
                 src.push(Operand::Literal(c.literal()?));
                 mods.push(SrcMods::default());
             }
@@ -674,6 +674,8 @@ impl Decoder {
                 let n = lookup(t::VOP2, op - 0x100).ok_or_else(|| c.bad("unknown VOP2 opcode"))?;
                 if n.contains("fmamk")
                     || n.contains("fmaak")
+                    || n.contains("madmk")
+                    || n.contains("madak")
                     || matches!(n, "v_dot2c_f32_f16" | "v_dot4c_i32_i8" | "v_pk_fmac_f16")
                 {
                     return Err(c.bad("VOP2 literal opcode in VOP3 form"));

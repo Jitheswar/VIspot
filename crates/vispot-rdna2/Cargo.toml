@@ -12,6 +12,8 @@ vispot = { path = "../vispot" }
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "std"] }
 # SPIR-V module construction (MIT OR Apache-2.0).
 rspirv = "0.13.0"
+# Inflate for the packed shader records in shaders.rpf (MIT OR Zlib OR Apache-2.0).
+miniz_oxide = { version = "0.9.1", features = ["with-alloc"] }
 
 [dev-dependencies]
 # Headless Vulkan compute harness for GPU-vs-CPU differential tests (MIT OR Apache-2.0).

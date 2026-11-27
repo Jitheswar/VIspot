@@ -38,6 +38,22 @@ pub const PC_TABLE_WINDOW: u32 = 64;
 pub const PC_VA_MAP: u32 = 72;
 pub const PC_SIZE: u32 = 80;
 
+/// Graphics stages (title VS/PS, same set 0 bindings): one push-constant
+/// block shared by both stages of a pipeline:
+/// `{ u64 table_window @0; u64 va_map @8; u32 user[2 * GFX_MAX_USER_SGPRS] @16 }`
+/// where the VS user SGPRs are `user[0..24]` and the PS ones `user[24..48]`.
+pub const GFX_PC_TABLE_WINDOW: u32 = 0;
+pub const GFX_PC_VA_MAP: u32 = 8;
+pub const GFX_PC_USER: u32 = 16;
+pub const GFX_MAX_USER_SGPRS: usize = 24;
+/// Index of the first PS user SGPR in `user[]`.
+pub const GFX_PS_USER_BASE: usize = GFX_MAX_USER_SGPRS;
+pub const GFX_PC_SIZE: u32 = GFX_PC_USER + 8 * GFX_MAX_USER_SGPRS as u32;
+/// Graphics static samplers live in a per-pipeline set (the compute ABI keeps
+/// them at set 0 binding 3).
+pub const GFX_SAMPLER_SET: u32 = 1;
+pub const GFX_SAMPLER_BINDING: u32 = 0;
+
 pub const SET: u32 = 0;
 pub const BINDING_SAMPLED: u32 = 0;
 pub const BINDING_STORAGE: u32 = 1;
@@ -107,4 +123,76 @@ mod tests {
         assert_eq!(s.address, [2, 2, 2]);
         assert!(s.mag_linear && s.min_linear && !s.force_unnormalized);
     }
+}
+
+/// Image dimensionality of a bindless image array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ImageDim {
+    D1,
+    D1Array,
+    D2,
+    D2Array,
+    D3,
+    Cube,
+}
+
+/// One bindless image array of the graphics binding model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ImageKind {
+    pub dim: ImageDim,
+    /// Numeric class of the view: 0 float, 1 uint, 2 sint.
+    pub class: u32,
+    /// Depth-comparison (shadow) image type.
+    pub depth: bool,
+    /// Storage image (UAV) instead of sampled.
+    pub storage: bool,
+}
+
+/// Graphics descriptor-slot words written by the host into the table window
+/// for image and sampler views (instead of AMD T#/S# words): dword 0 is the
+/// bindless index of the view in its array, dword 1 the view's numeric class
+/// (0 float, 1 uint, 2 sint). Buffer views keep their raw V#.
+pub const SLOT_INDEX_DWORD: u32 = 0;
+pub const SLOT_CLASS_DWORD: u32 = 1;
+
+/// The pluggable binding model: (set, binding) of each bindless image array.
+/// This is the vkexec / ABI v1 graphics layout; set 0 bindings 0..3 are the
+/// compute ABI's and keep their meaning. A vkd3d-proton root-signature
+/// mapping replaces this function (and [`sampler_heap_binding`]) only.
+pub fn image_binding(k: ImageKind) -> (u32, u32) {
+    use ImageDim::*;
+    let b = match (k.storage, k.dim, k.class, k.depth) {
+        (false, D2, 0, false) => BINDING_SAMPLED,
+        (true, D2, 1, _) => BINDING_STORAGE_U32,
+        (true, D2, _, _) => BINDING_STORAGE,
+        (false, dim, class, depth) => {
+            // Sampled: 8 + 3 * dim + class, shadow variants from 32.
+            let d = match dim {
+                D1 => 0,
+                D1Array => 1,
+                D2 => 2,
+                D2Array => 3,
+                D3 => 4,
+                Cube => 5,
+            };
+            if depth { 32 + d } else { 8 + 3 * d + class }
+        }
+        (true, dim, class, _) => {
+            let d = match dim {
+                D1 => 0,
+                D1Array => 1,
+                D2 => 2,
+                D2Array => 3,
+                D3 => 4,
+                Cube => 5,
+            };
+            40 + 2 * d + (class == 1) as u32
+        }
+    };
+    (SET, b)
+}
+
+/// Sampler descriptor heap (`sampler[]`, indexed by S# dword 0).
+pub fn sampler_heap_binding() -> (u32, u32) {
+    (SET, 4)
 }

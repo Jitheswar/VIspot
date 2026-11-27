@@ -9,7 +9,7 @@ use crate::ParseError;
 use crate::accc::Accc;
 use crate::cfg::{Cfg, CfgError, Structure};
 use crate::dxbc::{Container, FourCC};
-use crate::isa::{DecodeError, Instruction, decode_all};
+use crate::isa::{DecodeError, Instruction, Operand, decode_all};
 use crate::psv0::Psv0;
 use crate::resources::{self, Report};
 use crate::rts0::RootSignature;
@@ -58,6 +58,7 @@ pub enum ShaderError {
     Decode(DecodeError),
     Cfg(CfgError),
     Emit(crate::spirv::EmitError),
+    Unsupported(String),
 }
 
 impl fmt::Display for ShaderError {
@@ -68,6 +69,7 @@ impl fmt::Display for ShaderError {
             ShaderError::Decode(e) => write!(f, "decode: {e}"),
             ShaderError::Cfg(e) => write!(f, "cfg: {e}"),
             ShaderError::Emit(e) => write!(f, "emit: {e}"),
+            ShaderError::Unsupported(s) => write!(f, "unsupported: {s}"),
         }
     }
 }
@@ -100,7 +102,9 @@ pub trait ShaderTranslator {
     ) -> Result<TranslatedSpirv, ShaderError>;
 }
 
-/// Everything the front end knows about one ACCC shader.
+/// Everything the front end knows about one shader. Compute shaders come
+/// from ACCC; title VS/PS come from FSSM, whose stage metadata is presented
+/// through the same [`Accc`] view (hardware state + binding records).
 #[derive(Debug, Clone)]
 pub struct Frontend<'a> {
     pub accc: Accc<'a>,
@@ -108,6 +112,142 @@ pub struct Frontend<'a> {
     pub cfg: Cfg,
     pub structure: Structure,
     pub resources: Report,
+    /// Graphics-stage interface (None for compute).
+    pub graphics: Option<GraphicsStage>,
+}
+
+/// Graphics stage targeted by a title program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Vertex,
+    Pixel,
+}
+
+/// Stage interface of a graphics program (signatures + FSSM stage metadata).
+#[derive(Debug, Clone)]
+pub struct GraphicsStage {
+    pub stage: Stage,
+    pub wave32: bool,
+    pub inputs: Vec<crate::sig::Element>,
+    pub outputs: Vec<crate::sig::Element>,
+    pub vs: Option<crate::fssm::VsInfo>,
+    pub ps: Option<crate::fssm::PsInfo>,
+}
+
+/// An owned, translation-ready title graphics program (from an FSSM package).
+#[derive(Debug, Clone)]
+pub struct GraphicsProgram {
+    /// Code with the prologue removed and PS export sites patched.
+    pub code: Vec<u8>,
+    pub user_sgprs: u8,
+    pub bindings: Vec<crate::accc::HwBinding>,
+    pub interface: GraphicsStage,
+    /// `HASH` chunk digest (cache key).
+    pub hash: Option<[u8; 16]>,
+}
+
+/// Name given to the fetch-shader call (`s_swappc_b64 s[4:5], s[4:5]`) of a
+/// vertex shader; the emitter materialises vertex attributes there.
+pub const VERTEX_FETCH: &str = "x_vertex_fetch";
+
+impl GraphicsProgram {
+    /// Builds the program for a title DXBC container (`DXIL` kind 1 = VS, 0 = PS).
+    pub fn from_container(c: &Container) -> Result<Self, ShaderError> {
+        let kind = crate::title::shader_kind(c).ok_or(ShaderError::MissingChunk("DXIL"))?;
+        let (stage, hw) = match kind {
+            0 => (Stage::Pixel, crate::fssm::HwStage::Ps),
+            1 => (Stage::Vertex, crate::fssm::HwStage::Vs),
+            k => {
+                return Err(ShaderError::Unsupported(format!(
+                    "DXIL shader kind {k} (not VS/PS)"
+                )));
+            }
+        };
+        let raw = crate::title::fssm_bytes(c)?;
+        let f = crate::fssm::Fssm::parse(&raw)?;
+        let p = f.stage(hw).ok_or_else(|| {
+            ShaderError::Unsupported(format!("no {hw:?} hardware stage (e.g. VS feeding GS)"))
+        })?;
+        let sig = |cc: FourCC| -> Result<Vec<crate::sig::Element>, ShaderError> {
+            Ok(match c.chunk(cc) {
+                Some(ch) => crate::sig::parse(ch.data)?,
+                None => vec![],
+            })
+        };
+        let hash = c
+            .chunk(FourCC::HASH)
+            .and_then(|h| h.data.get(4..20))
+            .map(|d| d.try_into().unwrap());
+        Ok(GraphicsProgram {
+            code: p.translation_code()?,
+            user_sgprs: p.user_sgprs,
+            bindings: p.bindings.clone(),
+            interface: GraphicsStage {
+                stage,
+                wave32: p.wave32,
+                inputs: sig(FourCC::ISG1)?,
+                outputs: sig(FourCC::OSG1)?,
+                vs: p.vs.clone(),
+                ps: p.ps.clone(),
+            },
+            hash,
+        })
+    }
+}
+
+/// Front end for a title graphics program.
+pub fn graphics_frontend(p: &GraphicsProgram) -> Result<Frontend<'_>, ShaderError> {
+    use crate::accc::{BindingRecord, Bindings, HwState, PgmRsrc1, PgmRsrc2, ShaderId};
+    let g = &p.interface;
+    let wave = if g.wave32 { 32 } else { 64 };
+    let accc = Accc {
+        bytes: &p.code,
+        version: 0,
+        sections: vec![],
+        hw: HwState {
+            ident: [0; 3],
+            threads: [wave, 1, 1],
+            flags: if g.wave32 { HwState::WAVE32_FLAG } else { 0 },
+            rsrc1: PgmRsrc1::decode(0),
+            rsrc2: PgmRsrc2::decode((p.user_sgprs as u32 & 0x1f) << 1),
+        },
+        id: ShaderId { id: 0, tag: 0 },
+        code_section: &p.code,
+        prologue: None,
+        program_start: 0,
+        program_end: p.code.len(),
+        trailer: None,
+        bindings: Bindings {
+            version: 0x403,
+            code_dwords: (p.code.len() / 4) as u32,
+            record_format: 0x440,
+            records: p.bindings.iter().map(|b| BindingRecord::Hw(*b)).collect(),
+        },
+    };
+    let mut insts = decode_all(&p.code, !g.wave32)?;
+    if g.vs.as_ref().is_some_and(|v| v.fetch_shader) {
+        let fetch = Operand::Sreg { idx: 4, count: 2 };
+        if let Some(i) = insts
+            .iter_mut()
+            .find(|i| i.name == "s_swappc_b64" && i.src.first() == Some(&fetch))
+        {
+            i.name = VERTEX_FETCH;
+            i.dst.clear();
+            i.src.clear();
+            i.mods.clear();
+        }
+    }
+    let cfg = Cfg::build(&insts)?;
+    let structure = cfg.structure();
+    let resources = resources::analyze(&accc, &insts, &cfg);
+    Ok(Frontend {
+        accc,
+        insts,
+        cfg,
+        structure,
+        resources,
+        graphics: Some(g.clone()),
+    })
 }
 
 /// Runs the tranche-1 front end on a DXBC container holding an `ACCC` chunk.
@@ -126,6 +266,7 @@ pub fn frontend<'a>(container: &Container<'a>) -> Result<Frontend<'a>, ShaderErr
         cfg,
         structure,
         resources,
+        graphics: None,
     })
 }
 

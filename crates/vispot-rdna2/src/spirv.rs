@@ -26,17 +26,40 @@ use rspirv::spirv::{
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+#[path = "spirv_gfx.rs"]
+mod gfx;
+#[path = "spirv_img.rs"]
+mod img;
+pub use gfx::{Interp, IoKind, IoType, IoVar};
+
 #[derive(Debug, Clone, Copy)]
 pub struct EmitOptions {
     /// Emit `DenormFlushToZero` for fp32 (COMPUTE_PGM_RSRC1 FLOAT_MODE fp32
     /// denorm = flush). Disable on devices without `shaderDenormFlushToZeroFloat32`.
     pub ftz32: bool,
+    /// Pixel shaders: MRTs (bit i = colour attachment i) with UINT / SINT
+    /// formats get `uvec4` / `ivec4` outputs; all others are `vec4`.
+    pub rt_uint: u8,
+    pub rt_sint: u8,
 }
 
 impl Default for EmitOptions {
     fn default() -> Self {
-        EmitOptions { ftz32: true }
+        EmitOptions {
+            ftz32: true,
+            rt_uint: 0,
+            rt_sint: 0,
+        }
     }
+}
+
+/// Pipeline stage of an emitted module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModuleStage {
+    #[default]
+    Compute,
+    Vertex,
+    Fragment,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +73,9 @@ pub struct Emitted {
     pub lanes_per_invocation: u32,
     pub lds_bytes: u32,
     pub samplers: Vec<SamplerDesc>,
+    pub stage: ModuleStage,
+    /// Graphics interface variables (empty for compute).
+    pub io: Vec<IoVar>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +157,15 @@ struct E<'a> {
     samplers: Vec<SamplerDesc>,
     cur: u32,
     cur_label: Word,
+    /// Register-file halves materialised per invocation (wave64 compute: 2).
+    halves: usize,
+    /// wave64 code run one lane per invocation (graphics): the high half of
+    /// every lane mask is zero, EXEC_HI/VCC_HI read as 0.
+    narrow: bool,
+    opts: EmitOptions,
+    gfx: Option<gfx::Gfx>,
+    img_vars: HashMap<abi::ImageKind, (Word, Word)>,
+    sampler_heap_var: Word,
 }
 
 fn unsup<T>(i: &Instruction, what: &str) -> R<T> {
@@ -243,6 +278,11 @@ impl<'a> E<'a> {
             | Op::FOrdLessThanEqual
             | Op::FOrdGreaterThanEqual
             | Op::FUnordNotEqual
+            | Op::FUnordLessThan
+            | Op::FUnordLessThanEqual
+            | Op::FUnordGreaterThan
+            | Op::FUnordGreaterThanEqual
+            | Op::FUnordEqual
             | Op::FOrdNotEqual
             | Op::LogicalAnd
             | Op::LogicalOr
@@ -345,14 +385,14 @@ impl<'a> E<'a> {
 
     // ------------------------------------------------------------- registers
     fn rd_s(&mut self, idx: u8) -> R<Word> {
-        if idx == sreg::NULL {
+        if idx == sreg::NULL || self.narrow && (idx == sreg::EXEC_HI || idx == sreg::VCC_HI) {
             return Ok(self.u(0));
         }
         self.ld(self.s[idx as usize])
     }
 
     fn wr_s(&mut self, idx: u8, val: Word) -> R<()> {
-        if idx == sreg::NULL {
+        if idx == sreg::NULL || self.narrow && (idx == sreg::EXEC_HI || idx == sreg::VCC_HI) {
             return Ok(());
         }
         self.st(self.s[idx as usize], val)
@@ -576,7 +616,7 @@ impl<'a> E<'a> {
         let m31 = self.u(31);
         let li = self.bin(Op::BitwiseAnd, l, m31)?;
         let lo = self.ld(self.v[0][idx as usize])?;
-        let v = if self.wave64 {
+        let v = if self.halves == 2 {
             let hi = self.ld(self.v[1][idx as usize])?;
             let c32 = self.u(32);
             let up = self.bin(Op::UGreaterThanEqual, l, c32)?;
@@ -935,16 +975,20 @@ impl<'a> E<'a> {
             Encoding::Smem => self.smem(i, k),
             Encoding::Ds => self.halves(|e| e.ds(i)),
             Encoding::Mubuf => self.halves(|e| e.mubuf(i)),
+            Encoding::Mimg if self.gfx.is_some() => self.mimg_gfx(i, k),
             Encoding::Mimg => self.halves(|e| e.mimg(i, k)),
+            Encoding::Vop3 if i.name.starts_with("v_interp") => self.vintrp(i),
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p => {
                 self.valu(i)
             }
+            Encoding::Vintrp => self.vintrp(i),
+            Encoding::Exp => self.export(i),
             _ => unsup(i, "encoding"),
         }
     }
 
     fn halves(&mut self, mut f: impl FnMut(&mut Self) -> R<()>) -> R<()> {
-        let n = if self.wave64 { 2 } else { 1 };
+        let n = self.halves;
         for h in 0..n {
             self.set_half(h)?;
             f(self)?;
@@ -1006,6 +1050,32 @@ impl<'a> E<'a> {
 
     fn salu(&mut self, i: &Instruction) -> R<()> {
         let n = i.name;
+        if n == crate::translator::VERTEX_FETCH {
+            return self.vertex_fetch();
+        }
+        if n == "s_wqm_b32" || n == "s_wqm_b64" {
+            // Whole quad mode: every lane of a quad with any active lane.
+            let mut out = vec![];
+            for k in 0..if n == "s_wqm_b64" { 2 } else { 1 } {
+                let x = self.s_src(i, 0, k)?;
+                let (c1, c2) = (self.u(1), self.u(2));
+                let a = self.bin(Op::ShiftRightLogical, x, c1)?;
+                let t = self.bin(Op::BitwiseOr, x, a)?;
+                let b = self.bin(Op::ShiftRightLogical, t, c2)?;
+                let t = self.bin(Op::BitwiseOr, t, b)?;
+                let m = self.u(0x1111_1111);
+                let t = self.bin(Op::BitwiseAnd, t, m)?;
+                let f = self.u(0xf);
+                out.push(self.bin(Op::IMul, t, f)?);
+            }
+            let any = out
+                .iter()
+                .copied()
+                .try_fold(self.u(0), |acc, w| self.bin(Op::BitwiseOr, acc, w))?;
+            let nz = self.nz(any)?;
+            self.wr_sdst(i, &out)?;
+            return self.set_scc(nz);
+        }
         let simm = if let Extra::Simm16(v) = i.extra { v } else { 0 };
         // Wide (b64) bitwise ops and moves.
         if n.ends_with("_b64")
@@ -1065,6 +1135,16 @@ impl<'a> E<'a> {
             let b = self.s_src(i, 1, 0)?;
             let c = self.cmp_int(n.trim_start_matches("s_cmp_"), a, b)?;
             return self.set_scc(c);
+        }
+        if n == "s_setreg_imm32_b32" || n == "s_setreg_b32" {
+            // Hardware state writes seen in title shaders: MODE rounding bits
+            // (around f16 conversions; SPIR-V rounding stays round-to-nearest)
+            // and the scratch-setup registers 20/21. Neither changes translated
+            // semantics; anything else is rejected.
+            return match simm & 0x3f {
+                1 | 20 | 21 => Ok(()),
+                _ => unsup(i, "s_setreg hardware register"),
+            };
         }
         if i.enc == Encoding::Sopk {
             let Operand::Sreg { idx, .. } = i.dst.first().or(i.src.first()).copied().unwrap()
@@ -1193,6 +1273,36 @@ impl<'a> E<'a> {
                 r
             }
             "s_brev_b32" => self.op(Op::BitReverse, self.t.u32, &[a])?,
+            "s_ff1_i32_b32" => self.ext(self.t.u32, GLOp::FindILsb, &[a])?,
+            "s_ff1_i32_b64" => {
+                let hi = self.s_src(i, 0, 1)?;
+                let l = self.ext(self.t.u32, GLOp::FindILsb, &[a])?;
+                let h = self.ext(self.t.u32, GLOp::FindILsb, &[hi])?;
+                let c32 = self.u(32);
+                let h32 = self.bin(Op::IAdd, h, c32)?;
+                let neg = self.u(u32::MAX);
+                let hn = self.bin(Op::IEqual, h, neg)?;
+                let h32 = self.sel(self.t.u32, hn, neg, h32)?;
+                let ln = self.bin(Op::IEqual, l, neg)?;
+                self.sel(self.t.u32, ln, h32, l)?
+            }
+            "s_flbit_i32_b32" => {
+                let m = self.ext(self.t.u32, GLOp::FindUMsb, &[a])?;
+                let neg = self.u(u32::MAX);
+                let none = self.bin(Op::IEqual, m, neg)?;
+                let c31 = self.u(31);
+                let p = self.bin(Op::ISub, c31, m)?;
+                self.sel(self.t.u32, none, neg, p)?
+            }
+            "s_bcnt1_i32_b64" => {
+                let hi = self.s_src(i, 0, 1)?;
+                let l = self.op(Op::BitCount, self.t.u32, &[a])?;
+                let h = self.op(Op::BitCount, self.t.u32, &[hi])?;
+                let r = self.bin(Op::IAdd, l, h)?;
+                let c = self.nz(r)?;
+                self.set_scc(c)?;
+                r
+            }
             "s_bcnt1_i32_b32" => {
                 let r = self.op(Op::BitCount, self.t.u32, &[a])?;
                 let c = self.nz(r)?;
@@ -1464,6 +1574,41 @@ impl<'a> E<'a> {
     }
 
     // ------------------------------------------------------------------ DS
+    /// `ds_swizzle_b32`: offset[15] set = quad permute (2 bits per lane of the
+    /// quad); else bit-mask mode within 32 lanes: src = ((l & and) | or) ^ xor.
+    fn ds_swizzle(&mut self, i: &Instruction, off: u32, act: Word) -> R<()> {
+        let (Some(Operand::Vreg { idx: d, .. }), Some(Operand::Vreg { idx: a, .. })) =
+            (i.dst.first().copied(), i.src.first().copied())
+        else {
+            return unsup(i, "ds_swizzle operands");
+        };
+        let l = self.sid;
+        let src_lane = if off & 0x8000 != 0 {
+            let q = self.u(3);
+            let pos = self.bin(Op::BitwiseAnd, l, q)?;
+            let c2 = self.u(2);
+            let sh = self.bin(Op::IMul, pos, c2)?;
+            let sel = self.u(off & 0xff);
+            let x = self.bin(Op::ShiftRightLogical, sel, sh)?;
+            let x = self.bin(Op::BitwiseAnd, x, q)?;
+            let nq = self.u(!3);
+            let base = self.bin(Op::BitwiseAnd, l, nq)?;
+            self.bin(Op::BitwiseOr, base, x)?
+        } else {
+            let (and, or, xor) = (
+                self.u(off & 0x1f),
+                self.u(off >> 5 & 0x1f),
+                self.u(off >> 10 & 0x1f),
+            );
+            let x = self.bin(Op::BitwiseAnd, l, and)?;
+            let x = self.bin(Op::BitwiseOr, x, or)?;
+            self.bin(Op::BitwiseXor, x, xor)?
+        };
+        let v = self.rd_v(a as u32)?;
+        let r = self.shuffle(v, src_lane)?;
+        self.wr_v_pred(d as u32, r, act)
+    }
+
     fn ds(&mut self, i: &Instruction) -> R<()> {
         let Extra::Ds {
             offset0, offset1, ..
@@ -1473,6 +1618,12 @@ impl<'a> E<'a> {
         };
         let n = i.name;
         let act = self.active()?;
+        if n == "ds_swizzle_b32" {
+            return self.ds_swizzle(i, (offset1 as u32) << 8 | offset0 as u32, act);
+        }
+        if self.lds == 0 {
+            return unsup(i, "LDS access in a graphics stage");
+        }
         let addr_op = i.src[0];
         let addr = self.cval(&addr_op, 0, false)?;
         let lds_bytes = self.u(self.lds_dwords * 4);
@@ -1668,7 +1819,7 @@ impl<'a> E<'a> {
             byte_offset,
         } = res.origin
         else {
-            return unsup(i, "image origin");
+            return unsup(i, &format!("image origin {:?}", res.origin));
         };
         let class = res.binding.map(|b| b.class());
         let act = self.active()?;
@@ -1715,7 +1866,7 @@ impl<'a> E<'a> {
                 return unsup(i, "sampler");
             };
             let Origin::Immediate(words) = &su.origin else {
-                return unsup(i, "non-immediate sampler");
+                return unsup(i, &format!("non-immediate sampler {:?}", su.origin));
             };
             let desc = SamplerDesc::decode([words[0], words[1], words[2], words[3]]);
             let si = match self.samplers.iter().position(|s| *s == desc) {
@@ -1974,7 +2125,7 @@ impl<'a> E<'a> {
             "v_add_co_ci_u32" | "v_add_co_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32"
         );
         let mut conds = vec![];
-        let n_halves = if self.wave64 { 2 } else { 1 };
+        let n_halves = self.halves;
         for h in 0..n_halves {
             self.set_half(h)?;
             if cmp {
@@ -1997,6 +2148,9 @@ impl<'a> E<'a> {
         for c in conds {
             masks.push(self.ballot(c)?);
         }
+        if self.narrow {
+            masks.push(self.u(0));
+        }
         if n.starts_with("v_cmpx") {
             for (h, m) in masks.into_iter().enumerate() {
                 self.wr_s(sreg::EXEC_LO + h as u8, m)?;
@@ -2017,6 +2171,73 @@ impl<'a> E<'a> {
         let n = i.name;
         let body = n.trim_start_matches("v_cmpx_").trim_start_matches("v_cmp_");
         let (cc, ty) = body.split_once('_').unwrap_or((body, ""));
+        if cc == "class" && (ty == "f32" || ty == "f16") {
+            // src1 bit mask: 0 sNaN 1 qNaN 2 -inf 3 -norm 4 -denorm 5 -0 6 +0 7 +denorm 8 +norm 9 +inf.
+            let x = self.src(i, 0, 0)?;
+            let m = self.src(i, 1, 0)?;
+            let (eb, mb, qb) = if ty == "f32" {
+                (23u32, 0xffu32, 1u32 << 22)
+            } else {
+                (10, 0x1f, 1 << 9)
+            };
+            let x = if ty == "f16" {
+                let k = self.u(0xffff);
+                self.bin(Op::BitwiseAnd, x, k)?
+            } else {
+                x
+            };
+            let sbit = self.u(if ty == "f32" { 31 } else { 15 });
+            let sgn = self.bin(Op::ShiftRightLogical, x, sbit)?;
+            let neg = self.nz(sgn)?;
+            let ce = self.u(eb);
+            let e = self.bin(Op::ShiftRightLogical, x, ce)?;
+            let mbv = self.u(mb);
+            let e = self.bin(Op::BitwiseAnd, e, mbv)?;
+            let mm = self.u((1 << eb) - 1);
+            let mant = self.bin(Op::BitwiseAnd, x, mm)?;
+            let z = self.u(0);
+            let e0 = self.bin(Op::IEqual, e, z)?;
+            let emax = self.bin(Op::IEqual, e, mbv)?;
+            let m0 = self.bin(Op::IEqual, mant, z)?;
+            let mn0 = self.lnot(m0)?;
+            let qv = self.u(qb);
+            let qbit = self.bin(Op::BitwiseAnd, mant, qv)?;
+            let quiet = self.nz(qbit)?;
+            let nan = self.bin(Op::LogicalAnd, emax, mn0)?;
+            let snan = {
+                let nq = self.lnot(quiet)?;
+                self.bin(Op::LogicalAnd, nan, nq)?
+            };
+            let qnan = self.bin(Op::LogicalAnd, nan, quiet)?;
+            let inf = self.bin(Op::LogicalAnd, emax, m0)?;
+            let zero = self.bin(Op::LogicalAnd, e0, m0)?;
+            let den = self.bin(Op::LogicalAnd, e0, mn0)?;
+            let not_e0 = self.lnot(e0)?;
+            let not_emax = self.lnot(emax)?;
+            let norm = self.bin(Op::LogicalAnd, not_e0, not_emax)?;
+            let pos = self.lnot(neg)?;
+            let classes = [
+                snan,
+                qnan,
+                self.bin(Op::LogicalAnd, inf, neg)?,
+                self.bin(Op::LogicalAnd, norm, neg)?,
+                self.bin(Op::LogicalAnd, den, neg)?,
+                self.bin(Op::LogicalAnd, zero, neg)?,
+                self.bin(Op::LogicalAnd, zero, pos)?,
+                self.bin(Op::LogicalAnd, den, pos)?,
+                self.bin(Op::LogicalAnd, norm, pos)?,
+                self.bin(Op::LogicalAnd, inf, pos)?,
+            ];
+            let mut r = self.bool_c(false);
+            for (k, c) in classes.into_iter().enumerate() {
+                let bit = self.u(1 << k);
+                let mk = self.bin(Op::BitwiseAnd, m, bit)?;
+                let on = self.nz(mk)?;
+                let t = self.bin(Op::LogicalAnd, on, c)?;
+                r = self.bin(Op::LogicalOr, r, t)?;
+            }
+            return Ok(r);
+        }
         if ty == "f32" {
             let a = self.srcf(i, 0)?;
             let b = self.srcf(i, 1)?;
@@ -2028,6 +2249,13 @@ impl<'a> E<'a> {
                 "eq" => Op::FOrdEqual,
                 "lg" => Op::FOrdNotEqual,
                 "neq" => Op::FUnordNotEqual,
+                "nge" => Op::FUnordLessThan,
+                "ngt" => Op::FUnordLessThanEqual,
+                "nle" => Op::FUnordGreaterThan,
+                "nlt" => Op::FUnordGreaterThanEqual,
+                "nlg" => Op::FUnordEqual,
+                "f" => return Ok(self.bool_c(false)),
+                "tru" => return Ok(self.bool_c(true)),
                 "u" => {
                     let na = self.op(Op::IsNan, self.t.bool_, &[a])?;
                     let nb = self.op(Op::IsNan, self.t.bool_, &[b])?;
@@ -2047,6 +2275,60 @@ impl<'a> E<'a> {
             let a = self.src(i, 0, 0)?;
             let b = self.src(i, 1, 0)?;
             return self.cmp_int(body, a, b);
+        }
+        if ty == "u64" || ty == "i64" {
+            let (a0, a1) = (self.src(i, 0, 0)?, self.src(i, 0, 1)?);
+            let (b0, b1) = (self.src(i, 1, 0)?, self.src(i, 1, 1)?);
+            let a = self.u64_of(a0, a1)?;
+            let b = self.u64_of(b0, b1)?;
+            let signed = ty == "i64";
+            let op = match (cc, signed) {
+                ("eq", _) => Op::IEqual,
+                ("ne" | "lg", _) => Op::INotEqual,
+                ("lt", false) => Op::ULessThan,
+                ("lt", true) => Op::SLessThan,
+                ("le", false) => Op::ULessThanEqual,
+                ("le", true) => Op::SLessThanEqual,
+                ("gt", false) => Op::UGreaterThan,
+                ("gt", true) => Op::SGreaterThan,
+                ("ge", false) => Op::UGreaterThanEqual,
+                ("ge", true) => Op::SGreaterThanEqual,
+                _ => return unsup(i, "64-bit compare"),
+            };
+            return self.bin(op, a, b);
+        }
+        if ty == "f16" {
+            let a = self.src(i, 0, 0)?;
+            let b = self.src(i, 1, 0)?;
+            let (fa, fb) = (self.h2f(a, false)?, self.h2f(b, false)?);
+            let mods = (i.mods[0], i.mods[1]);
+            let fix = |e: &mut Self, mut v: Word, m: crate::isa::SrcMods| -> R<Word> {
+                if m.abs {
+                    v = e.ext(e.t.f32, GLOp::FAbs, &[v])?;
+                }
+                if m.neg {
+                    v = e.op(Op::FNegate, e.t.f32, &[v])?;
+                }
+                Ok(v)
+            };
+            let fa = fix(self, fa, mods.0)?;
+            let fb = fix(self, fb, mods.1)?;
+            let op = match cc {
+                "lt" => Op::FOrdLessThan,
+                "le" => Op::FOrdLessThanEqual,
+                "gt" => Op::FOrdGreaterThan,
+                "ge" => Op::FOrdGreaterThanEqual,
+                "eq" => Op::FOrdEqual,
+                "lg" => Op::FOrdNotEqual,
+                "neq" => Op::FUnordNotEqual,
+                "nge" => Op::FUnordLessThan,
+                "ngt" => Op::FUnordLessThanEqual,
+                "nle" => Op::FUnordGreaterThan,
+                "nlt" => Op::FUnordGreaterThanEqual,
+                "nlg" => Op::FUnordEqual,
+                _ => return unsup(i, "f16 compare"),
+            };
+            return self.bin(op, fa, fb);
         }
         unsup(i, "compare type")
     }
@@ -2123,6 +2405,464 @@ impl<'a> E<'a> {
                     _ => (f(self, 0)?, f(self, 1)?, f(self, 2)?),
                 };
                 let r = self.ext(self.t.f32, GLOp::Fma, &[a, b, c])?;
+                let r = self.fout(i, r)?;
+                wr!(r)
+            }
+            "v_mad_f32" | "v_mac_f32" | "v_madmk_f32" | "v_madak_f32" => {
+                let (a, b) = (f(self, 0)?, f(self, 1)?);
+                let c = if n == "v_mac_f32" {
+                    let Operand::Vreg { idx, .. } = i.dst[0] else {
+                        return unsup(i, "mac dst");
+                    };
+                    let d = self.rd_v(idx as u32)?;
+                    self.bc_f(d)?
+                } else {
+                    f(self, 2)?
+                };
+                // Unfused multiply-add: `bin` decorates NoContraction.
+                let m = self.bin(Op::FMul, a, b)?;
+                let r = self.bin(Op::FAdd, m, c)?;
+                let r = self.fout(i, r)?;
+                wr!(r)
+            }
+            "v_nop" => Ok(None),
+            "v_bfm_b32" => {
+                let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let m = self.u(31);
+                let w = self.bin(Op::BitwiseAnd, a, m)?;
+                let o = self.bin(Op::BitwiseAnd, b, m)?;
+                let one = self.u(1);
+                let x = self.bin(Op::ShiftLeftLogical, one, w)?;
+                let x = self.bin(Op::ISub, x, one)?;
+                wr!(self.bin(Op::ShiftLeftLogical, x, o)?)
+            }
+            "v_mul_f16" | "v_sub_f16" | "v_subrev_f16" | "v_add_f16" | "v_min_f16"
+            | "v_max_f16"
+                if !matches!(i.extra, Extra::Valu { sdwa: Some(_), .. }) =>
+            {
+                let (x, y) = (s(self, 0)?, s(self, 1)?);
+                let opsel = if let Extra::Valu { op_sel, .. } = i.extra {
+                    op_sel
+                } else {
+                    0
+                };
+                let a = self.h2f(x, opsel & 1 != 0)?;
+                let b = self.h2f(y, opsel & 2 != 0)?;
+                let a = self.fmods(a, i.mods[0])?;
+                let b = self.fmods(b, i.mods[1])?;
+                let r = match n {
+                    "v_mul_f16" => self.bin(Op::FMul, a, b)?,
+                    "v_sub_f16" => self.bin(Op::FSub, a, b)?,
+                    "v_subrev_f16" => self.bin(Op::FSub, b, a)?,
+                    "v_add_f16" => self.bin(Op::FAdd, a, b)?,
+                    "v_min_f16" => self.ext(self.t.f32, GLOp::NMin, &[a, b])?,
+                    _ => self.ext(self.t.f32, GLOp::NMax, &[a, b])?,
+                };
+                let r = if matches!(i.extra, Extra::Valu { clamp: true, .. }) {
+                    let (z, o) = (self.fc(0.0), self.fc(1.0));
+                    self.ext(self.t.f32, GLOp::NClamp, &[r, z, o])?
+                } else {
+                    r
+                };
+                let h = self.f2h(r)?;
+                // 16-bit result in the low half (high half with op_sel[3]), other half kept.
+                let Operand::Vreg { idx, .. } = i.dst[0] else {
+                    return unsup(i, "f16 dst");
+                };
+                let old = self.rd_v(idx as u32)?;
+                let hi = opsel & 8 != 0;
+                let (o, w) = (self.u(if hi { 16 } else { 0 }), self.u(16));
+                let r = if i.enc == Encoding::Vop3 {
+                    self.op(Op::BitFieldInsert, self.t.u32, &[old, h, o, w])?
+                } else {
+                    let m = self.u(0xffff);
+                    let _ = old;
+                    self.bin(Op::BitwiseAnd, h, m)?
+                };
+                wr!(r)
+            }
+            "v_perm_b32" => {
+                // D.byte[k] = byte S2.byte[k] of {S0, S1} (S1 = bytes 0..3).
+                let (a, b, c) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                let x = self.u64_of(b, a)?;
+                let mut r = self.u(0);
+                for k in 0..4u32 {
+                    let (o, w8) = (self.u(8 * k), self.u(8));
+                    let sel = self.op(Op::BitFieldUExtract, self.t.u32, &[c, o, w8])?;
+                    let m63 = self.u(63);
+                    let sh = self.bin(Op::IMul, sel, w8)?;
+                    let sh = self.bin(Op::BitwiseAnd, sh, m63)?;
+                    let sh64 = self.op(Op::UConvert, self.t.u64, &[sh])?;
+                    let v = self.op(Op::ShiftRightLogical, self.t.u64, &[x, sh64])?;
+                    let v = self.op(Op::UConvert, self.t.u32, &[v])?;
+                    let ff = self.u(0xff);
+                    let byte = self.bin(Op::BitwiseAnd, v, ff)?;
+                    // Selectors 8..11: replicated sign bit 15/31/47/63.
+                    let c8 = self.u(8);
+                    let c16 = self.u(16);
+                    let t = self.bin(Op::IMul, sel, c16)?;
+                    let c113 = self.u(113);
+                    let t = self.bin(Op::ISub, t, c113)?;
+                    let t = self.bin(Op::BitwiseAnd, t, m63)?;
+                    let sbv = self.op(Op::UConvert, self.t.u64, &[t])?;
+                    let sv = self.op(Op::ShiftRightLogical, self.t.u64, &[x, sbv])?;
+                    let sv = self.op(Op::UConvert, self.t.u32, &[sv])?;
+                    let one = self.u(1);
+                    let sbit = self.bin(Op::BitwiseAnd, sv, one)?;
+                    let sgn = self.bin(Op::IMul, sbit, ff)?;
+                    let (lt8, lt12, eq12) = (
+                        self.bin(Op::ULessThan, sel, c8)?,
+                        {
+                            let c12 = self.u(12);
+                            self.bin(Op::ULessThan, sel, c12)?
+                        },
+                        {
+                            let c12 = self.u(12);
+                            self.bin(Op::IEqual, sel, c12)?
+                        },
+                    );
+                    let z = self.u(0);
+                    let other = self.sel(self.t.u32, eq12, z, ff)?;
+                    let other = self.sel(self.t.u32, lt12, sgn, other)?;
+                    let byte = self.sel(self.t.u32, lt8, byte, other)?;
+                    let o2 = self.u(8 * k);
+                    r = self.op(Op::BitFieldInsert, self.t.u32, &[r, byte, o2, w8])?;
+                }
+                wr!(r)
+            }
+            // DX9 legacy multiply: 0 * anything (incl. inf/nan) = 0.
+            "v_mul_legacy_f32" | "v_fma_legacy_f32" | "v_fmac_legacy_f32" => {
+                let a = f(self, 0)?;
+                let b = f(self, 1)?;
+                let z = self.fc(0.0);
+                let az = self.op(Op::FOrdEqual, self.t.bool_, &[a, z])?;
+                let bz = self.op(Op::FOrdEqual, self.t.bool_, &[b, z])?;
+                let zero = self.bin(Op::LogicalOr, az, bz)?;
+                let r = if n == "v_mul_legacy_f32" {
+                    let p = self.bin(Op::FMul, a, b)?;
+                    self.sel(self.t.f32, zero, z, p)?
+                } else {
+                    let c = if n == "v_fmac_legacy_f32" {
+                        let Operand::Vreg { idx, .. } = i.dst[0] else {
+                            return unsup(i, "fmac dst");
+                        };
+                        let d = self.rd_v(idx as u32)?;
+                        self.bc_f(d)?
+                    } else {
+                        f(self, 2)?
+                    };
+                    let p = self.ext(self.t.f32, GLOp::Fma, &[a, b, c])?;
+                    self.sel(self.t.f32, zero, c, p)?
+                };
+                let r = self.fout(i, r)?;
+                wr!(r)
+            }
+            "v_min3_f32" => {
+                let (a, b, c) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                let m = self.ext(self.t.f32, GLOp::NMin, &[a, b])?;
+                let r = self.ext(self.t.f32, GLOp::NMin, &[m, c])?;
+                let r = self.fout(i, r)?;
+                wr!(r)
+            }
+            "v_min3_i32" | "v_max3_i32" | "v_min3_u32" | "v_max3_u32" | "v_med3_u32" => {
+                let (a, b, c) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                let signed = n.ends_with("i32");
+                let (mn, mx) = if signed {
+                    (GLOp::SMin, GLOp::SMax)
+                } else {
+                    (GLOp::UMin, GLOp::UMax)
+                };
+                let ty = if signed { self.t.i32 } else { self.t.u32 };
+                let cv = |e: &mut Self, x| {
+                    if signed {
+                        e.op(Op::Bitcast, e.t.i32, &[x])
+                    } else {
+                        Ok(x)
+                    }
+                };
+                let (a, b, c) = (cv(self, a)?, cv(self, b)?, cv(self, c)?);
+                let r = match &n[2..6] {
+                    "min3" => {
+                        let m = self.ext(ty, mn, &[a, b])?;
+                        self.ext(ty, mn, &[m, c])?
+                    }
+                    "max3" => {
+                        let m = self.ext(ty, mx, &[a, b])?;
+                        self.ext(ty, mx, &[m, c])?
+                    }
+                    _ => {
+                        let lo = self.ext(ty, mn, &[a, b])?;
+                        let hi = self.ext(ty, mx, &[a, b])?;
+                        let m = self.ext(ty, mn, &[hi, c])?;
+                        self.ext(ty, mx, &[lo, m])?
+                    }
+                };
+                let r = if signed { self.bc_u(r)? } else { r };
+                wr!(r)
+            }
+            "v_trunc_f32" | "v_ceil_f32" | "v_fract_f32" | "v_rsq_f32" | "v_rcp_iflag_f32"
+            | "v_sin_f32" | "v_cos_f32" | "v_exp_legacy_f32" | "v_log_legacy_f32" => {
+                let a = f(self, 0)?;
+                let r = match n {
+                    "v_trunc_f32" => self.ext(self.t.f32, GLOp::Trunc, &[a])?,
+                    "v_ceil_f32" => self.ext(self.t.f32, GLOp::Ceil, &[a])?,
+                    "v_fract_f32" => self.ext(self.t.f32, GLOp::Fract, &[a])?,
+                    "v_rsq_f32" => self.ext(self.t.f32, GLOp::InverseSqrt, &[a])?,
+                    "v_rcp_iflag_f32" => {
+                        let one = self.fc(1.0);
+                        self.op(Op::FDiv, self.t.f32, &[one, a])?
+                    }
+                    "v_exp_legacy_f32" => self.ext(self.t.f32, GLOp::Exp2, &[a])?,
+                    "v_log_legacy_f32" => self.ext(self.t.f32, GLOp::Log2, &[a])?,
+                    _ => {
+                        // Hardware sin/cos take the angle in revolutions.
+                        let tau = self.fc(std::f32::consts::TAU);
+                        let x = self.bin(Op::FMul, a, tau)?;
+                        self.ext(
+                            self.t.f32,
+                            if n == "v_sin_f32" {
+                                GLOp::Sin
+                            } else {
+                                GLOp::Cos
+                            },
+                            &[x],
+                        )?
+                    }
+                };
+                let r = self.fout(i, r)?;
+                wr!(r)
+            }
+            "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
+                let a = s(self, 0)?;
+                let k = (n.as_bytes()[n.len() - 1] - b'0') as u32;
+                let (o, w) = (self.u(8 * k), self.u(8));
+                let b = self.op(Op::BitFieldUExtract, self.t.u32, &[a, o, w])?;
+                let r = self.op(Op::ConvertUToF, self.t.f32, &[b])?;
+                let r = self.fout(i, r)?;
+                wr!(r)
+            }
+            "v_cvt_f32_f16" => {
+                let a = s(self, 0)?;
+                let hi = matches!(i.extra, Extra::Valu { op_sel, .. } if op_sel & 1 != 0);
+                let mut r = self.h2f(a, hi)?;
+                let m = i.mods[0];
+                if m.abs {
+                    r = self.ext(self.t.f32, GLOp::FAbs, &[r])?;
+                }
+                if m.neg {
+                    r = self.op(Op::FNegate, self.t.f32, &[r])?;
+                }
+                let r = self.fout(i, r)?;
+                wr!(r)
+            }
+            "v_cvt_rpi_i32_f32" | "v_cvt_flr_i32_f32" => {
+                let a = f(self, 0)?;
+                let a = if n == "v_cvt_rpi_i32_f32" {
+                    let h = self.fc(0.5);
+                    self.bin(Op::FAdd, a, h)?
+                } else {
+                    a
+                };
+                let fl = self.ext(self.t.f32, GLOp::Floor, &[a])?;
+                let r = self.cvt_f2i(fl, true)?;
+                wr!(r)
+            }
+            "v_cvt_pkrtz_f16_f32" => {
+                let a = f(self, 0)?;
+                let b = f(self, 1)?;
+                let (ha, hb) = (self.f2h(a)?, self.f2h(b)?);
+                let r = self.pack2h(ha, hb)?;
+                wr!(r)
+            }
+            "v_cvt_pknorm_i16_f32" | "v_cvt_pknorm_u16_f32" => {
+                let a = f(self, 0)?;
+                let b = f(self, 1)?;
+                let unorm = n == "v_cvt_pknorm_u16_f32";
+                let mut out = [0; 2];
+                for (k, x) in [a, b].into_iter().enumerate() {
+                    let (lo, hi, sc) = if unorm {
+                        (0.0, 1.0, 65535.0)
+                    } else {
+                        (-1.0, 1.0, 32767.0)
+                    };
+                    let (l, h, scc) = (self.fc(lo), self.fc(hi), self.fc(sc));
+                    let c = self.ext(self.t.f32, GLOp::NClamp, &[x, l, h])?;
+                    let m = self.bin(Op::FMul, c, scc)?;
+                    let rr = self.ext(self.t.f32, GLOp::RoundEven, &[m])?;
+                    let v = if unorm {
+                        self.op(Op::ConvertFToU, self.t.u32, &[rr])?
+                    } else {
+                        let iv = self.op(Op::ConvertFToS, self.t.i32, &[rr])?;
+                        self.bc_u(iv)?
+                    };
+                    let mask = self.u(0xffff);
+                    out[k] = self.bin(Op::BitwiseAnd, v, mask)?;
+                }
+                let c16 = self.u(16);
+                let hi = self.bin(Op::ShiftLeftLogical, out[1], c16)?;
+                wr!(self.bin(Op::BitwiseOr, out[0], hi)?)
+            }
+            "v_cvt_pk_u16_u32" | "v_cvt_pk_i16_i32" => {
+                let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let mut out = [0; 2];
+                for (k, x) in [a, b].into_iter().enumerate() {
+                    let v = if n == "v_cvt_pk_u16_u32" {
+                        let m = self.u(0xffff);
+                        self.ext(self.t.u32, GLOp::UMin, &[x, m])?
+                    } else {
+                        let xi = self.op(Op::Bitcast, self.t.i32, &[x])?;
+                        let (lo, hi) = (
+                            self.c(self.t.i32, (-32768i32) as u32 as u64),
+                            self.c(self.t.i32, 32767),
+                        );
+                        let c = self.ext(self.t.i32, GLOp::SClamp, &[xi, lo, hi])?;
+                        self.bc_u(c)?
+                    };
+                    let mask = self.u(0xffff);
+                    out[k] = self.bin(Op::BitwiseAnd, v, mask)?;
+                }
+                let c16 = self.u(16);
+                let hi = self.bin(Op::ShiftLeftLogical, out[1], c16)?;
+                wr!(self.bin(Op::BitwiseOr, out[0], hi)?)
+            }
+            "v_ldexp_f32" => {
+                let a = f(self, 0)?;
+                let b = s(self, 1)?;
+                let bi = self.op(Op::Bitcast, self.t.i32, &[b])?;
+                let r = self.ext(self.t.f32, GLOp::Ldexp, &[a, bi])?;
+                let r = self.fout(i, r)?;
+                wr!(r)
+            }
+            "v_bfi_b32" => {
+                let (a, b, c) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                let x = self.bin(Op::BitwiseAnd, a, b)?;
+                let na = self.not(a)?;
+                let y = self.bin(Op::BitwiseAnd, na, c)?;
+                wr!(self.bin(Op::BitwiseOr, x, y)?)
+            }
+            "v_bfrev_b32" => {
+                let a = s(self, 0)?;
+                wr!(self.op(Op::BitReverse, self.t.u32, &[a])?)
+            }
+            "v_ffbl_b32" => {
+                let a = s(self, 0)?;
+                wr!(self.ext(self.t.u32, GLOp::FindILsb, &[a])?)
+            }
+            "v_ffbh_u32" | "v_ffbh_i32" => {
+                let a = s(self, 0)?;
+                let m = if n == "v_ffbh_u32" {
+                    self.ext(self.t.u32, GLOp::FindUMsb, &[a])?
+                } else {
+                    let ai = self.op(Op::Bitcast, self.t.i32, &[a])?;
+                    let r = self.ext(self.t.i32, GLOp::FindSMsb, &[ai])?;
+                    self.bc_u(r)?
+                };
+                // Bit position counted from the MSB; -1 when none.
+                let neg = self.u(u32::MAX);
+                let none = self.bin(Op::IEqual, m, neg)?;
+                let c31 = self.u(31);
+                let p = self.bin(Op::ISub, c31, m)?;
+                wr!(self.sel(self.t.u32, none, neg, p)?)
+            }
+            "v_bcnt_u32_b32" => {
+                let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let c = self.op(Op::BitCount, self.t.u32, &[a])?;
+                wr!(self.bin(Op::IAdd, c, b)?)
+            }
+            "v_alignbit_b32" | "v_alignbyte_b32" => {
+                let (a, b, c) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                let sh = if n == "v_alignbit_b32" {
+                    let m = self.u(31);
+                    self.bin(Op::BitwiseAnd, c, m)?
+                } else {
+                    let (m, c3) = (self.u(3), self.u(3));
+                    let x = self.bin(Op::BitwiseAnd, c, m)?;
+                    self.bin(Op::ShiftLeftLogical, x, c3)?
+                };
+                let lo = self.bin(Op::ShiftRightLogical, b, sh)?;
+                let c32 = self.u(32);
+                let inv = self.bin(Op::ISub, c32, sh)?;
+                let hi = self.bin(Op::ShiftLeftLogical, a, inv)?;
+                let z = self.u(0);
+                let is0 = self.bin(Op::IEqual, sh, z)?;
+                let hi = self.sel(self.t.u32, is0, z, hi)?;
+                wr!(self.bin(Op::BitwiseOr, lo, hi)?)
+            }
+            "v_mul_i32_i24" | "v_mad_i32_i24" | "v_mul_hi_i32_i24" | "v_mul_hi_u32_u24"
+            | "v_mul_hi_i32" => {
+                let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let ext24 = |e: &mut Self, x: Word, signed: bool| -> R<Word> {
+                    let (o, w) = (e.u(0), e.u(24));
+                    if signed {
+                        let xi = e.op(Op::Bitcast, e.t.i32, &[x])?;
+                        let r = e.op(Op::BitFieldSExtract, e.t.i32, &[xi, o, w])?;
+                        e.bc_u(r)
+                    } else {
+                        e.op(Op::BitFieldUExtract, e.t.u32, &[x, o, w])
+                    }
+                };
+                let signed = n.contains("i32");
+                let (a, b) = if n == "v_mul_hi_i32" {
+                    (a, b)
+                } else {
+                    (ext24(self, a, signed)?, ext24(self, b, signed)?)
+                };
+                let r = if n.contains("_hi_") {
+                    let st = self.b.type_struct([self.t.u32, self.t.u32]);
+                    let (x, y, mty) = if signed {
+                        let st_i = self.b.type_struct([self.t.i32, self.t.i32]);
+                        let xi = self.op(Op::Bitcast, self.t.i32, &[a])?;
+                        let yi = self.op(Op::Bitcast, self.t.i32, &[b])?;
+                        (xi, yi, st_i)
+                    } else {
+                        (a, b, st)
+                    };
+                    let m = self.op(
+                        if signed {
+                            Op::SMulExtended
+                        } else {
+                            Op::UMulExtended
+                        },
+                        mty,
+                        &[x, y],
+                    )?;
+                    let et = if signed { self.t.i32 } else { self.t.u32 };
+                    let h = self.b.composite_extract(et, None, m, [1]).map_err(berr)?;
+                    if signed { self.bc_u(h)? } else { h }
+                } else {
+                    let p = self.bin(Op::IMul, a, b)?;
+                    if n == "v_mad_i32_i24" {
+                        let c = s(self, 2)?;
+                        self.bin(Op::IAdd, p, c)?
+                    } else {
+                        p
+                    }
+                };
+                wr!(r)
+            }
+            "v_xad_u32" | "v_xor3_b32" | "v_sad_u32" => {
+                let (a, b, c) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                let r = match n {
+                    "v_xad_u32" => {
+                        let x = self.bin(Op::BitwiseXor, a, b)?;
+                        self.bin(Op::IAdd, x, c)?
+                    }
+                    "v_xor3_b32" => {
+                        let x = self.bin(Op::BitwiseXor, a, b)?;
+                        self.bin(Op::BitwiseXor, x, c)?
+                    }
+                    _ => {
+                        let mx = self.ext(self.t.u32, GLOp::UMax, &[a, b])?;
+                        let mn = self.ext(self.t.u32, GLOp::UMin, &[a, b])?;
+                        let d = self.bin(Op::ISub, mx, mn)?;
+                        self.bin(Op::IAdd, d, c)?
+                    }
+                };
+                wr!(r)
+            }
+            "v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" | "v_cubema_f32" => {
+                let (x, y, z) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                let r = self.cube(n, x, y, z)?;
                 let r = self.fout(i, r)?;
                 wr!(r)
             }
@@ -2293,7 +3033,7 @@ impl<'a> E<'a> {
                 };
                 wr!(self.bin(op, b, sh)?)
             }
-            "v_lshrrev_b64" => {
+            "v_lshrrev_b64" | "v_lshlrev_b64" | "v_ashrrev_i64" => {
                 let a = s(self, 0)?;
                 let lo = self.src(i, 1, 0)?;
                 let hi = self.src(i, 1, 1)?;
@@ -2301,7 +3041,11 @@ impl<'a> E<'a> {
                 let m = self.u(63);
                 let sh = self.bin(Op::BitwiseAnd, a, m)?;
                 let sh64 = self.op(Op::UConvert, self.t.u64, &[sh])?;
-                let r = self.op(Op::ShiftRightLogical, self.t.u64, &[x, sh64])?;
+                let r = match n {
+                    "v_lshlrev_b64" => self.op(Op::ShiftLeftLogical, self.t.u64, &[x, sh64])?,
+                    "v_ashrrev_i64" => self.op(Op::ShiftRightArithmetic, self.t.u64, &[x, sh64])?,
+                    _ => self.op(Op::ShiftRightLogical, self.t.u64, &[x, sh64])?,
+                };
                 let v = self.op(Op::Bitcast, self.t.v2u32, &[r])?;
                 let r0 = self
                     .b
@@ -2649,7 +3393,7 @@ impl<'a> E<'a> {
                 )?;
                 wr!(r)
             }
-            "v_fma_mix_f32" => {
+            "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
                 let Extra::Vop3p {
                     op_sel, op_sel_hi, ..
                 } = i.extra
@@ -2674,7 +3418,19 @@ impl<'a> E<'a> {
                 } else {
                     r
                 };
-                wr!(self.bc_u(r)?)
+                if n == "v_fma_mix_f32" {
+                    wr!(self.bc_u(r)?)
+                }
+                let Operand::Vreg { idx, .. } = i.dst[0] else {
+                    return unsup(i, "fma_mix dst");
+                };
+                let h = self.f2h(r)?;
+                let old = self.rd_v(idx as u32)?;
+                let (o, w) = (
+                    self.u(if n == "v_fma_mixhi_f16" { 16 } else { 0 }),
+                    self.u(16),
+                );
+                wr!(self.op(Op::BitFieldInsert, self.t.u32, &[old, h, o, w])?)
             }
             _ => unsup(i, "VALU"),
         }
@@ -2705,6 +3461,67 @@ impl<'a> E<'a> {
         let lo = self.op(Op::BitFieldUExtract, self.t.u32, &[x, lo_off, c16])?;
         let hi = self.op(Op::BitFieldUExtract, self.t.u32, &[x, hi_off, c16])?;
         self.op(Op::BitFieldInsert, self.t.u32, &[lo, hi, c16, c16])
+    }
+
+    /// AMD cube-map helpers (face id / s / t / 2*major axis).
+    fn cube(&mut self, n: &str, x: Word, y: Word, z: Word) -> R<Word> {
+        let f = self.t.f32;
+        let (ax, ay, az) = (
+            self.ext(f, GLOp::FAbs, &[x])?,
+            self.ext(f, GLOp::FAbs, &[y])?,
+            self.ext(f, GLOp::FAbs, &[z])?,
+        );
+        let b = self.t.bool_;
+        let zge_x = self.op(Op::FOrdGreaterThanEqual, b, &[az, ax])?;
+        let zge_y = self.op(Op::FOrdGreaterThanEqual, b, &[az, ay])?;
+        let zmaj = self.bin(Op::LogicalAnd, zge_x, zge_y)?;
+        let ymaj0 = self.op(Op::FOrdGreaterThanEqual, b, &[ay, ax])?;
+        let nz = self.lnot(zmaj)?;
+        let ymaj = self.bin(Op::LogicalAnd, nz, ymaj0)?;
+        let zero = self.fc(0.0);
+        let neg = |e: &mut Self, v: Word| e.op(Op::FNegate, f, &[v]);
+        let lt0 = |e: &mut Self, v: Word| e.op(Op::FOrdLessThan, b, &[v, zero]);
+        Ok(match n {
+            "v_cubema_f32" => {
+                let m = self.sel(f, ymaj, ay, ax)?;
+                let m = self.sel(f, zmaj, az, m)?;
+                let two = self.fc(2.0);
+                self.bin(Op::FMul, m, two)?
+            }
+            "v_cubeid_f32" => {
+                let (zn, yn, xn) = (lt0(self, z)?, lt0(self, y)?, lt0(self, x)?);
+                let (c0, c1, c2, c3, c4, c5) = (
+                    self.fc(0.0),
+                    self.fc(1.0),
+                    self.fc(2.0),
+                    self.fc(3.0),
+                    self.fc(4.0),
+                    self.fc(5.0),
+                );
+                let fz = self.sel(f, zn, c5, c4)?;
+                let fy = self.sel(f, yn, c3, c2)?;
+                let fx = self.sel(f, xn, c1, c0)?;
+                let r = self.sel(f, ymaj, fy, fx)?;
+                self.sel(f, zmaj, fz, r)?
+            }
+            "v_cubesc_f32" => {
+                let (zn, xn) = (lt0(self, z)?, lt0(self, x)?);
+                let nzv = neg(self, z)?;
+                let nxv = neg(self, x)?;
+                let sz = self.sel(f, zn, nxv, x)?;
+                let sx = self.sel(f, xn, z, nzv)?;
+                let r = self.sel(f, ymaj, x, sx)?;
+                self.sel(f, zmaj, sz, r)?
+            }
+            _ => {
+                let yn = lt0(self, y)?;
+                let nyv = neg(self, y)?;
+                let nzv = neg(self, z)?;
+                let ty = self.sel(f, yn, nzv, z)?;
+                let r = self.sel(f, ymaj, ty, nyv)?;
+                self.sel(f, zmaj, nyv, r)?
+            }
+        })
     }
 
     fn cvt_f2i(&mut self, a: Word, signed: bool) -> R<Word> {
@@ -2747,7 +3564,9 @@ pub(crate) fn f16_bits(x: f32) -> u16 {
 pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
     let hw = &fe.accc.hw;
     let wave64 = !hw.wave32();
-    if hw.threads[1] != 1 || hw.threads[2] != 1 || hw.rsrc2.tidig_comp_cnt != 0 {
+    let gfx_if = fe.graphics.clone();
+    let graphics = gfx_if.is_some();
+    if !graphics && (hw.threads[1] != 1 || hw.threads[2] != 1 || hw.rsrc2.tidig_comp_cnt != 0) {
         return Err(EmitError::Unsupported {
             offset: 0,
             what: "multi-dimensional thread ids".into(),
@@ -2827,30 +3646,51 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
         ptr_img_u32_texel: b.type_pointer(None, StorageClass::Image, u32t),
     };
 
-    // Push constants: { uint user[16]; uint64_t table_window; uint64_t va_map; }
-    let c16 = b.constant_bit32(u32t, abi::MAX_USER_SGPRS as u32);
-    let arr16 = b.type_array(u32t, c16);
-    b.decorate(arr16, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
-    let pc_struct = b.type_struct([arr16, u64t, u64t]);
+    // Push constants. Compute: { uint user[16]; uint64_t table_window; uint64_t va_map; }
+    // Graphics: { uint64_t table_window; uint64_t va_map; uint user[48]; } (abi.rs).
+    let (pc_struct, m_user, m_window) = if graphics {
+        let cn = b.constant_bit32(u32t, 2 * abi::GFX_MAX_USER_SGPRS as u32);
+        let arr = b.type_array(u32t, cn);
+        b.decorate(arr, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
+        let st = b.type_struct([u64t, u64t, arr]);
+        for (m, off) in [
+            (0, abi::GFX_PC_TABLE_WINDOW),
+            (1, abi::GFX_PC_VA_MAP),
+            (2, abi::GFX_PC_USER),
+        ] {
+            b.member_decorate(st, m, Decoration::Offset, [SOp::LiteralBit32(off)]);
+        }
+        (st, 2u32, 0u32)
+    } else {
+        let c16 = b.constant_bit32(u32t, abi::MAX_USER_SGPRS as u32);
+        let arr16 = b.type_array(u32t, c16);
+        b.decorate(arr16, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
+        let st = b.type_struct([arr16, u64t, u64t]);
+        for (m, off) in [
+            (0, abi::PC_USER_SGPRS),
+            (1, abi::PC_TABLE_WINDOW),
+            (2, abi::PC_VA_MAP),
+        ] {
+            b.member_decorate(st, m, Decoration::Offset, [SOp::LiteralBit32(off)]);
+        }
+        (st, 0u32, 1u32)
+    };
     b.decorate(pc_struct, Decoration::Block, []);
-    for (m, off) in [
-        (0, abi::PC_USER_SGPRS),
-        (1, abi::PC_TABLE_WINDOW),
-        (2, abi::PC_VA_MAP),
-    ] {
-        b.member_decorate(pc_struct, m, Decoration::Offset, [SOp::LiteralBit32(off)]);
-    }
     let _ = (t.ptr_in_v3u32, t.v3u32);
     let pc_ptr = b.type_pointer(None, StorageClass::PushConstant, pc_struct);
     let pcv = b.variable(pc_ptr, None, StorageClass::PushConstant, None);
 
-    // LDS.
+    // LDS (compute only; graphics stages have no workgroup memory).
     let lds_bytes = hw.rsrc2.lds_bytes();
     let lds_dwords = (lds_bytes / 4).max(1);
-    let cl = b.constant_bit32(u32t, lds_dwords);
-    let lds_arr = b.type_array(u32t, cl);
-    let lds_ptr = b.type_pointer(None, StorageClass::Workgroup, lds_arr);
-    let lds = b.variable(lds_ptr, None, StorageClass::Workgroup, None);
+    let lds = if graphics {
+        0
+    } else {
+        let cl = b.constant_bit32(u32t, lds_dwords);
+        let lds_arr = b.type_array(u32t, cl);
+        let lds_ptr = b.type_pointer(None, StorageClass::Workgroup, lds_arr);
+        b.variable(lds_ptr, None, StorageClass::Workgroup, None)
+    };
 
     // Bindless arrays.
     let mut imgs = [0; 3];
@@ -2875,15 +3715,20 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
     let ra = b.type_runtime_array(sampler);
     let p = b.type_pointer(None, StorageClass::UniformConstant, ra);
     let samplers_var = b.variable(p, None, StorageClass::UniformConstant, None);
+    let (sset, sbind) = if graphics {
+        (abi::GFX_SAMPLER_SET, abi::GFX_SAMPLER_BINDING)
+    } else {
+        (abi::SET, abi::BINDING_SAMPLERS)
+    };
     b.decorate(
         samplers_var,
         Decoration::DescriptorSet,
-        [SOp::LiteralBit32(abi::SET)],
+        [SOp::LiteralBit32(sset)],
     );
     b.decorate(
         samplers_var,
         Decoration::Binding,
-        [SOp::LiteralBit32(abi::BINDING_SAMPLERS)],
+        [SOp::LiteralBit32(sbind)],
     );
 
     // Built-ins.
@@ -2893,8 +3738,21 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
         v
     };
     let bi_sid = mk_in(&mut b, t.ptr_in_u32, BuiltIn::SubgroupLocalInvocationId);
-    let bi_sgid = mk_in(&mut b, t.ptr_in_u32, BuiltIn::SubgroupId);
-    let bi_wg = mk_in(&mut b, t.ptr_in_v3u32, BuiltIn::WorkgroupId);
+    if gfx_if
+        .as_ref()
+        .is_some_and(|g| g.stage == crate::translator::Stage::Pixel)
+    {
+        // Integer fragment inputs (built-ins included) must be Flat.
+        b.decorate(bi_sid, Decoration::Flat, []);
+    }
+    let (bi_sgid, bi_wg) = if graphics {
+        (0, 0)
+    } else {
+        (
+            mk_in(&mut b, t.ptr_in_u32, BuiltIn::SubgroupId),
+            mk_in(&mut b, t.ptr_in_v3u32, BuiltIn::WorkgroupId),
+        )
+    };
 
     let fnty = b.type_function(void, []);
     let fid = b
@@ -2903,12 +3761,23 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
     b.begin_block(None).map_err(berr)?;
 
     // Register variables.
-    let max_v = max_vgpr(&fe.insts).max(1);
+    let mut max_v = max_vgpr(&fe.insts).max(1);
+    if let Some(g) = &gfx_if {
+        if let Some(vs) = &g.vs {
+            max_v = max_v.max(4);
+            for f in &vs.fetch {
+                max_v = max_v.max(f.vgpr as usize + f.ncomp as usize);
+            }
+        }
+        if let Some(ps) = &g.ps {
+            max_v = max_v.max(gfx::ps_vgpr_count(ps.input_ena) as usize);
+        }
+    }
     let s: Vec<Word> = (0..128)
         .map(|_| b.variable(t.ptr_fn_u32, None, StorageClass::Function, None))
         .collect();
     let scc = b.variable(t.ptr_fn_u32, None, StorageClass::Function, None);
-    let halves = if wave64 { 2 } else { 1 };
+    let halves = if wave64 && !graphics { 2 } else { 1 };
     let mut v: [Vec<Word>; 2] = [vec![], vec![]];
     for hv in v.iter_mut().take(halves) {
         *hv = (0..max_v)
@@ -2949,12 +3818,24 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
         samplers: vec![],
         cur: 0,
         cur_label: 0,
+        halves,
+        narrow: wave64 && graphics,
+        opts,
+        gfx: None,
+        img_vars: HashMap::new(),
+        sampler_heap_var: 0,
     };
 
     // Entry: load built-ins / push constants, initialise registers.
     let sid = e.b.load(u32t, None, bi_sid, None, vec![]).map_err(berr)?;
-    let sgid = e.b.load(u32t, None, bi_sgid, None, vec![]).map_err(berr)?;
-    let wg = e.b.load(v3u32, None, bi_wg, None, vec![]).map_err(berr)?;
+    let (sgid, wg) = if graphics {
+        (0, 0)
+    } else {
+        (
+            e.b.load(u32t, None, bi_sgid, None, vec![]).map_err(berr)?,
+            e.b.load(v3u32, None, bi_wg, None, vec![]).map_err(berr)?,
+        )
+    };
     e.sid = sid;
     e.lane = sid;
     let zero = e.u(0);
@@ -2968,11 +3849,28 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
         }
     }
     let pc_u32 = e.t.ptr_pc_u32;
-    let c0 = e.u(0);
-    for k in 0..abi::MAX_USER_SGPRS {
-        let ck = e.u(k as u32);
+    let cu = e.u(m_user);
+    let (nuser, ubase) = match &gfx_if {
+        None => (abi::MAX_USER_SGPRS, 0),
+        Some(g) => (
+            abi::GFX_MAX_USER_SGPRS,
+            if g.stage == crate::translator::Stage::Pixel {
+                abi::GFX_PS_USER_BASE
+            } else {
+                0
+            },
+        ),
+    };
+    if hw.rsrc2.user_sgpr as usize > nuser {
+        return Err(EmitError::Unsupported {
+            offset: 0,
+            what: format!("{} user SGPRs (ABI maximum {nuser})", hw.rsrc2.user_sgpr),
+        });
+    }
+    for k in 0..nuser {
+        let ck = e.u((ubase + k) as u32);
         let p =
-            e.b.access_chain(pc_u32, None, pcv, [c0, ck])
+            e.b.access_chain(pc_u32, None, pcv, [cu, ck])
                 .map_err(berr)?;
         let val = e.b.load(u32t, None, p, None, vec![]).map_err(berr)?;
         e.user.push(val);
@@ -2980,12 +3878,15 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
             e.st(e.s[k], val)?;
         }
     }
-    let c1 = e.u(1);
+    let c1 = e.u(m_window);
     let pw =
         e.b.access_chain(e.t.ptr_pc_u64, None, pcv, [c1])
             .map_err(berr)?;
     e.window = e.b.load(u64t, None, pw, None, vec![]).map_err(berr)?;
     for (axis, sg) in hw.rsrc2.system_sgprs().tgid.iter().enumerate() {
+        if graphics {
+            break;
+        }
         if let Some(sg) = sg {
             let x =
                 e.b.composite_extract(u32t, None, wg, [axis as u32])
@@ -2993,19 +3894,27 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
             e.st(e.s[*sg as usize], x)?;
         }
     }
-    // EXEC = all lanes; v0 = thread id within the workgroup.
-    let all = e.u(u32::MAX);
-    e.st(e.s[sreg::EXEC_LO as usize], all)?;
-    if wave64 {
-        e.st(e.s[sreg::EXEC_HI as usize], all)?;
-    }
-    let wsz = e.u(wave);
-    let wbase = e.bin(Op::IMul, sgid, wsz)?;
-    for h in 0..halves {
-        let off = e.u(32 * h as u32);
-        let l = e.bin(Op::IAdd, sid, off)?;
-        let tid = e.bin(Op::IAdd, wbase, l)?;
-        e.st(e.v[h][0], tid)?;
+    if let Some(g) = &gfx_if {
+        // EXEC = the invocations present in the subgroup.
+        let t_ = e.bool_c(true);
+        let all = e.ballot(t_)?;
+        e.st(e.s[sreg::EXEC_LO as usize], all)?;
+        e.gfx_setup(g)?;
+    } else {
+        // EXEC = all lanes; v0 = thread id within the workgroup.
+        let all = e.u(u32::MAX);
+        e.st(e.s[sreg::EXEC_LO as usize], all)?;
+        if wave64 {
+            e.st(e.s[sreg::EXEC_HI as usize], all)?;
+        }
+        let wsz = e.u(wave);
+        let wbase = e.bin(Op::IMul, sgid, wsz)?;
+        for h in 0..halves {
+            let off = e.u(32 * h as u32);
+            let l = e.bin(Op::IAdd, sid, off)?;
+            let tid = e.bin(Op::IAdd, wbase, l)?;
+            e.st(e.v[h][0], tid)?;
+        }
     }
     let c0u = e.u(0);
     e.st(e.pc, c0u)?;
@@ -3051,11 +3960,45 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
     e.b.ret().map_err(berr)?;
     e.b.end_function().map_err(berr)?;
 
-    let local = hw.threads[0] as u32 / if wave64 { 2 } else { 1 };
-    let mut iface = vec![pcv, lds, bi_sid, bi_sgid, bi_wg, samplers_var];
+    let local = hw.threads[0] as u32 / if wave64 && !graphics { 2 } else { 1 };
+    let mut iface = vec![pcv, bi_sid, samplers_var];
     iface.extend(imgs);
-    e.b.entry_point(ExecutionModel::GLCompute, fid, "main", iface);
-    e.b.execution_mode(fid, ExecutionMode::LocalSize, [local, 1, 1]);
+    let (stage, io) = match e.gfx.take() {
+        None => {
+            iface.extend([lds, bi_sgid, bi_wg]);
+            e.b.entry_point(ExecutionModel::GLCompute, fid, "main", iface);
+            e.b.execution_mode(fid, ExecutionMode::LocalSize, [local, 1, 1]);
+            (ModuleStage::Compute, vec![])
+        }
+        Some(g) => {
+            iface.extend(g.iface.iter().copied());
+            iface.extend(e.img_vars.values().map(|v| v.0));
+            if e.sampler_heap_var != 0 {
+                iface.push(e.sampler_heap_var);
+            }
+            if g.stage == crate::translator::Stage::Vertex {
+                e.b.capability(Capability::DrawParameters);
+                if g.clip.is_some() {
+                    e.b.capability(Capability::ClipDistance);
+                }
+                if g.cull.is_some() {
+                    e.b.capability(Capability::CullDistance);
+                }
+                e.b.entry_point(ExecutionModel::Vertex, fid, "main", iface);
+                (ModuleStage::Vertex, g.io)
+            } else {
+                if g.uses_demote {
+                    e.b.capability(Capability::DemoteToHelperInvocation);
+                }
+                e.b.entry_point(ExecutionModel::Fragment, fid, "main", iface);
+                e.b.execution_mode(fid, ExecutionMode::OriginUpperLeft, []);
+                if g.depth.is_some() {
+                    e.b.execution_mode(fid, ExecutionMode::DepthReplacing, []);
+                }
+                (ModuleStage::Fragment, g.io)
+            }
+        }
+    };
     if opts.ftz32 {
         e.b.execution_mode(fid, ExecutionMode::DenormFlushToZero, [32]);
     }
@@ -3068,8 +4011,10 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
         subgroup_size: 32,
         wave_size: wave,
         lanes_per_invocation: halves as u32,
-        lds_bytes,
+        lds_bytes: if graphics { 0 } else { lds_bytes },
         samplers,
+        stage,
+        io,
     })
 }
 
@@ -3155,8 +4100,8 @@ mod tests {
 
     #[test]
     fn unsupported_is_reported_not_skipped() {
-        // v_sin_f32 v0, v1 (not implemented by the emitter) ; s_endpgm
-        let fspx = build_fspx(&[1; 16], &[0x7e00_6b01, 0xbf81_0000], true);
+        // v_movrels_b32 v0, v1 (not implemented by the emitter) ; s_endpgm
+        let fspx = build_fspx(&[1; 16], &[0x7e00_8701, 0xbf81_0000], true);
         let blob = build(&[(b"ACCC", &fspx)]);
         let c = Container::parse(&blob).unwrap();
         let fe = crate::translator::frontend(&c).unwrap();

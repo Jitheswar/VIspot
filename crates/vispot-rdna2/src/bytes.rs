@@ -79,6 +79,10 @@ impl<'a> Le<'a> {
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    pub fn u64(&self, offset: usize) -> Result<u64, ParseError> {
+        Ok(self.u32(offset)? as u64 | (self.u32(offset + 4)? as u64) << 32)
+    }
+
     pub fn invalid(&self, value: u64) -> ParseError {
         ParseError::Invalid {
             what: self.what,

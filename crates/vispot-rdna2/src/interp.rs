@@ -1348,6 +1348,17 @@ impl Ctx<'_> {
                     let d = ftz(f32::from_bits(w.v[idx as usize][l]));
                     vec![Self::fout(i, f(0).mul_add(f(1), d))]
                 }
+                // Unfused: the product is rounded to f32 before the add.
+                "v_mad_f32" | "v_madmk_f32" | "v_madak_f32" => {
+                    vec![Self::fout(i, ftz(f(0) * f(1)) + f(2))]
+                }
+                "v_mac_f32" => {
+                    let Operand::Vreg { idx, .. } = i.dst[0] else {
+                        return unsup(i, "mac");
+                    };
+                    let d = ftz(f32::from_bits(w.v[idx as usize][l]));
+                    vec![Self::fout(i, ftz(f(0) * f(1)) + d)]
+                }
                 "v_med3_f32" => {
                     let (a, b, c) = (f(0), f(1), f(2));
                     vec![Self::fout(i, a.min(b).max(a.max(b).min(c)))]

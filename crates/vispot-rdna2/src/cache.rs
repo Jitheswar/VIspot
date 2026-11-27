@@ -9,7 +9,7 @@
 //! treated as misses.
 
 use crate::abi::{SamplerDesc, TRANSLATOR_ABI};
-use crate::spirv::{EmitOptions, Emitted};
+use crate::spirv::{EmitOptions, Emitted, IoVar, ModuleStage};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -53,8 +53,13 @@ impl ShaderCache {
 
     pub fn key(hash: &[u8; 16], opts: EmitOptions) -> String {
         let h: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        let rt = if opts.rt_uint | opts.rt_sint != 0 {
+            format!("-rt{:02x}{:02x}", opts.rt_uint, opts.rt_sint)
+        } else {
+            String::new()
+        };
         format!(
-            "{h}-abi{TRANSLATOR_ABI}-v{}-ftz{}",
+            "{h}-abi{TRANSLATOR_ABI}-v{}-ftz{}{rt}",
             env!("CARGO_PKG_VERSION"),
             opts.ftz32 as u8
         )
@@ -88,6 +93,8 @@ impl ShaderCache {
             lanes_per_invocation: 0,
             lds_bytes: 0,
             samplers: vec![],
+            stage: Default::default(),
+            io: vec![],
         };
         let mut checksum = None;
         for line in text.lines() {
@@ -108,6 +115,14 @@ impl ShaderCache {
                 "wave" => e.wave_size = v.parse().ok()?,
                 "lanes" => e.lanes_per_invocation = v.parse().ok()?,
                 "lds" => e.lds_bytes = v.parse().ok()?,
+                "stage" => {
+                    e.stage = match v {
+                        "vertex" => ModuleStage::Vertex,
+                        "fragment" => ModuleStage::Fragment,
+                        _ => ModuleStage::Compute,
+                    }
+                }
+                "io" => e.io.push(IoVar::decode(v)?),
                 "sampler" => {
                     let n = nums(v)?;
                     e.samplers.push(SamplerDesc::decode([
@@ -147,6 +162,14 @@ impl ShaderCache {
             e.lanes_per_invocation,
             e.lds_bytes
         );
+        m.push_str(match e.stage {
+            ModuleStage::Compute => "stage=compute\n",
+            ModuleStage::Vertex => "stage=vertex\n",
+            ModuleStage::Fragment => "stage=fragment\n",
+        });
+        for io in &e.io {
+            m.push_str(&format!("io={}\n", io.encode()));
+        }
         for s in &e.samplers {
             m.push_str(&format!(
                 "sampler={},{},{},{}\n",
@@ -171,6 +194,16 @@ mod tests {
             lanes_per_invocation: 2,
             lds_bytes: 512,
             samplers: vec![SamplerDesc::decode([0x3092, 0x00ff_f000, 0x1850_0000, 0])],
+            stage: ModuleStage::Fragment,
+            io: vec![IoVar {
+                kind: crate::spirv::IoKind::PixelInput,
+                location: 3,
+                mask: 0xf,
+                ty: crate::spirv::IoType::Float,
+                interp: crate::spirv::Interp::NoPerspective,
+                centroid: true,
+                sample: false,
+            }],
         }
     }
 
@@ -178,8 +211,20 @@ mod tests {
     fn round_trip_and_invalidation() {
         let dir = crate::test_tmp("rdna2-cache");
         let c = ShaderCache::open(&dir).unwrap();
-        let k1 = ShaderCache::key(&[7; 16], EmitOptions { ftz32: true });
-        let k2 = ShaderCache::key(&[7; 16], EmitOptions { ftz32: false });
+        let k1 = ShaderCache::key(
+            &[7; 16],
+            EmitOptions {
+                ftz32: true,
+                ..Default::default()
+            },
+        );
+        let k2 = ShaderCache::key(
+            &[7; 16],
+            EmitOptions {
+                ftz32: false,
+                ..Default::default()
+            },
+        );
         assert_ne!(k1, k2);
         assert!(c.get(&k1).is_none());
         c.put(&k1, &sample()).unwrap();

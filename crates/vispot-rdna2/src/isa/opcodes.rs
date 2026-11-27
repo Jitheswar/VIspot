@@ -88,7 +88,9 @@ table!(VOP2:
     10 => "v_mul_hi_i32_i24", 11 => "v_mul_u32_u24", 12 => "v_mul_hi_u32_u24", 13 => "v_dot4c_i32_i8",
     15 => "v_min_f32", 16 => "v_max_f32", 17 => "v_min_i32", 18 => "v_max_i32", 19 => "v_min_u32",
     20 => "v_max_u32", 22 => "v_lshrrev_b32", 24 => "v_ashrrev_i32", 26 => "v_lshlrev_b32",
-    27 => "v_and_b32", 28 => "v_or_b32", 29 => "v_xor_b32", 30 => "v_xnor_b32", 37 => "v_add_nc_u32",
+    27 => "v_and_b32", 28 => "v_or_b32", 29 => "v_xor_b32", 30 => "v_xnor_b32",
+    // gfx10.1 multiply-add family, removed on gfx1030 but used by Scarlett title shaders.
+    31 => "v_mac_f32", 32 => "v_madmk_f32", 33 => "v_madak_f32", 37 => "v_add_nc_u32",
     38 => "v_sub_nc_u32", 39 => "v_subrev_nc_u32", 40 => "v_add_co_ci_u32", 41 => "v_sub_co_ci_u32",
     42 => "v_subrev_co_ci_u32", 43 => "v_fmac_f32", 44 => "v_fmamk_f32", 45 => "v_fmaak_f32",
     47 => "v_cvt_pkrtz_f16_f32", 50 => "v_add_f16", 51 => "v_sub_f16", 52 => "v_subrev_f16",
@@ -121,6 +123,7 @@ table!(VOP1:
 /// Native VOP3 opcodes: (opcode, name, source count, supports op_sel).
 pub const VOP3: &[(u16, &str, u8, bool)] = &[
     (0x140, "v_fma_legacy_f32", 3, false),
+    (0x141, "v_mad_f32", 3, false), // gfx10.1 / Scarlett
     (0x142, "v_mad_i32_i24", 3, false),
     (0x143, "v_mad_u32_u24", 3, false),
     (0x144, "v_cubeid_f32", 3, false),

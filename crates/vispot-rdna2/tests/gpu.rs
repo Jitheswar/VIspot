@@ -881,7 +881,14 @@ fn fidelityfx_gpu_matches_cpu_interpreter() {
             continue;
         }
         let fe = vispot_rdna2::translator::frontend(&s.located.container).unwrap();
-        let m = emit(&fe, EmitOptions { ftz32: gpu.ftz32 }).unwrap();
+        let m = emit(
+            &fe,
+            EmitOptions {
+                ftz32: gpu.ftz32,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         // Two constant-buffer fills (structured small values, random small
         // values); a fill the CPU reference cannot finish within budget is skipped.
         let modes: &[u32] = if fe.accc.hw.threads[0] == 256 && !fe.accc.hw.wave32() {

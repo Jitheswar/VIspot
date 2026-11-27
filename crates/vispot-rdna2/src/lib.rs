@@ -28,13 +28,16 @@ pub mod cfg;
 pub mod corpus;
 pub mod dxbc;
 pub mod dxil;
+pub mod fssm;
 pub mod interp;
 pub mod ir;
 pub mod isa;
 pub mod psv0;
 pub mod resources;
 pub mod rts0;
+pub mod sig;
 pub mod spirv;
+pub mod title;
 pub mod translator;
 
 mod bytes;
