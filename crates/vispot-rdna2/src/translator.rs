@@ -293,10 +293,26 @@ fn translate_graphics(
         (Some(c), Some(k)) => c.get(k),
         _ => None,
     };
+    let mut bindings = p.bindings.clone();
     let (emitted, relocations) = match hit {
         Some(e) => (e, vec![]),
         None => {
             let fe = graphics_frontend(&p)?;
+            if hybrid {
+                // FSSM can describe root bindings the stage never reads.
+                // Only require a title argument for a live input SGPR.
+                let live = crate::ir::liveness(&fe.cfg, &fe.insts, !p.interface.wave32);
+                if let Some(entry) = live.live_in.first() {
+                    bindings.retain(|b| {
+                        b.kind == 0x401
+                            || (0..b.dwords.max(1)).any(|d| {
+                                b.user_sgpr
+                                    .checked_add(d)
+                                    .is_some_and(|reg| entry.contains(&crate::ir::Reg::S(reg)))
+                            })
+                    });
+                }
+            }
             let (e, relocations) = match vkd3d {
                 Some((root, layout)) => {
                     let psv = c
@@ -325,7 +341,7 @@ fn translate_graphics(
             emitted,
             stage: p.interface.stage,
             user_sgprs: p.user_sgprs,
-            bindings: p.bindings.clone(),
+            bindings,
             hash: p.hash,
             vertex_fetch: p.interface.vs.as_ref().is_some_and(|v| v.fetch_shader),
         },
