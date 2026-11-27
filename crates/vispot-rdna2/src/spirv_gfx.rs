@@ -684,7 +684,10 @@ impl<'a> E<'a> {
                     {
                         (cv, d - nclip)
                     } else {
-                        return unsup(i, "clip/cull distance export beyond the signature");
+                        // Not clip/cull data the signature declares: either
+                        // unused by the clipper or the misc vector (point
+                        // size / layer / viewport index), which is dropped.
+                        continue;
                     };
                     stores.push((var, IoType::Float, k, *v));
                 }

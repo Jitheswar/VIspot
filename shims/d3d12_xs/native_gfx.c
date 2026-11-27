@@ -102,6 +102,26 @@ void ngfx_record(ID3D12Device *dev, uint32_t serial, const uint64_t q[13]) {
         g->state_len = (uint32_t)q[2];
     }
     if (q[3] && q[4] == sizeof g->iface) memcpy(g->iface, (const void *)(uintptr_t)q[3], sizeof g->iface);
+    if (g->state_len && GetEnvironmentVariableA("VISPOT_NATIVE_STATE_DUMP", NULL, 0)) {
+        /* RE aid: each distinct register block once (title metadata, no code). */
+        static uint64_t seen[1024];
+        static volatile LONG nseen;
+        static SRWLOCK lk = SRWLOCK_INIT;
+        uint64_t hsh = 1469598103934665603ull;
+        for (uint32_t i = 0; i < g->state_len; i++) hsh = (hsh ^ g->state[i]) * 1099511628211ull;
+        int fresh = 1;
+        AcquireSRWLockExclusive(&lk);
+        for (LONG i = 0; i < nseen && fresh; i++) fresh = seen[i] != hsh;
+        if (fresh && nseen < 1024) seen[nseen++] = hsh; else fresh = 0;
+        ReleaseSRWLockExclusive(&lk);
+        if (fresh) {
+            char line[1000];
+            int o = 0;
+            for (uint32_t i = 0; i + 4 <= g->state_len && o < (int)sizeof line - 10; i += 4)
+                o += snprintf(line + o, sizeof line - o, "%08x ", *(const uint32_t *)(g->state + i));
+            vs_log("d3d12_xs: nstate %u %x ps=%d: %s", serial, g->state_len, q[5] != 0, line);
+        }
+    }
     /* q[9..10] VS code, q[5..6] PS code (analysis/native-pso.md). */
     g->has[0] = q[9] && q[10] && ngfx_code_digest(q[9], q[10], g->digest[0]);
     g->has[1] = q[5] && q[6] && ngfx_code_digest(q[5], q[6], g->digest[1]);
@@ -156,6 +176,57 @@ void ngfx_decode_blend(uint32_t cb, D3D12_RENDER_TARGET_BLEND_DESC *rt) {
     rt->SrcBlendAlpha = blend_factor(sep ? cb >> 16 & 0x1f : cb & 0x1f, 1);
     rt->BlendOpAlpha = blend_op(sep ? cb >> 21 & 7 : cb >> 5 & 7);
     rt->DestBlendAlpha = blend_factor(sep ? cb >> 24 & 0x1f : cb >> 8 & 0x1f, 1);
+}
+
+/* Register block (0x17c..0x194 bytes; the fixed part up to +0xf0 is common):
+ *   +0xa0 PA_SU_SC_MODE_CNTL   [0] cull front [1] cull back [2] FACE (0 = CCW front)
+ *   +0xb8 DB_DEPTH_CONTROL     [0] stencil [1] Z [2] Z write [3] depth bounds [6:4] Z func
+ *                              [7] back-face stencil [10:8] stencil func [22:20] back func
+ *   +0xbc DB_STENCILCONTROL    fail/zpass/zfail, then the back-face triple (4 bits each)
+ *   +0xc0 DB_STENCIL_REF_MASK  [15:8] read mask [23:16] write mask (+0xc4: back face)
+ *   +0xcc CB_TARGET_MASK       4 bits per MRT (R G B A)
+ *   +0xd0 CB_BLEND0..7_CONTROL
+ * AMD compare functions (NEVER..ALWAYS) are D3D12_COMPARISON_FUNC - 1. */
+static D3D12_STENCIL_OP stencil_op(uint32_t op) {
+    switch (op & 15) {
+    case 0: return D3D12_STENCIL_OP_KEEP;
+    case 1: return D3D12_STENCIL_OP_ZERO;
+    case 2: case 3: case 4: return D3D12_STENCIL_OP_REPLACE; /* ONES has no D3D12 form */
+    case 5: return D3D12_STENCIL_OP_INCR_SAT;
+    case 6: return D3D12_STENCIL_OP_DECR_SAT;
+    case 7: return D3D12_STENCIL_OP_INVERT;
+    case 8: return D3D12_STENCIL_OP_INCR;
+    case 9: return D3D12_STENCIL_OP_DECR;
+    default: return D3D12_STENCIL_OP_KEEP;
+    }
+}
+int ngfx_decode_state(const uint32_t *st, uint32_t len, D3D12_RASTERIZER_DESC *raster, D3D12_DEPTH_STENCIL_DESC1 *ds,
+                      UINT8 write_mask[8]) {
+    *raster = (D3D12_RASTERIZER_DESC){.FillMode = D3D12_FILL_MODE_SOLID, .CullMode = D3D12_CULL_MODE_NONE,
+                                      .DepthClipEnable = TRUE};
+    memset(ds, 0, sizeof *ds);
+    for (int i = 0; i < 8; i++) write_mask[i] = D3D12_COLOR_WRITE_ENABLE_ALL;
+    if (len < 0xf0) return 0;
+    uint32_t sc = st[0xa0 / 4], dc = st[0xb8 / 4], sx = st[0xbc / 4], rm = st[0xc0 / 4], tm = st[0xcc / 4];
+    int front = sc & 1, back = sc >> 1 & 1;
+    raster->CullMode = front && !back ? D3D12_CULL_MODE_FRONT : back && !front ? D3D12_CULL_MODE_BACK
+                                                                              : D3D12_CULL_MODE_NONE;
+    raster->FrontCounterClockwise = !(sc >> 2 & 1);
+    ds->DepthEnable = dc >> 1 & 1;
+    ds->DepthWriteMask = dc >> 2 & 1 ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+    ds->DepthFunc = (D3D12_COMPARISON_FUNC)((dc >> 4 & 7) + 1);
+    ds->DepthBoundsTestEnable = dc >> 3 & 1;
+    ds->StencilEnable = dc & 1;
+    ds->StencilReadMask = (UINT8)(rm >> 8);
+    ds->StencilWriteMask = (UINT8)(rm >> 16);
+    const int bf = dc >> 7 & 1;
+    ds->FrontFace = (D3D12_DEPTH_STENCILOP_DESC){stencil_op(sx), stencil_op(sx >> 8), stencil_op(sx >> 4),
+                                                 (D3D12_COMPARISON_FUNC)((dc >> 8 & 7) + 1)};
+    ds->BackFace = bf ? (D3D12_DEPTH_STENCILOP_DESC){stencil_op(sx >> 12), stencil_op(sx >> 20), stencil_op(sx >> 16),
+                                                     (D3D12_COMPARISON_FUNC)((dc >> 20 & 7) + 1)}
+                      : ds->FrontFace;
+    for (int i = 0; i < 8; i++) write_mask[i] = (UINT8)(tm >> (4 * i) & 15);
+    return 1;
 }
 
 /* Interface block (0xbc): u32 count at +0x4c, then per element
@@ -218,8 +289,8 @@ static int prepare(ngfx *g) {
     }
     g->blend.IndependentBlendEnable = TRUE;
     const uint32_t *st = (const uint32_t *)g->state;
-    for (int i = 0; i < 8; i++) /* CB_BLEND0..7_CONTROL at +0xd0 (0x184-byte register block) */
-        ngfx_decode_blend(g->state_len == 0x184 ? st[0xd0 / 4 + i] : 0, &g->blend.RenderTarget[i]);
+    for (int i = 0; i < 8; i++) /* CB_BLEND0..7_CONTROL at +0xd0 (common to all block sizes) */
+        ngfx_decode_blend(g->state_len >= 0xf0 ? st[0xd0 / 4 + i] : 0, &g->blend.RenderTarget[i]);
     return 1;
 }
 
@@ -263,9 +334,23 @@ ID3D12PipelineState *ngfx_resolve(uint32_t serial, UINT nrt, const DXGI_FORMAT r
         }
     }
     x.sample_mask = UINT_MAX;
-    x.raster = (D3D12_RASTERIZER_DESC){.FillMode = D3D12_FILL_MODE_SOLID, .CullMode = D3D12_CULL_MODE_NONE,
-                                       .DepthClipEnable = TRUE};
-    /* depth_stencil1 zero: depth and stencil off. */
+    D3D12_DEPTH_STENCIL_DESC1 ds;
+    UINT8 wm[8];
+    ngfx_decode_state((const uint32_t *)g->state, g->state_len, &x.raster, &ds, wm);
+    if (GetEnvironmentVariableA("VISPOT_NATIVE_SAFE_STATE", NULL, 0)) {
+        /* A/B debugging: no cull, depth/stencil off, all channels written. */
+        x.raster.CullMode = D3D12_CULL_MODE_NONE;
+        memset(&ds, 0, sizeof ds);
+        memset(wm, D3D12_COLOR_WRITE_ENABLE_ALL, sizeof wm);
+    }
+    if (!dsv) { /* no depth/stencil target bound: the tests cannot apply */
+        ds.DepthEnable = ds.StencilEnable = ds.DepthBoundsTestEnable = FALSE;
+        ds.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    }
+    _Static_assert(sizeof ds == sizeof x.depth_stencil1, "DEPTH_STENCIL_DESC1");
+    memcpy(x.depth_stencil1, &ds, sizeof ds);
+    for (int i = 0; i < 8; i++)
+        if (!GetEnvironmentVariableA("VISPOT_NATIVE_BLEND_DEBUG", NULL, 0)) x.blend.RenderTarget[i].RenderTargetWriteMask = wm[i];
     x.samples.Count = 1;
     x.input_layout = (D3D12_INPUT_LAYOUT_DESC){g->el, g->nel};
     x.topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
@@ -328,59 +413,114 @@ static void rect_corner(DXGI_FORMAT fmt, const uint8_t *v0, const uint8_t *v1, c
     }
 }
 
-UINT ngfx_expand_rects(uint32_t serial, const D3D12_VERTEX_BUFFER_VIEW *vb, UINT count, UINT first,
-                       D3D12_VERTEX_BUFFER_VIEW *out) {
-    ngfx *g = ng && serial < NGFX_MAX ? ng[serial] : NULL;
-    if (!g || g->prepared <= 0 || !vb || !vb->BufferLocation || !vb->StrideInBytes || count < 3 || !ng_dev) return 0;
-    UINT stride = vb->StrideInBytes, rects = count / 3;
-    for (UINT i = 0; i < g->nel; i++)
-        if (g->el[i].InputSlot != 0 || g->el[i].InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA) return 0;
-    uint64_t src_bytes = (uint64_t)(first + 3 * rects) * stride, need = (uint64_t)6 * rects * stride;
-    if (src_bytes > vb->SizeInBytes || need > RECT_RING_BYTES / 4) return 0;
-    MEMORY_BASIC_INFORMATION mbi;
-    const uint8_t *src = (const uint8_t *)(uintptr_t)vb->BufferLocation;
-    if (!VirtualQuery(src, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
-        (const uint8_t *)mbi.BaseAddress + mbi.RegionSize < src + src_bytes)
+static int rect_ring_ready(void) {
+    if (rect_map) return 1;
+    if (!ng_dev) return 0;
+    const D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_UPLOAD};
+    const D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = RECT_RING_BYTES,
+                                    .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+                                    .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    ID3D12Resource *r = NULL;
+    void *m = NULL;
+    if (FAILED(ID3D12Device_CreateCommittedResource(ng_dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                    D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource,
+                                                    (void **)&r)) ||
+        FAILED(ID3D12Resource_Map(r, 0, NULL, &m))) {
+        if (r) ID3D12Resource_Release(r);
         return 0;
-    if (!rect_ring) {
-        const D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_UPLOAD};
-        const D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = RECT_RING_BYTES,
-                                        .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
-                                        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-        ID3D12Resource *r = NULL;
-        void *m = NULL;
-        if (FAILED(ID3D12Device_CreateCommittedResource(ng_dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                        D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource,
-                                                        (void **)&r)) ||
-            FAILED(ID3D12Resource_Map(r, 0, NULL, &m))) {
-            if (r) ID3D12Resource_Release(r);
-            return 0;
-        }
-        if (InterlockedCompareExchangePointer((void **)&rect_ring, r, NULL)) {
-            ID3D12Resource_Release(r);
-        } else {
-            rect_map = m;
-            rect_gpu = ID3D12Resource_GetGPUVirtualAddress(r);
-        }
     }
-    if (!rect_map) return 0;
-    uint64_t at = (uint64_t)InterlockedAdd64(&rect_next, (LONG64)((need + 255) & ~255ull)) - ((need + 255) & ~255ull);
+    if (InterlockedCompareExchangePointer((void **)&rect_ring, r, NULL)) {
+        ID3D12Resource_Release(r);
+        return rect_map != NULL;
+    }
+    rect_gpu = ID3D12Resource_GetGPUVirtualAddress(r);
+    rect_map = m;
+    return 1;
+}
+
+static int committed(const void *p, uint64_t n) {
+    MEMORY_BASIC_INFORMATION mbi;
+    const uint8_t *a = p, *end = a + n;
+    while (a < end) {
+        if (!VirtualQuery(a, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+            return 0;
+        a = (const uint8_t *)mbi.BaseAddress + mbi.RegionSize;
+    }
+    return 1;
+}
+
+UINT ngfx_rect_expand(const ngfx_rect_attr *attr, UINT nattr, const D3D12_VERTEX_BUFFER_VIEW *vb,
+                      const D3D12_INDEX_BUFFER_VIEW *ib, UINT count, UINT first, INT base_vertex,
+                      D3D12_VERTEX_BUFFER_VIEW *out) {
+    if (!vb || !vb->BufferLocation || !vb->StrideInBytes || count < 3 || !nattr) return 0;
+    for (UINT i = 0; i < nattr; i++)
+        if (attr[i].slot != 0) return 0;
+    UINT stride = vb->StrideInBytes, rects = count / 3, nverts = vb->SizeInBytes / stride;
+    uint64_t need = (uint64_t)6 * rects * stride;
+    if (need > RECT_RING_BYTES / 4) return 0;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)vb->BufferLocation;
+    if (!committed(src, vb->SizeInBytes)) return 0;
+    const uint8_t *idx = NULL;
+    UINT isz = 0;
+    if (ib) {
+        isz = ib->Format == DXGI_FORMAT_R16_UINT ? 2 : ib->Format == DXGI_FORMAT_R32_UINT ? 4 : 0;
+        idx = (const uint8_t *)(uintptr_t)ib->BufferLocation;
+        if (!isz || !idx || (uint64_t)(first + 3 * rects) * isz > ib->SizeInBytes ||
+            !committed(idx + (uint64_t)first * isz, (uint64_t)3 * rects * isz))
+            return 0;
+    } else if ((uint64_t)first + 3 * rects > nverts) {
+        return 0;
+    }
+    if (!rect_ring_ready()) return 0;
+    uint64_t step = (need + 255) & ~255ull;
+    uint64_t at = (uint64_t)InterlockedAdd64(&rect_next, (LONG64)step) - step;
     at %= RECT_RING_BYTES - need;
     at &= ~255ull;
     uint8_t *dst = rect_map + at;
-    src += (uint64_t)first * stride;
     for (UINT r = 0; r < rects; r++) {
-        const uint8_t *v0 = src + (3 * r) * stride, *v1 = v0 + stride, *v2 = v1 + stride;
+        const uint8_t *v[3];
+        for (UINT k = 0; k < 3; k++) {
+            UINT e = first + 3 * r + k;
+            int64_t vi = e;
+            if (idx) {
+                vi = isz == 2 ? ((const uint16_t *)idx)[e] : ((const uint32_t *)idx)[e];
+                vi += base_vertex;
+            }
+            if (vi < 0 || vi >= nverts) return 0;
+            v[k] = src + (uint64_t)vi * stride;
+        }
         uint8_t *o = dst + (uint64_t)6 * r * stride, *v3 = o + 5 * stride;
-        memcpy(o, v0, stride);
-        memcpy(o + stride, v1, stride);
-        memcpy(o + 2 * stride, v2, stride);
-        memcpy(o + 3 * stride, v0, stride);
-        memcpy(o + 4 * stride, v2, stride);
-        memcpy(v3, v0, stride);
-        for (UINT i = 0; i < g->nel; i++)
-            rect_corner(mem_format_to_desktop(g->el[i].Format), v0, v1, v2, v3, g->el[i].AlignedByteOffset, stride);
+        memcpy(o, v[0], stride);
+        memcpy(o + stride, v[1], stride);
+        memcpy(o + 2 * stride, v[2], stride);
+        memcpy(o + 3 * stride, v[0], stride);
+        memcpy(o + 4 * stride, v[2], stride);
+        memcpy(v3, v[0], stride);
+        for (UINT i = 0; i < nattr; i++) rect_corner(attr[i].format, v[0], v[1], v[2], v3, attr[i].offset, stride);
     }
     *out = (D3D12_VERTEX_BUFFER_VIEW){rect_gpu + at, (UINT)need, stride};
     return 6 * rects;
+}
+
+UINT ngfx_expand_rects(uint32_t serial, const D3D12_VERTEX_BUFFER_VIEW *vb, const D3D12_INDEX_BUFFER_VIEW *ib,
+                       UINT count, UINT first, INT base_vertex, D3D12_VERTEX_BUFFER_VIEW *out) {
+    ngfx *g = ng && serial < NGFX_MAX ? ng[serial] : NULL;
+    if (!g || g->prepared <= 0 || g->nel > 16) return 0;
+    ngfx_rect_attr a[16];
+    for (UINT i = 0; i < g->nel; i++) {
+        if (g->el[i].InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA) return 0;
+        a[i] = (ngfx_rect_attr){mem_format_to_desktop(g->el[i].Format), g->el[i].AlignedByteOffset, g->el[i].InputSlot};
+    }
+    return ngfx_rect_expand(a, g->nel, vb, ib, count, first, base_vertex, out);
+}
+
+/* Slot-86 pipelines keep their (per-vertex) input layout with the backend PSO. */
+const GUID ngfx_rect_layout_key = {0x5b1e04a2, 0x1c3d, 0x4f7e, {0x9a, 0x11, 0x3e, 0x52, 0x60, 0x0d, 0x7b, 0x86}};
+UINT ngfx_expand_rects_pso(ID3D12PipelineState *pso, const D3D12_VERTEX_BUFFER_VIEW *vb,
+                           const D3D12_INDEX_BUFFER_VIEW *ib, UINT count, UINT first, INT base_vertex,
+                           D3D12_VERTEX_BUFFER_VIEW *out) {
+    ngfx_rect_attr a[16];
+    UINT size = sizeof a;
+    if (!pso || FAILED(ID3D12PipelineState_GetPrivateData(pso, &ngfx_rect_layout_key, &size, a)) || !size) return 0;
+    return ngfx_rect_expand(a, size / sizeof *a, vb, ib, count, first, base_vertex, out);
 }

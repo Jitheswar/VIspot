@@ -122,6 +122,14 @@ static void WINAPI list_dispatch(void *, UINT, UINT, UINT);
 #define LIST_FLAG_PRESENT_RT 8ull /* a render target is a presented image (tracing) */
 #define LIST_FLAG_NATIVE57 16ull  /* a slot-57 native graphics PSO is bound (resolved per draw) */
 #define LIST_FLAG_RDNA2_PSO 2ull /* translated compute PSO (vkexec.c); dispatches run it */
+/* Placeholder PSO kinds (low byte of the placeholder's flags; 57/67 = native slots). */
+enum { PH_KIND_GRAPHICS = 1, PH_KIND_COMPUTE = 2, PH_KIND_COMPUTE_X = 62, PH_KIND_STREAM = 86, PH_KIND_MESH = 87 };
+/* Work statistics by kind (d3d12_xs_stats, every 600 presents). */
+enum { ST_DRAW57, ST_DRAW57_SKIP, ST_DRAW86, ST_DRAW86_SKIP, ST_DRAW_BACKEND, ST_DRAW_PH_STREAM, ST_DRAW_PH_MESH,
+       ST_DRAW_PH_OTHER, ST_DISP_RDNA2, ST_DISP_RDNA2_SKIP, ST_DISP_BACKEND, ST_DISP_PH67, ST_DISP_PH_OTHER,
+       ST_IND, ST_IND_SKIP, ST_N };
+static volatile LONG st[ST_N];
+static char stream_why[8192][120]; /* slot-86 placeholder reasons by serial */
 static void WINAPI list_set_pso(void *, void *);
 static void WINAPI list_execute_indirect(void *, void *, UINT, void *, UINT64, void *, UINT64);
 static void WINAPI list_om_set_render_targets(void *, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE *, BOOL,
@@ -411,8 +419,10 @@ typedef void(WINAPI *PFN_RootVA)(void *, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
         void *r = vs_real(obj); ((PFN_RootVA)(*(void ***)r)[dslot])(r, p, mem_translate_va(va)); }
 ROOT_VA(list_root_cs_srv, 39)
 ROOT_VA(list_root_cs_uav, 41)
+static _Thread_local D3D12_INDEX_BUFFER_VIEW last_ib_title;
 static void WINAPI list_ia_set_index_buffer(void *obj, const D3D12_INDEX_BUFFER_VIEW *v) {
     D3D12_INDEX_BUFFER_VIEW t;
+    if (v) last_ib_title = *v;
     if (v) { t = *v; t.BufferLocation = mem_translate_va(t.BufferLocation); v = &t; }
     ID3D12GraphicsCommandList_IASetIndexBuffer((ID3D12GraphicsCommandList *)vs_real(obj), v);
 }
@@ -735,6 +745,7 @@ static HRESULT WINAPI dev_create_compute_pso_x(void *obj, const D3D12_COMPUTE_PI
     if (SUCCEEDED(hr)) return hr;
     if ((*out = vkx_create_compute_pso(d->CS.pShaderBytecode, d->CS.BytecodeLength))) return S_OK; /* RDNA2 */
     *out = placeholder_pso("compute(+0x1f0)", d->CS.pShaderBytecode, d->CS.BytecodeLength);
+    if (*out) vs_meta(*out)->flags = PH_KIND_COMPUTE_X;
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 static HRESULT WINAPI dev_create_compute_pso(void *obj, const D3D12_COMPUTE_PIPELINE_STATE_DESC *d, const GUID *iid,
@@ -742,6 +753,7 @@ static HRESULT WINAPI dev_create_compute_pso(void *obj, const D3D12_COMPUTE_PIPE
     HRESULT hr = ID3D12Device_CreateComputePipelineState((ID3D12Device *)vs_real(obj), d, iid, out);
     if (SUCCEEDED(hr) || !out) return hr;
     *out = placeholder_pso("compute", d->CS.pShaderBytecode, d->CS.BytecodeLength);
+    if (*out) vs_meta(*out)->flags = PH_KIND_COMPUTE;
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 /* The title reads 32 bytes of inline PSO state and uses the fallback list
@@ -910,6 +922,11 @@ static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_ST
                n, (unsigned long long)stream, (unsigned long long)shaders, reason, (unsigned long)hr);
     trace_variant_fallback = 0;
     *out = placeholder_pso("stream(+0x2b0)", NULL, 0);
+    if (*out) {
+        LONG k = n < (LONG)(sizeof stream_why / sizeof *stream_why) ? n : 0;
+        if (k) snprintf(stream_why[k], sizeof stream_why[k], "%s", reason);
+        vs_meta(*out)->flags = (uint64_t)(strstr(reason, "mesh") ? PH_KIND_MESH : PH_KIND_STREAM) | (uint64_t)k << 8;
+    }
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -931,6 +948,7 @@ static HRESULT WINAPI dev_create_pso_x55(void *obj, void *base, UINT count, cons
  * the descriptor and the blocks it points to (first calls only). */
 static _Thread_local int xnative_last_slot;
 static _Thread_local uint32_t xnative_last_serial;
+static _Thread_local ID3D12PipelineState *xbound86; /* backend PSO of a bound slot-86 pipeline */
 /* Render-target formats last bound on this thread's list (slot-57 pipelines
  * are created per format set at draw time) and the backend PSO bound for it. */
 static _Thread_local struct {
@@ -1061,6 +1079,7 @@ static HRESULT WINAPI dev_create_graphics_pso(void *obj, const D3D12_GRAPHICS_PI
     HRESULT hr = ID3D12Device_CreateGraphicsPipelineState((ID3D12Device *)vs_real(obj), d, iid, out);
     if (SUCCEEDED(hr) || !out) return hr;
     *out = placeholder_pso("graphics", d->VS.pShaderBytecode, d->VS.BytecodeLength);
+    if (*out) vs_meta(*out)->flags = PH_KIND_GRAPHICS;
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -1095,11 +1114,18 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
             if (ns == 67 && serial < 4096 && !(InterlockedOr(&seen[serial / 32], 1L << (serial % 32)) & (1L << (serial % 32))))
                 vs_log("d3d12_xs: native PSO slot 67 placeholder #%u bound: %s", serial, xnative_why[serial]);
         }
+        if ((ns == PH_KIND_STREAM || ns == PH_KIND_MESH) && serial && serial < 8192) {
+            static volatile LONG seen86[8192 / 32];
+            if (!(InterlockedOr(&seen86[serial / 32], 1L << (serial % 32)) & (1L << (serial % 32))))
+                vs_log("d3d12_xs: slot 86 placeholder #%u bound: %s", serial, stream_why[serial]);
+        }
         return;
     }
     xnative_last_slot = 0;
     m->flags &= ~LIST_FLAG_UNTRANSLATED_PSO;
+    xbound86 = NULL;
     if (is_graphics_pso(pso)) {
+        xbound86 = vs_real(pso);
         static volatile LONG binds;
         VS_LOG_ONCE_PER_POW2(binds, "d3d12_xs: slot 86 graphics PSO bind (list=%p)", obj);
         m->flags |= LIST_FLAG_GRAPHICS_PSO;
@@ -1125,6 +1151,13 @@ static int skip_draw_inner(void *obj);
 static int skip_draw_native(void *obj);
 static int skip_draw(void *obj) {
     int skip = skip_draw_native(obj);
+    uint64_t f = vs_meta(obj)->flags;
+    int k = (f & LIST_FLAG_NATIVE57) ? (skip ? ST_DRAW57_SKIP : ST_DRAW57)
+          : (f & LIST_FLAG_GRAPHICS_PSO) ? (skip ? ST_DRAW86_SKIP : ST_DRAW86)
+          : !skip ? ST_DRAW_BACKEND
+          : xnative_last_slot == PH_KIND_STREAM ? ST_DRAW_PH_STREAM
+          : xnative_last_slot == PH_KIND_MESH ? ST_DRAW_PH_MESH : ST_DRAW_PH_OTHER;
+    InterlockedIncrement(&st[k]);
     if (vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT) {
         static volatile LONG done, skipped;
         LONG k = InterlockedIncrement(skip ? &skipped : &done);
@@ -1209,35 +1242,69 @@ static void trace_present_draw(void *obj, const char *kind, UINT count, UINT fir
         vs_log("d3d12_xs:   v0 %g %g %g | v1 %g %g %g", f[0], f[1], f[2], f[t->StrideInBytes / 4], f[t->StrideInBytes / 4 + 1],
                f[t->StrideInBytes / 4 + 2]);
 }
+/* RECTLIST draws (topology 0x11): expanded to triangles (native_gfx.c) for
+ * slot-57 and slot-86 pipelines; else they stay degraded to one triangle. */
+static int rectlist_draw(void *obj, const D3D12_INDEX_BUFFER_VIEW *ib, UINT count, UINT first, INT base, UINT inst,
+                         UINT first_inst) {
+    if (rectlist_list != obj) return 0;
+    uint64_t f = vs_meta(obj)->flags;
+    D3D12_VERTEX_BUFFER_VIEW rect;
+    UINT n = (f & LIST_FLAG_NATIVE57) ? ngfx_expand_rects(xnative_last_serial, &last_vb_title, ib, count, first, base, &rect)
+           : (f & LIST_FLAG_GRAPHICS_PSO) ? ngfx_expand_rects_pso(xbound86, &last_vb_title, ib, count, first, base, &rect)
+           : 0;
+    static volatile LONG done, failed;
+    if (!n) {
+        LONG k = InterlockedIncrement(&failed);
+        if (vs_should_log(k))
+            vs_log("d3d12_xs: RECTLIST %s draw not expanded #%ld (slot57=%d slot86=%d, %u vertices): one triangle each",
+                   ib ? "indexed" : "", k, !!(f & LIST_FLAG_NATIVE57), !!(f & LIST_FLAG_GRAPHICS_PSO), count);
+        return 0;
+    }
+    ID3D12GraphicsCommandList *real = (ID3D12GraphicsCommandList *)vs_real(obj);
+    ID3D12GraphicsCommandList_IASetVertexBuffers(real, 0, 1, &rect);
+    ID3D12GraphicsCommandList_DrawInstanced(real, n, inst, 0, first_inst);
+    ID3D12GraphicsCommandList_IASetVertexBuffers(real, 0, 1, &last_vb_backend);
+    vkx_graphics_end(obj, real);
+    LONG k = InterlockedIncrement(&done);
+    if (vs_should_log(k))
+        vs_log("d3d12_xs: RECTLIST %s draw expanded #%ld (%u -> %u vertices)", ib ? "indexed" : "", k, count, n);
+    return 1;
+}
 static void WINAPI list_draw(void *obj, UINT a, UINT b, UINT c, UINT d) {
     trace_present_draw(obj, "DrawInstanced", a, c);
     if (skip_draw(obj)) return;
-    D3D12_VERTEX_BUFFER_VIEW rect;
-    UINT n;
-    if (rectlist_list == obj && (vs_meta(obj)->flags & LIST_FLAG_NATIVE57) &&
-        (n = ngfx_expand_rects(xnative_last_serial, &last_vb_title, a, c, &rect))) {
-        ID3D12GraphicsCommandList *real = (ID3D12GraphicsCommandList *)vs_real(obj);
-        ID3D12GraphicsCommandList_IASetVertexBuffers(real, 0, 1, &rect);
-        ID3D12GraphicsCommandList_DrawInstanced(real, n, b, 0, d);
-        ID3D12GraphicsCommandList_IASetVertexBuffers(real, 0, 1, &last_vb_backend);
-        vkx_graphics_end(obj, real);
-        static volatile LONG k;
-        VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: RECTLIST draw expanded #%ld (%u -> %u vertices)", k, a, n);
-        return;
-    }
+    if (rectlist_draw(obj, NULL, a, c, 0, b, d)) return;
     ID3D12GraphicsCommandList_DrawInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d);
     vkx_graphics_end(obj, vs_real(obj));
 }
 static void WINAPI list_draw_indexed(void *obj, UINT a, UINT b, UINT c, INT d, UINT e) {
     trace_present_draw(obj, "DrawIndexedInstanced", a, (UINT)d);
     if (skip_draw(obj)) return;
+    if (rectlist_draw(obj, &last_ib_title, a, c, d, b, e)) return;
     ID3D12GraphicsCommandList_DrawIndexedInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d, e);
     vkx_graphics_end(obj, vs_real(obj));
 }
 static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
-    if (vs_meta(obj)->flags & LIST_FLAG_RDNA2_PSO) { vkx_dispatch(obj, vs_real(obj), x, y, z); return; }
+    if (vs_meta(obj)->flags & LIST_FLAG_RDNA2_PSO) {
+        InterlockedIncrement(&st[vkx_dispatch(obj, vs_real(obj), x, y, z) ? ST_DISP_RDNA2 : ST_DISP_RDNA2_SKIP]);
+        return;
+    }
     if (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) xnative_count(0);
-    if (!skip_work(obj)) ID3D12GraphicsCommandList_Dispatch((ID3D12GraphicsCommandList *)vs_real(obj), x, y, z);
+    if (!skip_work(obj)) {
+        InterlockedIncrement(&st[ST_DISP_BACKEND]);
+        ID3D12GraphicsCommandList_Dispatch((ID3D12GraphicsCommandList *)vs_real(obj), x, y, z);
+    } else {
+        InterlockedIncrement(&st[xnative_last_slot == 67 ? ST_DISP_PH67 : ST_DISP_PH_OTHER]);
+    }
+}
+void d3d12_xs_stats(void) {
+    LONG v[ST_N];
+    for (int i = 0; i < ST_N; i++) v[i] = st[i];
+    vs_log("d3d12_xs: stats draws: slot57 %ld/%ld skip, slot86 %ld/%ld skip, backend %ld, placeholder stream %ld mesh %ld "
+           "other %ld | dispatches: rdna2 %ld/%ld skip, backend %ld, placeholder slot67 %ld other %ld | indirect %ld/%ld skip",
+           v[ST_DRAW57], v[ST_DRAW57_SKIP], v[ST_DRAW86], v[ST_DRAW86_SKIP], v[ST_DRAW_BACKEND], v[ST_DRAW_PH_STREAM],
+           v[ST_DRAW_PH_MESH], v[ST_DRAW_PH_OTHER], v[ST_DISP_RDNA2], v[ST_DISP_RDNA2_SKIP], v[ST_DISP_BACKEND],
+           v[ST_DISP_PH67], v[ST_DISP_PH_OTHER], v[ST_IND], v[ST_IND_SKIP]);
 }
 static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *args, UINT64 off, void *cnt, UINT64 coff) {
     static volatile LONG submitted, skipped;
@@ -1250,13 +1317,19 @@ static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *arg
         unsupported = FAILED(ID3D12CommandSignature_GetPrivateData((ID3D12CommandSignature *)sig,
                              &draw_only_signature_key, &size, &draw_only)) || !draw_only;
     }
+    if (rectlist_list == obj) {
+        static volatile LONG k;
+        VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: RECTLIST ExecuteIndirect #%ld: not expanded (one triangle per rectangle)", k);
+    }
     const BOOL untranslated = !unsupported && skip_work(obj);
     if (unsupported || untranslated || !vkx_graphics_begin(obj, vs_real(obj))) {
+        InterlockedIncrement(&st[ST_IND_SKIP]);
         LONG k = InterlockedIncrement(&skipped);
         if (vs_should_log(k) || trace)
             vs_log("d3d12_xs: indirect skips #%ld (%s)", k, unsupported ? "unsupported signature" : untranslated ? "untranslated PSO" : "hybrid root arguments");
         return;
     }
+    InterlockedIncrement(&st[ST_IND]);
     LONG k = InterlockedIncrement(&submitted);
     if (vs_should_log(k) || trace)
         vs_log("d3d12_xs: indirect submissions #%ld (max commands %u, slot86=%d)", k, n,

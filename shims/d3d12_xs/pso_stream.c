@@ -7,6 +7,7 @@
 #include "pso_stream.h"
 #include "d3d12_xs_internal.h"
 #include "vkexec.h"
+#include "native_gfx.h"
 
 #define TAG(off) (*(const uint32_t *)(s + (off)))
 #define PTR(off) (*(void *const *)(s + (off)))
@@ -308,7 +309,10 @@ HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
 
     if (p->topology_type < D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT ||
         p->topology_type > D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) {
-        *why = "unsupported graphics topology class";
+        static _Thread_local char buf[96];
+        snprintf(buf, sizeof buf, "unsupported graphics topology class %u (IL %u, PS %zu B)", p->topology_type,
+                 p->input_layout.NumElements, (size_t)p->stage[XPSO_PS].BytecodeLength);
+        *why = buf;
         return E_NOTIMPL;
     }
 
@@ -417,6 +421,20 @@ HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
 
     *why = "backend CreateGraphicsPipelineState";
     hr = ID3D12Device_CreateGraphicsPipelineState(device, &g, &IID_ID3D12PipelineState, (void **)out);
+    if (SUCCEEDED(hr) && g.InputLayout.NumElements && g.InputLayout.NumElements <= 16) {
+        /* For RECTLIST expansion at draw time (native_gfx.c). */
+        ngfx_rect_attr a[16];
+        UINT n = 0;
+        for (UINT i = 0; i < g.InputLayout.NumElements; ++i) {
+            const D3D12_INPUT_ELEMENT_DESC *e = &g.InputLayout.pInputElementDescs[i];
+            if (e->InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA || e->AlignedByteOffset == UINT_MAX) {
+                n = 0;
+                break;
+            }
+            a[n++] = (ngfx_rect_attr){e->Format, e->AlignedByteOffset, e->InputSlot};
+        }
+        if (n) ID3D12PipelineState_SetPrivateData(*out, &ngfx_rect_layout_key, n * sizeof *a, a);
+    }
     if (hybrid.root) {
         if (SUCCEEDED(hr)) {
             *why = "hybrid PSO metadata";

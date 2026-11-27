@@ -729,28 +729,24 @@ static int raw_readable(const void *p, size_t n) {
     }
     return 1;
 }
-/* The title binds raw tables (and may build V#s) at a GPU alias of its CPU
- * memory: gpu = cpu + delta, delta in a title global (RE: FUN_140032130
- * reads it at image offset 0x75e73b0 after filling the table on the CPU).
- * The alias pages are not the written ones in this emulation; use the CPU VA. */
-static uint64_t title_gpu_delta(void) {
-    static uint64_t *p;
-    static int checked;
-    if (!checked) {
-        const uint8_t *base = (const uint8_t *)GetModuleHandleA(NULL);
-        const IMAGE_NT_HEADERS64 *nt = base ? (const IMAGE_NT_HEADERS64 *)(base + ((const IMAGE_DOS_HEADER *)base)->e_lfanew) : NULL;
-        if (nt && nt->OptionalHeader.SizeOfImage > 0x75e73b8u && nt->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64)
-            p = (uint64_t *)(base + 0x75e73b0u);
-        checked = 1;
-    }
-    return p ? *(volatile uint64_t *)p : 0;
+/* Raw tables are bound at cpu + delta, delta = (shader-visible heap GPU start
+ * - CPU start), which the title computes from our heap handles (RE:
+ * FUN_140032130 adds it to the CPU pointer of its descriptor ring; 0 on
+ * Xbox). The GPU-alias address is not the written memory here: map it back.
+ * Candidates are the deltas of our own shader-visible heaps, validated by the
+ * CPU range being committed; else the address is used as is. */
+static uint64_t raw_cpu_of(uint64_t va, size_t n) {
+    uint64_t d[8];
+    int k = desc_shader_visible_deltas(d, 8);
+    for (int i = 0; i < k; i++)
+        if (d[i] && va > d[i] && raw_readable((const void *)(uintptr_t)(va - d[i]), n)) return va - d[i];
+    return raw_readable((const void *)(uintptr_t)va, n) ? va : 0;
 }
 static uint64_t translate_any_alias(uint64_t va) {
     uint64_t t = mem_translate_va(va), b;
     if (t != va) return t;
-    uint64_t d = title_gpu_delta();
-    if (d && va > d && raw_readable((const void *)(uintptr_t)(va - d), 1)) va -= d;
-    if (!raw_readable((const void *)(uintptr_t)va, 1)) return 0;
+    va = raw_cpu_of(va, 1);
+    if (!va) return 0;
     if (!mem_resource_at(va, &b)) return 0; /* imports the title memory around it */
     t = mem_translate_va(va);
     return t != va ? t : 0;
@@ -773,7 +769,7 @@ static void raw_vsharp(uint32_t *w) {
     w[1] = (w[1] & 0xffff0000u) | (uint32_t)(t >> 32 & 0xffff);
 }
 static volatile uint64_t raw_trace_va;
-static uint64_t title_gpu_delta(void);
+
 /* VISPOT_RAW_TABLE_TRACE=2: write-protect the ring around a raw table and log
  * the first writers (RIP, address); each faulting page is unprotected again. */
 static uint64_t wp_lo, wp_hi;
@@ -808,10 +804,7 @@ void vkx_raw_trace_submit(void) {
     static volatile LONG n;
     uint64_t va = raw_trace_va;
     if (!va || InterlockedIncrement(&n) > 3) return;
-    const uint64_t delta = title_gpu_delta();
-    vs_log("d3d12_xs: title gpu-cpu delta %#llx -> cpu %#llx", (unsigned long long)delta,
-           (unsigned long long)(va - delta));
-    if (raw_readable((const void *)(uintptr_t)(va - delta), 128)) va -= delta;
+    if (!(va = raw_cpu_of(va, 128))) return;
     const uint32_t *src = (const uint32_t *)(uintptr_t)va;
     vs_log("d3d12_xs: raw table %#llx at submit:", (unsigned long long)va);
     for (uint32_t k = 0; k < 4; k++)
@@ -820,10 +813,9 @@ void vkx_raw_trace_submit(void) {
 }
 /* Returns the mirror byte offset of the translated copy, or UINT64_MAX. */
 static uint64_t raw_table(vkx_heap *h, uint64_t va) {
-    uint64_t delta = title_gpu_delta();
-    if (delta && va > delta && raw_readable((const void *)(uintptr_t)(va - delta), GFX_RAW_TABLE_SLOTS * SLOT)) va -= delta;
+    va = raw_cpu_of(va, GFX_RAW_TABLE_SLOTS * SLOT);
     const uint32_t *src = (const uint32_t *)(uintptr_t)va;
-    if (!h->gfx_map || va % 16 || !raw_readable(src, GFX_RAW_TABLE_SLOTS * SLOT)) return UINT64_MAX;
+    if (!h->gfx_map || !va || va % 16) return UINT64_MAX;
     uint32_t at = (uint32_t)InterlockedAdd(&h->gfx_ring_next, GFX_RAW_TABLE_SLOTS) - GFX_RAW_TABLE_SLOTS;
     at %= GFX_RING_SLOTS - GFX_RAW_TABLE_SLOTS;
     uint32_t *dst = h->gfx_map + ((uint64_t)h->n + at) * (SLOT / sizeof *dst);

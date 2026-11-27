@@ -107,15 +107,44 @@ the heap slots of the graphics mirror:
 - V# bases → backend device addresses;
 - T#s → `{index, class}`.
 
+### Raster / depth / stencil (tranche 8)
+
+There are four register-block sizes: 0x17c (no PS), 0x184, 0x18c and 0x194.
+The tail grows with the word at `+0x0c`; the part up to `+0xf0` is common.
+Decoded from 1,024 distinct blocks (`VISPOT_NATIVE_STATE_DUMP=1`):
+
+| Offset | Register | Fields |
+|---|---|---|
+| `+0xa0` | `PA_SU_SC_MODE_CNTL` | `[0]` cull front, `[1]` cull back, `[2]` FACE (0 = CCW front, the D3D render-target convention) |
+| `+0xb8` | `DB_DEPTH_CONTROL` | `[0]` stencil, `[1]` Z, `[2]` Z write, `[3]` depth bounds, `[6:4]` Z func, `[7]` back-face stencil, `[10:8]` / `[22:20]` stencil func |
+| `+0xbc` | `DB_STENCILCONTROL` | fail / z-pass / z-fail, front then back |
+| `+0xc0` | `DB_STENCIL_REF_MASK` | read mask `[15:8]`, write mask `[23:16]`; `+0xc4` holds the back face |
+| `+0xcc` | `CB_TARGET_MASK` | 4 bits per MRT |
+| `+0xd0` | `CB_BLEND0..7_CONTROL` | per MRT |
+
+- AMD compare functions are `D3D12_COMPARISON_FUNC − 1`.
+- Stencil ops map KEEP/ZERO/REPLACE/INCR(_SAT)/DECR(_SAT)/INVERT; ONES becomes REPLACE.
+- Depth and stencil are dropped when no DSV is bound.
+- `VISPOT_NATIVE_SAFE_STATE=1` restores the old defaults (no cull, depth off) for A/B tests.
+
+The ring delta is no longer read from the exe. Candidates are the GPU − CPU
+deltas of the shim's own shader-visible heaps (`desc_shader_visible_deltas`),
+each validated by the CPU range being committed; failing that, the address
+is used as is (Xbox semantics, delta 0).
+
 ### RECTLIST
 
 The UI passes draw with Xbox topology `0x11`: three vertices per rectangle.
 The fourth corner is `v3 = v0 + v2 - v1`, applied per attribute.
 
-For slot-57 draws over a CPU-readable slot-0 vertex buffer, `native_gfx.c`
-rewrites each rectangle as two triangles in a 32 MB upload ring, using the
-PSO's decoded input layout. Other RECTLIST draws are still degraded to a
-single triangle.
+For slot-57 and slot-86 draws over a CPU-readable slot-0 vertex buffer,
+`native_gfx.c` rewrites each rectangle as two triangles in a 32 MB upload
+ring, using the PSO's input layout. Indexed draws are gathered through the
+title's index buffer. A slot-86 PSO keeps its per-vertex layout as private
+data on the backend PSO.
+
+`ExecuteIndirect` under RECTLIST is only counted for now, because its
+arguments may be GPU-written.
 
 ### Result (tranche 7, ~170 s run)
 

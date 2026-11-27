@@ -428,6 +428,7 @@ static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12R
             vs_log("d3d12_xs: PresentX submitted %llu DXGI presents (%.1f/s since first)",
                    (unsigned long long)p->presents, (p->presents - 1) * 1000.0 / elapsed);
         tex_report();
+        if (p->presents % 600 == 0) d3d12_xs_stats();
     }
     return hr;
 }

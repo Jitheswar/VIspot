@@ -347,6 +347,22 @@ uint32_t desc_raw_texture_index(uint64_t gpu_start, ID3D12Resource *res) {
 uint32_t desc_raw_view_index(uint64_t gpu_start, uint32_t id) {
     return id ? raw_slot(gpu_start, 1ull << 63 | id, NULL, id) : UINT32_MAX;
 }
+/* GPU-minus-CPU handle deltas of the shader-visible heaps (CBV/SRV/UAV first).
+ * The title applies this delta to its own CPU descriptor rings when it binds
+ * them as root descriptor tables (on Xbox it is 0: GPU handle == CPU address). */
+int desc_shader_visible_deltas(uint64_t *out, int max) {
+    int n = 0;
+    AcquireSRWLockShared(&lock);
+    for (int pass = 0; pass < 2; pass++)
+        for (uint32_t i = 0; i < nheaps && n < max; i++) {
+            dheap_t *h = heaps[i];
+            int cbv = h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            if (h->shadow_gpu && h->mem && cbv == !pass) out[n++] = h->shadow_gpu - (uint64_t)h->mem;
+        }
+    ReleaseSRWLockShared(&lock);
+    return n;
+}
+
 /* View id of a VIspot view record (32-byte slot) the title copied anywhere. */
 int desc_rec_id(const void *p, uint32_t *id) {
     AcquireSRWLockShared(&lock);
