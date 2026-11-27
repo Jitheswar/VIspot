@@ -771,6 +771,35 @@ static void *wrap_graphics_pso(ID3D12PipelineState *pso) {
     return obj;
 }
 
+/* Hash the shader bytes and decoded state, excluding call-scoped pointers.
+ * The root COM identity is significant within one process. */
+static uint64_t stream_hash(ID3D12Device *dev, const xbox_gfx_pso *x, uint64_t *shader_hash) {
+    uint64_t stages[XPSO_STAGES * 2] = {0};
+    for (unsigned i = 0; i < XPSO_STAGES; ++i) {
+        stages[2 * i] = x->stage[i].BytecodeLength;
+        if (x->stage[i].pShaderBytecode)
+            stages[2 * i + 1] = fnv1a(x->stage[i].pShaderBytecode, x->stage[i].BytecodeLength);
+    }
+    *shader_hash = fnv1a((const uint8_t *)stages, sizeof stages);
+    xbox_gfx_pso state;
+    memcpy(&state, x, sizeof state);
+    memset(state.stage, 0, sizeof state.stage);
+    state.input_layout.pInputElementDescs = NULL;
+    uint64_t hash[4] = {(uintptr_t)dev, *shader_hash, fnv1a((const uint8_t *)&state, sizeof state), 0};
+    if (x->input_layout.pInputElementDescs && x->input_layout.NumElements <= 32) {
+        for (UINT i = 0; i < x->input_layout.NumElements; ++i) {
+            const D3D12_INPUT_ELEMENT_DESC *e = &x->input_layout.pInputElementDescs[i];
+            const UINT fields[] = {e->SemanticIndex, e->Format, e->InputSlot, e->AlignedByteOffset,
+                e->InputSlotClass, e->InstanceDataStepRate};
+            hash[3] = hash[3] * 1099511628211ull ^ fnv1a((const uint8_t *)fields, sizeof fields);
+            if (e->SemanticName)
+                hash[3] = hash[3] * 1099511628211ull ^
+                    fnv1a((const uint8_t *)e->SemanticName, strlen(e->SemanticName));
+        }
+    }
+    return fnv1a((const uint8_t *)hash, sizeof hash);
+}
+
 /* Device +0x2b0 (slot 86): Scarlett graphics stream with native VS/PS. */
 static _Thread_local int trace_variant_fallback;
 static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_STATE_STREAM_DESC *d, const GUID *iid,
@@ -781,6 +810,8 @@ static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_ST
     const char *reason = "unrecognized stream";
     static volatile LONG decoded, translated, fallback;
     HRESULT hr = E_NOTIMPL;
+    uint64_t stream = 0, shaders = 0;
+    BOOL trace = GetEnvironmentVariableA("VISPOT_PSO_STREAM_TRACE", NULL, 0) != 0;
     if (pso_stream_decode(d->pPipelineStateSubobjectStream, d->SizeInBytes, &x)) {
         LONG k = InterlockedIncrement(&decoded);
         if (k <= 8 || vs_should_log(k)) {
@@ -788,6 +819,7 @@ static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_ST
             pso_stream_describe(&x, line, sizeof line);
             vs_log("d3d12_xs: graphics PSO stream #%ld%s: %s", k, trace_variant_fallback ? " (after slot 55)" : "", line);
         }
+        if (trace) stream = stream_hash(vs_real(obj), &x, &shaders);
         ID3D12PipelineState *pso = NULL;
         hr = pso_stream_create_graphics(vs_real(obj), &x, &pso, &reason);
         if (SUCCEEDED(hr)) {
@@ -802,14 +834,16 @@ static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_ST
             if (SUCCEEDED(hr)) {
                 LONG n = InterlockedIncrement(&translated);
                 if (vs_should_log(n) || GetEnvironmentVariableA("VISPOT_PSO_STREAM_TRACE", NULL, 0))
-                    vs_log("d3d12_xs: slot 86 backend graphics PSO #%ld", n);
+                    vs_log("d3d12_xs: slot 86 backend graphics PSO #%ld stream=%016llx shaders=%016llx", n,
+                           (unsigned long long)stream, (unsigned long long)shaders);
             }
             return hr;
         }
     }
     LONG n = InterlockedIncrement(&fallback);
     if (vs_should_log(n) || GetEnvironmentVariableA("VISPOT_PSO_STREAM_TRACE", NULL, 0))
-        vs_log("d3d12_xs: slot 86 graphics placeholder #%ld: %s (%#lx)", n, reason, (unsigned long)hr);
+        vs_log("d3d12_xs: slot 86 graphics placeholder #%ld stream=%016llx shaders=%016llx: %s (%#lx)",
+               n, (unsigned long long)stream, (unsigned long long)shaders, reason, (unsigned long)hr);
     trace_variant_fallback = 0;
     *out = placeholder_pso("stream(+0x2b0)", NULL, 0);
     return *out ? S_OK : E_OUTOFMEMORY;
