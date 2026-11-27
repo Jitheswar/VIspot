@@ -723,11 +723,11 @@ static void WINAPI dev_create_srv_x(void *obj, const D3D12_RESOURCE_DESC *rdesc,
         }
         return;
     }
-    if (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && va > base) {
+    if (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
         UINT stride = d.Buffer.StructureByteStride ? d.Buffer.StructureByteStride
                       : (d.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4 : 0;
         if (!stride) stride = 4; /* typed: TODO derive from format */
-        d.Buffer.FirstElement += (va - base) / stride;
+        d.Buffer.FirstElement += (va - base + mem_buffer_delta(res, NULL)) / stride;
     }
     desc_create_srv(res, &d, h.ptr);
 }

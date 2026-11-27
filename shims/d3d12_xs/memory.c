@@ -135,18 +135,22 @@ static const range_ent *range_at_or_before(uint64_t va) {
     return lo ? &ranges[lo - 1] : NULL;
 }
 
-static uint64_t translate_buffer_range(uint64_t va, uint64_t size) {
-    AcquireSRWLockShared(&lock);
+/* Caller holds lock. */
+static const range_ent *buffer_range_for(uint64_t va, uint64_t size) {
     const range_ent *r = range_at_or_before(va);
-    uint64_t out = va;
     while (r && va <= r->buffer_end && size <= r->buffer_end - va) {
-        if (r->buffer && size <= r->size && va - r->va <= r->size - size) {
-            out = r->gpu + (va - r->va);
-            break;
-        }
+        if (r->buffer && size <= r->size && va - r->va <= r->size - size)
+            return r;
         if (r == ranges) break;
         --r;
     }
+    return NULL;
+}
+
+static uint64_t translate_buffer_range(uint64_t va, uint64_t size) {
+    AcquireSRWLockShared(&lock);
+    const range_ent *r = buffer_range_for(va, size);
+    uint64_t out = r ? r->gpu + (va - r->va) : va;
     ReleaseSRWLockShared(&lock);
     return out;
 }
@@ -396,10 +400,8 @@ out:
     return hr;
 }
 
-/* Backend resource whose title VA range contains va (buffers and textures).
- * Xbox lets titles view any GPU-visible VA without creating a resource; on a
- * miss, the containing allocation/run is imported and covered by an implicit
- * buffer resource. */
+/* Xbox lets titles view any GPU-visible VA without creating a resource. On a
+ * buffer lookup miss, import the containing allocation/run. */
 static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t size, uint64_t *base);
 
 /* Texture placed exactly at title VA `va` (a T# base), or NULL. */
@@ -444,8 +446,8 @@ ID3D12Resource *mem_materialize_texture(void *device, uint64_t va, const D3D12_R
 ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base) {
     ID3D12Resource *r0 = NULL;
     AcquireSRWLockShared(&lock);
-    const range_ent *r = range_at_or_before(va);
-    if (r && (va == r->va || va - r->va < r->size)) {
+    const range_ent *r = buffer_range_for(va, 1);
+    if (r) {
         r0 = r->res;
         *base = r->va;
     }
