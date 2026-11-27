@@ -60,8 +60,12 @@ static HRESULT read_request(IUnknown *queue, IUnknown *status, request req) {
     void **slots = *(void ***)queue;
     HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!event) return E_FAIL;
-    uint64_t temporary_list[] = {req.pages[0], req.pages[1]};
-    req.pages = temporary_list;
+    uint64_t temporary_list[2];
+    if (req.options & OPT_DEST_PAGES) {
+        temporary_list[0] = req.pages[0];
+        temporary_list[1] = req.pages[1];
+        req.pages = temporary_list;
+    }
     ((request_fn)slots[3])(queue, &req);
     SecureZeroMemory(temporary_list, sizeof temporary_list);
     ((status_fn)slots[4])(queue, status, 0);
@@ -113,6 +117,7 @@ int main(void) {
         .source = plain,
         .source_size = sizeof plain,
     };
+    REQUIRE(SetEnvironmentVariableA("VISPOT_BCPACK_ZERO_OK", "0"));
     for (UINT test = 0; test < 5; ++test) {
         memset(memory, 0x42, 3 * PAGE_BYTES);
         if (test > 0) {
@@ -139,6 +144,27 @@ int main(void) {
         REQUIRE(!memcmp(second, expected + PAGE_BYTES - OFFSET, sizeof plain - (PAGE_BYTES - OFFSET)));
         REQUIRE(first[OFFSET - 1] == 0x42 && second[sizeof plain - (PAGE_BYTES - OFFSET)] == 0x42);
         REQUIRE(memory[PAGE_BYTES] == 0x42); /* The VA between the pages was untouched. */
+    }
+    REQUIRE(SetEnvironmentVariableA("VISPOT_BCPACK_ZERO_OK", "1"));
+    req.pages = pages;
+    req.options = OPT_DEST_PAGES | OPT_MEMORY | OPT_BCPACK_5;
+    memset(memory, 0x42, 3 * PAGE_BYTES);
+    REQUIRE(read_request(queue, status, req) == S_OK);
+    const BYTE zero[sizeof plain] = {0};
+    REQUIRE(!memcmp(first + OFFSET, zero, PAGE_BYTES - OFFSET));
+    REQUIRE(!memcmp(second, zero, sizeof plain - (PAGE_BYTES - OFFSET)));
+    REQUIRE(first[OFFSET - 1] == 0x42 && second[sizeof plain - (PAGE_BYTES - OFFSET)] == 0x42);
+
+    BYTE contiguous[sizeof plain + 2];
+    req.options = OPT_MEMORY | OPT_BCPACK_5;
+    req.pages = (const uint64_t *)(contiguous + 1);
+    req.page_offset = 0;
+    for (UINT opt_in = 0; opt_in < 2; ++opt_in) {
+        REQUIRE(SetEnvironmentVariableA("VISPOT_BCPACK_ZERO_OK", opt_in ? "1" : "0"));
+        memset(contiguous, 0x42, sizeof contiguous);
+        REQUIRE(read_request(queue, status, req) == (opt_in ? S_OK : E_NOTIMPL));
+        REQUIRE(!memcmp(contiguous + 1, zero, sizeof zero));
+        REQUIRE(contiguous[0] == 0x42 && contiguous[sizeof contiguous - 1] == 0x42);
     }
     REQUIRE(map(memory, count, NULL) && free_pages(count, frames));
     IUnknown_Release(status);

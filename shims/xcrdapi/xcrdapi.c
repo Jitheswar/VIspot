@@ -577,6 +577,17 @@ static HRESULT execute_paged_read(const ds_command *cmd, BOOL zero_fill, vs_text
     return hr;
 }
 
+static HRESULT bcpack_zero_result(void) {
+    char setting[2];
+    if (GetEnvironmentVariableA("VISPOT_BCPACK_ZERO_OK", setting, sizeof setting) != 1 || setting[0] != '1')
+        return E_NOTIMPL;
+
+    static volatile LONG warnings;
+    VS_LOG_ONCE_PER_POW2(warnings,
+        "WARNING " DLL ": reporting success for a zero-filled BCPack request (VISPOT_BCPACK_ZERO_OK=1); asset data is missing");
+    return S_OK;
+}
+
 static HRESULT execute_read(const ds_command *cmd) {
     const ds_request *r = &cmd->read;
     BOOL zlib = !!(r->options & OPT_ZLIB);
@@ -610,16 +621,16 @@ static HRESULT execute_read(const ds_command *cmd) {
     vs_texture_io_fn texture_io = vs_texture_io_callback();
     if (r->options & OPT_DEST_PAGES) {
         HRESULT hr = execute_paged_read(cmd, bcpack != 0, texture_io);
-        return SUCCEEDED(hr) && bcpack ? E_NOTIMPL : hr;
+        return SUCCEEDED(hr) && bcpack ? bcpack_zero_result() : hr;
     }
 
     vs_texture_io copy = {.address = r->destination, .size = r->destination_size};
     if (bcpack) {
-        /* This deliberately publishes a write, even though the request fails. */
+        /* Publish the zero fill in both strict and diagnostic modes. */
         if (texture_io) texture_io(&copy, VS_TEXTURE_IO_BEGIN);
         write_bytes(&copy, NULL, 0);
         if (texture_io) texture_io(&copy, VS_TEXTURE_IO_COMPLETE);
-        return E_NOTIMPL;
+        return bcpack_zero_result();
     }
     if (texture_io) texture_io(&copy, VS_TEXTURE_IO_BEGIN);
     HRESULT hr = read_payload(cmd, r->destination);
