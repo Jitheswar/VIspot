@@ -177,6 +177,45 @@ static int reading_same(const gi_reading *a, const gi_reading *b) {
 
 /* Caller holds g_lock. Returns the device's newest reading after sampling
  * (no reference added), or NULL when the device is disconnected. */
+/* ---- scripted presses (automated runs) ----------------------------------
+ * VISPOT_INPUT_SCRIPT="SECS:BUTTON[:MS],..." holds BUTTON on the virtual
+ * keyboard-gamepad for MS milliseconds (default 200) starting SECS seconds
+ * after gameinput.dll loads, e.g. "60:A,75:A,90:DDOWN:150". Lets test runs
+ * drive menus without sending host input or touching window focus. */
+#define SCRIPT_MAX 64
+static struct { uint64_t start_us, end_us; uint32_t button; } g_script[SCRIPT_MAX];
+static int g_script_n;
+static uint64_t g_load_us;
+
+static void script_load(void) {
+    char b[1024];
+    g_load_us = now_us();
+    DWORD n = GetEnvironmentVariableA("VISPOT_INPUT_SCRIPT", b, sizeof b);
+    if (!n || n >= sizeof b) return;
+    for (char *e = strtok(b, ","); e && g_script_n < SCRIPT_MAX; e = strtok(NULL, ",")) {
+        char *c1 = strchr(e, ':');
+        if (!c1) continue;
+        char *c2 = strchr(c1 + 1, ':');
+        size_t len = c2 ? (size_t)(c2 - c1 - 1) : strlen(c1 + 1);
+        uint32_t bit = vs_keymap_button(c1 + 1, len);
+        double secs = atof(e);
+        unsigned ms = c2 ? (unsigned)atoi(c2 + 1) : 200;
+        if (!bit || secs < 0) { vs_log("gameinput: bad VISPOT_INPUT_SCRIPT entry '%s'", e); continue; }
+        uint64_t st = g_load_us + (uint64_t)(secs * 1e6);
+        g_script[g_script_n++] = (typeof(g_script[0])){st, st + (uint64_t)ms * 1000, bit};
+    }
+    vs_log("gameinput: %d scripted presses loaded", g_script_n);
+}
+
+static uint32_t script_buttons(void) {
+    uint32_t b = 0;
+    if (!g_script_n) return 0;
+    uint64_t t = now_us();
+    for (int i = 0; i < g_script_n; i++)
+        if (t >= g_script[i].start_us && t < g_script[i].end_us) b |= g_script[i].button;
+    return b;
+}
+
 static gi_reading *dev_sample(gi_dev *d) {
     if (!(d->status & GI_STATUS_CONNECTED)) return NULL;
     gi_reading tmp;
@@ -199,6 +238,7 @@ static gi_reading *dev_sample(gi_dev *d) {
         } else {
             tmp.kind = GI_KIND_GAMEPAD;
             vs_keymap_apply(&g_map, down, &tmp.pad);
+            tmp.pad.buttons |= script_buttons();
         }
     }
     gi_reading *last = d->nhist ? d->hist[d->nhist - 1] : NULL;
@@ -349,6 +389,7 @@ static BOOL CALLBACK gi_init(PINIT_ONCE once, void *p, void **ctx) {
     QueryPerformanceFrequency(&g_qpf);
     g_trace = env_flag("VISPOT_INPUT_TRACE", 0);
     vs_keymap_load(&g_map);
+    script_load();
     dev_init(&g_devs[g_ndevs++], DEV_KEYBOARD, 0, "keyboard", GI_KIND_KEYBOARD);
     if (env_flag("VISPOT_INPUT_KBPAD", 1))
         dev_init(&g_devs[g_ndevs++], DEV_KBPAD, 0, "keyboard-gamepad", GI_KIND_GAMEPAD);

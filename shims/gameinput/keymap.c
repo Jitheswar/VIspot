@@ -170,3 +170,10 @@ void vs_keymap_apply(const vs_keymap *m, const uint8_t down[256], gi_gamepad_sta
     p->rightThumbstickX = (float)(any_down(m, KM_RXP, down) - any_down(m, KM_RXN, down));
     p->rightThumbstickY = (float)(any_down(m, KM_RYP, down) - any_down(m, KM_RYN, down));
 }
+
+/* Gamepad button bit for a target name ("A", "MENU", "DDOWN", ...), 0 if none. */
+uint32_t vs_keymap_button(const char *name, size_t len) {
+    for (int i = 0; i < KM_LT; i++)
+        if (strlen(target_names[i]) == len && !_strnicmp(target_names[i], name, len)) return target_button[i];
+    return 0;
+}

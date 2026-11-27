@@ -21,4 +21,7 @@ int vs_keymap_parse(vs_keymap *m, const char *spec);
 void vs_keymap_load(vs_keymap *m);
 void vs_keymap_apply(const vs_keymap *m, const uint8_t down[256], gi_gamepad_state *pad);
 
+#include <stddef.h>
+uint32_t vs_keymap_button(const char *name, size_t len);
+
 #endif
