@@ -207,6 +207,24 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
         hr = ID3D12Device_CreateCommittedResource(real, &hp, D3D12_HEAP_FLAG_NONE, &d,
                                                   D3D12_RESOURCE_STATE_COMMON, clear,
                                                   &IID_ID3D12Resource, (void **)&res);
+        /* Xbox allows usage combinations some desktop format/GPU pairs reject (e.g.
+         * B5G5R5A1 with RT+UAV): retry without UAV, then without RT. */
+        static const D3D12_RESOURCE_FLAGS drop[] = {D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+        for (unsigned k = 0; FAILED(hr) && k < 2; k++) {
+            if (!(d.Flags & drop[k])) continue;
+            D3D12_RESOURCE_FLAGS was = d.Flags;
+            d.Flags &= ~drop[k];
+            hr = ID3D12Device_CreateCommittedResource(real, &hp, D3D12_HEAP_FLAG_NONE, &d,
+                                                      D3D12_RESOURCE_STATE_COMMON,
+                                                      (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                                                  D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) ? clear : NULL,
+                                                      &IID_ID3D12Resource, (void **)&res);
+            static volatile LONG nlog;
+            if (InterlockedIncrement(&nlog) <= 16)
+                vs_log("d3d12_xs: texture fmt %d %llux%u: flags %#x unsupported by backend, retried with %#x -> %#lx",
+                       d.Format, (unsigned long long)d.Width, d.Height, was, d.Flags, (unsigned long)hr);
+        }
         if (SUCCEEDED(hr)) record_tex_va(res, va);
     }
     if (SUCCEEDED(hr)) {
@@ -214,9 +232,9 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
         uint64_t gpu = size ? ID3D12Resource_GetGPUVirtualAddress(res) : 0;
         add_range(va, size, gpu, res, d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
     } else {
-        vs_log("d3d12_xs: CreatePlacedResourceX(va=%#llx dim=%d w=%llu fmt=%d flags=%#x) backend failed %#lx",
-               (unsigned long long)va, d.Dimension, (unsigned long long)d.Width, d.Format, d.Flags,
-               (unsigned long)hr);
+        vs_log("d3d12_xs: CreatePlacedResourceX(va=%#llx dim=%d %llux%ux%u fmt=%d flags=%#x) backend failed %#lx",
+               (unsigned long long)va, d.Dimension, (unsigned long long)d.Width, d.Height, d.DepthOrArraySize,
+               d.Format, d.Flags, (unsigned long)hr);
     }
 out:
     ReleaseSRWLockExclusive(&lock);

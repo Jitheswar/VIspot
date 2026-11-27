@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include "vispot_shim.h"
 #include "vs_xobj.h"
 #include "d3d12_xs_internal.h"
@@ -137,10 +138,19 @@ static volatile LONG nqueues;
 static pending_write pend[MAX_PENDING];
 static unsigned npend;
 
+/* VISPOT_CPUW_MASK (diagnostic): bit 0 = 32-bit writes, bit 1 = 64-bit writes
+ * (timestamps, size 8), bit 2 = 64-bit value writes (size 16 tag, stored as 8
+ * bytes); default 7 = all. A cleared bit drops those writes. */
+static int cpuw_mask = -1;
 static void apply(const cpu_write *w) {
+    if (cpuw_mask < 0) {
+        char v[8];
+        cpuw_mask = GetEnvironmentVariableA("VISPOT_CPUW_MASK", v, sizeof v) ? atoi(v) : 7;
+    }
+    if (!(cpuw_mask & (w->size == 16 ? 4 : w->size == 8 ? 2 : 1))) return;
     MEMORY_BASIC_INFORMATION mbi;
     if (!w->va || !VirtualQuery((void *)(uintptr_t)w->va, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return;
-    if (w->size == 8) *(volatile uint64_t *)(uintptr_t)w->va = w->value;
+    if (w->size >= 8) *(volatile uint64_t *)(uintptr_t)w->va = w->value;
     else *(volatile uint32_t *)(uintptr_t)w->va = (uint32_t)w->value;
 }
 

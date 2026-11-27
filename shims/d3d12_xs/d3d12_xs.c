@@ -353,7 +353,7 @@ static void WINAPI list_write64_bop(void *obj, uint64_t va, UINT op, uint64_t va
         D3D12_WRITEBUFFERIMMEDIATE_MODE m[2] = {D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT};
         ID3D12GraphicsCommandList2_WriteBufferImmediate((ID3D12GraphicsCommandList2 *)vs_real(obj), 2, p, m);
     } else {
-        cpuw_record(obj, va, value, 8);
+        cpuw_record(obj, va, value, 16);
     }
 }
 /* Slots 131/132: GFX10 cache control (GCR_CNTL-like words, base, range). The
