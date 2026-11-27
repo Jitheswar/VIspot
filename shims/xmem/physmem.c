@@ -486,3 +486,25 @@ int phys_mapped_run(const void *va, void **base, uint64_t *size) {
     ReleaseSRWLockShared(&lock);
     return ok;
 }
+
+/* VIspot-internal: maps `count` 64 KiB pages at dst onto the physical pages
+ * currently mapped at src (unmapping dst pages whose source page is not
+ * mapped). Used for the D3D12.X queue page-mapping update, which points GPU
+ * virtual pages at pages of a registered pool. src == NULL unmaps. */
+int phys_alias(void *dst, const void *src, uint64_t count) {
+    uint64_t *pfns = NULL;
+    if (src) {
+        pfns = HeapAlloc(GetProcessHeap(), 0, count * sizeof *pfns);
+        if (!pfns) return 0;
+        AcquireSRWLockShared(&lock);
+        for (uint64_t k = 0; k < count; k++) {
+            uint64_t idx;
+            region_t *r = find_region((const uint8_t *)src + k * PG, &idx);
+            pfns[k] = r && r->slot[idx] != SLOT_UNSPLIT ? r->slot[idx] : PHYS_NO_PAGE;
+        }
+        ReleaseSRWLockShared(&lock);
+    }
+    int ok = phys_map(dst, count, pfns);
+    HeapFree(GetProcessHeap(), 0, pfns);
+    return ok;
+}

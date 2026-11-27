@@ -7,6 +7,7 @@ cc="${VISPOT_MINGW_CC:-x86_64-w64-mingw32-gcc}"
 "$cc" -O2 -Wall -Werror -I"$root/shims/include" -o "$out/d3d12_smoke.exe" "$root/tests/win/d3d12_smoke.c" -ld3d12 -ldxgi -ldxguid
 "$cc" -O2 -Wall -Werror -o "$out/placeholder_probe.exe" "$root/tests/win/placeholder_probe.c"
 "$cc" -O2 -Wall -Werror -o "$out/xmem_phys.exe" "$root/tests/win/xmem_phys.c"
+"$cc" -O2 -Wall -Werror -o "$out/xmem_sse4a.exe" "$root/tests/win/xmem_sse4a.c"
 "$cc" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter -I"$root/shims/include" \
   -o "$out/xgameruntime_smoke.exe" "$root/shims/xgameruntime/tests/smoke.c"
 "$cc" -O2 -Wall -Wextra -Werror -o "$out/d3d12_present.exe" "$root/tests/win/d3d12_present.c" -ldxguid

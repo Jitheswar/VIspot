@@ -12,4 +12,5 @@ int phys_map(void *va, uint64_t count, const uint64_t *pfns);  /* pfns NULL => u
 int phys_map_scatter(void *const *vas, uint64_t count, const uint64_t *pfns);
 uint64_t phys_pages_in_use(void);
 int phys_mapped_run(const void *va, void **base, uint64_t *size);
+int phys_alias(void *dst, const void *src, uint64_t count);  /* src NULL => unmap */
 #endif

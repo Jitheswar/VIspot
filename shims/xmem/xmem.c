@@ -256,6 +256,12 @@ VS_STUB("xmem.dll", XMemTransferMemory, VS_E_NOTIMPL)
 VS_STUB("xmem.dll", XMemGetWorkingSetStatistics, VS_E_NOTIMPL)
 VS_STUB("xmem.dll", XMemIsToolsMemAvailable, 0)
 
+/* VIspot-internal export for d3d12_xs: point `count` 64 KiB pages at dst at the
+ * physical pages mapped at src (src NULL unmaps). */
+__declspec(dllexport) BOOL VispotXMemAliasPages(void *dst, const void *src, uint64_t count) {
+    return phys_alias(dst, src, count);
+}
+
 /* VIspot-internal export for d3d12_xs: contiguous mapped physical run at va. */
 __declspec(dllexport) BOOL VispotXMemMappedRun(const void *va, void **base, uint64_t *size) {
     return phys_mapped_run(va, base, size);
@@ -297,6 +303,46 @@ static LONG CALLBACK skip_int3(EXCEPTION_POINTERS *ep) {
  * The title targets Zen 2 and uses CLZERO (0F 01 FC: zero the 64-byte line at
  * [rAX]) and MONITORX/MWAITX, which Intel CPUs lack (#UD). Emulated here; hit counts are logged at
  * powers of two so hot sites can be found. Disable with VISPOT_EMULATE_AMD=0. */
+/* SSE4a EXTRQ / INSERTQ (AMD only; Intel raises #UD). Register forms only, as
+ * the ISA defines them:
+ *   66 [REX] 0F 78 /0 ib ib  EXTRQ   xmm, len, idx
+ *   66 [REX] 0F 79 /r        EXTRQ   xmm, xmm   (len = src[5:0], idx = src[13:8])
+ *   F2 [REX] 0F 78 /r ib ib  INSERTQ xmm, xmm, len, idx
+ *   F2 [REX] 0F 79 /r        INSERTQ xmm, xmm   (len = src[69:64], idx = src[77:72])
+ * len 0 means 64. Only the low quadword of the destination is defined. */
+static M128A *xmm_reg(CONTEXT *c, unsigned n) { return &c->FltSave.XmmRegisters[n & 15]; }
+static uint64_t field_mask(unsigned len) { return len >= 64 ? ~0ull : ((1ull << len) - 1); }
+static int emulate_sse4a(CONTEXT *c, const uint8_t *ip) {
+    unsigned k = 0, rex = 0;
+    uint8_t pfx = ip[k];
+    if (pfx != 0x66 && pfx != 0xf2) return 0;
+    k++;
+    if ((ip[k] & 0xf0) == 0x40) rex = ip[k++];
+    if (ip[k] != 0x0f || (ip[k + 1] != 0x78 && ip[k + 1] != 0x79)) return 0;
+    int imm = ip[k + 1] == 0x78;
+    uint8_t modrm = ip[k + 2];
+    if ((modrm >> 6) != 3) return 0;
+    unsigned reg = ((modrm >> 3) & 7) | ((rex & 4) << 1), rm = (modrm & 7) | ((rex & 1) << 3);
+    unsigned len = 0, idx = 0, size = k + 3;
+    if (imm) { len = ip[k + 3] & 63; idx = ip[k + 4] & 63; size += 2; }
+    if (pfx == 0x66) { /* EXTRQ: operand is rm */
+        if (imm && ((modrm >> 3) & 7) != 0) return 0;
+        M128A *d = xmm_reg(c, imm ? rm : reg);
+        if (!imm) { uint64_t src = xmm_reg(c, rm)->Low; len = src & 63; idx = (src >> 8) & 63; }
+        unsigned l = len ? len : 64;
+        d->Low = (idx >= 64 ? 0 : d->Low >> idx) & field_mask(l);
+    } else { /* INSERTQ xmm(reg) <- xmm(rm) */
+        M128A *d = xmm_reg(c, reg), *sr = xmm_reg(c, rm);
+        if (!imm) { len = sr->High & 63; idx = (sr->High >> 8) & 63; }
+        unsigned l = len ? len : 64;
+        uint64_t m = field_mask(l);
+        uint64_t field = (uint64_t)sr->Low & m;
+        d->Low = (d->Low & ~(idx >= 64 ? 0 : m << idx)) | (idx >= 64 ? 0 : field << idx);
+    }
+    c->Rip += size;
+    return 1;
+}
+
 static LONG CALLBACK emulate_amd(EXCEPTION_POINTERS *ep) {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT *c = ep->ContextRecord;
@@ -323,6 +369,12 @@ static LONG CALLBACK emulate_amd(EXCEPTION_POINTERS *ep) {
                    (unsigned long long)c->Rbx, (unsigned long long)c->Rdi, (unsigned long long)c->R12,
                    (unsigned long long)c->R13, (unsigned long long)c->R14, (unsigned long long)c->R15,
                    (unsigned long long)c->Rax);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (emulate_sse4a(c, ip)) {
+        static volatile LONG sa;
+        LONG n = InterlockedIncrement(&sa);
+        if ((n & (n - 1)) == 0) vs_log("xmem: emulated SSE4a EXTRQ/INSERTQ x%ld (last at %p)", n, (const void *)ip);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     static volatile LONG unknown;
@@ -359,7 +411,13 @@ static int readable_qword(uint64_t a) {
 static LONG CALLBACK fault_report(EXCEPTION_POINTERS *ep) {
     EXCEPTION_RECORD *er = ep->ExceptionRecord;
     int cxx = er->ExceptionCode == 0xe06d7363u; /* MSVC C++ throw */
-    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && !cxx) return EXCEPTION_CONTINUE_SEARCH;
+    /* Also report other error-severity exceptions (stack overflow, illegal
+     * instructions we do not emulate, ...); the emulated ones are handled by
+     * earlier handlers and never reach this one. */
+    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && !cxx && (er->ExceptionCode >> 30) != 3)
+        return EXCEPTION_CONTINUE_SEARCH;
+    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && !cxx)
+        vs_log("fault: exception %#lx at %p", (unsigned long)er->ExceptionCode, er->ExceptionAddress);
     static volatile LONG reported;
     if (InterlockedIncrement(&reported) > 8) return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT c = *ep->ContextRecord;
@@ -442,6 +500,38 @@ static struct {
 } watches[4];
 static unsigned watch_count;
 static LONG watch_backtraces = 8; /* VISPOT_WATCH_BT: hits per watch that log a backtrace */
+/* VISPOT_WATCH_PEEK="rcx+30>0,rdx" (hex offsets): at an exec watch hit, start
+ * at register+off, follow each '>off' as a = [a] + off, then log 8 qwords. */
+static void watch_peek(const CONTEXT *c) {
+    char spec[256];
+    DWORD n = GetEnvironmentVariableA("VISPOT_WATCH_PEEK", spec, sizeof spec);
+    if (!n || n >= sizeof spec) return;
+    static const char names[][4] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+    const DWORD64 vals[] = {c->Rax, c->Rcx, c->Rdx, c->Rbx, c->Rsp, c->Rbp, c->Rsi, c->Rdi, c->R8, c->R9, c->R10, c->R11, c->R12, c->R13, c->R14, c->R15};
+    char *save = NULL;
+    for (char *t = strtok_s(spec, ",", &save); t; t = strtok_s(NULL, ",", &save)) {
+        int r = -1;
+        for (int k = 0; k < 16; k++) {
+            size_t l = strlen(names[k]);
+            if (!strncmp(t, names[k], l) && (t[l] == '+' || t[l] == '>' || !t[l]) ) { r = k; break; }
+        }
+        if (r < 0) continue;
+        char *e = t + strlen(names[r]);
+        uint64_t a = vals[r];
+        if (*e == '+') a += strtoull(e + 1, &e, 16);
+        int ok = 1;
+        while (ok && *e == '>') {
+            uint64_t off = strtoull(e + 1, &e, 16);
+            ok = readable_qword(a);
+            if (ok) a = *(volatile uint64_t *)(uintptr_t)a + off;
+        }
+        if (!ok || !readable_qword(a) || !readable_qword(a + 56)) { vs_log("watch:   peek %s [%#llx] unreadable", t, (unsigned long long)a); continue; }
+        const uint64_t *q = (const uint64_t *)(uintptr_t)a;
+        vs_log("watch:   peek %s [%#llx] %#llx %#llx %#llx %#llx %#llx %#llx %#llx %#llx", t, (unsigned long long)a,
+               q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
+    }
+}
+
 static DWORD64 watch_control;
 
 static LONG CALLBACK report_watch(EXCEPTION_POINTERS *ep) {
@@ -473,6 +563,7 @@ static LONG CALLBACK report_watch(EXCEPTION_POINTERS *ep) {
                     vs_log("watch:   [%s] %#llx %#llx %#llx %#llx %#llx %#llx", names[r], q[0], q[1], q[2], q[3], q[4], q[5]);
             }
         }
+        if (!watches[i].width) watch_peek(c);
         if (watches[i].width) {
             DWORD64 value = 0;
             if (ReadProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)address, &value,

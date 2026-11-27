@@ -18,6 +18,7 @@ run() { # name expected-pass-regex cmd...
 R="$root/scripts/run.sh --headless --timeout 90 --"
 run placeholder_probe 'PASS placeholder probe' $R "$t/placeholder_probe.exe"
 run xmem_phys 'PASS xmem physical pages' $R "$t/xmem_phys.exe"
+run xmem_sse4a 'PASS xmem sse4a' $R "$t/xmem_sse4a.exe"
 run d3d12_smoke 'PASS d3d12 smoke' $R "$t/d3d12_smoke.exe"
 run d3d12_smoke_xbox 'PASS title-ABI' $R "$t/d3d12_smoke.exe" --xbox
 run d3d12_texture_upload 'PASS D3D12.X tiled BC3 upload' $R "$t/d3d12_texture_upload.exe"
