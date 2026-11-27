@@ -397,9 +397,17 @@ static BOOL snapshot_texture(const placed_texture *t) {
 
 /* VISPOT_TEX_SCAN_ALL=1 (diagnosis): every CPU-written placed texture is a
  * digest-scan candidate on every submission, whatever its write watch says. */
+/* Default ON (2026-11-28): the title fills some textures through another
+ * VA of the same physical pages, which write-watch on the texture's own VA
+ * never sees, so menus intermittently stayed black (1 of 4 boots good without
+ * rescans, 5 of 7 with). VISPOT_TEX_SCAN_ALL=0 turns it off. */
 static BOOL scan_all(void) {
     static int on = -1;
-    if (on < 0) on = GetEnvironmentVariableA("VISPOT_TEX_SCAN_ALL", NULL, 0) != 0;
+    if (on < 0) {
+        char v[4];
+        DWORD n = GetEnvironmentVariableA("VISPOT_TEX_SCAN_ALL", v, sizeof v);
+        on = !(n && n < sizeof v && v[0] == '0');
+    }
     return on;
 }
 static BOOL inspect_subresource(const placed_texture *t, const texture_subresource *sub) {
