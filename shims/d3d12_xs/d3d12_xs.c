@@ -578,6 +578,22 @@ static void WINAPI list_barrier(void *obj, UINT count, const D3D12_RESOURCE_BARR
     ID3D12GraphicsCommandList_ResourceBarrier((ID3D12GraphicsCommandList *)vs_real(obj), count, barriers);
 }
 
+/* Xbox slot 146 uses the desktop enhanced barrier group and record layouts. */
+static void WINAPI list_enhanced_barrier(void *obj, UINT32 count, const D3D12_BARRIER_GROUP *groups) {
+    if (!count) return;
+    ID3D12GraphicsCommandList7 *real = NULL;
+    HRESULT hr = ID3D12GraphicsCommandList_QueryInterface((ID3D12GraphicsCommandList *)vs_real(obj),
+        &IID_ID3D12GraphicsCommandList7, (void **)&real);
+    if (FAILED(hr)) {
+        static volatile LONG failures;
+        VS_LOG_ONCE_PER_POW2(failures, "UNIMPL d3d12_xs.dll!ID3D12GraphicsCommandListX::Barrier[146] backend %#lx",
+                            (unsigned long)hr);
+        return;
+    }
+    ID3D12GraphicsCommandList7_Barrier(real, count, groups);
+    ID3D12GraphicsCommandList7_Release(real);
+}
+
 static ULONG WINAPI list_release(void *obj) {
     ULONG refs = ID3D12GraphicsCommandList_Release((ID3D12GraphicsCommandList *)vs_real(obj));
     if (!refs) tex_reset_journal(&vs_meta(obj)->texture_ops);
@@ -621,6 +637,7 @@ static void *wrap_list(void *real, int type) {
         m->slots[131] = (void *)list_cache_131;
         m->slots[132] = (void *)list_cache_132;
         m->slots[139] = (void *)list_reset_x;
+        m->slots[146] = (void *)list_enhanced_barrier;
         vkx_hook_list_slots(m->slots, XL_SHIFT); /* compute root arguments (vkexec.c) */
     }
     return l;

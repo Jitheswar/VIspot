@@ -170,10 +170,18 @@ int main(int argc, char **argv) {
     ((void(WINAPI *)(void *, D3D12_CPU_DESCRIPTOR_HANDLE, const float *, UINT,
         const D3D12_RECT *))vs_xl_fn(list, 48))(list, rtv, clear, 0, NULL);
     ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 0, 0);
-    const D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-        .Transition = {rt, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                       D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE}};
-    ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
+    const D3D12_TEXTURE_BARRIER barrier = {
+        .SyncBefore = D3D12_BARRIER_SYNC_RENDER_TARGET,
+        .SyncAfter = D3D12_BARRIER_SYNC_COPY,
+        .AccessBefore = D3D12_BARRIER_ACCESS_RENDER_TARGET,
+        .AccessAfter = D3D12_BARRIER_ACCESS_COPY_SOURCE,
+        .LayoutBefore = D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+        .LayoutAfter = D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+        .pResource = rt,
+        .Subresources = {.IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES},
+    };
+    const D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_TEXTURE, 1, {.pTextureBarriers = &barrier}};
+    ((void(WINAPI *)(void *, UINT32, const D3D12_BARRIER_GROUP *))(*(void ***)list)[146])(list, 1, &group);
     const D3D12_TEXTURE_COPY_LOCATION src = {.pResource = rt, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
     const D3D12_TEXTURE_COPY_LOCATION dst = {
         .pResource = readback, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = footprint,
