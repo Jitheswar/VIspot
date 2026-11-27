@@ -558,9 +558,68 @@ interpreter.
     CPU raster on all 272 pixels.
 - The compute regression (`tests/gpu.rs`) still matches on 59/59 runs.
 
+### Mesh shaders (`MeshEXT`, VK_EXT_mesh_shader)
+Facts first taken from the clean-room notes ([victory-reference.md](victory-reference.md) §C), then
+checked over the whole archive (`tests/title_corpus.rs`, liveness over all programs):
+
+- **Record.** Mesh containers (DXIL kind 13) have stage-table entry 8 (`+0x58`). The record has the
+  usual code, flags and binding fields, LDS bytes at `r+0x4c`, output records in the VS param layout
+  (`r+0x11c`, count `r+0x1dc`), and the launch block at `r+0x49c`: u16 lanes, u16 max vertices,
+  u16 max primitives, u8 user SGPRs, u8 topology. All 9,282 programs are wave64 with 128 lanes,
+  128/128 maxima and triangles. None has a per-primitive output (bit 7 of the param byte) or a
+  `PSG1` chunk; output kinds are 6 (generic) and 7 (clip, via `pos1`).
+- **Entry ABI** (merged NGG layout). Binding-record SGPR numbers count from `s8`; `s0..s7` are system
+  SGPRs. Live at entry over the corpus: only `s3` (merged wave info, wave index in bits 24–27),
+  `s16..s24` (user data) and `v5` (group id × lanes). Other VGPRs are dead at entry.
+- **Protocol.** Lane n exports vertex n (`exp pos0/pos1/param*`) and primitive n (`exp prim`: three
+  9-bit indices at bits 0/10/20, bit 31 = culled). One lane of wave 0 sends `s_sendmsg GS_ALLOC_REQ`
+  with `m0 = vertices | primitives << 12`. Programs cull primitives that reference vertices past the
+  count themselves.
+
+**Translation** (`fssm::MeshProgram`, `translator::Stage::Mesh`, `spirv_gfx.rs` `mesh_setup` /
+`mesh_export`):
+- The workgroup runs like compute: wave64 as two lanes per invocation (64 invocations per 128-lane
+  group, 32-wide subgroups), LDS as `Workgroup` memory, `SubgroupId` = console wave index.
+- Entry writes `s3 = wave << 24` and `v5 = WorkgroupId.x × lanes`. Push-constant user word k is
+  `s(8 + k)`. Bindings are rebased by 8 for the resource analysis and handed back to the host with
+  the stored numbers, so the VS user slots (24 words) cover the 17 user SGPRs some programs use.
+- `SetMeshOutputsEXT(max vertices, max primitives)` runs once at entry (it must dominate every output
+  write, so the GS_ALLOC_REQ counts are not used), then each lane culls its own primitive slot and
+  zeroes its indices. A slot no lane exports therefore never rasterises. `GS_ALLOC_REQ` is a no-op.
+- Exports write `Position[tid]`, `ClipDistance/CullDistance[tid][k]`, per-vertex scalar arrays at
+  `Location = OSG1 register`, `PrimitiveTriangleIndicesEXT[tid]` and `CullPrimitiveEXT[tid]`, where
+  `tid` is wave × 64 + lane. The PS links to the MS output signature as it does to a VS.
+- `s_barrier` inside a region that some waves skip (between `s_cbranch_execz` and its target, e.g.
+  wave 0 around GS_ALLOC_REQ) is dropped; a Vulkan workgroup barrier must be reached by every
+  invocation. Whole-group barriers stay.
+- vkd3d-proton's VSPV import accepts the mesh stage (`MeshEXT`, `EMITS_TRIANGLES`, preferred
+  subgroup size 32); d3d12_xs builds the pipeline through a pipeline-state stream (MS + PS). Mesh
+  draws come from `DispatchMesh` (list slot 129) and single-argument `DISPATCH_MESH` signatures.
+
+**Verification:**
+- Corpus: **9,014/9,282 (97.1%)** mesh programs translate and all 9,014 pass
+  `spirv-val --target-env vulkan1.3`. All 268 failures are `s_getpc_b64` inline constants.
+- GPU (`tests/gpu_mesh.rs`, RTX 3050): a synthetic wave64 NGG program (assembled offline with
+  `llvm-mc`) draws two quads from primitives exported by wave 0 half 0, wave 0 half 1 and wave 1,
+  next to a bit-31-culled primitive and unexported slots. **1,024/1,024 pixels exact.** Every 97th
+  title mesh program (92) builds a real mesh pipeline on the driver. Title programs are not executed
+  there: they build unbounded V#s from root addresses and need real data.
+
+- Title (boot `mw3`, 2026-11-28; menus driven by `VISPOT_INPUT_SCRIPT` through the legal terms):
+  during world loading the title created **2,048+ slot-86 mesh PSOs** (MS + PS, 0/2/6 render
+  targets) through this path and vkd3d-proton, with **no creation failure**. Loading did not finish
+  within 20 minutes, so no `DispatchMesh` or mesh `ExecuteIndirect` was issued and mesh draws are not
+  yet verified in the title. The title creates one `DISPATCH_MESH` signature with stride 12; the
+  32-byte record spacing reported by the references matters only for `MaxCommandCount > 1`, and
+  d3d12_xs logs that count on each mesh `ExecuteIndirect`.
+- Slot-57 native PSOs whose VS block holds a mesh program are flagged as mesh (DXIL kind 13), and the
+  digest index now covers mesh records (25,321 digests).
+
 ### Open (graphics)
-- The 9,282 mesh shaders (tag 0x18; their FSSM stage slots are not decoded), ES/GS pipelines and the
-  2,689 FSSM compute shaders are not translated yet.
+- Mesh draws in the world (blocked on world loading); the `ExecuteIndirect` record stride for mesh
+  signatures with more than one command.
+- ES/GS pipelines and the 2,689 FSSM compute shaders are not translated yet. Mesh programs with
+  `s_getpc_b64` inline constants (268) are not translated.
 - `s_getpc_b64`-addressed inline constants are unsupported.
 - Not handled yet:
   - the misc-vector position export (RT index, viewport, point size);

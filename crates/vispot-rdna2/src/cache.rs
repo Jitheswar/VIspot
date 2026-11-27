@@ -119,6 +119,7 @@ impl ShaderCache {
                     e.stage = match v {
                         "vertex" => ModuleStage::Vertex,
                         "fragment" => ModuleStage::Fragment,
+                        "mesh" => ModuleStage::Mesh,
                         _ => ModuleStage::Compute,
                     }
                 }
@@ -166,6 +167,7 @@ impl ShaderCache {
             ModuleStage::Compute => "stage=compute\n",
             ModuleStage::Vertex => "stage=vertex\n",
             ModuleStage::Fragment => "stage=fragment\n",
+            ModuleStage::Mesh => "stage=mesh\n",
         });
         for io in &e.io {
             m.push_str(&format!("io={}\n", io.encode()));

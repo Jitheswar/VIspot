@@ -199,7 +199,7 @@ impl<'a> E<'a> {
                     var
                 } else {
                     let space =
-                        if self.gfx.as_ref().unwrap().stage == crate::translator::Stage::Vertex {
+                        if self.gfx.as_ref().unwrap().stage != crate::translator::Stage::Pixel {
                             1
                         } else {
                             2

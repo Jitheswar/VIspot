@@ -49,10 +49,10 @@ impl<'a> Lowering<'a> {
             .as_ref()
             .ok_or_else(|| berr("VSPV requires a graphics stage"))?
             .stage;
-        let visibility = if stage == crate::translator::Stage::Vertex {
-            1
-        } else {
-            5
+        let visibility = match stage {
+            crate::translator::Stage::Vertex => 1,
+            crate::translator::Stage::Pixel => 5,
+            crate::translator::Stage::Mesh => 7,
         };
         let raw = |kind: &ParameterKind| {
             matches!(kind, ParameterKind::Srv { .. } | ParameterKind::Uav { .. })
@@ -847,6 +847,7 @@ mod tests {
                 outputs: vec![],
                 vs: None,
                 ps: None,
+                mesh: None,
                 link: None,
             },
         };

@@ -63,6 +63,8 @@ pub enum ModuleStage {
     Compute,
     Vertex,
     Fragment,
+    /// `MeshEXT` (VK_EXT_mesh_shader), triangles.
+    Mesh,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +181,11 @@ struct E<'a> {
     relocations: Vec<(Word, vkd3d::Descriptor)>,
     vkd3d_buffers: HashMap<vkd3d::Descriptor, Word>,
     sampler_heap_var: Word,
+    /// Mesh stage: SubgroupId (the console wave index), WorkgroupId, and the
+    /// `s_barrier`s inside regions some waves skip (dropped; see emit_impl).
+    mesh_sgid: Word,
+    mesh_wg: Word,
+    skip_barriers: HashSet<u32>,
 }
 
 fn unsup<T>(i: &Instruction, what: &str) -> R<T> {
@@ -988,6 +995,14 @@ impl<'a> E<'a> {
             Encoding::Smem => self.smem(i, k),
             Encoding::Ds => self.halves(|e| e.ds(i)),
             Encoding::Mubuf | Encoding::Mtbuf => self.halves(|e| e.mubuf(i, k)),
+            Encoding::Mimg
+                if self
+                    .gfx
+                    .as_ref()
+                    .is_some_and(|g| g.stage == crate::translator::Stage::Mesh) =>
+            {
+                self.halves(|e| e.mimg_gfx(i, k))
+            }
             Encoding::Mimg if self.gfx.is_some() => self.mimg_gfx(i, k),
             Encoding::Mimg => self.halves(|e| e.mimg(i, k)),
             Encoding::Vop3 if i.name.starts_with("v_interp") => self.vintrp(i),
@@ -1022,6 +1037,18 @@ impl<'a> E<'a> {
 
     fn sopp(&mut self, i: &Instruction) -> R<()> {
         match i.name {
+            "s_barrier" if self.skip_barriers.contains(&i.offset) => Ok(()),
+            // GS_ALLOC_REQ (9): the mesh outputs are declared at their maxima
+            // at entry; primitives no lane writes stay culled.
+            "s_sendmsg"
+                if matches!(i.extra, Extra::Simm16(m) if m & 0xf == 9)
+                    && self
+                        .gfx
+                        .as_ref()
+                        .is_some_and(|g| g.stage == crate::translator::Stage::Mesh) =>
+            {
+                Ok(())
+            }
             "s_barrier" => {
                 let wg = self.u(spirv::Scope::Workgroup as u32);
                 let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE
@@ -4224,6 +4251,9 @@ fn emit_impl<'a>(
     let wave64 = !hw.wave32();
     let gfx_if = fe.graphics.clone();
     let graphics = gfx_if.is_some();
+    let mesh = gfx_if
+        .as_ref()
+        .is_some_and(|g| g.stage == crate::translator::Stage::Mesh);
     // Multi-dimensional workgroups run as a 1-D Vulkan workgroup of the same
     // size: the hardware forms waves from the x-fastest linear thread index,
     // and v0/v1/v2 are recomputed from it (TIDIG_COMP_CNT).
@@ -4366,7 +4396,7 @@ fn emit_impl<'a>(
     // LDS (compute only; graphics stages have no workgroup memory).
     let lds_bytes = hw.rsrc2.lds_bytes();
     let lds_dwords = (lds_bytes / 4).max(1);
-    let lds = if graphics {
+    let lds = if graphics && !mesh {
         0
     } else {
         let cl = b.constant_bit32(u32t, lds_dwords);
@@ -4441,7 +4471,7 @@ fn emit_impl<'a>(
         // Integer fragment inputs (built-ins included) must be Flat.
         b.decorate(bi_sid, Decoration::Flat, []);
     }
-    let (bi_sgid, bi_wg) = if graphics {
+    let (bi_sgid, bi_wg) = if graphics && !mesh {
         (0, 0)
     } else {
         (
@@ -4471,12 +4501,15 @@ fn emit_impl<'a>(
         if let Some(ps) = &g.ps {
             max_v = max_v.max(gfx::ps_vgpr_count(ps.input_ena) as usize);
         }
+        if mesh {
+            max_v = max_v.max(6); // v5 = group id * lanes
+        }
     }
     let s: Vec<Word> = (0..128)
         .map(|_| b.variable(t.ptr_fn_u32, None, StorageClass::Function, None))
         .collect();
     let scc = b.variable(t.ptr_fn_u32, None, StorageClass::Function, None);
-    let halves = if wave64 && !graphics { 2 } else { 1 };
+    let halves = if wave64 && (!graphics || mesh) { 2 } else { 1 };
     let mut v: [Vec<Word>; 2] = [vec![], vec![]];
     for hv in v.iter_mut().take(halves) {
         *hv = (0..max_v)
@@ -4490,6 +4523,23 @@ fn emit_impl<'a>(
         uses.entry(u.inst).or_default().push(u.clone());
     }
     let window_fetch: HashSet<usize> = fe.resources.fetches.iter().map(|f| f.inst).collect();
+    // Mesh: an `s_barrier` between `s_cbranch_execz` and its target runs only
+    // in the waves with live lanes there (e.g. wave 0 around GS_ALLOC_REQ).
+    // A Vulkan workgroup barrier must be reached by every invocation, so
+    // those are dropped; whole-group barriers stay.
+    let mut skip_barriers = HashSet::new();
+    if mesh {
+        for b in fe.insts.iter().filter(|i| i.name == "s_cbranch_execz") {
+            if let Some(t) = b.branch_target().filter(|&t| t > b.offset) {
+                skip_barriers.extend(
+                    fe.insts
+                        .iter()
+                        .filter(|i| i.name == "s_barrier" && i.offset > b.offset && i.offset < t)
+                        .map(|i| i.offset),
+                );
+            }
+        }
+    }
 
     let mut e = E {
         b,
@@ -4518,7 +4568,7 @@ fn emit_impl<'a>(
         cur: 0,
         cur_label: 0,
         halves,
-        narrow: wave64 && graphics,
+        narrow: wave64 && graphics && !mesh,
         opts,
         gfx: None,
         img_vars: HashMap::new(),
@@ -4532,11 +4582,14 @@ fn emit_impl<'a>(
         mirror_bytes: [0; 2],
         relocations: vec![],
         vkd3d_buffers: HashMap::new(),
+        mesh_sgid: 0,
+        mesh_wg: 0,
+        skip_barriers,
     };
 
     // Entry: load built-ins / push constants, initialise registers.
     let sid = e.b.load(u32t, None, bi_sid, None, vec![]).map_err(berr)?;
-    let (sgid, wg) = if graphics {
+    let (sgid, wg) = if graphics && !mesh {
         (0, 0)
     } else {
         (
@@ -4569,11 +4622,24 @@ fn emit_impl<'a>(
             },
         ),
     };
-    if hw.rsrc2.user_sgpr as usize > nuser {
+    // Mesh user data starts at s8 (merged-shader layout): push-constant user
+    // word k is s(8 + k); `e.user` stays indexed by register.
+    let reg_base = if mesh {
+        crate::translator::MESH_USER_SGPR_BASE as usize
+    } else {
+        0
+    };
+    if hw.rsrc2.user_sgpr as usize > nuser + reg_base {
         return Err(EmitError::Unsupported {
             offset: 0,
-            what: format!("{} user SGPRs (ABI maximum {nuser})", hw.rsrc2.user_sgpr),
+            what: format!(
+                "{} user SGPRs (ABI maximum {nuser})",
+                hw.rsrc2.user_sgpr as usize - reg_base
+            ),
         });
+    }
+    for _ in 0..reg_base {
+        e.user.push(zero);
     }
     for k in 0..nuser {
         let val = if e.vkd3d.is_some() {
@@ -4586,8 +4652,8 @@ fn emit_impl<'a>(
             e.b.load(u32t, None, p, None, vec![]).map_err(berr)?
         };
         e.user.push(val);
-        if k < hw.rsrc2.user_sgpr as usize {
-            e.st(e.s[k], val)?;
+        if k + reg_base < hw.rsrc2.user_sgpr as usize {
+            e.st(e.s[k + reg_base], val)?;
         }
     }
     if e.vkd3d.is_none() {
@@ -4622,7 +4688,19 @@ fn emit_impl<'a>(
             e.st(e.s[*sg as usize], x)?;
         }
     }
-    if let Some(g) = &gfx_if {
+    if let Some(g) = &gfx_if
+        && mesh
+    {
+        // Whole waves: every lane of both halves is present.
+        let all = e.u(u32::MAX);
+        e.st(e.s[sreg::EXEC_LO as usize], all)?;
+        if wave64 {
+            e.st(e.s[sreg::EXEC_HI as usize], all)?;
+        }
+        e.mesh_sgid = sgid;
+        e.mesh_wg = wg;
+        e.gfx_setup(g)?;
+    } else if let Some(g) = &gfx_if {
         // EXEC = the invocations present in the subgroup.
         let t_ = e.bool_c(true);
         let all = e.ballot(t_)?;
@@ -4714,7 +4792,7 @@ fn emit_impl<'a>(
     e.b.ret().map_err(berr)?;
     e.b.end_function().map_err(berr)?;
 
-    let local = if graphics {
+    let local = if graphics && !mesh {
         hw.threads[0] as u32
     } else if partial {
         group_threads.min(32)
@@ -4744,7 +4822,24 @@ fn emit_impl<'a>(
             if e.sampler_heap_var != 0 && !hybrid {
                 iface.push(e.sampler_heap_var);
             }
-            if g.stage == crate::translator::Stage::Vertex {
+            if g.stage == crate::translator::Stage::Mesh {
+                iface.extend([lds, bi_sgid, bi_wg]);
+                e.b.extension("SPV_EXT_mesh_shader");
+                e.b.capability(Capability::MeshShadingEXT);
+                if g.clip.is_some() {
+                    e.b.capability(Capability::ClipDistance);
+                }
+                if g.cull.is_some() {
+                    e.b.capability(Capability::CullDistance);
+                }
+                let (mv, mp) = g.mesh_max;
+                e.b.entry_point(ExecutionModel::MeshEXT, fid, "main", iface);
+                e.b.execution_mode(fid, ExecutionMode::LocalSize, [local, 1, 1]);
+                e.b.execution_mode(fid, ExecutionMode::OutputVertices, [mv]);
+                e.b.execution_mode(fid, ExecutionMode::OutputPrimitivesEXT, [mp]);
+                e.b.execution_mode(fid, ExecutionMode::OutputTrianglesEXT, []);
+                (ModuleStage::Mesh, g.io)
+            } else if g.stage == crate::translator::Stage::Vertex {
                 e.b.capability(Capability::DrawParameters);
                 if g.clip.is_some() {
                     e.b.capability(Capability::ClipDistance);
@@ -4782,7 +4877,7 @@ fn emit_impl<'a>(
             subgroup_size: 32,
             wave_size: wave,
             lanes_per_invocation: halves as u32,
-            lds_bytes: if graphics { 0 } else { lds_bytes },
+            lds_bytes: if graphics && !mesh { 0 } else { lds_bytes },
             samplers,
             stage,
             io,

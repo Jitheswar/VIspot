@@ -404,7 +404,150 @@ fn title_digest_index_resolves() {
             .iter()
             .map(|s| s.code)
             .chain(f.compute.as_ref().map(|c| c.code))
+            .chain(f.mesh.as_ref().map(|m| m.code))
             .any(|code| vispot_rdna2::fssm::code_digest(code) == Some(e.digest));
         assert!(found, "entry at {:#x} does not carry its digest", e.offset);
     }
+}
+
+/// Title mesh shaders (DXIL kind 13, FSSM mesh record at stage-table entry 8):
+/// translated to `MeshEXT` modules and checked with `spirv-val` when
+/// available. Every third container by default, all with `VISPOT_TITLE_ALL=1`.
+#[test]
+fn title_ms_translate_and_validate() {
+    let Some(file) = title::read_archive() else {
+        eprintln!("SKIP: game files not available");
+        return;
+    };
+    let every = if std::env::var("VISPOT_TITLE_ALL").is_ok() {
+        1
+    } else {
+        3
+    };
+    let have_val = std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let mut work = vec![];
+    let mut seen = 0usize;
+    for rec in title::scan(&file).iter() {
+        let dxbc = rec.inflate().unwrap();
+        let c = Container::parse(&dxbc).unwrap();
+        if title::shader_kind(&c) == Some(13) {
+            if seen.is_multiple_of(every) {
+                work.push(dxbc);
+            }
+            seen += 1;
+        }
+    }
+    #[derive(Default)]
+    struct Acc {
+        total: usize,
+        ok: usize,
+        valid: usize,
+        invalid: Vec<String>,
+        fail: BTreeMap<String, usize>,
+    }
+    let acc = Mutex::new(Acc::default());
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::thread::scope(|sc| {
+        for (t, chunk) in work.chunks(work.len().div_ceil(threads).max(1)).enumerate() {
+            let (acc, tmp) = (&acc, &tmp);
+            sc.spawn(move || {
+                for (j, dxbc) in chunk.iter().enumerate() {
+                    let c = Container::parse(dxbc).unwrap();
+                    let r = GraphicsProgram::from_container(&c)
+                        .map_err(|e| e.to_string())
+                        .and_then(|p| {
+                            assert_eq!(p.interface.stage, vispot_rdna2::translator::Stage::Mesh);
+                            let fe = graphics_frontend(&p).map_err(|e| e.to_string())?;
+                            emit(
+                                &fe,
+                                EmitOptions {
+                                    ftz32: false,
+                                    ..Default::default()
+                                },
+                            )
+                            .map_err(|e| e.to_string())
+                        });
+                    let r = r.map(|m| {
+                        assert_eq!(m.stage, vispot_rdna2::spirv::ModuleStage::Mesh);
+                        if !have_val {
+                            return None;
+                        }
+                        let path = tmp.join(format!("title-ms-{}-{t}-{j}.spv", std::process::id()));
+                        let bytes: Vec<u8> = m.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        std::fs::write(&path, bytes).unwrap();
+                        let out = std::process::Command::new("spirv-val")
+                            .args(["--target-env", "vulkan1.3"])
+                            .arg(&path)
+                            .output()
+                            .unwrap();
+                        let _ = std::fs::remove_file(&path);
+                        Some(out.status.success().then_some(()).ok_or_else(|| {
+                            String::from_utf8_lossy(&out.stderr)
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .to_string()
+                        }))
+                    });
+                    let mut a = acc.lock().unwrap();
+                    a.total += 1;
+                    match r {
+                        Ok(v) => {
+                            a.ok += 1;
+                            match v {
+                                Some(Ok(())) => a.valid += 1,
+                                Some(Err(e)) => a.invalid.push(e),
+                                None => {}
+                            }
+                        }
+                        Err(e) => {
+                            let tail = e.split(": ").skip(1).collect::<Vec<_>>();
+                            let key: String = if e.starts_with("emit") && tail.len() >= 2 {
+                                format!(
+                                    "{} {}",
+                                    tail[1],
+                                    tail.get(2)
+                                        .and_then(|x| x.split_whitespace().next())
+                                        .unwrap_or("")
+                                )
+                            } else {
+                                e.clone()
+                            }
+                            .chars()
+                            .take(70)
+                            .collect();
+                            *a.fail.entry(key).or_default() += 1;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let a = acc.into_inner().unwrap();
+    let pct = 100.0 * a.ok as f64 / a.total.max(1) as f64;
+    println!(
+        "MS {}/{} ({pct:.1}%) translated; spirv-val ok {} invalid {}",
+        a.ok,
+        a.total,
+        a.valid,
+        a.invalid.len()
+    );
+    let mut f: Vec<_> = a.fail.iter().collect();
+    f.sort_by_key(|x| std::cmp::Reverse(*x.1));
+    for (k, v) in f.iter().take(12) {
+        println!("  {v:6} {k}");
+    }
+    for e in a.invalid.iter().take(5) {
+        println!("  invalid: {e}");
+    }
+    assert!(
+        a.invalid.is_empty(),
+        "spirv-val failures: {:?}",
+        &a.invalid[..a.invalid.len().min(5)]
+    );
+    assert!(pct >= 95.0, "coverage regression");
 }

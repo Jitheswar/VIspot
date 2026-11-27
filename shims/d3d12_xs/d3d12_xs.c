@@ -135,6 +135,7 @@ static void WINAPI list_set_descriptor_heaps(void *, UINT, void *const *);
 static void WINAPI list_draw(void *, UINT, UINT, UINT, UINT);
 static void WINAPI list_draw_indexed(void *, UINT, UINT, UINT, INT, UINT);
 static void WINAPI list_dispatch(void *, UINT, UINT, UINT);
+static void WINAPI list_dispatch_mesh(void *, UINT, UINT, UINT);
 #define LIST_FLAG_UNTRANSLATED_PSO 1ull
 #define LIST_FLAG_GRAPHICS_PSO 4ull
 #define LIST_FLAG_PRESENT_RT 8ull /* a render target is a presented image (tracing) */
@@ -145,7 +146,7 @@ enum { PH_KIND_GRAPHICS = 1, PH_KIND_COMPUTE = 2, PH_KIND_COMPUTE_X = 62, PH_KIN
 /* Work statistics by kind (d3d12_xs_stats, every 600 presents). */
 enum { ST_DRAW57, ST_DRAW57_SKIP, ST_DRAW86, ST_DRAW86_SKIP, ST_DRAW_BACKEND, ST_DRAW_PH_STREAM, ST_DRAW_PH_MESH,
        ST_DRAW_PH_OTHER, ST_DISP_RDNA2, ST_DISP_RDNA2_SKIP, ST_DISP_BACKEND, ST_DISP_PH67, ST_DISP_PH_OTHER,
-       ST_IND, ST_IND_SKIP, ST_N };
+       ST_IND, ST_IND_SKIP, ST_IND_MESH, ST_N };
 static volatile LONG st[ST_N];
 static char stream_why[8192][120]; /* slot-86 placeholder reasons by serial */
 static void WINAPI list_set_pso(void *, void *);
@@ -679,6 +680,7 @@ static void *wrap_list(void *real, int type) {
         m->slots[73] = (void *)list_wait32;
         m->slots[74] = (void *)list_wait64;
         m->slots[126] = vs_fwd_table[77]; /* RSSetShadingRate */
+        m->slots[129] = (void *)list_dispatch_mesh;
         m->slots[131] = (void *)list_cache_131;
         m->slots[132] = (void *)list_cache_132;
         m->slots[139] = (void *)list_reset_x;
@@ -1199,8 +1201,12 @@ static HRESULT WINAPI dev_create_command_signature(void *obj, const D3D12_COMMAN
     if (SUCCEEDED(hr)) {
         if (out && *out && d && d->NumArgumentDescs == 1 &&
             (d->pArgumentDescs[0].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ||
-             d->pArgumentDescs[0].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)) {
-            const UINT draw_only = 1;
+             d->pArgumentDescs[0].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ||
+             d->pArgumentDescs[0].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)) {
+            /* 1 = draw, 2 = mesh dispatch (stride logged at first use). */
+            const UINT draw_only = d->pArgumentDescs[0].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH ? 2 : 1;
+            if (draw_only == 2)
+                vs_log("d3d12_xs: CreateCommandSignature(mesh dispatch, stride=%u)", d->ByteStride);
             ID3D12CommandSignature_SetPrivateData((ID3D12CommandSignature *)*out, &draw_only_signature_key,
                                                   sizeof draw_only, &draw_only);
         }
@@ -1540,6 +1546,15 @@ static void WINAPI list_draw_indexed(void *obj, UINT a, UINT b, UINT c, INT d, U
     ID3D12GraphicsCommandList_DrawIndexedInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d, e);
     vkx_graphics_end(obj, vs_real(obj));
 }
+/* Slot 129 (+0x408, newer layout): DispatchMesh(x, y, z). The console
+ * numbers mesh groups in x only (analysis/victory-reference.md section C). */
+static void WINAPI list_dispatch_mesh(void *obj, UINT x, UINT y, UINT z) {
+    static volatile LONG calls;
+    VS_LOG_ONCE_PER_POW2(calls, "d3d12_xs: DispatchMesh(%u, %u, %u) #%ld", x, y, z, calls);
+    if (skip_draw(obj)) return;
+    ID3D12GraphicsCommandList6_DispatchMesh((ID3D12GraphicsCommandList6 *)vs_real(obj), x, y, z);
+    vkx_graphics_end(obj, vs_real(obj));
+}
 static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
     if (vs_meta(obj)->flags & LIST_FLAG_RDNA2_PSO) {
         InterlockedIncrement(&st[vkx_dispatch(obj, vs_real(obj), x, y, z) ? ST_DISP_RDNA2 : ST_DISP_RDNA2_SKIP]);
@@ -1557,10 +1572,11 @@ void d3d12_xs_stats(void) {
     LONG v[ST_N];
     for (int i = 0; i < ST_N; i++) v[i] = st[i];
     vs_log("d3d12_xs: stats draws: slot57 %ld/%ld skip, slot86 %ld/%ld skip, backend %ld, placeholder stream %ld mesh %ld "
-           "other %ld | dispatches: rdna2 %ld/%ld skip, backend %ld, placeholder slot67 %ld other %ld | indirect %ld/%ld skip",
+           "other %ld | dispatches: rdna2 %ld/%ld skip, backend %ld, placeholder slot67 %ld other %ld | indirect %ld/%ld skip"
+           " (mesh %ld)",
            v[ST_DRAW57], v[ST_DRAW57_SKIP], v[ST_DRAW86], v[ST_DRAW86_SKIP], v[ST_DRAW_BACKEND], v[ST_DRAW_PH_STREAM],
            v[ST_DRAW_PH_MESH], v[ST_DRAW_PH_OTHER], v[ST_DISP_RDNA2], v[ST_DISP_RDNA2_SKIP], v[ST_DISP_BACKEND],
-           v[ST_DISP_PH67], v[ST_DISP_PH_OTHER], v[ST_IND], v[ST_IND_SKIP]);
+           v[ST_DISP_PH67], v[ST_DISP_PH_OTHER], v[ST_IND], v[ST_IND_SKIP], v[ST_IND_MESH]);
 }
 static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *args, UINT64 off, void *cnt, UINT64 coff) {
     static volatile LONG submitted, skipped;
@@ -1584,6 +1600,22 @@ static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *arg
         if (vs_should_log(k) || trace)
             vs_log("d3d12_xs: indirect skips #%ld (%s)", k, unsupported ? "unsupported signature" : untranslated ? "untranslated PSO" : "hybrid root arguments");
         return;
+    }
+    UINT kind = 0, ksize = sizeof kind;
+    if (sig && !is_placeholder_sig(sig))
+        ID3D12CommandSignature_GetPrivateData((ID3D12CommandSignature *)sig, &draw_only_signature_key, &ksize, &kind);
+    if (kind == 2) {
+        static volatile LONG mk;
+        LONG m = InterlockedIncrement(&mk);
+        if (vs_should_log(m) || trace) {
+            /* One record per call is expected; n > 1 would expose the stride question. */
+            uint64_t va = 0;
+            ID3D12Resource *r = (ID3D12Resource *)args;
+            if (r) va = ID3D12Resource_GetGPUVirtualAddress(r) + off;
+            vs_log("d3d12_xs: mesh ExecuteIndirect #%ld: max %u count buffer %p, args %p+%#llx (gpu %#llx)", m, n, cnt,
+                   args, (unsigned long long)off, (unsigned long long)va);
+        }
+        InterlockedIncrement(&st[ST_IND_MESH]);
     }
     InterlockedIncrement(&st[ST_IND]);
     LONG k = InterlockedIncrement(&submitted);

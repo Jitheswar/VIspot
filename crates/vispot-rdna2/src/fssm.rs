@@ -39,6 +39,23 @@
 //!   r+0x78 u32 COMPUTE_PGM_RSRC2   r+0x7c u32 threads x, r+0x80 y, r+0x84 z
 //! ```
 //!
+//! Mesh containers (DXIL kind 13) leave the six hardware stages absent and
+//! put the mesh (NGG) record at stage-table entry 8 (`+0x58`). It shares the
+//! VS layout for its outputs; the mesh launch block sits at `r+0x49c`:
+//!
+//! ```text
+//!   r+0x00 u64 code offset (body)  r+0x08 u64 code size   r+0x14 u32 flags (as above)
+//!   r+0x30 u64 binding records     r+0x3c u32 binding count
+//!   r+0x4c u32 LDS bytes
+//!   r+0x11c 6-byte output records (VS param layout)  r+0x1dc u32 count
+//!   r+0x1e0 SPI_VS_OUT_CONFIG, SPI_SHADER_POS_FORMAT, PA_CL_VS_OUT_CNTL, ...
+//!   r+0x49c u16 lanes, u16 max vertices; r+0x4a0 u16 max primitives,
+//!           u8 user SGPRs, u8 topology (2 = triangles)
+//! ```
+//!
+//! Binding-record SGPR numbers of a mesh program count from `s8` (the
+//! merged-shader user data); `s0..s7` are system SGPRs (`s3` = wave info).
+//!
 //! The stored PS code contains one variant at each patch site; the driver
 //! patches the variant matching the render-target format. The translator
 //! patches the lossless `32_ABGR` variant (9) and lets Vulkan convert.
@@ -162,10 +179,32 @@ pub struct Fssm<'a> {
     pub bytes: &'a [u8],
     pub stages: Vec<StageProgram<'a>>,
     pub compute: Option<ComputeProgram<'a>>,
+    pub mesh: Option<MeshProgram<'a>>,
 }
 
 /// Stage-table index of the compute record.
 pub const CS_ENTRY: usize = 11;
+/// Stage-table index of the mesh (NGG) record.
+pub const MS_ENTRY: usize = 8;
+
+/// The mesh program of an MS container (lane n exports vertex n and
+/// primitive n; `s_sendmsg GS_ALLOC_REQ` sets the counts).
+#[derive(Debug, Clone)]
+pub struct MeshProgram<'a> {
+    pub record: usize,
+    pub code: &'a [u8],
+    pub wave32: bool,
+    /// User SGPRs counted from `s8`.
+    pub user_sgprs: u8,
+    /// Binding records as stored (SGPR numbers relative to `s8`).
+    pub bindings: Vec<Binding>,
+    pub lds_bytes: u32,
+    pub params: Vec<ParamRecord>,
+    pub lanes: u16,
+    pub max_vertices: u16,
+    pub max_primitives: u16,
+    pub topology: u8,
+}
 
 /// The compute program of a CS container.
 #[derive(Debug, Clone)]
@@ -273,10 +312,45 @@ impl<'a> Fssm<'a> {
                 bindings,
             });
         }
+        let mut mesh = None;
+        let p = r.u64(0x18 + 8 * MS_ENTRY)?;
+        if p != ABSENT && stages.is_empty() {
+            let rec = BODY + p as usize;
+            let off = r.u64(rec)? as usize;
+            let size = r.u64(rec + 8)? as usize;
+            let flags = r.u32(rec + 0x14)?;
+            let mut bindings = vec![];
+            if r.u64(rec + 0x30)? != ABSENT {
+                let base = BODY + r.u64(rec + 0x30)? as usize;
+                let n = r.u32(rec + 0x3c)? as usize;
+                if n > 256 {
+                    return Err(r.invalid(n as u64));
+                }
+                for i in 0..n {
+                    bindings.push(binding_at(&r, base + 20 * i)?);
+                }
+            }
+            let launch = r.u32(rec + 0x49c)?;
+            let limits = r.u32(rec + 0x4a0)?;
+            mesh = Some(MeshProgram {
+                record: rec,
+                code: r.bytes(BODY + off, size)?,
+                wave32: flags & 0x20 != 0,
+                user_sgprs: (flags >> 16) as u8,
+                bindings,
+                lds_bytes: r.u32(rec + 0x4c)?,
+                params: parse_params(&r, rec)?,
+                lanes: launch as u16,
+                max_vertices: (launch >> 16) as u16,
+                max_primitives: limits as u16,
+                topology: (limits >> 24) as u8,
+            });
+        }
         Ok(Fssm {
             bytes: data,
             stages,
             compute,
+            mesh,
         })
     }
 
@@ -304,6 +378,19 @@ fn parse_vs(r: &Le, rec: usize, flags: u32) -> Result<VsInfo, ParseError> {
             ncomp: b[4] + 1,
         });
     }
+    Ok(VsInfo {
+        fetch_shader: flags & 4 != 0,
+        fetch,
+        params: parse_params(r, rec)?,
+    })
+}
+
+/// VS / mesh output records (`r+0x11c`, count at `r+0x1dc`).
+fn parse_params(r: &Le, rec: usize) -> Result<Vec<ParamRecord>, ParseError> {
+    let nparam = r.u32(rec + 0x1dc)? as usize;
+    if nparam > 32 {
+        return Err(r.invalid(nparam as u64));
+    }
     let mut params = vec![];
     for k in 0..nparam {
         let b = r.bytes(rec + 0x11c + 6 * k, 6)?;
@@ -318,11 +405,7 @@ fn parse_vs(r: &Le, rec: usize, flags: u32) -> Result<VsInfo, ParseError> {
             param: b[2],
         });
     }
-    Ok(VsInfo {
-        fetch_shader: flags & 4 != 0,
-        fetch,
-        params,
-    })
+    Ok(params)
 }
 
 fn parse_ps(r: &Le, rec: usize) -> Result<PsInfo, ParseError> {

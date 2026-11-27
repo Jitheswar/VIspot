@@ -121,7 +121,23 @@ pub struct Frontend<'a> {
 pub enum Stage {
     Vertex,
     Pixel,
+    /// Mesh (NGG) stage: a compute-like workgroup whose lane n exports
+    /// vertex n and primitive n.
+    Mesh,
 }
+
+/// Launch shape of a mesh program (FSSM mesh record).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshInfo {
+    /// Hardware lanes (threads) per workgroup.
+    pub lanes: u16,
+    pub max_vertices: u16,
+    pub max_primitives: u16,
+    pub lds_bytes: u32,
+}
+
+/// First SGPR of a mesh program's user data (merged-shader layout).
+pub const MESH_USER_SGPR_BASE: u8 = 8;
 
 /// Stage interface of a graphics program (signatures + FSSM stage metadata).
 #[derive(Debug, Clone)]
@@ -130,8 +146,10 @@ pub struct GraphicsStage {
     pub wave32: bool,
     pub inputs: Vec<crate::sig::Element>,
     pub outputs: Vec<crate::sig::Element>,
+    /// VS and mesh: output (`exp param`) records; VS: fetch records.
     pub vs: Option<crate::fssm::VsInfo>,
     pub ps: Option<crate::fssm::PsInfo>,
+    pub mesh: Option<MeshInfo>,
     /// PS only: the pipeline's VS output signature. Inputs are then linked
     /// by semantic (Location/Component of the matching VS output); without
     /// it, `Location = input register`, `Component = channel`.
@@ -158,20 +176,8 @@ impl GraphicsProgram {
     /// Builds the program for a title DXBC container (`DXIL` kind 1 = VS, 0 = PS).
     pub fn from_container(c: &Container) -> Result<Self, ShaderError> {
         let kind = crate::title::shader_kind(c).ok_or(ShaderError::MissingChunk("DXIL"))?;
-        let (stage, hw) = match kind {
-            0 => (Stage::Pixel, crate::fssm::HwStage::Ps),
-            1 => (Stage::Vertex, crate::fssm::HwStage::Vs),
-            k => {
-                return Err(ShaderError::Unsupported(format!(
-                    "DXIL shader kind {k} (not VS/PS)"
-                )));
-            }
-        };
         let raw = crate::title::fssm_bytes(c)?;
         let f = crate::fssm::Fssm::parse(&raw)?;
-        let p = f.stage(hw).ok_or_else(|| {
-            ShaderError::Unsupported(format!("no {hw:?} hardware stage (e.g. VS feeding GS)"))
-        })?;
         let sig = |cc: FourCC| -> Result<Vec<crate::sig::Element>, ShaderError> {
             Ok(match c.chunk(cc) {
                 Some(ch) => crate::sig::parse(ch.data)?,
@@ -182,6 +188,78 @@ impl GraphicsProgram {
             .chunk(FourCC::HASH)
             .and_then(|h| h.data.get(4..20))
             .map(|d| d.try_into().unwrap());
+        if kind == 13 {
+            let m = f.mesh.as_ref().ok_or_else(|| {
+                ShaderError::Unsupported("mesh container without a mesh record".into())
+            })?;
+            if m.topology != 2 {
+                return Err(ShaderError::Unsupported(format!(
+                    "mesh topology {}",
+                    m.topology
+                )));
+            }
+            // Binding SGPRs count from s8: rebase them so the program sees
+            // user SGPRs s0.. (s0..s7 are system SGPRs, written at entry).
+            let base = MESH_USER_SGPR_BASE;
+            let bindings = m
+                .bindings
+                .iter()
+                .map(|b| {
+                    let mut b = *b;
+                    if b.kind != 0x401 {
+                        b.user_sgpr += base;
+                    }
+                    b
+                })
+                .collect();
+            let program = crate::fssm::StageProgram {
+                stage: crate::fssm::HwStage::Vs,
+                record: m.record,
+                code: m.code,
+                wave32: m.wave32,
+                user_sgprs: m.user_sgprs,
+                bindings: vec![],
+                vs: None,
+                ps: None,
+            };
+            return Ok(GraphicsProgram {
+                code: program.translation_code()?,
+                user_sgprs: base + m.user_sgprs,
+                bindings,
+                interface: GraphicsStage {
+                    stage: Stage::Mesh,
+                    wave32: m.wave32,
+                    inputs: vec![],
+                    outputs: sig(FourCC::OSG1)?,
+                    vs: Some(crate::fssm::VsInfo {
+                        fetch_shader: false,
+                        fetch: vec![],
+                        params: m.params.clone(),
+                    }),
+                    ps: None,
+                    mesh: Some(MeshInfo {
+                        lanes: m.lanes,
+                        max_vertices: m.max_vertices,
+                        max_primitives: m.max_primitives,
+                        lds_bytes: m.lds_bytes,
+                    }),
+                    link: None,
+                },
+                hash,
+            });
+        }
+        let (stage, hw) = match kind {
+            0 => (Stage::Pixel, crate::fssm::HwStage::Ps),
+            1 => (Stage::Vertex, crate::fssm::HwStage::Vs),
+            k => {
+                return Err(ShaderError::Unsupported(format!(
+                    "DXIL shader kind {k} (not VS/PS/MS)"
+                )));
+            }
+        };
+        let p = f.stage(hw).ok_or_else(|| {
+            ShaderError::Unsupported(format!("no {hw:?} hardware stage (e.g. VS feeding GS)"))
+        })?;
         Ok(GraphicsProgram {
             code: p.translation_code()?,
             user_sgprs: p.user_sgprs,
@@ -193,6 +271,7 @@ impl GraphicsProgram {
                 outputs: sig(FourCC::OSG1)?,
                 vs: p.vs.clone(),
                 ps: p.ps.clone(),
+                mesh: None,
                 link: None,
             },
             hash,
@@ -336,6 +415,12 @@ fn translate_graphics(
             (e, relocations)
         }
     };
+    if p.interface.stage == Stage::Mesh {
+        // The host fills push-constant user words by the stored (s8-based) numbers.
+        for b in bindings.iter_mut().filter(|b| b.kind != 0x401) {
+            b.user_sgpr -= MESH_USER_SGPR_BASE;
+        }
+    }
     Ok((
         GraphicsTranslation {
             emitted,
@@ -396,16 +481,20 @@ pub fn graphics_frontend(p: &GraphicsProgram) -> Result<Frontend<'_>, ShaderErro
     use crate::accc::{BindingRecord, Bindings, HwState, PgmRsrc1, PgmRsrc2, ShaderId};
     let g = &p.interface;
     let wave = if g.wave32 { 32 } else { 64 };
+    let (threads, lds_field) = match &g.mesh {
+        Some(m) => (m.lanes, m.lds_bytes.div_ceil(512).min(0x1ff)),
+        None => (wave, 0),
+    };
     let accc = Accc {
         bytes: &p.code,
         version: 0,
         sections: vec![],
         hw: HwState {
             ident: [0; 3],
-            threads: [wave, 1, 1],
+            threads: [threads, 1, 1],
             flags: if g.wave32 { HwState::WAVE32_FLAG } else { 0 },
             rsrc1: PgmRsrc1::decode(0),
-            rsrc2: PgmRsrc2::decode((p.user_sgprs as u32 & 0x1f) << 1),
+            rsrc2: PgmRsrc2::decode((p.user_sgprs as u32 & 0x1f) << 1 | lds_field << 15),
         },
         id: ShaderId { id: 0, tag: 0 },
         code_section: &p.code,

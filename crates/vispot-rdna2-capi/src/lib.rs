@@ -26,7 +26,7 @@
 //! int vr2_native_compute_desc(const uint64_t *words, size_t n, uint64_t parts[8]); /* layout check */
 //! int64_t vr2_title_open(const char *shaders_rpf);   /* digest index, once */
 //! uint8_t *vr2_title_dxbc(const uint8_t digest[16], size_t *len); /* free: vr2_free_vspv */
-//! uint32_t vr2_stage(const vr2_module *);     /* 0 compute, 1 vertex, 2 fragment */
+//! uint32_t vr2_stage(const vr2_module *);     /* 0 compute, 1 vertex, 2 fragment, 3 mesh */
 //! int vr2_io(const vr2_module *, uint32_t i, vr2_io *); /* interface variables */
 //! ```
 //! Graphics binding records use the same `vr2_binding` with the extra kinds
@@ -238,6 +238,7 @@ pub unsafe extern "C" fn vr2_stage(m: *const Vr2Module) -> u32 {
         ModuleStage::Compute => 0,
         ModuleStage::Vertex => 1,
         ModuleStage::Fragment => 2,
+        ModuleStage::Mesh => 3,
     }
 }
 

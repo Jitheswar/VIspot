@@ -8,6 +8,7 @@
 #include "d3d12_xs_internal.h"
 #include "vkexec.h"
 #include "native_gfx.h"
+#include "vispot_shim.h"
 
 #define TAG(off) (*(const uint32_t *)(s + (off)))
 #define PTR(off) (*(void *const *)(s + (off)))
@@ -97,6 +98,19 @@ int pso_dxil_has_bitcode(const D3D12_SHADER_BYTECODE *b) {
     return 0;
 }
 
+/* DXIL program kind of a DXBC container (0 PS, 1 VS, 5 CS, 13 MS), or -1. */
+int pso_dxbc_kind(const D3D12_SHADER_BYTECODE *b) {
+    const uint8_t *c = b->pShaderBytecode;
+    if (!c || b->BytecodeLength < 32 || memcmp(c, "DXBC", 4)) return -1;
+    uint32_t count = *(const uint32_t *)(c + 28);
+    for (uint32_t i = 0; i < count && 32 + 4 * i + 4 <= b->BytecodeLength; i++) {
+        uint32_t off = *(const uint32_t *)(c + 32 + 4 * i);
+        if ((size_t)off + 12 > b->BytecodeLength || memcmp(c + off, "DXIL", 4)) continue;
+        return (int)(*(const uint32_t *)(c + off + 8) >> 16);
+    }
+    return -1;
+}
+
 /* Desktop graphics PSO desc from the decoded stream (formats left to the caller). */
 void pso_stream_to_desktop(const xbox_gfx_pso *p, D3D12_GRAPHICS_PIPELINE_STATE_DESC *d) {
     memset(d, 0, sizeof *d);
@@ -183,7 +197,7 @@ typedef struct {
 static hybrid_root_entry root_cache[64];
 static SRWLOCK root_cache_lock = SRWLOCK_INIT;
 
-static HRESULT make_hybrid_root(ID3D12Device *device, vr2_module *const modules[2], gfx_hybrid *data) {
+static HRESULT make_hybrid_root(ID3D12Device *device, vr2_module *const modules[2], gfx_hybrid *data, BOOL mesh) {
     D3D12_STATIC_SAMPLER_DESC samplers[64];
     UINT n = 0;
     for (UINT stage = 0; stage < 2; ++stage) {
@@ -213,7 +227,8 @@ static HRESULT make_hybrid_root(ID3D12Device *device, vr2_module *const modules[
                 .AddressW = sampler_address(w[0] >> 6 & 7), .MaxAnisotropy = 1,
                 .ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS, .MaxLOD = D3D12_FLOAT32_MAX,
                 .ShaderRegister = i, .RegisterSpace = stage + 1,
-                .ShaderVisibility = stage ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX,
+                .ShaderVisibility = stage ? D3D12_SHADER_VISIBILITY_PIXEL
+                                    : mesh ? D3D12_SHADER_VISIBILITY_MESH : D3D12_SHADER_VISIBILITY_VERTEX,
             };
         }
     }
@@ -270,6 +285,47 @@ static HRESULT make_hybrid_root(ID3D12Device *device, vr2_module *const modules[
     return hr;
 }
 
+/* Mesh pipeline through the desktop pipeline-state stream: the graphics
+ * desc's VS slot carries the translated mesh stage. Each subobject is
+ * pointer-aligned, as in the d3dx12 stream helpers. */
+#define MESH_SUBOBJECT(name, T) struct { _Alignas(void *) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; T v; } name
+static HRESULT create_mesh_pipeline(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *g,
+                                    ID3D12PipelineState **out) {
+    struct {
+        MESH_SUBOBJECT(root, ID3D12RootSignature *);
+        MESH_SUBOBJECT(ms, D3D12_SHADER_BYTECODE);
+        MESH_SUBOBJECT(ps, D3D12_SHADER_BYTECODE);
+        MESH_SUBOBJECT(blend, D3D12_BLEND_DESC);
+        MESH_SUBOBJECT(mask, UINT);
+        MESH_SUBOBJECT(raster, D3D12_RASTERIZER_DESC);
+        MESH_SUBOBJECT(depth, D3D12_DEPTH_STENCIL_DESC);
+        MESH_SUBOBJECT(dsv, DXGI_FORMAT);
+        MESH_SUBOBJECT(rtv, struct D3D12_RT_FORMAT_ARRAY); /* mingw declares no typedef */
+        MESH_SUBOBJECT(samples, DXGI_SAMPLE_DESC);
+        MESH_SUBOBJECT(topology, D3D12_PRIMITIVE_TOPOLOGY_TYPE);
+    } stream = {
+        .root = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, g->pRootSignature},
+        .ms = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, g->VS},
+        .ps = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, g->PS},
+        .blend = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g->BlendState},
+        .mask = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g->SampleMask},
+        .raster = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g->RasterizerState},
+        .depth = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g->DepthStencilState},
+        .dsv = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g->DSVFormat},
+        .rtv = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, {.NumRenderTargets = g->NumRenderTargets}},
+        .samples = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g->SampleDesc},
+        .topology = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE},
+    };
+    for (UINT i = 0; i < 8; ++i) stream.rtv.v.RTFormats[i] = g->RTVFormats[i];
+    ID3D12Device2 *d2 = NULL;
+    HRESULT hr = ID3D12Device_QueryInterface(device, &IID_ID3D12Device2, (void **)&d2);
+    if (FAILED(hr)) return hr;
+    const D3D12_PIPELINE_STATE_STREAM_DESC desc = {sizeof stream, &stream};
+    hr = ID3D12Device2_CreatePipelineState(d2, &desc, &IID_ID3D12PipelineState, (void **)out);
+    ID3D12Device2_Release(d2);
+    return hr;
+}
+
 static int format_int_class(DXGI_FORMAT f) {
     switch (f) {
     case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32_UINT:
@@ -296,9 +352,14 @@ HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
         *why = "graphics backend disabled";
         return E_NOTIMPL;
     }
-    if (p->mesh || p->amplification || p->stage[XPSO_DS].BytecodeLength ||
+    if (p->amplification || p->stage[XPSO_DS].BytecodeLength ||
         p->stage[XPSO_HS].BytecodeLength || p->stage[XPSO_GS].BytecodeLength) {
-        *why = "mesh, tessellation or geometry stage";
+        *why = "amplification, tessellation or geometry stage";
+        return E_NOTIMPL;
+    }
+    char env_mesh[4];
+    if (p->mesh && GetEnvironmentVariableA("VISPOT_MESH", env_mesh, sizeof env_mesh) == 1 && env_mesh[0] == '0') {
+        *why = "mesh stage (VISPOT_MESH=0)";
         return E_NOTIMPL;
     }
     if (!p->root_signature || !p->stage[XPSO_VS].BytecodeLength || p->num_rts > 8 ||
@@ -309,7 +370,7 @@ HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
 
     /* Xbox topology class 19 goes with RECTLIST (0x11) draws, which are
      * expanded to triangle lists at draw time (native_gfx.c). */
-    UINT topology_type = p->topology_type == 19 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE : p->topology_type;
+    UINT topology_type = p->topology_type == 19 || p->mesh ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE : p->topology_type;
     if (topology_type < D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT ||
         topology_type > D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) {
         static _Thread_local char buf[96];
@@ -329,6 +390,14 @@ HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
     D3D12_GRAPHICS_PIPELINE_STATE_DESC g;
     pso_stream_to_desktop(p, &g);
     g.PrimitiveTopologyType = (D3D12_PRIMITIVE_TOPOLOGY_TYPE)topology_type;
+    if (p->mesh) {
+        /* Mesh programs fetch their own vertices; only the hybrid ABI lowers them. */
+        g.InputLayout = (D3D12_INPUT_LAYOUT_DESC){0};
+        if (!native_vs || (GetEnvironmentVariableA("VISPOT_GFX_BACKEND", env, sizeof env) == 1 && env[0] == '1')) {
+            *why = "mesh stage needs the native hybrid path";
+            return E_NOTIMPL;
+        }
+    }
     D3D12_INPUT_ELEMENT_DESC input[D3D12_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT];
     if (g.InputLayout.NumElements) {
         if (!g.InputLayout.pInputElementDescs) {
@@ -382,7 +451,7 @@ HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
                 hr = E_NOTIMPL;
             } else {
                 *why = "hybrid root signature";
-                hr = make_hybrid_root(device, modules, &hybrid);
+                hr = make_hybrid_root(device, modules, &hybrid, p->mesh);
             }
             for (UINT i = 0; i < 2; ++i) if (modules[i]) hybrid_free(modules[i]);
             if (FAILED(hr)) {
@@ -423,8 +492,19 @@ HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
         if (native_ps) g.PS = (D3D12_SHADER_BYTECODE){bytecode[1], size[1]};
     }
 
-    *why = "backend CreateGraphicsPipelineState";
-    hr = ID3D12Device_CreateGraphicsPipelineState(device, &g, &IID_ID3D12PipelineState, (void **)out);
+    if (p->mesh) {
+        *why = "backend CreatePipelineState (mesh)";
+        hr = create_mesh_pipeline(device, &g, out);
+        static volatile LONG ok, failed;
+        if (SUCCEEDED(hr))
+            VS_LOG_ONCE_PER_POW2(ok, "d3d12_xs: mesh PSO #%ld created (MS %zu B, PS %zu B, %u RTs)", ok,
+                                 (size_t)g.VS.BytecodeLength, (size_t)g.PS.BytecodeLength, g.NumRenderTargets);
+        else
+            VS_LOG_ONCE_PER_POW2(failed, "d3d12_xs: mesh PSO creation failed #%ld: %#lx", failed, (unsigned long)hr);
+    } else {
+        *why = "backend CreateGraphicsPipelineState";
+        hr = ID3D12Device_CreateGraphicsPipelineState(device, &g, &IID_ID3D12PipelineState, (void **)out);
+    }
     if (SUCCEEDED(hr) && g.InputLayout.NumElements && g.InputLayout.NumElements <= 16) {
         /* For RECTLIST expansion at draw time (native_gfx.c). */
         ngfx_rect_attr a[16];

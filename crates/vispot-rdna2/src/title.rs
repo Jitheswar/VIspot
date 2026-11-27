@@ -161,7 +161,8 @@ pub fn build_index(file: &[u8]) -> Vec<IndexEntry> {
                             .stages
                             .iter()
                             .map(|s| s.code)
-                            .chain(f.compute.as_ref().map(|c| c.code));
+                            .chain(f.compute.as_ref().map(|c| c.code))
+                            .chain(f.mesh.as_ref().map(|m| m.code));
                         for code in codes {
                             if let Some(digest) = crate::fssm::code_digest(code) {
                                 v.push(IndexEntry {

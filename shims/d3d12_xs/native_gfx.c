@@ -325,6 +325,7 @@ ID3D12PipelineState *ngfx_resolve(uint32_t serial, UINT nrt, const DXGI_FORMAT r
     x.root_signature = (void *)(uintptr_t)g->q[0];
     x.stage[XPSO_VS] = (D3D12_SHADER_BYTECODE){g->dxbc[0], g->dxbc_len[0]};
     x.stage[XPSO_PS] = (D3D12_SHADER_BYTECODE){g->dxbc[1], g->dxbc_len[1]};
+    x.mesh = pso_dxbc_kind(&x.stage[XPSO_VS]) == 13; /* a mesh program in the VS block */
     x.blend = g->blend;
     char dbg_id[24] = "";
     int dbg = GetEnvironmentVariableA("VISPOT_NATIVE_BLEND_DEBUG", NULL, 0) != 0;

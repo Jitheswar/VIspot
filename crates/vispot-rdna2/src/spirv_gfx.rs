@@ -132,6 +132,12 @@ pub(super) struct Gfx {
     pub mrt: HashMap<u8, (Word, IoType)>,
     pub depth: Option<Word>,
     pub uses_demote: bool,
+    /// Mesh: declared (max vertices, max primitives), primitive index and
+    /// cull outputs. Vertex outputs (`position`, `clip`, `cull`, `params`)
+    /// are then arrays indexed by the exporting lane.
+    pub mesh_max: (u32, u32),
+    pub prim_idx: Word,
+    pub prim_cull: Word,
 }
 
 pub(super) use crate::fssm::{ps_vgpr_count, ps_vgpr_layout};
@@ -245,6 +251,9 @@ impl<'a> E<'a> {
             mrt: HashMap::new(),
             depth: None,
             uses_demote: false,
+            mesh_max: (0, 0),
+            prim_idx: 0,
+            prim_cull: 0,
         };
         let bad = |what: String| EmitError::Unsupported { offset: 0, what };
         match g.stage {
@@ -360,6 +369,7 @@ impl<'a> E<'a> {
                     gx.params.insert(p.param, comps);
                 }
             }
+            Stage::Mesh => self.mesh_setup(g, &mut gx)?,
             Stage::Pixel => {
                 let ps = g.ps.clone().unwrap_or_default();
                 let lay = ps_vgpr_layout(ps.input_ena);
@@ -658,6 +668,9 @@ impl<'a> E<'a> {
             return unsup(i, "exp");
         };
         let stage = self.gfx.as_ref().map(|g| g.stage);
+        if stage == Some(Stage::Mesh) {
+            return self.halves(|e| e.mesh_export(i));
+        }
         let act = self.active()?;
         let vals = self.exp_values(i, en, compr)?;
         let mut stores: Vec<(Word, IoType, u32, Word)> = vec![];
@@ -745,6 +758,294 @@ impl<'a> E<'a> {
             })?;
         }
         Ok(())
+    }
+
+    /// Mesh stage interface: per-vertex output arrays sized to the declared
+    /// maxima, `SetMeshOutputsEXT(max, max)` (it must dominate every output
+    /// write, so the GS_ALLOC_REQ counts cannot be used), every primitive
+    /// slot culled up front (a slot no lane exports must not rasterise),
+    /// `s3` = merged wave info (wave index at bit 24) and `v5` = group id x
+    /// lanes.
+    fn mesh_setup(&mut self, g: &GraphicsStage, gx: &mut Gfx) -> R<()> {
+        let bad = |what: String| EmitError::Unsupported { offset: 0, what };
+        let m = g
+            .mesh
+            .ok_or_else(|| bad("mesh stage without launch info".into()))?;
+        let (mv, mp) = (m.max_vertices as u32, m.max_primitives as u32);
+        if !(1..=256).contains(&mv) || !(1..=256).contains(&mp) {
+            return Err(bad(format!(
+                "mesh output maxima {mv} vertices / {mp} primitives"
+            )));
+        }
+        gx.mesh_max = (mv, mp);
+        let u32t = self.t.u32;
+        let c24 = self.u(24);
+        let w = self.bin(Op::ShiftLeftLogical, self.mesh_sgid, c24)?;
+        self.st(self.s[3], w)?;
+        let gid = self
+            .b
+            .composite_extract(u32t, None, self.mesh_wg, [0])
+            .map_err(berr)?;
+        let lanes = self.u(m.lanes as u32);
+        let base = self.bin(Op::IMul, gid, lanes)?;
+        for h in 0..self.halves {
+            self.st(self.v[h][5], base)?;
+        }
+
+        let cmv = self.u(mv);
+        let cmp = self.u(mp);
+        let v4 = self.t.v4f32;
+        let parr = self.b.type_array(v4, cmv);
+        gx.position = self.builtin_var(StorageClass::Output, parr, BuiltIn::Position);
+        gx.iface.push(gx.position);
+        let ncomp = |svv: u32| -> u32 {
+            g.outputs
+                .iter()
+                .filter(|e| e.system_value == svv)
+                .map(|e| e.mask.count_ones())
+                .sum()
+        };
+        for (svv, bi, slot) in [
+            (sv::CLIP_DISTANCE, BuiltIn::ClipDistance, 0),
+            (sv::CULL_DISTANCE, BuiltIn::CullDistance, 1),
+        ] {
+            let n = ncomp(svv);
+            if n == 0 {
+                continue;
+            }
+            let f32t = self.t.f32;
+            let cn = self.u(n);
+            let inner = self.b.type_array(f32t, cn);
+            let arr = self.b.type_array(inner, cmv);
+            let var = self.builtin_var(StorageClass::Output, arr, bi);
+            gx.iface.push(var);
+            if slot == 0 {
+                gx.clip = Some((var, n));
+            } else {
+                gx.cull = Some((var, n));
+            }
+        }
+        if g.outputs.iter().any(|e| {
+            !matches!(
+                e.system_value,
+                sv::UNDEFINED | sv::POSITION | sv::CLIP_DISTANCE | sv::CULL_DISTANCE
+            )
+        }) {
+            return Err(bad(
+                "mesh system-value output other than position/clip/cull".into(),
+            ));
+        }
+        let vs = g.vs.clone().unwrap_or_default();
+        let mut out_vars: HashMap<(u8, u32), Word> = HashMap::new();
+        for p in &vs.params {
+            if let ParamKind::Other(k) = p.kind {
+                return Err(bad(format!("mesh output kind {k}")));
+            }
+            if p.param & 0x80 != 0 {
+                return Err(bad("per-primitive mesh output".into()));
+            }
+            let mut comps = [None; 4];
+            for c in 0..4u32 {
+                let Some(e) = g
+                    .outputs
+                    .iter()
+                    .find(|e| e.register == p.reg as u32 && e.mask >> c & 1 != 0)
+                else {
+                    continue;
+                };
+                let t = io_type(e.comp);
+                let var = match out_vars.get(&(p.reg, c)) {
+                    Some(&v) => v,
+                    None => {
+                        let st = self.io_scalar_ty(t);
+                        let arr = self.b.type_array(st, cmv);
+                        let ptr = self.b.type_pointer(None, StorageClass::Output, arr);
+                        let v = self.global_var(ptr, StorageClass::Output);
+                        self.b
+                            .decorate(v, Decoration::Location, [SOp::LiteralBit32(p.reg as u32)]);
+                        if c != 0 {
+                            self.b
+                                .decorate(v, Decoration::Component, [SOp::LiteralBit32(c)]);
+                        }
+                        out_vars.insert((p.reg, c), v);
+                        gx.iface.push(v);
+                        gx.io.push(IoVar {
+                            kind: IoKind::VertexOutput,
+                            location: p.reg as u32,
+                            mask: 1 << c,
+                            ty: t,
+                            interp: Interp::Smooth,
+                            centroid: false,
+                            sample: false,
+                        });
+                        v
+                    }
+                };
+                comps[c as usize] = Some((var, t));
+            }
+            gx.params.insert(p.param, comps);
+        }
+        let v3 = self.t.v3u32;
+        let iarr = self.b.type_array(v3, cmp);
+        gx.prim_idx = self.builtin_var(
+            StorageClass::Output,
+            iarr,
+            BuiltIn::PrimitiveTriangleIndicesEXT,
+        );
+        let bt = self.t.bool_;
+        let carr = self.b.type_array(bt, cmp);
+        gx.prim_cull = self.builtin_var(StorageClass::Output, carr, BuiltIn::CullPrimitiveEXT);
+        self.b
+            .decorate(gx.prim_cull, Decoration::PerPrimitiveEXT, []);
+        gx.iface.extend([gx.prim_idx, gx.prim_cull]);
+
+        let inst = SInst::new(
+            Op::SetMeshOutputsEXT,
+            None,
+            None,
+            vec![SOp::IdRef(cmv), SOp::IdRef(cmp)],
+        );
+        self.b
+            .insert_into_block(InsertPoint::End, inst)
+            .map_err(berr)?;
+        let (prim_idx, prim_cull) = (gx.prim_idx, gx.prim_cull);
+        for h in 0..self.halves {
+            self.set_half(h)?;
+            let tid = self.mesh_tid()?;
+            let ok = self.bin(Op::ULessThan, tid, cmp)?;
+            self.if_then(ok, |e| {
+                let t_ = e.bool_c(true);
+                let pb = e.b.type_pointer(None, StorageClass::Output, bt);
+                let p = e.b.access_chain(pb, None, prim_cull, [tid]).map_err(berr)?;
+                e.b.store(p, t_, None, vec![]).map_err(berr)?;
+                let z = e.u(0);
+                let zz = e.b.composite_construct(v3, None, [z, z, z]).map_err(berr)?;
+                let pv = e.b.type_pointer(None, StorageClass::Output, v3);
+                let p = e.b.access_chain(pv, None, prim_idx, [tid]).map_err(berr)?;
+                e.b.store(p, zz, None, vec![]).map_err(berr)
+            })?;
+        }
+        self.set_half(0)
+    }
+
+    /// Hardware thread index of the current lane (console wave x wave size + lane).
+    fn mesh_tid(&mut self) -> R<Word> {
+        let w = self.u(if self.wave64 { 64 } else { 32 });
+        let base = self.bin(Op::IMul, self.mesh_sgid, w)?;
+        self.bin(Op::IAdd, base, self.lane)
+    }
+
+    /// One half's mesh export: `pos*` / `param*` write vertex `tid`, `prim`
+    /// writes primitive `tid` (three 9-bit indices at bits 0/10/20, bit 31 =
+    /// culled).
+    fn mesh_export(&mut self, i: &Instruction) -> R<()> {
+        let Extra::Exp {
+            target, en, compr, ..
+        } = i.extra
+        else {
+            return unsup(i, "exp");
+        };
+        let act = self.active()?;
+        let vals = self.exp_values(i, en, compr)?;
+        let tid = self.mesh_tid()?;
+        let g = self.gfx.as_ref().unwrap();
+        let (mv, mp) = g.mesh_max;
+        // (variable, element type, extra index, value bits)
+        let mut stores: Vec<(Word, IoType, Option<u32>, Word)> = vec![];
+        let limit;
+        match target {
+            12 => {
+                limit = mv;
+                let pos = g.position;
+                for (c, v) in vals.iter().enumerate() {
+                    if let Some(v) = v {
+                        stores.push((pos, IoType::Float, Some(c as u32), *v));
+                    }
+                }
+            }
+            13..=14 => {
+                limit = mv;
+                let (clip, cull) = (g.clip, g.cull);
+                let nclip = clip.map_or(0, |c| c.1);
+                for (c, v) in vals.iter().enumerate() {
+                    let Some(v) = v else { continue };
+                    let d = 4 * (target as u32 - 13) + c as u32;
+                    if d < nclip {
+                        stores.push((clip.unwrap().0, IoType::Float, Some(d), *v));
+                    } else if let Some((cv, n)) = cull
+                        && d - nclip < n
+                    {
+                        stores.push((cv, IoType::Float, Some(d - nclip), *v));
+                    }
+                }
+            }
+            32..=63 => {
+                limit = mv;
+                let Some(comps) = g.params.get(&(target - 32)).copied() else {
+                    return Ok(());
+                };
+                for (c, v) in vals.iter().enumerate() {
+                    if let (Some(v), Some((var, t))) = (v, comps[c]) {
+                        stores.push((var, t, None, *v));
+                    }
+                }
+            }
+            20 => {
+                let (pi, pc) = (g.prim_idx, g.prim_cull);
+                let Some(v) = vals[0] else {
+                    return unsup(i, "primitive export without data");
+                };
+                let cmp = self.u(mp);
+                let inb = self.bin(Op::ULessThan, tid, cmp)?;
+                let cond = self.bin(Op::LogicalAnd, act, inb)?;
+                let m9 = self.u(0x1ff);
+                let mut idx = [0; 3];
+                for (k, x) in idx.iter_mut().enumerate() {
+                    let sh = self.u(10 * k as u32);
+                    let y = self.bin(Op::ShiftRightLogical, v, sh)?;
+                    *x = self.bin(Op::BitwiseAnd, y, m9)?;
+                }
+                let c31 = self.u(31);
+                let hi = self.bin(Op::ShiftRightLogical, v, c31)?;
+                let culled = self.nz(hi)?;
+                let (v3, bt) = (self.t.v3u32, self.t.bool_);
+                return self.if_then(cond, |e| {
+                    let iv = e.b.composite_construct(v3, None, idx).map_err(berr)?;
+                    let pv = e.b.type_pointer(None, StorageClass::Output, v3);
+                    let p = e.b.access_chain(pv, None, pi, [tid]).map_err(berr)?;
+                    e.b.store(p, iv, None, vec![]).map_err(berr)?;
+                    let pb = e.b.type_pointer(None, StorageClass::Output, bt);
+                    let p = e.b.access_chain(pb, None, pc, [tid]).map_err(berr)?;
+                    e.b.store(p, culled, None, vec![]).map_err(berr)
+                });
+            }
+            _ => return unsup(i, "mesh export target"),
+        }
+        if stores.is_empty() {
+            return Ok(());
+        }
+        let cl = self.u(limit);
+        let inb = self.bin(Op::ULessThan, tid, cl)?;
+        let cond = self.bin(Op::LogicalAnd, act, inb)?;
+        let mut idx_c = vec![];
+        for (_, _, c, _) in &stores {
+            idx_c.push(c.map(|c| self.u(c)));
+        }
+        self.if_then(cond, |e| {
+            for ((var, t, _, v), c) in stores.into_iter().zip(idx_c) {
+                let st = e.io_scalar_ty(t);
+                let p = e.b.type_pointer(None, StorageClass::Output, st);
+                let ix: Vec<Word> = std::iter::once(tid).chain(c).collect();
+                let ptr = e.b.access_chain(p, None, var, ix).map_err(berr)?;
+                let val = if t == IoType::Uint {
+                    v
+                } else {
+                    e.b.bitcast(st, None, v).map_err(berr)?
+                };
+                e.b.store(ptr, val, None, vec![]).map_err(berr)?;
+            }
+            Ok(())
+        })
     }
 
     /// `v_interp_*`: the interpolated (or flat) attribute value.
