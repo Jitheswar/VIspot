@@ -24,6 +24,7 @@ typedef struct {
 
 static fence_ent fences[MAX_FENCES];
 static volatile LONG nfences;
+static SRWLOCK fence_lock = SRWLOCK_INIT;
 static HANDLE wake;
 static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
 static char fence_tag;
@@ -43,13 +44,17 @@ static DWORD WINAPI watcher(void *arg) {
     (void)arg;
     HANDLE h[MAXIMUM_WAIT_OBJECTS];
     for (;;) {
+        AcquireSRWLockExclusive(&fence_lock);
         LONG n = nfences;
         for (LONG i = 0; i < n; i++) refresh(&fences[i]);
+        ReleaseSRWLockExclusive(&fence_lock);
         DWORD k = 0;
         h[k++] = wake;
         drain_writes(h, &k);
+        AcquireSRWLockShared(&fence_lock);
         for (LONG i = 0; i < n && k < MAXIMUM_WAIT_OBJECTS; i++)
             if (fences[i].real) h[k++] = fences[i].event;
+        ReleaseSRWLockShared(&fence_lock);
         /* More fences than one wait can hold: poll the rest every millisecond. */
         WaitForMultipleObjects(k, h, FALSE, n > WAIT_BATCH ? 1 : 100);
     }
@@ -72,6 +77,41 @@ static UINT64 *WINAPI fence_completed_value_address(void *obj) {
                (unsigned long long)*f->value, __builtin_return_address(0));
     return (UINT64 *)f->value;
 }
+static ULONG WINAPI fence_addref(void *obj) {
+    return (ULONG)InterlockedIncrement(&vs_meta(obj)->refs);
+}
+
+static HRESULT WINAPI fence_qi(void *obj, REFIID iid, void **out) {
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_ID3D12Object) ||
+        IsEqualGUID(iid, &IID_ID3D12DeviceChild) || IsEqualGUID(iid, &IID_ID3D12Pageable) ||
+        IsEqualGUID(iid, &IID_ID3D12Fence)) {
+        *out = obj;
+        fence_addref(obj);
+        return S_OK;
+    }
+    return ID3D12Fence_QueryInterface((ID3D12Fence *)vs_real(obj), iid, out);
+}
+
+/* The wrapper owns one backend reference. Remove it from the watcher before
+ * dropping that reference, independently of vkd3d's internal references. The
+ * event stays valid because the watcher or backend may still be using it. */
+static ULONG WINAPI fence_release(void *obj) {
+    vs_xmeta *m = vs_meta(obj);
+    LONG refs = InterlockedDecrement(&m->refs);
+    if (refs) return (ULONG)refs;
+    fence_ent *f = (fence_ent *)(uintptr_t)m->flags;
+    AcquireSRWLockExclusive(&fence_lock);
+    ID3D12Fence *real = f->real;
+    f->real = NULL;
+    ReleaseSRWLockExclusive(&fence_lock);
+    SetEvent(wake);
+    ID3D12Fence_Release(real);
+    VirtualFree((void *)f->value, 0, MEM_RELEASE);
+    VirtualFree(m, 0, MEM_RELEASE);
+    return 0;
+}
+
 /* CPU Signal (slot 10): publish immediately. */
 static HRESULT WINAPI fence_signal(void *obj, UINT64 v) {
     fence_ent *f = (fence_ent *)(uintptr_t)vs_meta(obj)->flags;
@@ -102,11 +142,15 @@ void *fence_wrap(void *real) {
     f->event = CreateEventA(NULL, FALSE, FALSE, NULL);
     f->armed = 0;
     *f->value = ID3D12Fence_GetCompletedValue((ID3D12Fence *)real);
-    MemoryBarrier();
+    AcquireSRWLockExclusive(&fence_lock);
     f->real = real; /* published last: the watcher reads entries < nfences */
+    ReleaseSRWLockExclusive(&fence_lock);
     vs_xmeta *m = vs_meta(x);
     m->user = (void *)&fence_tag;
     m->flags = (uint64_t)(uintptr_t)f;
+    m->slots[0] = (void *)fence_qi;
+    m->slots[1] = (void *)fence_addref;
+    m->slots[2] = (void *)fence_release;
     m->slots[10] = (void *)fence_signal;
     m->slots[12] = (void *)fence_completed_value_address;
     SetEvent(wake);
