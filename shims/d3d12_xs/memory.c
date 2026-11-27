@@ -112,6 +112,56 @@ uint64_t mem_translate_va(uint64_t va) {
     return out;
 }
 
+/* ---- Xbox GPU VAs for textures ---------------------------------------------
+ * On Xbox every resource's GPU VA is its title-memory VA; the title reads it via
+ * ID3D12Resource::GetGPUVirtualAddress (slot 11) for textures too (e.g. to place
+ * dependent buffers). Desktop returns 0 for textures, so placed textures record
+ * their title VA and the backend's slot 11 is wrapped to report it. */
+#define MAX_TEX_VA 32768
+typedef struct { void *res; uint64_t va; } tex_va_ent;
+static tex_va_ent tex_vas[MAX_TEX_VA];
+static volatile LONG ntex_vas;
+typedef uint64_t(WINAPI *PFN_GpuVa)(void *);
+static struct { void **vtbl; PFN_GpuVa orig; } va_hooks[4];
+static volatile LONG nva_hooks;
+
+static uint64_t tex_va_lookup(void *res) {
+    LONG n = ntex_vas < MAX_TEX_VA ? ntex_vas : MAX_TEX_VA;
+    for (LONG i = n - 1; i >= 0; i--)
+        if (tex_vas[i].res == res) return tex_vas[i].va;
+    return 0;
+}
+static uint64_t WINAPI res_gpu_va(void *res) {
+    void **vt = *(void ***)res;
+    for (LONG i = 0; i < nva_hooks; i++)
+        if (va_hooks[i].vtbl == vt) {
+            uint64_t v = va_hooks[i].orig(res);
+            return v ? v : tex_va_lookup(res);
+        }
+    return tex_va_lookup(res);
+}
+static void hook_gpu_va(void *res) {
+    void **vt = *(void ***)res;
+    for (LONG i = 0; i < nva_hooks; i++) if (va_hooks[i].vtbl == vt) return;
+    if (vt[11] == (void *)res_gpu_va || nva_hooks >= 4) return;
+    LONG i = nva_hooks;
+    va_hooks[i].vtbl = vt;
+    va_hooks[i].orig = (PFN_GpuVa)vt[11];
+    MemoryBarrier();
+    nva_hooks = i + 1;
+    DWORD old;
+    if (VirtualProtect(&vt[11], sizeof(void *), PAGE_READWRITE, &old)) {
+        InterlockedExchangePointer(&vt[11], (void *)res_gpu_va);
+        VirtualProtect(&vt[11], sizeof(void *), old, &old);
+        vs_log("d3d12_xs: resource vtbl %p slot 11 (GetGPUVirtualAddress) reports title VAs for textures", (void *)vt);
+    }
+}
+static void record_tex_va(void *res, uint64_t va) {
+    hook_gpu_va(res);
+    LONG i = InterlockedIncrement(&ntex_vas) - 1;
+    if (i < MAX_TEX_VA) tex_vas[i] = (tex_va_ent){res, va};
+}
+
 /* Device +0x428 (slot 133). */
 HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_RESOURCE_DESC *desc,
                                             UINT state, const D3D12_CLEAR_VALUE *clear,
@@ -157,6 +207,7 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
         hr = ID3D12Device_CreateCommittedResource(real, &hp, D3D12_HEAP_FLAG_NONE, &d,
                                                   D3D12_RESOURCE_STATE_COMMON, clear,
                                                   &IID_ID3D12Resource, (void **)&res);
+        if (SUCCEEDED(hr)) record_tex_va(res, va);
     }
     if (SUCCEEDED(hr)) {
         uint64_t size = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? d.Width : 0;
