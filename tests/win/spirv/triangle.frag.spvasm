@@ -1,0 +1,53 @@
+; SPDX-License-Identifier: MIT OR Apache-2.0
+OpCapability Shader
+OpCapability SampledBuffer
+OpCapability RuntimeDescriptorArray
+OpCapability UniformTexelBufferArrayDynamicIndexing
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %pc %srv %color
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %color Location 0
+OpDecorate %constants Block
+OpMemberDecorate %constants 0 Offset 0
+OpMemberDecorate %constants 1 Offset 4
+OpDecorate %srv DescriptorSet 0
+OpDecorate %srv Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%uvec4 = OpTypeVector %uint 4
+%vec4 = OpTypeVector %float 4
+%constants = OpTypeStruct %uint %uint
+%pc_block = OpTypePointer PushConstant %constants
+%pc_uint = OpTypePointer PushConstant %uint
+%pc = OpVariable %pc_block PushConstant
+%image = OpTypeImage %uint Buffer 0 0 0 1 Unknown
+%heap = OpTypeRuntimeArray %image
+%ptr_heap = OpTypePointer UniformConstant %heap
+%ptr_image = OpTypePointer UniformConstant %image
+%srv = OpVariable %ptr_heap UniformConstant
+%out = OpTypePointer Output %vec4
+%color = OpVariable %out Output
+%u0 = OpConstant %uint 0
+%u1 = OpConstant %uint 1
+%u2 = OpConstant %uint 2
+%f0 = OpConstant %float 0
+%f1 = OpConstant %float 1
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%table_ptr = OpAccessChain %pc_uint %pc %u1
+%table = OpLoad %uint %table_ptr
+%index = OpIAdd %uint %table %u2
+%srv_ptr = OpAccessChain %ptr_image %srv %index
+%view = OpLoad %image %srv_ptr
+%texel = OpImageFetch %uvec4 %view %u0
+%value = OpCompositeExtract %uint %texel 0
+%green = OpConvertUToF %float %value
+%red_ptr = OpAccessChain %pc_uint %pc %u0
+%red_bits = OpLoad %uint %red_ptr
+%red = OpBitcast %float %red_bits
+%rgba = OpCompositeConstruct %vec4 %red %green %f0 %f1
+OpStore %color %rgba
+OpReturn
+OpFunctionEnd

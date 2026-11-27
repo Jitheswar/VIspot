@@ -1,0 +1,38 @@
+; SPDX-License-Identifier: MIT OR Apache-2.0
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %vertex %position
+OpDecorate %vertex BuiltIn VertexIndex
+OpDecorate %position BuiltIn Position
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%vec4 = OpTypeVector %float 4
+%in_uint = OpTypePointer Input %uint
+%out_vec4 = OpTypePointer Output %vec4
+%vertex = OpVariable %in_uint Input
+%position = OpVariable %out_vec4 Output
+%zero = OpConstant %float 0
+%one = OpConstant %float 1
+%lo = OpConstant %float -0.75
+%hi = OpConstant %float 0.75
+%p0 = OpConstantComposite %vec4 %lo %lo %zero %one
+%p1 = OpConstantComposite %vec4 %hi %lo %zero %one
+%p2 = OpConstantComposite %vec4 %zero %hi %zero %one
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%idx = OpLoad %uint %vertex
+OpSelectionMerge %merge None
+OpSwitch %idx %v2 0 %v0 1 %v1
+%v0 = OpLabel
+OpBranch %merge
+%v1 = OpLabel
+OpBranch %merge
+%v2 = OpLabel
+OpBranch %merge
+%merge = OpLabel
+%pos = OpPhi %vec4 %p0 %v0 %p1 %v1 %p2 %v2
+OpStore %position %pos
+OpReturn
+OpFunctionEnd

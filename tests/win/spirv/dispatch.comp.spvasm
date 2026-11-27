@@ -1,0 +1,58 @@
+; SPDX-License-Identifier: MIT OR Apache-2.0
+OpCapability Shader
+OpCapability SampledBuffer
+OpCapability ImageBuffer
+OpCapability RuntimeDescriptorArray
+OpCapability UniformTexelBufferArrayDynamicIndexing
+OpCapability StorageTexelBufferArrayDynamicIndexing
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %pc %srv %uav
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %constants Block
+OpMemberDecorate %constants 0 Offset 0
+OpMemberDecorate %constants 1 Offset 4
+OpDecorate %srv DescriptorSet 0
+OpDecorate %srv Binding 0
+OpDecorate %uav DescriptorSet 0
+OpDecorate %uav Binding 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%uvec4 = OpTypeVector %uint 4
+%constants = OpTypeStruct %uint %uint
+%pc_block = OpTypePointer PushConstant %constants
+%pc_uint = OpTypePointer PushConstant %uint
+%pc = OpVariable %pc_block PushConstant
+%read_image = OpTypeImage %uint Buffer 0 0 0 1 Unknown
+%read_heap = OpTypeRuntimeArray %read_image
+%read_ptr_heap = OpTypePointer UniformConstant %read_heap
+%read_ptr_image = OpTypePointer UniformConstant %read_image
+%srv = OpVariable %read_ptr_heap UniformConstant
+%write_image = OpTypeImage %uint Buffer 0 0 0 2 R32ui
+%write_heap = OpTypeRuntimeArray %write_image
+%write_ptr_heap = OpTypePointer UniformConstant %write_heap
+%write_ptr_image = OpTypePointer UniformConstant %write_image
+%uav = OpVariable %write_ptr_heap UniformConstant
+%u0 = OpConstant %uint 0
+%u1 = OpConstant %uint 1
+%u2 = OpConstant %uint 2
+%u4 = OpConstant %uint 4
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%table_ptr = OpAccessChain %pc_uint %pc %u1
+%table = OpLoad %uint %table_ptr
+%read_index = OpIAdd %uint %table %u2
+%srv_ptr = OpAccessChain %read_ptr_image %srv %read_index
+%input = OpLoad %read_image %srv_ptr
+%texel = OpImageFetch %uvec4 %input %u0
+%value = OpCompositeExtract %uint %texel 0
+%key_ptr = OpAccessChain %pc_uint %pc %u0
+%key = OpLoad %uint %key_ptr
+%result = OpBitwiseXor %uint %key %value
+%data = OpCompositeConstruct %uvec4 %result %u0 %u0 %u0
+%write_index = OpIAdd %uint %table %u4
+%uav_ptr = OpAccessChain %write_ptr_image %uav %write_index
+%output = OpLoad %write_image %uav_ptr
+OpImageWrite %output %u0 %data
+OpReturn
+OpFunctionEnd

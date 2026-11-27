@@ -1,0 +1,259 @@
+diff --git i/libs/vkd3d-shader/dxbc.c w/libs/vkd3d-shader/dxbc.c
+index 11ecf59..c313761 100644
+--- i/libs/vkd3d-shader/dxbc.c
++++ w/libs/vkd3d-shader/dxbc.c
+@@ -37,6 +37,7 @@
+ #define TAG_AON9 MAKE_TAG('A', 'o', 'n', '9')
+ #define TAG_RTS0 MAKE_TAG('R', 'T', 'S', '0')
+ #define TAG_DXIL MAKE_TAG('D', 'X', 'I', 'L')
++#define TAG_VSPV MAKE_TAG('V', 'S', 'P', 'V')
+
+ static bool require_space(size_t offset, size_t count, size_t size, size_t data_size)
+ {
+@@ -138,6 +139,9 @@ static int parse_dxbc(const char *data, size_t data_size,
+     read_dword(&ptr, &chunk_count);
+     TRACE("chunk count: %#x\n", (int)chunk_count);
+
++    if (!require_space(ptr - data, chunk_count, sizeof(DWORD), data_size))
++        return VKD3D_ERROR_INVALID_ARGUMENT;
++
+     for (i = 0; i < chunk_count; ++i)
+     {
+         DWORD chunk_tag, chunk_size;
+@@ -324,30 +328,39 @@ int shader_parse_patch_constant_signature(const void *dxbc, size_t dxbc_length,
+     return ret;
+ }
+
+-static int dxil_handler(const char *data, DWORD data_size, DWORD tag, void *context)
++static int shader_binary_handler(const char *data, DWORD data_size, DWORD tag, void *context)
+ {
+-    switch (tag)
++    struct vkd3d_shader_binary_info *info = context;
++
++    if (tag == TAG_DXIL)
++        info->is_dxil = true;
++    else if (tag == TAG_VSPV)
+     {
+-        case TAG_DXIL:
+-            *(bool *)context = true;
+-            break;
+-        default:
+-            break;
++        if (info->vispot_spirv.code)
++            return VKD3D_ERROR_INVALID_ARGUMENT;
++        info->vispot_spirv.code = data;
++        info->vispot_spirv.size = data_size;
+     }
+
+     return VKD3D_OK;
+ }
+
++int shader_get_binary_info(const void *dxbc, size_t dxbc_length, struct vkd3d_shader_binary_info *info)
++{
++    memset(info, 0, sizeof(*info));
++    return parse_dxbc(dxbc, dxbc_length, shader_binary_handler, info);
++}
++
+ bool shader_is_dxil(const void *dxbc, size_t dxbc_length)
+ {
+-    bool dxil = false;
+-    int ret = parse_dxbc(dxbc, dxbc_length, dxil_handler, &dxil);
++    struct vkd3d_shader_binary_info info;
++    int ret = shader_get_binary_info(dxbc, dxbc_length, &info);
+     if (ret < 0)
+     {
+         FIXME("Failed to parse shader, vkd3d result %d.\n", ret);
+         return false;
+     }
+-    return dxil;
++    return info.is_dxil;
+ }
+
+ /* root signatures */
+diff --git i/libs/vkd3d-shader/vkd3d_shader_main.c w/libs/vkd3d-shader/vkd3d_shader_main.c
+index a4c19d1..06abc47 100644
+--- i/libs/vkd3d-shader/vkd3d_shader_main.c
++++ w/libs/vkd3d-shader/vkd3d_shader_main.c
+@@ -193,6 +193,131 @@ static int vkd3d_shader_validate_compile_args(const struct vkd3d_shader_compile_
+     return VKD3D_OK;
+ }
+
++/* VIspot VSPV v1 is a DXBC chunk containing SPIR-V and optional set/binding relocations. */
++static int vkd3d_shader_import_vispot_spirv(const struct vkd3d_shader_code *chunk,
++        const struct vkd3d_shader_interface_info *iface, struct vkd3d_shader_code *spirv)
++{
++    struct vspv_relocation
++    {
++        uint32_t set_word, binding_word;
++        uint32_t type, space, reg, flags;
++    } relocation;
++    uint32_t *words, header[2], local_size[3] = {0};
++    enum vkd3d_shader_visibility visibility;
++    SpvExecutionModel model;
++    const uint8_t *records;
++    bool has_entry = false;
++    size_t i, j, count, size;
++
++    if (!iface || (iface->flags & (VKD3D_SHADER_INTERFACE_HEAP_LOWERING |
++            VKD3D_SHADER_INTERFACE_PUSH_CONSTANTS_AS_UNIFORM_BUFFER)))
++        return VKD3D_ERROR_NOT_IMPLEMENTED;
++
++    switch (iface->stage)
++    {
++        case VK_SHADER_STAGE_VERTEX_BIT:
++            model = SpvExecutionModelVertex;
++            visibility = VKD3D_SHADER_VISIBILITY_VERTEX;
++            break;
++        case VK_SHADER_STAGE_FRAGMENT_BIT:
++            model = SpvExecutionModelFragment;
++            visibility = VKD3D_SHADER_VISIBILITY_PIXEL;
++            break;
++        case VK_SHADER_STAGE_COMPUTE_BIT:
++            model = SpvExecutionModelGLCompute;
++            visibility = VKD3D_SHADER_VISIBILITY_COMPUTE;
++            break;
++        default:
++            return VKD3D_ERROR_NOT_IMPLEMENTED;
++    }
++
++    if (chunk->size < sizeof(header) || chunk->size % sizeof(uint32_t))
++        return VKD3D_ERROR_INVALID_ARGUMENT;
++    memcpy(header, chunk->code, sizeof(header));
++    if (header[0] != 1 || header[1] > (chunk->size - sizeof(header)) / sizeof(relocation))
++        return VKD3D_ERROR_INVALID_ARGUMENT;
++
++    records = (const uint8_t *)chunk->code + sizeof(header);
++    size = chunk->size - sizeof(header) - (size_t)header[1] * sizeof(relocation);
++    count = size / sizeof(*words);
++    if (count < 5)
++        return VKD3D_ERROR_INVALID_ARGUMENT;
++    if (!(words = vkd3d_malloc(size)))
++        return VKD3D_ERROR_OUT_OF_MEMORY;
++    memcpy(words, records + (size_t)header[1] * sizeof(relocation), size);
++    if (words[0] != SpvMagicNumber)
++        goto invalid;
++
++    for (i = 5; i < count;)
++    {
++        uint32_t length = words[i] >> 16;
++        SpvOp op = words[i] & 0xffff;
++
++        if (!length || length > count - i)
++            goto invalid;
++        if (op == SpvOpEntryPoint)
++        {
++            if (has_entry || length < 5 || words[i + 1] != model ||
++                    memcmp(&words[i + 3], "main", 5))
++                goto invalid;
++            has_entry = true;
++        }
++        if (op == SpvOpExecutionMode && length == 6 && words[i + 2] == SpvExecutionModeLocalSize)
++            memcpy(local_size, &words[i + 3], sizeof(local_size));
++        i += length;
++    }
++    if (!has_entry || (model == SpvExecutionModelGLCompute &&
++            (!local_size[0] || !local_size[1] || !local_size[2])))
++        goto invalid;
++
++    for (i = 0; i < header[1]; ++i)
++    {
++        uint32_t set_word, binding_word;
++
++        memcpy(&relocation, records + i * sizeof(relocation), sizeof(relocation));
++        set_word = relocation.set_word;
++        binding_word = relocation.binding_word;
++        if (set_word < 8 || set_word >= count || binding_word < 8 || binding_word >= count ||
++                words[set_word - 3] != ((4u << 16) | SpvOpDecorate) ||
++                words[binding_word - 3] != ((4u << 16) | SpvOpDecorate) ||
++                words[set_word - 2] != words[binding_word - 2] ||
++                words[set_word - 1] != SpvDecorationDescriptorSet ||
++                words[binding_word - 1] != SpvDecorationBinding ||
++                words[set_word] != UINT32_MAX || words[binding_word] != UINT32_MAX ||
++                (relocation.flags & VKD3D_SHADER_BINDING_FLAG_RAW_VA))
++            goto invalid;
++
++        for (j = 0; j < iface->binding_count; ++j)
++        {
++            const struct vkd3d_shader_resource_binding *b = &iface->bindings[j];
++
++            if (b->type == relocation.type && b->register_space == relocation.space &&
++                    relocation.reg >= b->register_index &&
++                    (b->register_count == UINT32_MAX || relocation.reg - b->register_index < b->register_count) &&
++                    b->flags == relocation.flags &&
++                    (b->shader_visibility == VKD3D_SHADER_VISIBILITY_ALL || b->shader_visibility == visibility))
++            {
++                words[set_word] = b->binding.set;
++                words[binding_word] = b->binding.binding;
++                break;
++            }
++        }
++        if (j == iface->binding_count)
++            goto invalid;
++    }
++
++    spirv->code = words;
++    spirv->size = size;
++    memcpy(spirv->meta.cs_workgroup_size, local_size, sizeof(local_size));
++    vkd3d_shader_extract_feature_meta(spirv);
++    return VKD3D_OK;
++
++invalid:
++    vkd3d_free(words);
++    WARN("Invalid VSPV shader or descriptor relocation.\n");
++    return VKD3D_ERROR_INVALID_ARGUMENT;
++}
++
+ int vkd3d_shader_compile_dxbc(const struct vkd3d_shader_code *dxbc,
+         struct vkd3d_shader_code *spirv,
+         struct vkd3d_shader_code_debug *spirv_debug,
+@@ -200,7 +325,7 @@ int vkd3d_shader_compile_dxbc(const struct vkd3d_shader_code *dxbc,
+         const struct vkd3d_shader_interface_info *shader_interface_info,
+         const struct vkd3d_shader_compile_arguments *compile_args)
+ {
+-    bool is_dxil;
++    struct vkd3d_shader_binary_info info;
+     int ret;
+
+     TRACE("dxbc {%p, %zu}, spirv %p, compiler_options %#x, shader_interface_info %p, compile_args %p.\n",
+@@ -209,10 +334,21 @@ int vkd3d_shader_compile_dxbc(const struct vkd3d_shader_code *dxbc,
+     if ((ret = vkd3d_shader_validate_compile_args(compile_args)) < 0)
+         return ret;
+
+-    is_dxil = shader_is_dxil(dxbc->code, dxbc->size);
++    ret = shader_get_binary_info(dxbc->code, dxbc->size, &info);
++    if (info.vispot_spirv.code)
++    {
++        if (ret < 0)
++            return ret;
++        memset(&spirv->meta, 0, sizeof(spirv->meta));
++        spirv->meta.hash = vkd3d_shader_hash(dxbc);
++        return vkd3d_shader_import_vispot_spirv(&info.vispot_spirv, shader_interface_info, spirv);
++    }
++
++    if (ret < 0)
++        FIXME("Failed to parse shader, vkd3d result %d.\n", ret);
+     /* Shader models 4 through 6.x are handled externally through dxil-spirv. */
+     spirv->meta.hash = 0;
+-    return vkd3d_shader_compile_dxil(dxbc, spirv, spirv_debug, shader_interface_info, compile_args, is_dxil);
++    return vkd3d_shader_compile_dxil(dxbc, spirv, spirv_debug, shader_interface_info, compile_args, ret >= 0 && info.is_dxil);
+ }
+
+ void vkd3d_shader_free_shader_code(struct vkd3d_shader_code *shader_code)
+diff --git i/libs/vkd3d-shader/vkd3d_shader_private.h w/libs/vkd3d-shader/vkd3d_shader_private.h
+index dcd283f..64d5eaa 100644
+--- i/libs/vkd3d-shader/vkd3d_shader_private.h
++++ w/libs/vkd3d-shader/vkd3d_shader_private.h
+@@ -56,6 +56,13 @@
+ #include <stdbool.h>
+ #include <string.h>
+
++struct vkd3d_shader_binary_info
++{
++    bool is_dxil;
++    struct vkd3d_shader_code vispot_spirv;
++};
++
++int shader_get_binary_info(const void *dxbc, size_t dxbc_length, struct vkd3d_shader_binary_info *info);
+ bool shader_is_dxil(const void *dxbc, size_t dxbc_length);
+
+ int shader_parse_input_signature(const void *dxbc, size_t dxbc_length,

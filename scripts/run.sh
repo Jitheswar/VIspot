@@ -47,11 +47,11 @@ for d in "$root"/target/win64-dlls/*.dll; do
   shim_overrides+="${shim_overrides:+,}${b%.dll}"
 done
 # D3D12 backend: vkd3d-proton d3d12/d3d12core + DXVK dxgi (paths overridable).
-# The repo-local pinned build (scripts/build-vkd3d.sh -> target/vkd3d-build/x64) is
-# opt-in until it is verified against the title: VISPOT_VKD3D_REPO=1.
+# Prefer the pinned build when both DLLs exist. VISPOT_VKD3D_REPO=0 uses
+# the installed backend by default.
 repo_vkd3d="$root/target/vkd3d-build/x64"
 default_vkd3d=/usr/share/vkd3d-proton/x64
-if [ "${VISPOT_VKD3D_REPO:-0}" = 1 ] && [ -f "$repo_vkd3d/d3d12.dll" ] && [ -f "$repo_vkd3d/d3d12core.dll" ]; then
+if [ "${VISPOT_VKD3D_REPO:-1}" = 1 ] && [ -f "$repo_vkd3d/d3d12.dll" ] && [ -f "$repo_vkd3d/d3d12core.dll" ]; then
   default_vkd3d="$repo_vkd3d"
 fi
 vkd3d_dir="${VISPOT_VKD3D_DIR:-$default_vkd3d}"
