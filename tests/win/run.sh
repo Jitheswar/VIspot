@@ -30,5 +30,7 @@ fi
 scratch="$(mktemp -d "$root/.cache/saves/xgr-test.XXXXXXXX")"
 run xgameruntime_smoke 'passed' env VISPOT_SAVE_DIR="$scratch" $R "$t/xgameruntime_smoke.exe"
 rm -rf -- "$scratch"
+run gameinput 'PASS gameinput \(' $R "$t/gameinput_smoke.exe"
+run gameinput_remap 'PASS gameinput remap' env VISPOT_INPUT_MAP='clear;Y=ENTER;LX+=W' $R "$t/gameinput_smoke.exe" --remap
 run xg_xs_layout 'PASS depth-stencil format 45' $R "$root/target/xg/xg-layout-test.exe"
 exit $fail
