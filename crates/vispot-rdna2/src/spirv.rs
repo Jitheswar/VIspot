@@ -1141,6 +1141,54 @@ impl<'a> E<'a> {
         if n.contains("saveexec") || n.contains("wrexec") {
             return self.saveexec(i);
         }
+        if i.enc == Encoding::Sopc && n.starts_with("s_bitcmp") {
+            // SCC = bit src1 of src0 is 1 (bitcmp1) / 0 (bitcmp0).
+            let b = self.s_src(i, 1, 0)?;
+            let wide = n.ends_with("_b64");
+            let a = if wide {
+                let (lo, hi) = (self.s_src(i, 0, 0)?, self.s_src(i, 0, 1)?);
+                let c5 = self.u(5);
+                let w = self.bin(Op::ShiftRightLogical, b, c5)?;
+                let one = self.u(1);
+                let w = self.bin(Op::BitwiseAnd, w, one)?;
+                let is_hi = self.nz(w)?;
+                self.sel(self.t.u32, is_hi, hi, lo)?
+            } else {
+                self.s_src(i, 0, 0)?
+            };
+            let m = self.u(31);
+            let sh = self.bin(Op::BitwiseAnd, b, m)?;
+            let bit = self.bin(Op::ShiftRightLogical, a, sh)?;
+            let one = self.u(1);
+            let bit = self.bin(Op::BitwiseAnd, bit, one)?;
+            let want = self.u(n.starts_with("s_bitcmp1") as u32);
+            let c = self.bin(Op::IEqual, bit, want)?;
+            return self.set_scc(c);
+        }
+        if matches!(n, "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64") {
+            let (lo, hi) = (self.s_src(i, 0, 0)?, self.s_src(i, 0, 1)?);
+            let lo64 = self.op(Op::UConvert, self.t.u64, &[lo])?;
+            let hi64 = self.op(Op::UConvert, self.t.u64, &[hi])?;
+            let c32 = self.c(self.t.u64, 32);
+            let hi64 = self.op(Op::ShiftLeftLogical, self.t.u64, &[hi64, c32])?;
+            let x = self.op(Op::BitwiseOr, self.t.u64, &[lo64, hi64])?;
+            let b = self.s_src(i, 1, 0)?;
+            let m = self.u(63);
+            let sh = self.bin(Op::BitwiseAnd, b, m)?;
+            let r = match n {
+                "s_lshl_b64" => self.op(Op::ShiftLeftLogical, self.t.u64, &[x, sh])?,
+                "s_lshr_b64" => self.op(Op::ShiftRightLogical, self.t.u64, &[x, sh])?,
+                // OpShiftRightArithmetic sign-fills regardless of signedness.
+                _ => self.op(Op::ShiftRightArithmetic, self.t.u64, &[x, sh])?,
+            };
+            let r_lo = self.op(Op::UConvert, self.t.u32, &[r])?;
+            let r_hi = self.op(Op::ShiftRightLogical, self.t.u64, &[r, c32])?;
+            let r_hi = self.op(Op::UConvert, self.t.u32, &[r_hi])?;
+            let o = self.bin(Op::BitwiseOr, r_lo, r_hi)?;
+            let c = self.nz(o)?;
+            self.set_scc(c)?;
+            return self.wr_sdst(i, &[r_lo, r_hi]);
+        }
         if i.enc == Encoding::Sopc {
             let a = self.s_src(i, 0, 0)?;
             let b = self.s_src(i, 1, 0)?;
@@ -1156,6 +1204,11 @@ impl<'a> E<'a> {
                 1 | 20 | 21 => Ok(()),
                 _ => unsup(i, "s_setreg hardware register"),
             };
+        }
+        if i.enc == Encoding::Sopk && n.starts_with("s_waitcnt_") {
+            // Counter waits (s_waitcnt_vscnt etc.): the translation is
+            // sequentially consistent, so they are no-ops.
+            return Ok(());
         }
         if i.enc == Encoding::Sopk {
             let Operand::Sreg { idx, .. } = i.dst.first().or(i.src.first()).copied().unwrap()
@@ -1244,6 +1297,21 @@ impl<'a> E<'a> {
                 r
             }
             "s_mul_i32" => self.bin(Op::IMul, a, b)?,
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                let (m, c16) = (self.u(0xffff), self.u(16));
+                let lo = if n == "s_pack_hh_b32_b16" {
+                    self.bin(Op::ShiftRightLogical, a, c16)?
+                } else {
+                    self.bin(Op::BitwiseAnd, a, m)?
+                };
+                let hi = if n == "s_pack_ll_b32_b16" {
+                    self.bin(Op::ShiftLeftLogical, b, c16)?
+                } else {
+                    let hm = self.u(0xffff_0000);
+                    self.bin(Op::BitwiseAnd, b, hm)?
+                };
+                self.bin(Op::BitwiseOr, lo, hi)?
+            }
             "s_mul_hi_u32" => self.mul_hi(a, b)?,
             "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" => {
                 let m = self.u(31);
@@ -1751,6 +1819,58 @@ impl<'a> E<'a> {
                         e.st(p, v)
                     })?;
                 }
+            }
+            return self.subgroup_barrier();
+        }
+        let base = n.strip_prefix("ds_").unwrap_or("").replace("_rtn", "");
+        if !two
+            && matches!(
+                base.as_str(),
+                "add_u32"
+                    | "sub_u32"
+                    | "min_u32"
+                    | "max_u32"
+                    | "min_i32"
+                    | "max_i32"
+                    | "and_b32"
+                    | "or_b32"
+                    | "xor_b32"
+            )
+        {
+            let rtn = n.contains("_rtn");
+            let oc = self.u(offs[0]);
+            let ad = self.bin(Op::IAdd, addr, oc)?;
+            let c4 = self.u(4);
+            let end = self.bin(Op::IAdd, ad, c4)?;
+            let ok = self.bin(Op::ULessThanEqual, end, lds_bytes)?;
+            let ok = self.bin(Op::LogicalAnd, ok, act)?;
+            let val = self.cval(&i.src[1], 0, false)?;
+            let r = self.if_load(ok, 1, |e| {
+                let two_ = e.u(2);
+                let dw = e.bin(Op::ShiftRightLogical, ad, two_)?;
+                let p = e.lds_ptr(dw)?;
+                let sc = e.u(spirv::Scope::Workgroup as u32);
+                let sem = e.u(0);
+                let u = e.t.u32;
+                let r = match base.as_str() {
+                    "add_u32" => e.b.atomic_i_add(u, None, p, sc, sem, val),
+                    "sub_u32" => e.b.atomic_i_sub(u, None, p, sc, sem, val),
+                    "min_u32" => e.b.atomic_u_min(u, None, p, sc, sem, val),
+                    "max_u32" => e.b.atomic_u_max(u, None, p, sc, sem, val),
+                    "min_i32" => e.b.atomic_s_min(u, None, p, sc, sem, val),
+                    "max_i32" => e.b.atomic_s_max(u, None, p, sc, sem, val),
+                    "and_b32" => e.b.atomic_and(u, None, p, sc, sem, val),
+                    "or_b32" => e.b.atomic_or(u, None, p, sc, sem, val),
+                    _ => e.b.atomic_xor(u, None, p, sc, sem, val),
+                }
+                .map_err(berr)?;
+                Ok(vec![r])
+            })?;
+            if rtn {
+                let Some(Operand::Vreg { idx: vd, .. }) = i.dst.first().copied() else {
+                    return unsup(i, "DS atomic dst");
+                };
+                self.wr_v_pred(vd as u32, r[0], act)?;
             }
             return self.subgroup_barrier();
         }
@@ -2840,8 +2960,8 @@ impl<'a> E<'a> {
             "v_cvt_pkrtz_f16_f32" => {
                 let a = f(self, 0)?;
                 let b = f(self, 1)?;
-                let (ha, hb) = (self.f2h(a)?, self.f2h(b)?);
-                let r = self.pack2h(ha, hb)?;
+                // PackHalf2x16 rounds to nearest even; RTZ differs by at most 1 ulp.
+                let r = self.pack2h(a, b)?;
                 wr!(r)
             }
             "v_cvt_pknorm_i16_f32" | "v_cvt_pknorm_u16_f32" => {
@@ -3177,6 +3297,33 @@ impl<'a> E<'a> {
                 let a = s(self, 0)?;
                 let b = s(self, 1)?;
                 wr!(self.mul_hi(a, b)?)
+            }
+            "v_mad_u32_u16" | "v_mad_i32_i16" => {
+                // 16-bit sources (op_sel[k] selects the high half), 32-bit addend.
+                let op_sel = if let Extra::Valu { op_sel, .. } = i.extra {
+                    op_sel
+                } else {
+                    0
+                };
+                let signed = n == "v_mad_i32_i16";
+                let mut h = [0; 2];
+                for (k, hk) in h.iter_mut().enumerate() {
+                    let x = s(self, k)?;
+                    let (o, w) = (
+                        self.u(if op_sel >> k & 1 != 0 { 16 } else { 0 }),
+                        self.u(16),
+                    );
+                    *hk = if signed {
+                        let xi = self.op(Op::Bitcast, self.t.i32, &[x])?;
+                        let r = self.op(Op::BitFieldSExtract, self.t.i32, &[xi, o, w])?;
+                        self.bc_u(r)?
+                    } else {
+                        self.op(Op::BitFieldUExtract, self.t.u32, &[x, o, w])?
+                    };
+                }
+                let p = self.bin(Op::IMul, h[0], h[1])?;
+                let c = s(self, 2)?;
+                wr!(self.bin(Op::IAdd, p, c)?)
             }
             "v_mul_u32_u24" | "v_mad_u32_u24" => {
                 let m = self.u(0xff_ffff);
@@ -3774,14 +3921,29 @@ fn emit_impl<'a>(
     let wave64 = !hw.wave32();
     let gfx_if = fe.graphics.clone();
     let graphics = gfx_if.is_some();
-    if !graphics && (hw.threads[1] != 1 || hw.threads[2] != 1 || hw.rsrc2.tidig_comp_cnt != 0) {
+    // Multi-dimensional workgroups run as a 1-D Vulkan workgroup of the same
+    // size: the hardware forms waves from the x-fastest linear thread index,
+    // and v0/v1/v2 are recomputed from it (TIDIG_COMP_CNT).
+    let dims = [
+        hw.threads[0] as u32,
+        hw.threads[1].max(1) as u32,
+        hw.threads[2].max(1) as u32,
+    ];
+    let group_threads = dims[0] * dims[1] * dims[2];
+    if !graphics && (hw.rsrc2.tidig_comp_cnt > 2 || group_threads > 1024) {
         return Err(EmitError::Unsupported {
             offset: 0,
-            what: "multi-dimensional thread ids".into(),
+            what: format!(
+                "thread ids (TIDIG_COMP_CNT {}, group {dims:?})",
+                hw.rsrc2.tidig_comp_cnt
+            ),
         });
     }
     let wave = hw.wave_size();
-    if !hw.threads[0].is_multiple_of(wave as u16) {
+    // A workgroup smaller than one wave is a single partial wave: EXEC holds
+    // only the present lanes (larger groups must be whole waves).
+    let partial = !graphics && group_threads < wave;
+    if !partial && !group_threads.is_multiple_of(wave) {
         return Err(EmitError::Unsupported {
             offset: 0,
             what: "partial waves".into(),
@@ -3948,7 +4110,7 @@ fn emit_impl<'a>(
                 },
             )
         } else {
-            (abi::SET, abi::BINDING_SAMPLERS)
+            (abi::SAMPLER_SET, abi::COMPUTE_SAMPLER_BINDING)
         };
         b.decorate(
             samplers_var,
@@ -3993,6 +4155,9 @@ fn emit_impl<'a>(
 
     // Register variables.
     let mut max_v = max_vgpr(&fe.insts).max(1);
+    if !graphics {
+        max_v = max_v.max(hw.rsrc2.tidig_comp_cnt as usize + 1);
+    }
     if let Some(g) = &gfx_if {
         if let Some(vs) = &g.vs {
             max_v = max_v.max(4);
@@ -4160,11 +4325,22 @@ fn emit_impl<'a>(
         e.st(e.s[sreg::EXEC_LO as usize], all)?;
         e.gfx_setup(g)?;
     } else {
-        // EXEC = all lanes; v0 = thread id within the workgroup.
-        let all = e.u(u32::MAX);
-        e.st(e.s[sreg::EXEC_LO as usize], all)?;
+        // EXEC = all lanes (a partial wave: the present ones); v0 = thread
+        // id within the workgroup.
+        let lanes = |n: u32| if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+        let (lo, hi) = if partial {
+            (
+                lanes(group_threads),
+                lanes(group_threads.saturating_sub(32)),
+            )
+        } else {
+            (u32::MAX, u32::MAX)
+        };
+        let lo = e.u(lo);
+        e.st(e.s[sreg::EXEC_LO as usize], lo)?;
         if wave64 {
-            e.st(e.s[sreg::EXEC_HI as usize], all)?;
+            let hi = e.u(hi);
+            e.st(e.s[sreg::EXEC_HI as usize], hi)?;
         }
         let wsz = e.u(wave);
         let wbase = e.bin(Op::IMul, sgid, wsz)?;
@@ -4172,7 +4348,22 @@ fn emit_impl<'a>(
             let off = e.u(32 * h as u32);
             let l = e.bin(Op::IAdd, sid, off)?;
             let tid = e.bin(Op::IAdd, wbase, l)?;
-            e.st(e.v[h][0], tid)?;
+            if hw.rsrc2.tidig_comp_cnt == 0 && dims[1] * dims[2] == 1 {
+                e.st(e.v[h][0], tid)?;
+                continue;
+            }
+            let (cx, cy) = (e.u(dims[0]), e.u(dims[1]));
+            let x = e.bin(Op::UMod, tid, cx)?;
+            e.st(e.v[h][0], x)?;
+            let row = e.bin(Op::UDiv, tid, cx)?;
+            if hw.rsrc2.tidig_comp_cnt >= 1 {
+                let y = e.bin(Op::UMod, row, cy)?;
+                e.st(e.v[h][1], y)?;
+            }
+            if hw.rsrc2.tidig_comp_cnt >= 2 {
+                let z = e.bin(Op::UDiv, row, cy)?;
+                e.st(e.v[h][2], z)?;
+            }
         }
     }
     let c0u = e.u(0);
@@ -4219,7 +4410,13 @@ fn emit_impl<'a>(
     e.b.ret().map_err(berr)?;
     e.b.end_function().map_err(berr)?;
 
-    let local = hw.threads[0] as u32 / if wave64 && !graphics { 2 } else { 1 };
+    let local = if graphics {
+        hw.threads[0] as u32
+    } else if partial {
+        group_threads.min(32)
+    } else {
+        group_threads / if wave64 { 2 } else { 1 }
+    };
     let mut iface = vec![pcv, bi_sid];
     if e.vkd3d.is_none() && !hybrid {
         iface.push(samplers_var);

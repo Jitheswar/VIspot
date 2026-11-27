@@ -570,3 +570,4 @@ interpreter.
   helper lanes count as active in `ballot(true)` at PS entry.
 - Graphics descriptors need the host to write `{index, class}` words into image and sampler slots;
   `vkexec.c` writes zeros for images today.
+- Xbox-native PSOs (device +0x218 compute, +0x1c8 graphics): see [native-pso.md](native-pso.md).

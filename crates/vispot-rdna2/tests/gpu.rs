@@ -578,7 +578,6 @@ unsafe fn run_gpu(g: &Gpu, m: &Emitted, s: &Setup) -> Result<GpuOut, String> {
                 vk::DescriptorType::STORAGE_IMAGE,
                 n,
             ),
-            (abi::BINDING_SAMPLERS, vk::DescriptorType::SAMPLER, nsamp),
         ];
         let lb: Vec<vk::DescriptorSetLayoutBinding> = bindings
             .iter()
@@ -590,7 +589,7 @@ unsafe fn run_gpu(g: &Gpu, m: &Emitted, s: &Setup) -> Result<GpuOut, String> {
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
             .collect();
-        let bflags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND; 4];
+        let bflags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND; 3];
         let mut fi =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&bflags);
         let dsl = d
@@ -598,6 +597,18 @@ unsafe fn run_gpu(g: &Gpu, m: &Emitted, s: &Setup) -> Result<GpuOut, String> {
                 &vk::DescriptorSetLayoutCreateInfo::default()
                     .bindings(&lb)
                     .push_next(&mut fi),
+                None,
+            )
+            .unwrap();
+        // ABI 2: static samplers in their own per-pipeline set.
+        let slb = [vk::DescriptorSetLayoutBinding::default()
+            .binding(abi::COMPUTE_SAMPLER_BINDING)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .descriptor_count(nsamp)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let sdsl = d
+            .create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&slb),
                 None,
             )
             .unwrap();
@@ -618,7 +629,7 @@ unsafe fn run_gpu(g: &Gpu, m: &Emitted, s: &Setup) -> Result<GpuOut, String> {
         let pool = d
             .create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(1)
+                    .max_sets(2)
                     .pool_sizes(&sizes),
                 None,
             )
@@ -627,9 +638,10 @@ unsafe fn run_gpu(g: &Gpu, m: &Emitted, s: &Setup) -> Result<GpuOut, String> {
             .allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(pool)
-                    .set_layouts(&[dsl]),
+                    .set_layouts(&[dsl, sdsl]),
             )
-            .unwrap()[0];
+            .unwrap();
+        let (set, sset) = (set[0], set[1]);
         for img in &images {
             let info = [vk::DescriptorImageInfo::default()
                 .image_view(img.4)
@@ -655,8 +667,8 @@ unsafe fn run_gpu(g: &Gpu, m: &Emitted, s: &Setup) -> Result<GpuOut, String> {
         for (k, smp) in samplers.iter().enumerate() {
             let info = [vk::DescriptorImageInfo::default().sampler(*smp)];
             let w = vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(abi::BINDING_SAMPLERS)
+                .dst_set(sset)
+                .dst_binding(abi::COMPUTE_SAMPLER_BINDING)
                 .dst_array_element(k as u32)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .image_info(&info);
@@ -673,7 +685,7 @@ unsafe fn run_gpu(g: &Gpu, m: &Emitted, s: &Setup) -> Result<GpuOut, String> {
         let layout = d
             .create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&[dsl])
+                    .set_layouts(&[dsl, sdsl])
                     .push_constant_ranges(&pcr),
                 None,
             )
@@ -702,7 +714,14 @@ unsafe fn run_gpu(g: &Gpu, m: &Emitted, s: &Setup) -> Result<GpuOut, String> {
         }
         pc[64..72].copy_from_slice(&disp.table_window.to_le_bytes());
         d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
-        d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+        d.cmd_bind_descriptor_sets(
+            cb,
+            vk::PipelineBindPoint::COMPUTE,
+            layout,
+            0,
+            &[set, sset],
+            &[],
+        );
         d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
         d.cmd_dispatch(cb, s.groups[0], s.groups[1], s.groups[2]);
         let mb = vk::MemoryBarrier::default()
@@ -783,6 +802,7 @@ unsafe fn run_gpu(g: &Gpu, m: &Emitted, s: &Setup) -> Result<GpuOut, String> {
         d.destroy_shader_module(sm, None);
         d.destroy_descriptor_pool(pool, None);
         d.destroy_descriptor_set_layout(dsl, None);
+        d.destroy_descriptor_set_layout(sdsl, None);
         for smp in samplers {
             d.destroy_sampler(smp, None);
         }

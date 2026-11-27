@@ -32,6 +32,7 @@ pub mod fssm;
 pub mod interp;
 pub mod ir;
 pub mod isa;
+pub mod native;
 pub mod psv0;
 pub mod resources;
 pub mod rts0;

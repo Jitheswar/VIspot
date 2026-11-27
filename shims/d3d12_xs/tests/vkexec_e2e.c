@@ -134,7 +134,8 @@ static D3D12_RESOURCE_BARRIER transition(ID3D12Resource *r, D3D12_RESOURCE_STATE
 int main(int argc, char **argv) {
     vs_xbox_list = 1; /* the list under test is a d3d12_xs Xbox wrapper */
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (argc != 3) FAILF("usage: vkexec_e2e.exe <spec dir> <fidelityfx dll>");
+    if (argc != 3 && argc != 4) FAILF("usage: vkexec_e2e.exe <spec dir> <fidelityfx dll> [native]");
+    const int native = argc == 4 && !strcmp(argv[3], "native");
     const char *dir = argv[1];
     if (!parse_spec(dir)) FAILF("cannot parse %s\\spec.txt", dir);
     uint8_t *code = read_file(argv[2], spec.off, spec.len); /* read-only open, memory only */
@@ -159,7 +160,31 @@ int main(int argc, char **argv) {
     /* Xbox CreateComputePipelineStateX (+0x1f0, device slot 62). */
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {.pRootSignature = rs, .CS = {code, (SIZE_T)spec.len}};
     ID3D12PipelineState *pso = NULL;
-    CHECK(((PFN_ComputePsoX)(*(void ***)dev)[62])(dev, &pd, NULL, NULL, &IID_ID3D12PipelineState, (void **)&pso));
+    if (native) {
+        /* Xbox-native compute PSO (+0x218, device slot 67): the FSPX section
+         * bodies of the container's ACCC chunk handed over separately, as the
+         * title does (analysis/native-pso.md). */
+        const uint8_t *fspx = NULL;
+        uint32_t nchunks = *(const uint32_t *)(code + 28);
+        for (uint32_t i = 0; i < nchunks && !fspx; i++) {
+            uint32_t off = *(const uint32_t *)(code + 32 + 4 * i);
+            if (!memcmp(code + off, "ACCC", 4)) fspx = code + off + 8;
+        }
+        if (!fspx || memcmp(fspx, "FSPX", 4)) FAILF("no ACCC/FSPX chunk");
+        uint64_t desc[9] = {(uint64_t)(uintptr_t)rs};
+        static const uint32_t kinds[4] = {0, 1, 6, 7}; /* HwState, ShaderId, code, bindings */
+        for (uint32_t k = 0; k < 4; k++)
+            for (uint32_t i = 0; i < *(const uint32_t *)(fspx + 8); i++) {
+                const uint32_t *e = (const uint32_t *)(fspx + 16 + 16 * i);
+                if (e[0] != kinds[k]) continue;
+                desc[1 + 2 * k] = (uint64_t)(uintptr_t)(fspx + e[1]);
+                desc[2 + 2 * k] = e[2];
+            }
+        typedef HRESULT(WINAPI * PFN_NativePso)(ID3D12Device *, const uint64_t *, const GUID *, void **);
+        CHECK(((PFN_NativePso)(*(void ***)dev)[67])(dev, desc, &IID_ID3D12PipelineState, (void **)&pso));
+    } else {
+        CHECK(((PFN_ComputePsoX)(*(void ***)dev)[62])(dev, &pd, NULL, NULL, &IID_ID3D12PipelineState, (void **)&pso));
+    }
 
     /* Title descriptor heap (VIspot-owned memory; title ABI getters). */
     UINT ntables = 0;

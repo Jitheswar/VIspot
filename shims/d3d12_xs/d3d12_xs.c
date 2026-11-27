@@ -909,10 +909,59 @@ static HRESULT WINAPI dev_create_pso_x55(void *obj, void *base, UINT count, cons
 
 /* Device +0x218 (slot 67): Xbox pipeline creation (desc, IID_ID3D12PipelineState, out);
  * desc layout not yet confirmed (graphics PSO with native shaders): placeholder. */
-static HRESULT WINAPI dev_create_pso_x67(void *obj, const void *d, const GUID *iid, void **out) {
+/* Xbox native pipelines (device slots 57 / 67). Layout probe: logs the caller,
+ * the descriptor and the blocks it points to (first calls only). */
+static _Thread_local int xnative_last_slot;
+static volatile LONG xnative_binds[2], xnative_dispatch[2], xnative_draw[2];
+static void hexlog_all(const char *what, const void *p, size_t n) {
+    char tag[64];
+    for (size_t o = 0; o < n; o += 64) {
+        snprintf(tag, sizeof tag, "%.40s+%#x", what, (unsigned)o);
+        hexlog(tag, (const uint8_t *)p + o, n - o < 64 ? n - o : 64);
+    }
+}
+static void xnative_probe(int slot, const void *d, void *ret) {
+    /* VISPOT_NATIVE_PROBE=1: dump the first descriptors and their metadata
+     * blocks (never the code) for reverse engineering. */
+    static volatile LONG n[2];
+    if (!d || !GetEnvironmentVariableA("VISPOT_NATIVE_PROBE", NULL, 0) || InterlockedIncrement(&n[slot == 57]) > 12) return;
+    vs_log("d3d12_xs: native PSO slot %d caller=%p", slot, ret);
+    hexlog_all("  desc", d, slot == 57 ? 0xa0 : 0x48);
+    const uint64_t *q = d;
+    /* metadata blocks only (pairs ptr,size); code blocks (5, 9) are not logged */
+    for (int i = 1; i < 18; i += 2) {
+        if (i == 5 || i == 9 || !q[i] || q[i + 1] > 0x1000) continue;
+        char tag[48];
+        snprintf(tag, sizeof tag, "  q[%d]", i);
+        hexlog_all(tag, (const void *)(uintptr_t)q[i], (size_t)q[i + 1]);
+    }
+}
+static volatile LONG xnative_made[2], xnative_failed[2];
+static char xnative_why[4096][96];
+static HRESULT native_pso(int slot, const void *d, void **out, void *ret) {
     if (!out) return E_INVALIDARG;
-    *out = placeholder_pso("graphics?(+0x218)", NULL, 0);
+    xnative_probe(slot, d, ret);
+    if (d && slot == 67 && (*out = vkx_create_compute_pso_native(d))) {
+        LONG k = InterlockedIncrement(&xnative_made[0]);
+        if (vs_should_log(k))
+            vs_log("d3d12_xs: native PSO slot 67 translated #%ld [placeholders %ld]", k, (long)xnative_failed[0]);
+        return S_OK;
+    }
+    LONG k = InterlockedIncrement(&xnative_failed[slot == 57]);
+    if (vs_should_log(k))
+        vs_log("d3d12_xs: native PSO slot %d placeholder #%ld [translated %ld]", slot, k, (long)xnative_made[slot == 57]);
+    *out = placeholder_pso(slot == 67 ? "native(+0x218)" : "native(+0x1c8)", NULL, 0);
+    /* flags: slot | placeholder serial << 8; the reason is kept for bind diagnostics. */
+    if (*out) vs_meta(*out)->flags = (uint64_t)slot | (uint64_t)k << 8;
+    if (slot == 67 && k < (LONG)(sizeof xnative_why / sizeof *xnative_why))
+        snprintf(xnative_why[k], sizeof xnative_why[k], "%s", vkx_last_reject());
     return *out ? S_OK : E_OUTOFMEMORY;
+}
+static HRESULT WINAPI dev_create_pso_x67(void *obj, const void *d, const GUID *iid, void **out) {
+    return native_pso(67, d, out, __builtin_return_address(0));
+}
+static HRESULT WINAPI dev_create_pso_x57(void *obj, const void *d, const GUID *iid, void **out) {
+    return native_pso(57, d, out, __builtin_return_address(0));
 }
 
 /* Device slot 41 CreateCommandSignature: Xbox adds indirect argument types the
@@ -970,9 +1019,30 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
     m->flags &= ~LIST_FLAG_GRAPHICS_PSO;
     vkx_graphics_set_pso(obj, NULL);
     /* The separate vkexec compute PSOs only run through list_dispatch. */
-    if (vkx_is_pso(pso)) { m->flags |= LIST_FLAG_RDNA2_PSO | LIST_FLAG_UNTRANSLATED_PSO; vkx_list_set_pso(obj, pso); return; }
+    if (vkx_is_pso(pso)) {
+        static volatile LONG binds;
+        VS_LOG_ONCE_PER_POW2(binds, "d3d12_xs: RDNA2 compute PSO #%u bound", vkx_pso_serial(pso));
+        m->flags |= LIST_FLAG_RDNA2_PSO | LIST_FLAG_UNTRANSLATED_PSO;
+        vkx_list_set_pso(obj, pso);
+        return;
+    }
     if (m->flags & LIST_FLAG_RDNA2_PSO) { m->flags &= ~LIST_FLAG_RDNA2_PSO; vkx_list_set_pso(obj, NULL); }
-    if (is_placeholder_pso(pso)) { m->flags |= LIST_FLAG_UNTRANSLATED_PSO; return; }
+    if (is_placeholder_pso(pso)) {
+        m->flags |= LIST_FLAG_UNTRANSLATED_PSO;
+        int ns = (int)(vs_meta(pso)->flags & 0xff);
+        uint32_t serial = (uint32_t)(vs_meta(pso)->flags >> 8);
+        xnative_last_slot = ns;
+        if (ns == 57 || ns == 67) {
+            LONG k = InterlockedIncrement(&xnative_binds[ns == 57]);
+            if (vs_should_log(k)) vs_log("d3d12_xs: native PSO slot %d bound #%ld (caller %p)", ns, k, __builtin_return_address(0));
+            /* First bind of each distinct slot-67 placeholder: why it is one. */
+            static volatile LONG seen[4096 / 32];
+            if (ns == 67 && serial < 4096 && !(InterlockedOr(&seen[serial / 32], 1L << (serial % 32)) & (1L << (serial % 32))))
+                vs_log("d3d12_xs: native PSO slot 67 placeholder #%u bound: %s", serial, xnative_why[serial]);
+        }
+        return;
+    }
+    xnative_last_slot = 0;
     m->flags &= ~LIST_FLAG_UNTRANSLATED_PSO;
     if (is_graphics_pso(pso)) {
         static volatile LONG binds;
@@ -983,6 +1053,13 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
     }
     ID3D12GraphicsCommandList_SetPipelineState((ID3D12GraphicsCommandList *)m->real, pso);
 }
+static void xnative_count(int draw) {
+    int ns = xnative_last_slot;
+    if (ns != 57 && ns != 67) return;
+    volatile LONG *c = draw ? &xnative_draw[ns == 57] : &xnative_dispatch[ns == 57];
+    LONG k = InterlockedIncrement(c);
+    if (vs_should_log(k)) vs_log("d3d12_xs: native PSO slot %d %s skipped #%ld", ns, draw ? "draw" : "dispatch", k);
+}
 static int skip_work(void *obj) {
     if (!(vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO)) return 0;
     LONG n = InterlockedIncrement(&skipped_work);
@@ -991,6 +1068,7 @@ static int skip_work(void *obj) {
 }
 static int skip_draw(void *obj) {
     static volatile LONG submitted, skipped;
+    if (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) xnative_count(1);
     const int trace = GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0) != 0;
     if (skip_work(obj) || !vkx_graphics_begin(obj, vs_real(obj))) {
         LONG n = InterlockedIncrement(&skipped);
@@ -1015,6 +1093,7 @@ static void WINAPI list_draw_indexed(void *obj, UINT a, UINT b, UINT c, INT d, U
 }
 static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
     if (vs_meta(obj)->flags & LIST_FLAG_RDNA2_PSO) { vkx_dispatch(obj, vs_real(obj), x, y, z); return; }
+    if (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) xnative_count(0);
     if (!skip_work(obj)) ID3D12GraphicsCommandList_Dispatch((ID3D12GraphicsCommandList *)vs_real(obj), x, y, z);
 }
 static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *args, UINT64 off, void *cnt, UINT64 coff) {
@@ -1253,7 +1332,7 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
     vs_meta(dev)->slots[86] = (void *)dev_create_pso_stream_x;  /* +0x2b0 */
     vs_meta(dev)->slots[67] = (void *)dev_create_pso_x67;       /* +0x218 */
     vs_meta(dev)->slots[55] = (void *)dev_create_pso_x55;       /* +0x1b8 */
-    vs_meta(dev)->slots[57] = (void *)dev_create_pso_x67;       /* +0x1c8: same shape (desc, IID_PSO, out) */
+    vs_meta(dev)->slots[57] = (void *)dev_create_pso_x57;       /* +0x1c8: same shape (desc, IID_PSO, out) */
     vs_meta(dev)->slots[41] = (void *)dev_create_command_signature;
     vs_meta(dev)->slots[10] = (void *)dev_create_graphics_pso;
     vs_meta(dev)->slots[11] = (void *)dev_create_compute_pso;

@@ -457,7 +457,30 @@ impl<'a> Accc<'a> {
             r.bytes(s.offset as usize, s.size as usize)
         };
 
-        let hw_bytes = Le::new(body(SectionKind::HwState)?, "FSPX hw state");
+        let mut a = Self::from_parts(
+            body(SectionKind::HwState)?,
+            body(SectionKind::ShaderId)?,
+            body(SectionKind::Code)?,
+            body(SectionKind::Bindings)?,
+        )?;
+        a.bytes = data;
+        a.version = version;
+        a.sections = sections;
+        Ok(a)
+    }
+
+    /// Builds the package from its four section bodies held separately. This
+    /// is how Xbox-native compute PSOs describe a shader (device method
+    /// `+0x218`, `analysis/native-pso.md`): `{root signature, HwState, 0x1c,
+    /// ShaderId, 0x14, code VA, code size, Bindings, size}`. `bytes` is then the
+    /// code section and `sections` is empty.
+    pub fn from_parts(
+        hw: &[u8],
+        id: &[u8],
+        code_section: &'a [u8],
+        bindings: &[u8],
+    ) -> Result<Self, ParseError> {
+        let hw_bytes = Le::new(hw, "FSPX hw state");
         let w = |i: usize| hw_bytes.u32(4 * i);
         let hw = HwState {
             ident: [w(0)?, w(1)?, w(2)?],
@@ -467,14 +490,13 @@ impl<'a> Accc<'a> {
             rsrc2: PgmRsrc2::decode(w(6)?),
         };
 
-        let id_bytes = Le::new(body(SectionKind::ShaderId)?, "FSPX shader id");
+        let id_bytes = Le::new(id, "FSPX shader id");
         let id = ShaderId {
             id: id_bytes.u32(0)?,
             tag: id_bytes.u32(4)?,
         };
 
-        let code_section = body(SectionKind::Code)?;
-        if code_section.len() % 4 != 0 {
+        if !code_section.len().is_multiple_of(4) {
             return Err(ParseError::Invalid {
                 what: "FSPX code size",
                 value: code_section.len() as u64,
@@ -506,11 +528,11 @@ impl<'a> Accc<'a> {
             .count();
         let trailer = words.get(last_end + 1 + run).copied().filter(|_| run > 0);
 
-        let bindings = parse_bindings(body(SectionKind::Bindings)?)?;
+        let bindings = parse_bindings(bindings)?;
         Ok(Accc {
-            bytes: data,
-            version,
-            sections,
+            bytes: code_section,
+            version: 1,
+            sections: vec![],
             hw,
             id,
             code_section,
@@ -680,6 +702,49 @@ pub(crate) mod tests {
         let sys = r2.system_sgprs();
         assert_eq!(sys.tgid, [Some(14), Some(15), Some(16)]);
         assert_eq!(sys.tg_size, None);
+    }
+
+    #[test]
+    fn from_parts_matches_the_package() {
+        // A native compute PSO hands over the four section bodies separately.
+        let digest = [7u8; 16];
+        let blob = build_fspx(&digest, &[0xbe80_0380, S_ENDPGM], false);
+        let a = Accc::parse(&blob).unwrap();
+        let body = |k: SectionKind| {
+            let s = a.sections.iter().find(|s| s.kind == k).unwrap();
+            &blob[s.offset as usize..(s.offset + s.size) as usize]
+        };
+        let p = Accc::from_parts(
+            body(SectionKind::HwState),
+            body(SectionKind::ShaderId),
+            body(SectionKind::Code),
+            body(SectionKind::Bindings),
+        )
+        .unwrap();
+        assert_eq!((p.hw, p.id), (a.hw, a.id));
+        assert_eq!(p.program(), a.program());
+        assert_eq!(p.prologue, a.prologue);
+        assert_eq!(p.bindings, a.bindings);
+        assert!(p.sections.is_empty());
+        // Wrong sizes are errors, not panics.
+        assert!(
+            Accc::from_parts(
+                &[0; 8],
+                body(SectionKind::ShaderId),
+                body(SectionKind::Code),
+                body(SectionKind::Bindings)
+            )
+            .is_err()
+        );
+        assert!(
+            Accc::from_parts(
+                body(SectionKind::HwState),
+                body(SectionKind::ShaderId),
+                &[0; 6],
+                body(SectionKind::Bindings)
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -67,6 +67,21 @@ fn main() {
                 println!("   {tag}: {}", v.join(" | "));
             }
         }
+        if let Ok(v) = std::env::var("HEAD") {
+            // Package header words (HEAD=<hex byte count>).
+            let n = usize::from_str_radix(&v, 16).unwrap_or(0x80).min(raw.len());
+            for (j, ch) in raw[..n].chunks(32).enumerate() {
+                let w: Vec<String> = ch
+                    .chunks(4)
+                    .map(|c| {
+                        let mut b = [0u8; 4];
+                        b[..c.len()].copy_from_slice(c);
+                        format!("{:08x}", u32::from_le_bytes(b))
+                    })
+                    .collect();
+                println!("   {:05x} {}", j * 32, w.join(" "));
+            }
+        }
         if std::env::var("TAIL").is_ok() {
             let end = f
                 .stages

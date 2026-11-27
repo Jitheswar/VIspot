@@ -30,6 +30,15 @@
 //!               2 `exp` dwords, 4 padding.
 //! ```
 //!
+//! Compute containers (DXIL kind 5) leave all six hardware stages absent
+//! and put the CS record at stage-table entry 11 (`+0x70`):
+//!
+//! ```text
+//!   r+0x00 u64 code offset (body)  r+0x08 u64 code size   r+0x14 u32 flags (as above)
+//!   r+0x30 u64 binding records     r+0x3c u32 binding count (5 dwords each)
+//!   r+0x78 u32 COMPUTE_PGM_RSRC2   r+0x7c u32 threads x, r+0x80 y, r+0x84 z
+//! ```
+//!
 //! The stored PS code contains one variant at each patch site; the driver
 //! patches the variant matching the render-target format. The translator
 //! patches the lossless `32_ABGR` variant (9) and lets Vulkan convert.
@@ -152,6 +161,23 @@ pub struct StageProgram<'a> {
 pub struct Fssm<'a> {
     pub bytes: &'a [u8],
     pub stages: Vec<StageProgram<'a>>,
+    pub compute: Option<ComputeProgram<'a>>,
+}
+
+/// Stage-table index of the compute record.
+pub const CS_ENTRY: usize = 11;
+
+/// The compute program of a CS container.
+#[derive(Debug, Clone)]
+pub struct ComputeProgram<'a> {
+    pub record: usize,
+    /// Code bytes (two-triple hash prologue + program + padding).
+    pub code: &'a [u8],
+    pub wave32: bool,
+    pub user_sgprs: u8,
+    pub rsrc2: u32,
+    pub threads: [u32; 3],
+    pub bindings: Vec<Binding>,
 }
 
 fn binding_at(r: &Le, at: usize) -> Result<Binding, ParseError> {
@@ -219,9 +245,38 @@ impl<'a> Fssm<'a> {
                 ps,
             });
         }
+        let mut compute = None;
+        let p = r.u64(0x18 + 8 * CS_ENTRY)?;
+        if p != ABSENT && stages.is_empty() {
+            let rec = BODY + p as usize;
+            let off = r.u64(rec)? as usize;
+            let size = r.u64(rec + 8)? as usize;
+            let flags = r.u32(rec + 0x14)?;
+            let mut bindings = vec![];
+            if r.u64(rec + 0x30)? != ABSENT {
+                let base = BODY + r.u64(rec + 0x30)? as usize;
+                let n = r.u32(rec + 0x3c)? as usize;
+                if n > 256 {
+                    return Err(r.invalid(n as u64));
+                }
+                for i in 0..n {
+                    bindings.push(binding_at(&r, base + 20 * i)?);
+                }
+            }
+            compute = Some(ComputeProgram {
+                record: rec,
+                code: r.bytes(BODY + off, size)?,
+                wave32: flags & 0x20 != 0,
+                user_sgprs: (flags >> 16) as u8,
+                rsrc2: r.u32(rec + 0x78)?,
+                threads: [r.u32(rec + 0x7c)?, r.u32(rec + 0x80)?, r.u32(rec + 0x84)?],
+                bindings,
+            });
+        }
         Ok(Fssm {
             bytes: data,
             stages,
+            compute,
         })
     }
 

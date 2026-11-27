@@ -32,7 +32,17 @@ void vkx_heap_slot(vkx_heap *h, uint32_t index, uint32_t id);
 /* CreateComputePipelineStateX: returns a translated PSO object, or NULL (caller
  * makes an UNTRANSLATED placeholder; the reason has been logged). */
 void *vkx_create_compute_pso(const void *code, size_t len);
+/* Xbox-native compute PSO (device +0x218): the FSPX section bodies (HwState,
+ * ShaderId, code, bindings) held separately; same result contract. */
+void *vkx_create_compute_pso_parts(const void *hw, size_t hw_len, const void *id, size_t id_len, const void *code,
+                                   size_t code_len, const void *bind, size_t bind_len);
+/* Device +0x218 descriptor (u64 words, analysis/native-pso.md): validated by
+ * vr2_native_compute_desc, the parts copied out of title memory (never to disk). */
+void *vkx_create_compute_pso_native(const void *desc);
 int vkx_is_pso(void *pso);
+uint32_t vkx_pso_serial(void *pso);
+/* Reason of this thread's last vkx_create_compute_pso* rejection. */
+const char *vkx_last_reject(void);
 /* SetPipelineState on wrapped list `list` (pso: translated PSO or NULL). */
 void vkx_list_set_pso(void *list, void *pso);
 /* Dispatch with a translated PSO bound: records into the backend list.

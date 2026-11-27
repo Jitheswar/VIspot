@@ -32,9 +32,10 @@
 #define MAX_BINDINGS 32u
 
 /* ---- vispot_rdna2.dll C ABI (crates/vispot-rdna2-capi) ------------------ */
-#define VR2_ABI 1u
+#define VR2_ABI 2u
 enum { VR2_OK = 0, VR2_NOT_ACCC = 1, VR2_PARSE_ERROR = 2, VR2_UNSUPPORTED = 3 };
-enum { VR2_BIND_SRV_TABLE, VR2_BIND_UAV_TABLE, VR2_BIND_ROOT_CBV, VR2_BIND_STATIC_SAMPLER, VR2_BIND_OTHER };
+enum { VR2_BIND_SRV_TABLE, VR2_BIND_UAV_TABLE, VR2_BIND_ROOT_CBV, VR2_BIND_STATIC_SAMPLER, VR2_BIND_OTHER,
+       VR2_BIND_CBV_TABLE, VR2_BIND_ROOT_VSHARP, VR2_BIND_SAMPLER_TABLE };
 typedef struct vr2_module vr2_module;
 typedef struct {
     uint32_t local_size[3], subgroup_size, wave_size, lanes_per_invocation, lds_bytes, user_sgprs, nbindings,
@@ -47,6 +48,10 @@ static struct {
     uint32_t (*abi_version)(void);
     const char *(*last_error)(void);
     int (*translate)(const void *, size_t, int, const char *, vr2_module **);
+    int (*translate_parts)(const void *, size_t, const void *, size_t, const void *, size_t, const void *, size_t,
+                           int, const char *, vr2_module **);
+    int (*sampler)(const vr2_module *, uint32_t, uint32_t *);
+    int (*native_compute_desc)(const uint64_t *, size_t, uint64_t *);
     void (*info)(const vr2_module *, vr2_info *);
     const uint32_t *(*words)(const vr2_module *, size_t *);
     int (*binding)(const vr2_module *, uint32_t, vr2_binding *);
@@ -70,7 +75,8 @@ typedef HRESULT(WINAPI *PFN_IopEnd)(void *, ID3D12CommandList *);
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkCreatePipelineLayout) \
     X(vkCreateComputePipelines) X(vkCreatePipelineCache) X(vkCreateDescriptorPool) X(vkAllocateDescriptorSets) \
     X(vkUpdateDescriptorSets) X(vkCreateImageView) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets)            \
-    X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkGetBufferDeviceAddress)
+    X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkGetBufferDeviceAddress)              \
+    X(vkCreateSampler)
 #define DECL_FN(f) PFN_##f f;
 static struct {
     int ok;
@@ -222,6 +228,8 @@ static int load_vr2(void) {
 #define LOAD(field, name) if (!(*(void **)&vr2.field = (void *)GetProcAddress(m, name))) return 0;
     LOAD(abi_version, "vr2_abi_version") LOAD(last_error, "vr2_last_error") LOAD(translate, "vr2_translate")
     LOAD(info, "vr2_info") LOAD(words, "vr2_words") LOAD(binding, "vr2_binding") LOAD(free, "vr2_free")
+    LOAD(translate_parts, "vr2_translate_parts") LOAD(sampler, "vr2_sampler")
+    LOAD(native_compute_desc, "vr2_native_compute_desc")
 #undef LOAD
     if (vr2.abi_version() != VR2_ABI) {
         vs_log("d3d12_xs: RDNA2 executor: vispot_rdna2.dll translator ABI %u, expected %u", vr2.abi_version(), VR2_ABI);
@@ -353,23 +361,22 @@ void vkx_init(void *real_device) {
     if (!load_vr2()) { vs_log("d3d12_xs: RDNA2 executor: vispot_rdna2.dll unusable"); return; }
     cache_dir_init();
 
-    VkDescriptorSetLayoutBinding b[4] = {
+    /* abi.rs ABI 2: static samplers are a per-pipeline set 1 (see make_pso). */
+    VkDescriptorSetLayoutBinding b[3] = {
         {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, g.max_images, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, g.max_images, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, g.max_images, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-        /* Static samplers are not supported yet (such PSOs stay placeholders). */
-        {3, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
     };
     const VkDescriptorBindingFlags img = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
                                          VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
                                          VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
-    VkDescriptorBindingFlags bf[4] = {img, img, img, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT};
+    VkDescriptorBindingFlags bf[3] = {img, img, img};
     VkDescriptorSetLayoutBindingFlagsCreateInfo bfi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, .bindingCount = 4, .pBindingFlags = bf};
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, .bindingCount = 3, .pBindingFlags = bf};
     VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                            .pNext = &bfi,
                                            .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
-                                           .bindingCount = 4,
+                                           .bindingCount = 3,
                                            .pBindings = b};
     VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 80 /* abi.rs PC_SIZE */};
     VkResult r = g.vkCreateDescriptorSetLayout(g.vk, &dci, NULL, &g.dsl);
@@ -786,6 +793,8 @@ static int materialize(vkx_heap *h) {
 /* ---- pipelines ------------------------------------------------------------ */
 typedef struct {
     VkPipeline pipe;
+    VkPipelineLayout layout; /* g.layout, or g.dsl + a static-sampler set 1 */
+    VkDescriptorSet sampler_set;
     vr2_info info;
     uint32_t nb, serial;
     vr2_binding b[MAX_BINDINGS];
@@ -802,8 +811,13 @@ int vkx_is_pso(void *o) {
     return *(void ***)o == m->slots && m->user == (void *)pso_tag;
 }
 
+static _Thread_local char last_reject[160];
+const char *vkx_last_reject(void) { return last_reject; }
+uint32_t vkx_pso_serial(void *o) { return vkx_is_pso(o) ? ((const vpso *)(uintptr_t)vs_meta(o)->flags)->serial : 0; }
+
 /* Rejections other than "not ACCC" (e.g. real DXIL) are always logged. */
 static void *reject(const char *why, size_t len, const vr2_info *info, int common) {
+    snprintf(last_reject, sizeof last_reject, "%s", why);
     LONG k = InterlockedIncrement(&n_placeholder);
     static volatile LONG seen;
     if (!common || vs_should_log(InterlockedIncrement(&seen)) || k <= 8) {
@@ -817,18 +831,90 @@ static void *reject(const char *why, size_t len, const vr2_info *info, int commo
     return NULL;
 }
 
-void *vkx_create_compute_pso(const void *code, size_t len) {
-    if (!g.ok) return NULL; /* executor unavailable: logged once at init */
-    if (!code || len < 32) return reject("no shader bytecode", len, NULL, 0);
-    vr2_module *m = NULL;
-    int rc = vr2.translate(code, len, g.ftz32, g.cache_dir[0] ? g.cache_dir : NULL, &m);
-    if (rc != VR2_OK) {
-        char why[256];
-        snprintf(why, sizeof why, "%s: %s",
-                 rc == VR2_NOT_ACCC ? "not ACCC" : rc == VR2_PARSE_ERROR ? "parse error" : "unsupported",
-                 vr2.last_error());
-        return reject(why, len, NULL, rc == VR2_NOT_ACCC);
+/* Static sampler from an immediate S# (RDNA2 SQ_IMG_SAMP words), shared
+ * between pipelines (drivers cap the number of live VkSamplers). */
+static VkSamplerAddressMode samp_address(uint32_t clamp) {
+    switch (clamp) {
+    case 0: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    case 1: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+    case 2: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    case 3: return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+    default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
     }
+}
+static VkSampler static_sampler(const uint32_t w[4]) {
+    static struct { uint32_t w[4]; VkSampler s; } cache[512];
+    static uint32_t n;
+    static SRWLOCK lk = SRWLOCK_INIT;
+    VkSampler found = VK_NULL_HANDLE;
+    AcquireSRWLockExclusive(&lk);
+    for (uint32_t i = 0; i < n && !found; i++)
+        if (!memcmp(cache[i].w, w, 16)) found = cache[i].s;
+    if (!found && n < sizeof cache / sizeof *cache) {
+        uint32_t mip = w[2] >> 26 & 3, cmp = w[0] >> 12 & 7, border = w[3] >> 30 & 3;
+        static const VkBorderColor borders[4] = {VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+                                                 VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+                                                 VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
+                                                 VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK};
+        VkSamplerCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter = (w[2] >> 20 & 1) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+            .minFilter = (w[2] >> 22 & 1) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+            .mipmapMode = mip == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU = samp_address(w[0] & 7),
+            .addressModeV = samp_address(w[0] >> 3 & 7),
+            .addressModeW = samp_address(w[0] >> 6 & 7),
+            .mipLodBias = (float)((int32_t)(w[2] << 18) >> 18) / 256.0f,
+            .compareEnable = cmp != 0,
+            .compareOp = (VkCompareOp)cmp,
+            .minLod = (float)(w[1] & 0xfff) / 256.0f,
+            /* MIP_FILTER none: sample the base level only. */
+            .maxLod = mip == 0 ? 0.25f : (float)(w[1] >> 12 & 0xfff) / 256.0f,
+            .borderColor = borders[border],
+        };
+        if (ci.maxLod < ci.minLod) ci.maxLod = ci.minLod;
+        if (g.vkCreateSampler(g.vk, &ci, NULL, &found) == VK_SUCCESS) {
+            memcpy(cache[n].w, w, 16);
+            cache[n++].s = found;
+        } else {
+            found = VK_NULL_HANDLE;
+        }
+    }
+    ReleaseSRWLockExclusive(&lk);
+    return found;
+}
+
+/* Set 1 (abi.rs SAMPLER_SET) with the module's static samplers as immutable
+ * samplers, and the pipeline layout {g.dsl, that set}. */
+static const char *make_sampler_set(vr2_module *m, uint32_t count, vpso *p) {
+    VkSampler smp[64];
+    if (count > sizeof smp / sizeof *smp) return "more than 64 static samplers";
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t w[4];
+        if (!vr2.sampler(m, i, w) || !(smp[i] = static_sampler(w))) return "static sampler creation failed";
+    }
+    VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_SAMPLER, count, VK_SHADER_STAGE_COMPUTE_BIT, smp};
+    VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                           .bindingCount = 1, .pBindings = &b};
+    VkDescriptorSetLayout sets[2] = {g.dsl, VK_NULL_HANDLE};
+    if (g.vkCreateDescriptorSetLayout(g.vk, &dci, NULL, &sets[1]) != VK_SUCCESS) return "sampler set layout";
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 80 /* abi.rs PC_SIZE */};
+    VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2,
+                                      .pSetLayouts = sets, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
+    if (g.vkCreatePipelineLayout(g.vk, &pli, NULL, &p->layout) != VK_SUCCESS) return "sampler pipeline layout";
+    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_SAMPLER, count};
+    VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1,
+                                     .poolSizeCount = 1, .pPoolSizes = &ps};
+    VkDescriptorPool pool;
+    if (g.vkCreateDescriptorPool(g.vk, &pi, NULL, &pool) != VK_SUCCESS) return "sampler descriptor pool";
+    VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool,
+                                      .descriptorSetCount = 1, .pSetLayouts = &sets[1]};
+    if (g.vkAllocateDescriptorSets(g.vk, &ai, &p->sampler_set) != VK_SUCCESS) return "sampler descriptor set";
+    return NULL;
+}
+
+/* Vulkan pipeline + PSO object for a translated module (consumes `m`). */
+static void *make_pso(vr2_module *m, size_t len, const char *origin) {
     vr2_info info;
     vr2.info(m, &info);
     vpso *p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *p);
@@ -837,16 +923,26 @@ void *vkx_create_compute_pso(const void *code, size_t len) {
     if (!p) why = "out of memory";
     else if (info.nbindings > MAX_BINDINGS) why = "too many binding records";
     else if (info.user_sgprs > 16) why = "more than 16 user SGPRs";
-    else if (info.nsamplers) why = "static samplers (not supported by the executor yet)";
     else if (info.subgroup_size != g.subgroup_size && !g.subgroup_ctl) {
         snprintf(buf, sizeof buf, "needs subgroup size %u (device %u, no size control)", info.subgroup_size, g.subgroup_size);
         why = buf;
     }
     for (uint32_t i = 0; !why && i < info.nbindings; i++) {
         vr2.binding(m, i, &p->b[i]);
-        if (p->b[i].kind == VR2_BIND_STATIC_SAMPLER) why = "static sampler binding";
+        uint32_t k = p->b[i].kind;
+        if (k == VR2_BIND_STATIC_SAMPLER) continue;
+        if (k != VR2_BIND_SRV_TABLE && k != VR2_BIND_UAV_TABLE && k != VR2_BIND_CBV_TABLE && k != VR2_BIND_ROOT_CBV &&
+            k != VR2_BIND_ROOT_VSHARP) {
+            snprintf(buf, sizeof buf, "binding kind %u (user SGPR %u) not supported for compute", k, p->b[i].user_sgpr);
+            why = buf;
+        }
         else if (p->b[i].root_param >= MAX_ROOT) why = "root parameter index out of range";
-        else if (p->b[i].user_sgpr + (p->b[i].kind == VR2_BIND_ROOT_CBV) >= 16) why = "user SGPR out of range";
+        else if (p->b[i].user_sgpr + (k == VR2_BIND_ROOT_CBV) + 3 * (k == VR2_BIND_ROOT_VSHARP) >= 16)
+            why = "user SGPR out of range";
+    }
+    if (!why) {
+        p->layout = g.layout;
+        if (info.nsamplers) why = make_sampler_set(m, info.nsamplers, p);
     }
     if (why) { vr2.free(m); HeapFree(GetProcessHeap(), 0, p); return reject(why, len, &info, 0); }
     p->nb = info.nbindings;
@@ -868,7 +964,7 @@ void *vkx_create_compute_pso(const void *code, size_t len) {
                   .stage = VK_SHADER_STAGE_COMPUTE_BIT,
                   .module = sm,
                   .pName = "main"},
-        .layout = g.layout};
+        .layout = p->layout};
     if (r == VK_SUCCESS) r = g.vkCreateComputePipelines(g.vk, g.pcache, 1, &ci, NULL, &p->pipe);
     if (sm) g.vkDestroyShaderModule(g.vk, sm, NULL);
     vr2.free(m);
@@ -888,11 +984,74 @@ void *vkx_create_compute_pso(const void *code, size_t len) {
     xm->def_ret = S_OK;
     xm->refs = 1;
     p->serial = (uint32_t)InterlockedIncrement(&n_translated);
-    vs_log("d3d12_xs: RDNA2 compute PSO #%u translated (cs %zu B, %s, local %ux%ux%u, wave%u, %u bindings, "
-           "%zu SPIR-V words) [placeholders %ld]",
-           p->serial, len, info.from_cache ? "cache hit" : "translated", info.local_size[0], info.local_size[1],
-           info.local_size[2], info.wave_size, info.nbindings, nw, (long)n_placeholder);
+    vs_log("d3d12_xs: RDNA2 compute PSO #%u translated (%s %zu B, %s, local %ux%ux%u, wave%u, %u bindings, "
+           "%u static samplers, %zu SPIR-V words) [placeholders %ld]",
+           p->serial, origin, len, info.from_cache ? "cache hit" : "translated", info.local_size[0], info.local_size[1],
+           info.local_size[2], info.wave_size, info.nbindings, info.nsamplers, nw, (long)n_placeholder);
     return o;
+}
+
+void *vkx_create_compute_pso(const void *code, size_t len) {
+    if (!g.ok) return NULL; /* executor unavailable: logged once at init */
+    if (!code || len < 32) return reject("no shader bytecode", len, NULL, 0);
+    vr2_module *m = NULL;
+    int rc = vr2.translate(code, len, g.ftz32, g.cache_dir[0] ? g.cache_dir : NULL, &m);
+    if (rc != VR2_OK) {
+        char why[256];
+        snprintf(why, sizeof why, "%s: %s",
+                 rc == VR2_NOT_ACCC ? "not ACCC" : rc == VR2_PARSE_ERROR ? "parse error" : "unsupported",
+                 vr2.last_error());
+        return reject(why, len, NULL, rc == VR2_NOT_ACCC);
+    }
+    return make_pso(m, len, "cs");
+}
+
+void *vkx_create_compute_pso_parts(const void *hw, size_t hw_len, const void *id, size_t id_len, const void *code,
+                                   size_t code_len, const void *bind, size_t bind_len) {
+    if (!g.ok) return NULL;
+    vr2_module *m = NULL;
+    int rc = vr2.translate_parts(hw, hw_len, id, id_len, code, code_len, bind, bind_len, g.ftz32,
+                                 g.cache_dir[0] ? g.cache_dir : NULL, &m);
+    if (rc != VR2_OK) {
+        char why[256];
+        snprintf(why, sizeof why, "native: %s: %s", rc == VR2_PARSE_ERROR ? "parse error" : "unsupported",
+                 vr2.last_error());
+        return reject(why, code_len, NULL, 0);
+    }
+    return make_pso(m, code_len, "native cs");
+}
+
+/* Readable committed memory of n bytes at p (title CPU/GPU-shared memory). */
+static int readable(const void *p, size_t n) {
+    MEMORY_BASIC_INFORMATION mbi;
+    const uint8_t *a = p, *end = a + n;
+    while (a < end) {
+        if (!VirtualQuery(a, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+            return 0;
+        a = (const uint8_t *)mbi.BaseAddress + mbi.RegionSize;
+    }
+    return 1;
+}
+
+void *vkx_create_compute_pso_native(const void *desc) {
+    if (!g.ok || !desc || !readable(desc, 9 * sizeof(uint64_t))) return NULL;
+    uint64_t parts[8];
+    if (!vr2.native_compute_desc(desc, 9, parts)) return reject(vr2.last_error(), 0, NULL, 0);
+    size_t total = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!readable((const void *)(uintptr_t)parts[2 * i], (size_t)parts[2 * i + 1]))
+            return reject("native compute part not readable", (size_t)parts[5], NULL, 0);
+        total += (size_t)parts[2 * i + 1];
+    }
+    /* Private copy: the title may reuse or rewrite its memory afterwards. */
+    uint8_t *copy = HeapAlloc(GetProcessHeap(), 0, total), *part[4];
+    if (!copy) return reject("out of memory", total, NULL, 0);
+    for (size_t i = 0, o = 0; i < 4; o += (size_t)parts[2 * i + 1], i++)
+        memcpy(part[i] = copy + o, (const void *)(uintptr_t)parts[2 * i], (size_t)parts[2 * i + 1]);
+    void *pso = vkx_create_compute_pso_parts(part[0], (size_t)parts[1], part[1], (size_t)parts[3], part[2],
+                                             (size_t)parts[5], part[3], (size_t)parts[7]);
+    HeapFree(GetProcessHeap(), 0, copy);
+    return pso;
 }
 
 /* ---- command lists --------------------------------------------------------- */
@@ -914,6 +1073,18 @@ static void WINAPI rs_cbv(void *obj, UINT p, D3D12_GPU_VIRTUAL_ADDRESS va) {
     lstate *s = list_state(obj, 1);
     if (s && p < MAX_ROOT) s->cbv[p] = va;
     ID3D12GraphicsCommandList_SetComputeRootConstantBufferView((ID3D12GraphicsCommandList *)vs_real(obj), p, va);
+}
+static void WINAPI rs_srv(void *obj, UINT p, D3D12_GPU_VIRTUAL_ADDRESS va) {
+    va = mem_translate_va(va);
+    lstate *s = list_state(obj, 1);
+    if (s && p < MAX_ROOT) s->cbv[p] = va;
+    ID3D12GraphicsCommandList_SetComputeRootShaderResourceView((ID3D12GraphicsCommandList *)vs_real(obj), p, va);
+}
+static void WINAPI rs_uav(void *obj, UINT p, D3D12_GPU_VIRTUAL_ADDRESS va) {
+    va = mem_translate_va(va);
+    lstate *s = list_state(obj, 1);
+    if (s && p < MAX_ROOT) s->cbv[p] = va;
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView((ID3D12GraphicsCommandList *)vs_real(obj), p, va);
 }
 enum { GFX_ARG_TABLE = 1, GFX_ARG_CBV, GFX_ARG_SRV, GFX_ARG_UAV, GFX_ARG_CONSTANTS };
 
@@ -1104,6 +1275,8 @@ void vkx_hook_list_slots(void **slots, unsigned shift) {
     slots[42 + shift] = (void *)gfx_set_uav;
     slots[31 + shift] = (void *)rs_table; /* SetComputeRootDescriptorTable */
     slots[37 + shift] = (void *)rs_cbv;   /* SetComputeRootConstantBufferView */
+    slots[39 + shift] = (void *)rs_srv;   /* SetComputeRootShaderResourceView */
+    slots[41 + shift] = (void *)rs_uav;   /* SetComputeRootUnorderedAccessView */
 }
 
 static int skip(const char *why, const vpso *p, UINT param) {
@@ -1122,6 +1295,18 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     vkx_heap *heap = NULL;
     for (uint32_t i = 0; i < p->nb; i++) {
         const vr2_binding *b = &p->b[i];
+        if (b->kind == VR2_BIND_STATIC_SAMPLER) continue; /* immutable, set 1 */
+        if (b->kind == VR2_BIND_ROOT_VSHARP) {
+            /* Root descriptor whose raw V# the shader reads from 4 user SGPRs
+             * (abi.rs raw_vsharp; the size is not known: no bound). */
+            uint64_t va = s->cbv[b->root_param];
+            if (!va) return skip("root descriptor not set", p, b->root_param);
+            pc[b->user_sgpr] = (uint32_t)va;
+            pc[b->user_sgpr + 1] = (uint32_t)(va >> 32) & 0xffff;
+            pc[b->user_sgpr + 2] = 0xffffffffu;
+            pc[b->user_sgpr + 3] = 0x31016facu; /* abi.rs RAW_VSHARP_WORD3 */
+            continue;
+        }
         if (b->kind == VR2_BIND_ROOT_CBV) {
             uint64_t va = s->cbv[b->root_param];
             if (!va) return skip("root CBV not set", p, b->root_param);
@@ -1153,8 +1338,10 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     g.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
                            NULL, 0, NULL);
     g.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
-    g.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.layout, 0, 1, &heap->set, 0, NULL);
-    g.vkCmdPushConstants(cb, g.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+    g.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &heap->set, 0, NULL);
+    if (p->sampler_set)
+        g.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 1, 1, &p->sampler_set, 0, NULL);
+    g.vkCmdPushConstants(cb, p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
     g.vkCmdDispatch(cb, x, y, z);
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     g.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,

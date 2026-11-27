@@ -21,16 +21,19 @@
 //! * **Descriptor set [`SET`]** (bindless, `UPDATE_AFTER_BIND`, partially bound):
 //!   [`BINDING_SAMPLED`] `texture2D[]`, [`BINDING_STORAGE`] `image2D[]`
 //!   (format-less float), [`BINDING_STORAGE_U32`] `uimage2D[]` (R32_UINT,
-//!   atomics), [`BINDING_SAMPLERS`] `sampler[]` (static samplers, in the
-//!   order of [`crate::spirv::Emitted::samplers`]). Image index =
-//!   `(table_ptr + slot_byte_offset) / 32`.
+//!   atomics). Image index = `(table_ptr + slot_byte_offset) / 32`.
+//! * **Descriptor set [`SAMPLER_SET`]** (per pipeline, ABI 2): binding
+//!   [`COMPUTE_SAMPLER_BINDING`] `sampler[]`, the static samplers in the order
+//!   of [`crate::spirv::Emitted::samplers`] (the host makes them immutable
+//!   samplers from the S# words). ABI 1 had them at set 0 binding 3, which a
+//!   shared bindless set cannot hold per pipeline.
 //! * **Address translation hook**: addresses read from title memory (not from
 //!   user SGPRs or V# words) would still be title VAs. None occur in the
 //!   FidelityFX corpus; the emitter rejects nothing on that basis, but the
 //!   contract reserves push-constant bytes 72..80 for a future
 //!   translation-table BDA (`va_map`, sorted `{title_va, size, device_addr}`).
 
-pub const TRANSLATOR_ABI: u32 = 1;
+pub const TRANSLATOR_ABI: u32 = 2;
 
 pub const PC_USER_SGPRS: u32 = 0;
 pub const MAX_USER_SGPRS: usize = 16;
@@ -49,9 +52,11 @@ pub const GFX_MAX_USER_SGPRS: usize = 24;
 /// Index of the first PS user SGPR in `user[]`.
 pub const GFX_PS_USER_BASE: usize = GFX_MAX_USER_SGPRS;
 pub const GFX_PC_SIZE: u32 = GFX_PC_USER + 8 * GFX_MAX_USER_SGPRS as u32;
-/// Graphics static samplers live in a per-pipeline set (the compute ABI keeps
-/// them at set 0 binding 3).
-pub const GFX_SAMPLER_SET: u32 = 1;
+/// Static samplers live in a per-pipeline set (compute and graphics).
+pub const SAMPLER_SET: u32 = 1;
+pub const GFX_SAMPLER_SET: u32 = SAMPLER_SET;
+/// Compute static samplers: set [`SAMPLER_SET`] binding 0.
+pub const COMPUTE_SAMPLER_BINDING: u32 = 0;
 /// Static samplers of the vertex stage (set 1 binding 0) and of the pixel
 /// stage (set 1 binding 1), each in `Emitted::samplers` order.
 pub const GFX_SAMPLER_BINDING: u32 = 0;
@@ -61,7 +66,6 @@ pub const SET: u32 = 0;
 pub const BINDING_SAMPLED: u32 = 0;
 pub const BINDING_STORAGE: u32 = 1;
 pub const BINDING_STORAGE_U32: u32 = 2;
-pub const BINDING_SAMPLERS: u32 = 3;
 
 /// Shadow-heap slot size in bytes.
 pub const SLOT_BYTES: u32 = 32;

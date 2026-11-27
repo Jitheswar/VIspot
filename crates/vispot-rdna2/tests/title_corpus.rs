@@ -251,3 +251,130 @@ fn title_vs_ps_translate_and_validate() {
     // Coverage floors (raise as coverage grows; regressions fail).
     assert!(pct(0) >= 88.0 && pct(1) >= 80.0, "coverage regression");
 }
+
+/// Title compute shaders (DXIL kind 5, FSSM CS record): the same programs the
+/// title hands to the native compute PSO method (device `+0x218`). All are
+/// translated; modules are checked with `spirv-val` when available.
+#[test]
+fn title_cs_translate_and_validate() {
+    let Some(file) = title::read_archive() else {
+        eprintln!("SKIP: game files not available");
+        return;
+    };
+    let have_val = std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let work: Vec<Vec<u8>> = title::scan(&file)
+        .iter()
+        .filter_map(|rec| rec.inflate())
+        .filter(|d| Container::parse(d).is_ok_and(|c| title::shader_kind(&c) == Some(5)))
+        .collect();
+    #[derive(Default)]
+    struct Acc {
+        total: usize,
+        ok: usize,
+        invalid: Vec<String>,
+        fail: BTreeMap<String, usize>,
+    }
+    let acc = Mutex::new(Acc::default());
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::thread::scope(|sc| {
+        for (t, chunk) in work.chunks(work.len().div_ceil(threads).max(1)).enumerate() {
+            let (acc, tmp) = (&acc, &tmp);
+            sc.spawn(move || {
+                for (j, dxbc) in chunk.iter().enumerate() {
+                    let c = Container::parse(dxbc).unwrap();
+                    let raw = title::fssm_bytes(&c).expect("XBCH -> FSSM");
+                    let f = Fssm::parse(&raw).expect("FSSM");
+                    let r = f
+                        .compute
+                        .as_ref()
+                        .ok_or_else(|| "no CS record".to_string())
+                        .and_then(|cs| {
+                            let fe = vispot_rdna2::translator::title_compute_frontend(cs)
+                                .map_err(|e| e.to_string())?;
+                            emit(&fe, EmitOptions::default()).map_err(|e| e.to_string())
+                        });
+                    let invalid = match (&r, have_val) {
+                        (Ok(m), true) => {
+                            let path =
+                                tmp.join(format!("title-cs-{}-{t}-{j}.spv", std::process::id()));
+                            let bytes: Vec<u8> =
+                                m.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                            std::fs::write(&path, bytes).unwrap();
+                            let out = std::process::Command::new("spirv-val")
+                                .args(["--target-env", "vulkan1.3"])
+                                .arg(&path)
+                                .output()
+                                .unwrap();
+                            let _ = std::fs::remove_file(&path);
+                            (!out.status.success()).then(|| {
+                                String::from_utf8_lossy(&out.stderr)
+                                    .lines()
+                                    .take(2)
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
+                        }
+                        _ => None,
+                    };
+                    let mut a = acc.lock().unwrap();
+                    a.total += 1;
+                    match r {
+                        Ok(_) => {
+                            a.ok += 1;
+                            a.invalid.extend(invalid);
+                        }
+                        Err(e) => {
+                            // Error text without offsets, registers and operands.
+                            let mut key = String::new();
+                            let mut last_digit = false;
+                            for ch in e.trim_start_matches("emit: ").chars() {
+                                if ch.is_ascii_hexdigit() && (last_digit || ch.is_ascii_digit()) {
+                                    if !last_digit {
+                                        key.push('N');
+                                    }
+                                    last_digit = true;
+                                } else {
+                                    last_digit = false;
+                                    key.push(ch);
+                                }
+                            }
+                            let key: String = key
+                                .split(" dmask")
+                                .next()
+                                .unwrap_or("")
+                                .chars()
+                                .take(110)
+                                .collect();
+                            *a.fail.entry(key).or_default() += 1;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let a = acc.into_inner().unwrap();
+    let pct = 100.0 * a.ok as f64 / a.total.max(1) as f64;
+    println!(
+        "CS {}/{} ({pct:.1}%) translated; spirv-val invalid {}",
+        a.ok,
+        a.total,
+        a.invalid.len()
+    );
+    let mut f: Vec<_> = a.fail.iter().collect();
+    f.sort_by_key(|x| std::cmp::Reverse(*x.1));
+    for (k, v) in f.iter().take(16) {
+        println!("  {v:6} {k}");
+    }
+    assert!(a.total > 2_000);
+    assert!(
+        a.invalid.is_empty(),
+        "spirv-val failures: {:?}",
+        &a.invalid[..a.invalid.len().min(5)]
+    );
+    // Coverage floor (raise as coverage grows; regressions fail).
+    assert!(pct >= 30.0, "coverage regression");
+}

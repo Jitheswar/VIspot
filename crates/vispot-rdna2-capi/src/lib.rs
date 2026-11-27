@@ -19,6 +19,11 @@
 //!                            const char *cache_dir, vr2_module **out);
 //! /* vs_dxbc (may be NULL): for a PS, the pipeline's VS container, linking
 //!    PS inputs to VS outputs by semantic. */
+//! /* Xbox-native compute (device +0x218): the four FSPX section bodies. */
+//! int vr2_translate_parts(const void *hw, size_t hw_len, const void *id, size_t id_len,
+//!                         const void *code, size_t code_len, const void *bindings, size_t bindings_len,
+//!                         int ftz32, const char *cache_dir, vr2_module **out);
+//! int vr2_native_compute_desc(const uint64_t *words, size_t n, uint64_t parts[8]); /* layout check */
 //! uint32_t vr2_stage(const vr2_module *);     /* 0 compute, 1 vertex, 2 fragment */
 //! int vr2_io(const vr2_module *, uint32_t i, vr2_io *); /* interface variables */
 //! ```
@@ -307,12 +312,23 @@ pub fn translate(
     }
     let meta = ShaderMetadata::from_container(&c).map_err(|e| (VR2_PARSE_ERROR, e.to_string()))?;
     let fe = frontend(&c).map_err(|e| (VR2_UNSUPPORTED, e.to_string()))?;
+    finish(fe, meta.hash, ftz32, cache_dir, fourcc)
+}
+
+/// Emits (cache-first) a compute frontend and collects the host metadata.
+fn finish(
+    fe: vispot_rdna2::translator::Frontend<'_>,
+    hash: Option<[u8; 16]>,
+    ftz32: bool,
+    cache_dir: Option<&str>,
+    fourcc: [u32; 8],
+) -> Result<Box<Vr2Module>, (i32, String)> {
     let opts = EmitOptions {
         ftz32,
         ..Default::default()
     };
     let cache = cache_dir.and_then(|d| ShaderCache::open(d).ok());
-    let key = meta.hash.map(|h| ShaderCache::key(&h, opts));
+    let key = hash.map(|h| ShaderCache::key(&h, opts));
     let mut from_cache = 0;
     let emitted = match (&cache, &key) {
         (Some(c), Some(k)) if c.get(k).is_some() => {
@@ -327,25 +343,7 @@ pub fn translate(
             e
         }
     };
-    let bindings: Vec<Vr2Binding> = fe
-        .accc
-        .bindings
-        .hw()
-        .map(|b| Vr2Binding {
-            kind: match b.class() {
-                BindingClass::SrvInTable => VR2_BIND_SRV_TABLE,
-                BindingClass::UavInTable => VR2_BIND_UAV_TABLE,
-                BindingClass::RootCbv => VR2_BIND_ROOT_CBV,
-                BindingClass::StaticSampler => VR2_BIND_STATIC_SAMPLER,
-                BindingClass::Unknown => VR2_BIND_OTHER,
-            },
-            user_sgpr: b.user_sgpr as u32,
-            root_param: b.root_param as u32,
-            register: b.register,
-            table_byte_offset: b.table_byte_offset(),
-            dimension: b.dimension,
-        })
-        .collect();
+    let bindings: Vec<Vr2Binding> = fe.accc.bindings.hw().map(binding_of).collect();
     if let Some(b) = bindings.iter().find(|b| b.kind == VR2_BIND_OTHER) {
         return Err((
             VR2_UNSUPPORTED,
@@ -371,6 +369,123 @@ pub fn translate(
     }))
 }
 
+/// Cache digest of a native compute shader: the code's prologue digest (or
+/// an FNV-1a hash of the code when it has none), with the HwState and the
+/// binding block folded into the last 8 bytes so that a different launch
+/// state never reuses another shader's SPIR-V.
+pub fn parts_digest(hw: &[u8], code: &[u8], bindings: &[u8]) -> [u8; 16] {
+    let fnv = |seed: u64, bytes: &[u8]| {
+        bytes
+            .iter()
+            .fold(seed, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+    };
+    let mut d = match vispot_rdna2::accc::Prologue::parse(code) {
+        Some(p) => p.digest,
+        None => {
+            let a = fnv(0xcbf2_9ce4_8422_2325, code);
+            let b = fnv(a ^ 0x9e37_79b9_7f4a_7c15, code);
+            let mut d = [0; 16];
+            d[..8].copy_from_slice(&a.to_le_bytes());
+            d[8..].copy_from_slice(&b.to_le_bytes());
+            d
+        }
+    };
+    let state = fnv(fnv(0xcbf2_9ce4_8422_2325, hw), bindings);
+    for (k, b) in state.to_le_bytes().iter().enumerate() {
+        d[8 + k] ^= b;
+    }
+    d
+}
+
+/// Safe core of [`vr2_translate_parts`]: a native compute shader given as the
+/// four FSPX section bodies (HwState, ShaderId, code, bindings).
+pub fn translate_parts(
+    hw: &[u8],
+    id: &[u8],
+    code: &[u8],
+    bindings: &[u8],
+    ftz32: bool,
+    cache_dir: Option<&str>,
+) -> Result<Box<Vr2Module>, (i32, String)> {
+    let accc = vispot_rdna2::accc::Accc::from_parts(hw, id, code, bindings)
+        .map_err(|e| (VR2_PARSE_ERROR, format!("native compute parts: {e}")))?;
+    let fe = vispot_rdna2::translator::frontend_from_accc(accc)
+        .map_err(|e| (VR2_UNSUPPORTED, e.to_string()))?;
+    let fourcc = [u32::from_le_bytes(*b"NATV"), 0, 0, 0, 0, 0, 0, 0];
+    finish(
+        fe,
+        Some(parts_digest(hw, code, bindings)),
+        ftz32,
+        cache_dir,
+        fourcc,
+    )
+}
+
+/// # Safety
+/// Each pointer must address its length of readable bytes; `cache_dir` is
+/// NULL or a NUL-terminated UTF-8 path; `out` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_translate_parts(
+    hw: *const u8,
+    hw_len: usize,
+    id: *const u8,
+    id_len: usize,
+    code: *const u8,
+    code_len: usize,
+    bindings: *const u8,
+    bindings_len: usize,
+    ftz32: i32,
+    cache_dir: *const c_char,
+    out: *mut *mut Vr2Module,
+) -> i32 {
+    if [hw, id, code, bindings].iter().any(|p| p.is_null()) || out.is_null() {
+        set_error("null argument".into());
+        return VR2_PARSE_ERROR;
+    }
+    // SAFETY: caller contract.
+    let (hw, id, code, bindings) = unsafe {
+        (
+            std::slice::from_raw_parts(hw, hw_len),
+            std::slice::from_raw_parts(id, id_len),
+            std::slice::from_raw_parts(code, code_len),
+            std::slice::from_raw_parts(bindings, bindings_len),
+        )
+    };
+    let dir = if cache_dir.is_null() {
+        None
+    } else {
+        unsafe { CStr::from_ptr(cache_dir) }.to_str().ok()
+    };
+    let r = std::panic::catch_unwind(|| translate_parts(hw, id, code, bindings, ftz32 != 0, dir));
+    unsafe { finish_out(r, out) }
+}
+
+/// Stores a translation result into `out` (C convention).
+///
+/// # Safety
+/// `out` must be writable.
+unsafe fn finish_out(
+    r: std::thread::Result<Result<Box<Vr2Module>, (i32, String)>>,
+    out: *mut *mut Vr2Module,
+) -> i32 {
+    match r {
+        Ok(Ok(m)) => {
+            unsafe { *out = Box::into_raw(m) };
+            VR2_OK
+        }
+        Ok(Err((code, msg))) => {
+            set_error(msg);
+            unsafe { *out = std::ptr::null_mut() };
+            code
+        }
+        Err(_) => {
+            set_error("panic in translator".into());
+            unsafe { *out = std::ptr::null_mut() };
+            VR2_UNSUPPORTED
+        }
+    }
+}
+
 /// # Safety
 /// `dxbc` must point to `len` readable bytes; `cache_dir` is NULL or a NUL-terminated
 /// UTF-8 path; `out` must be writable.
@@ -394,22 +509,7 @@ pub unsafe extern "C" fn vr2_translate(
         unsafe { CStr::from_ptr(cache_dir) }.to_str().ok()
     };
     let r = std::panic::catch_unwind(|| translate(blob, ftz32 != 0, dir));
-    match r {
-        Ok(Ok(m)) => {
-            unsafe { *out = Box::into_raw(m) };
-            VR2_OK
-        }
-        Ok(Err((code, msg))) => {
-            set_error(msg);
-            unsafe { *out = std::ptr::null_mut() };
-            code
-        }
-        Err(_) => {
-            set_error("panic in translator".into());
-            unsafe { *out = std::ptr::null_mut() };
-            VR2_UNSUPPORTED
-        }
-    }
+    unsafe { finish_out(r, out) }
 }
 
 /// # Safety
@@ -766,9 +866,97 @@ pub unsafe extern "C" fn vr2_free_vspv(data: *mut u8, size: usize) {
     }
 }
 
+/// Validates a device `+0x218` native compute descriptor (`words` u64 words)
+/// and stores its four parts as `{address, length}` pairs (HwState,
+/// ShaderId, code, bindings) into `parts[8]`. Returns 1, or 0 with
+/// `vr2_last_error` set. Memory is not touched.
+///
+/// # Safety
+/// `words` must point to `n` readable u64 and `parts` to 8 writable u64.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_native_compute_desc(
+    words: *const u64,
+    n: usize,
+    parts: *mut u64,
+) -> i32 {
+    if words.is_null() || parts.is_null() {
+        set_error("null argument".into());
+        return 0;
+    }
+    let w = unsafe { std::slice::from_raw_parts(words, n) };
+    match vispot_rdna2::native::ComputeDesc::parse(w) {
+        Ok(d) => {
+            for (k, s) in d.parts().iter().enumerate() {
+                unsafe {
+                    *parts.add(2 * k) = s.addr;
+                    *parts.add(2 * k + 1) = s.len;
+                }
+            }
+            1
+        }
+        Err(e) => {
+            set_error(format!("native compute descriptor: {e}"));
+            0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translates_native_compute_parts() {
+        // HwState: 64x1x1, wave64, RSRC2 with 2 user SGPRs (s0 = 0 ; s_endpgm).
+        let hw: Vec<u8> = [
+            0x4005_cf00u32,
+            0x6c09_0102,
+            0,
+            0x0001_0040,
+            1,
+            0x402c_0343,
+            2 << 1,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let id: Vec<u8> = [0x1234u32, 3, 0, 0, 0]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let code: Vec<u8> = [0xbe80_0380u32, 0xbf81_0000, 0xbf9f_0000, 0xbf9f_0000]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        // Bindings header (version 0x403, payload size, code dwords, 0, 0, no records).
+        let bind: Vec<u8> = [0x403u32, 4, 4, 0, 0, 0x440]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let m = translate_parts(&hw, &id, &code, &bind, false, None).unwrap();
+        assert_eq!(m.info.local_size, [32, 1, 1]); // wave64: one invocation per lane pair
+        assert_eq!(m.info.nbindings, 0);
+        assert_eq!(m.info.fourcc[0], u32::from_le_bytes(*b"NATV"));
+        // The cache digest depends on the launch state, not only the code.
+        let mut hw2 = hw.clone();
+        hw2[12] = 0x20;
+        assert_ne!(
+            parts_digest(&hw, &code, &bind),
+            parts_digest(&hw2, &code, &bind)
+        );
+        assert!(translate_parts(&hw[..20], &id, &code, &bind, false, None).is_err());
+        let words = [1u64, 0x100, 0x1c, 0x11c, 0x14, 0x2000, 0x10, 0x130, 24];
+        let mut parts = [0u64; 8];
+        assert_eq!(
+            unsafe { vr2_native_compute_desc(words.as_ptr(), 9, parts.as_mut_ptr()) },
+            1
+        );
+        assert_eq!(parts, [0x100, 0x1c, 0x11c, 0x14, 0x2000, 0x10, 0x130, 24]);
+        assert_eq!(
+            unsafe { vr2_native_compute_desc(words.as_ptr(), 8, parts.as_mut_ptr()) },
+            0
+        );
+    }
 
     #[test]
     fn rejects_non_accc_and_garbage() {

@@ -333,6 +333,48 @@ fn translate_graphics(
     ))
 }
 
+/// Front end for a title compute program (FSSM CS record). The launch state
+/// that the native PSO descriptor carries in its HwState block is rebuilt
+/// from the record (`COMPUTE_PGM_RSRC1` is not stored and is not needed by
+/// the translator).
+pub fn title_compute_frontend<'a>(
+    c: &crate::fssm::ComputeProgram<'a>,
+) -> Result<Frontend<'a>, ShaderError> {
+    use crate::accc::{BindingRecord, Bindings, HwState, PgmRsrc1, PgmRsrc2, ShaderId};
+    let start = crate::fssm::prologue_len(c.code);
+    let end = crate::fssm::reachable_end(c.code, start, !c.wave32).unwrap_or(c.code.len());
+    let narrow = |v: u32| u16::try_from(v).unwrap_or(u16::MAX);
+    let accc = Accc {
+        bytes: c.code,
+        version: 0,
+        sections: vec![],
+        hw: HwState {
+            ident: [0; 3],
+            threads: [
+                narrow(c.threads[0]),
+                narrow(c.threads[1]),
+                narrow(c.threads[2]),
+            ],
+            flags: if c.wave32 { HwState::WAVE32_FLAG } else { 0 },
+            rsrc1: PgmRsrc1::decode(0),
+            rsrc2: PgmRsrc2::decode(c.rsrc2),
+        },
+        id: ShaderId { id: 0, tag: 0 },
+        code_section: c.code,
+        prologue: None,
+        program_start: start,
+        program_end: end,
+        trailer: None,
+        bindings: Bindings {
+            version: 0x403,
+            code_dwords: (c.code.len() / 4) as u32,
+            record_format: 0x440,
+            records: c.bindings.iter().map(|b| BindingRecord::Hw(*b)).collect(),
+        },
+    };
+    frontend_from_accc(accc)
+}
+
 /// Front end for a title graphics program.
 pub fn graphics_frontend(p: &GraphicsProgram) -> Result<Frontend<'_>, ShaderError> {
     use crate::accc::{BindingRecord, Bindings, HwState, PgmRsrc1, PgmRsrc2, ShaderId};
@@ -393,7 +435,11 @@ pub fn frontend<'a>(container: &Container<'a>) -> Result<Frontend<'a>, ShaderErr
     let chunk = container
         .chunk(FourCC::ACCC)
         .ok_or(ShaderError::MissingChunk("ACCC"))?;
-    let accc = Accc::parse(chunk.data)?;
+    frontend_from_accc(Accc::parse(chunk.data)?)
+}
+
+/// [`frontend`] for an already-assembled package (e.g. [`Accc::from_parts`]).
+pub fn frontend_from_accc(accc: Accc<'_>) -> Result<Frontend<'_>, ShaderError> {
     let insts = decode_all(accc.program(), !accc.hw.wave32())?;
     let cfg = Cfg::build(&insts)?;
     let structure = cfg.structure();
