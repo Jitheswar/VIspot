@@ -28,6 +28,7 @@ uint64_t mem_buffer_delta(void *res, uint64_t *width);
 #ifdef __d3d12_h__
 ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base);
 void mem_desc_to_desktop(D3D12_RESOURCE_DESC *d);
+DXGI_FORMAT mem_format_to_desktop(DXGI_FORMAT f);
 D3D12_RESOURCE_ALLOCATION_INFO *WINAPI dev_get_alloc_info(D3D12_RESOURCE_ALLOCATION_INFO *ret, void *obj, UINT mask,
                                                          UINT n, const D3D12_RESOURCE_DESC *descs);
 D3D12_RESOURCE_ALLOCATION_INFO *WINAPI dev_get_alloc_info1(D3D12_RESOURCE_ALLOCATION_INFO *ret, void *obj, UINT mask,

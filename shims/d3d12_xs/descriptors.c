@@ -269,12 +269,21 @@ static void create_view(view_kind k, const void *a, const void *b, const void *c
 }
 
 void desc_create_cbv(const D3D12_CONSTANT_BUFFER_VIEW_DESC *d, uint64_t h) { create_view(V_CBV, d, NULL, NULL, h); }
-void desc_create_srv(void *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *d, uint64_t h) { create_view(V_SRV, res, d, NULL, h); }
+/* View descs start with their DXGI_FORMAT; Xbox-only formats map to desktop ones. */
+#define XFMT(T, d, tmp) do { if ((d) && (unsigned)(d)->Format >= 118 && (unsigned)(d)->Format <= 120) { \
+    tmp = *(d); tmp.Format = mem_format_to_desktop(tmp.Format); (d) = &tmp; } } while (0)
+void desc_create_srv(void *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *d, uint64_t h) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC t; XFMT(SRV, d, t); create_view(V_SRV, res, d, NULL, h);
+}
 void desc_create_uav(void *res, void *ctr, const D3D12_UNORDERED_ACCESS_VIEW_DESC *d, uint64_t h) {
     create_view(V_UAV, res, ctr, d, h);
 }
-void desc_create_rtv(void *res, const D3D12_RENDER_TARGET_VIEW_DESC *d, uint64_t h) { create_view(V_RTV, res, d, NULL, h); }
-void desc_create_dsv(void *res, const D3D12_DEPTH_STENCIL_VIEW_DESC *d, uint64_t h) { create_view(V_DSV, res, d, NULL, h); }
+void desc_create_rtv(void *res, const D3D12_RENDER_TARGET_VIEW_DESC *d, uint64_t h) {
+    D3D12_RENDER_TARGET_VIEW_DESC t; XFMT(RTV, d, t); create_view(V_RTV, res, d, NULL, h);
+}
+void desc_create_dsv(void *res, const D3D12_DEPTH_STENCIL_VIEW_DESC *d, uint64_t h) {
+    D3D12_DEPTH_STENCIL_VIEW_DESC t; XFMT(DSV, d, t); create_view(V_DSV, res, d, NULL, h);
+}
 void desc_create_sampler(const D3D12_SAMPLER_DESC *d, uint64_t h) { create_view(V_SAMPLER, d, NULL, NULL, h); }
 
 /* CPU handle in a title heap -> backend staging handle (0 if no view there). */

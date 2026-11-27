@@ -237,7 +237,21 @@ static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t
  * reaches the backend is converted here. Texture placement in title memory is
  * VIspot's business (xg_xs computes the Xbox layout), so tiled layouts become
  * UNKNOWN (driver-optimal). */
+/* Xbox-only DXGI formats -> closest desktop equivalents (backend only; title-side
+ * layouts come from xg_xs). 118 D16_UNORM_S8_UINT, 119 R16_UNORM_X8_TYPELESS and
+ * 120 X16_TYPELESS_G8_UINT have no desktop 16-bit depth+stencil format: use D24S8. */
+DXGI_FORMAT mem_format_to_desktop(DXGI_FORMAT f) {
+    switch ((unsigned)f) {
+    case 118: return DXGI_FORMAT_D24_UNORM_S8_UINT;
+    case 119: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    case 120: return DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+    default: return f;
+    }
+}
+
 void mem_desc_to_desktop(D3D12_RESOURCE_DESC *d) {
+    if ((unsigned)d->Format >= 118 && (unsigned)d->Format <= 120) /* typeless resource so 119/120 views stay valid */
+        d->Format = DXGI_FORMAT_R24G8_TYPELESS;
     if ((unsigned)d->Layout > D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE) {
         d->Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         d->Alignment = 0;

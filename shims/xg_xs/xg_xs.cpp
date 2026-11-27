@@ -57,6 +57,9 @@ Format get_format(DXGI_FORMAT format) {
     // 8-bit plane (plane 0 described here; the stencil plane adds to the size).
     if (f >= DXGI_FORMAT_R32G8X24_TYPELESS && f <= DXGI_FORMAT_X32_TYPELESS_G8X24_UINT) return {ADDR_FMT_32, 4, 1, 1, true};
     if (f >= DXGI_FORMAT_R24G8_TYPELESS && f <= DXGI_FORMAT_X24_TYPELESS_G8_UINT) return {ADDR_FMT_32, 4, 1, 1, true};
+    // Xbox-only DXGI extensions: 118 D16_UNORM_S8_UINT, 119 R16_UNORM_X8_TYPELESS,
+    // 120 X16_TYPELESS_G8_UINT (16-bit depth plane + separate stencil plane).
+    if (f >= 118 && f <= 120) return {ADDR_FMT_16, 2, 1, 1, true};
     if (f >= DXGI_FORMAT_R32G32B32_TYPELESS && f <= DXGI_FORMAT_R32G32B32_SINT) return {ADDR_FMT_32_32_32, 12, 1, 1};
     if (f >= DXGI_FORMAT_R16G16B16A16_TYPELESS && f <= DXGI_FORMAT_R32G32_SINT) return {ADDR_FMT_32_32, 8, 1, 1};
     if ((f >= DXGI_FORMAT_R10G10B10A2_TYPELESS && f <= DXGI_FORMAT_R32_SINT) ||
