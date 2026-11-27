@@ -132,6 +132,10 @@ pub struct GraphicsStage {
     pub outputs: Vec<crate::sig::Element>,
     pub vs: Option<crate::fssm::VsInfo>,
     pub ps: Option<crate::fssm::PsInfo>,
+    /// PS only: the pipeline's VS output signature. Inputs are then linked
+    /// by semantic (Location/Component of the matching VS output); without
+    /// it, `Location = input register`, `Component = channel`.
+    pub link: Option<Vec<crate::sig::Element>>,
 }
 
 /// An owned, translation-ready title graphics program (from an FSSM package).
@@ -189,10 +193,93 @@ impl GraphicsProgram {
                 outputs: sig(FourCC::OSG1)?,
                 vs: p.vs.clone(),
                 ps: p.ps.clone(),
+                link: None,
             },
             hash,
         })
     }
+}
+
+/// Result of [`translate_graphics_stage`]: the SPIR-V module (stage, interface
+/// variables, static samplers in `emitted`) plus what the host needs to fill
+/// the stage's user SGPRs (binding records) and build the pipeline.
+#[derive(Debug, Clone)]
+pub struct GraphicsTranslation {
+    pub emitted: TranslatedSpirv,
+    pub stage: Stage,
+    pub user_sgprs: u8,
+    /// FSSM binding records (ACCC layout): user SGPR <- root parameter.
+    pub bindings: Vec<crate::accc::HwBinding>,
+    pub hash: Option<[u8; 16]>,
+    /// True when the VS calls a fetch shader (vertex attributes come from
+    /// `VertexInput` interface variables at `Location = ISG1 register`).
+    pub vertex_fetch: bool,
+}
+
+/// Translates one title graphics stage from the DXBC container the title
+/// passes in its PSO stream (`DXIL` kind 1 = VS, 0 = PS). The native program
+/// travels inside the container (`DXIL` -> `XDAT` entry 0x0d -> `XBCH` zlib
+/// -> `FSSM`); no external lookup is needed. For a PS, `vs_dxbc` (the
+/// pipeline's VS container) links inputs to VS outputs by semantic.
+/// Cache-first when `cache_dir` is given (key: `HASH` digest + options +
+/// link signature).
+pub fn translate_graphics_stage(
+    dxbc: &[u8],
+    vs_dxbc: Option<&[u8]>,
+    opts: crate::spirv::EmitOptions,
+    cache_dir: Option<&std::path::Path>,
+) -> Result<GraphicsTranslation, ShaderError> {
+    let c = Container::parse(dxbc)?;
+    let mut p = GraphicsProgram::from_container(&c)?;
+    let mut link_tag = String::new();
+    if p.interface.stage == Stage::Pixel
+        && let Some(v) = vs_dxbc
+    {
+        let vc = Container::parse(v)?;
+        let osg = match vc.chunk(FourCC::OSG1) {
+            Some(ch) => crate::sig::parse(ch.data)?,
+            None => vec![],
+        };
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for e in &osg {
+            for b in e
+                .name
+                .bytes()
+                .chain([e.index as u8, e.register as u8, e.mask, 0xff])
+            {
+                h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        link_tag = format!("-l{h:016x}");
+        p.interface.link = Some(osg);
+    }
+    let cache = cache_dir.and_then(|d| crate::cache::ShaderCache::open(d).ok());
+    let key = p
+        .hash
+        .map(|h| crate::cache::ShaderCache::key(&h, opts) + &link_tag);
+    let hit = match (&cache, &key) {
+        (Some(c), Some(k)) => c.get(k),
+        _ => None,
+    };
+    let emitted = match hit {
+        Some(e) => e,
+        None => {
+            let fe = graphics_frontend(&p)?;
+            let e = crate::spirv::emit(&fe, opts).map_err(ShaderError::Emit)?;
+            if let (Some(c), Some(k)) = (&cache, &key) {
+                let _ = c.put(k, &e);
+            }
+            e
+        }
+    };
+    Ok(GraphicsTranslation {
+        emitted,
+        stage: p.interface.stage,
+        user_sgprs: p.user_sgprs,
+        bindings: p.bindings.clone(),
+        hash: p.hash,
+        vertex_fetch: p.interface.vs.as_ref().is_some_and(|v| v.fetch_shader),
+    })
 }
 
 /// Front end for a title graphics program.

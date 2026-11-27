@@ -313,6 +313,32 @@ fn parse_ps(r: &Le, rec: usize) -> Result<PsInfo, ParseError> {
     })
 }
 
+/// `SPI_PS_INPUT_ENA` bit -> VGPR count, in hardware packing order
+/// (PERSP_SAMPLE/CENTER/CENTROID/PULL, LINEAR_SAMPLE/CENTER/CENTROID,
+/// LINE_STIPPLE, POS_X/Y/Z/W, FRONT_FACE, ANCILLARY, SAMPLE_COVERAGE, POS_FIXED_PT).
+const ENA_VGPRS: [u32; 16] = [2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+
+/// First VGPR of each enabled `SPI_PS_INPUT_ENA` field.
+pub fn ps_vgpr_layout(ena: u32) -> [Option<u32>; 16] {
+    let mut out = [None; 16];
+    let mut next = 0;
+    for (bit, &n) in ENA_VGPRS.iter().enumerate() {
+        if ena >> bit & 1 != 0 {
+            out[bit] = Some(next);
+            next += n;
+        }
+    }
+    out
+}
+
+/// Number of input VGPRs the hardware loads for `SPI_PS_INPUT_ENA`.
+pub fn ps_vgpr_count(ena: u32) -> u32 {
+    (0..16)
+        .filter(|b| ena >> b & 1 != 0)
+        .map(|b| ENA_VGPRS[b])
+        .sum()
+}
+
 /// Byte length of the leading hash prologue (`v_nop_e64` + literal, 12 bytes each).
 pub fn prologue_len(code: &[u8]) -> usize {
     let mut at = 0;

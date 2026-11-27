@@ -196,3 +196,50 @@ pub fn image_binding(k: ImageKind) -> (u32, u32) {
 pub fn sampler_heap_binding() -> (u32, u32) {
     (SET, 4)
 }
+
+/// Numeric conversion of a gfx10 unified buffer format component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufNum {
+    Unorm,
+    Snorm,
+    Uint,
+    Sint,
+    Float,
+}
+
+/// gfx10 unified `BUF_FMT_*` (MTBUF `format`): component bit widths and numeric
+/// conversion; `None` for formats the translator does not implement.
+pub fn buf_format(f: u8) -> Option<(&'static [u32], BufNum)> {
+    use BufNum::*;
+    Some(match f {
+        20 => (&[32], Uint),
+        21 => (&[32], Sint),
+        22 => (&[32], Float),
+        23 => (&[16, 16], Unorm),
+        24 => (&[16, 16], Snorm),
+        27 => (&[16, 16], Uint),
+        28 => (&[16, 16], Sint),
+        29 => (&[16, 16], Float),
+        50 => (&[10, 10, 10, 2], Unorm),
+        54 => (&[10, 10, 10, 2], Uint),
+        56 => (&[8, 8, 8, 8], Unorm),
+        57 => (&[8, 8, 8, 8], Snorm),
+        60 => (&[8, 8, 8, 8], Uint),
+        61 => (&[8, 8, 8, 8], Sint),
+        62 => (&[32, 32], Uint),
+        63 => (&[32, 32], Sint),
+        64 => (&[32, 32], Float),
+        65 => (&[16, 16, 16, 16], Unorm),
+        66 => (&[16, 16, 16, 16], Snorm),
+        69 => (&[16, 16, 16, 16], Uint),
+        70 => (&[16, 16, 16, 16], Sint),
+        71 => (&[16, 16, 16, 16], Float),
+        72 => (&[32, 32, 32], Uint),
+        73 => (&[32, 32, 32], Sint),
+        74 => (&[32, 32, 32], Float),
+        75 => (&[32, 32, 32, 32], Uint),
+        76 => (&[32, 32, 32, 32], Sint),
+        77 => (&[32, 32, 32, 32], Float),
+        _ => return None,
+    })
+}

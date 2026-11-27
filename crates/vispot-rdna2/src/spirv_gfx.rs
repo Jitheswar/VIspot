@@ -124,38 +124,17 @@ pub(super) struct Gfx {
     /// (variable, array length) of ClipDistance / CullDistance.
     pub clip: Option<(Word, u32)>,
     pub cull: Option<(Word, u32)>,
-    /// VS param index -> (output variable, type).
-    pub params: HashMap<u8, (Word, IoType)>,
-    /// PS attribute slot -> (input variable, type).
-    pub slots: HashMap<u8, (Word, IoType)>,
+    /// VS param index -> per-component (scalar output variable, type).
+    pub params: HashMap<u8, [Option<(Word, IoType)>; 4]>,
+    /// PS (attribute slot, channel) -> (scalar input variable, type).
+    pub slots: HashMap<(u8, u8), (Word, IoType)>,
     /// PS MRT index -> (output variable, type).
     pub mrt: HashMap<u8, (Word, IoType)>,
     pub depth: Option<Word>,
     pub uses_demote: bool,
 }
 
-/// ENA bit -> VGPR count, in hardware packing order.
-const ENA_VGPRS: [u32; 16] = [2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1];
-
-/// First VGPR of each enabled `SPI_PS_INPUT_ENA` field.
-pub(super) fn ps_vgpr_layout(ena: u32) -> [Option<u32>; 16] {
-    let mut out = [None; 16];
-    let mut next = 0;
-    for (bit, &n) in ENA_VGPRS.iter().enumerate() {
-        if ena >> bit & 1 != 0 {
-            out[bit] = Some(next);
-            next += n;
-        }
-    }
-    out
-}
-
-pub(super) fn ps_vgpr_count(ena: u32) -> u32 {
-    (0..16)
-        .filter(|b| ena >> b & 1 != 0)
-        .map(|b| ENA_VGPRS[b])
-        .sum()
-}
+pub(super) use crate::fssm::{ps_vgpr_count, ps_vgpr_layout};
 
 fn io_type(c: CompType) -> IoType {
     match c {
@@ -220,6 +199,26 @@ impl<'a> E<'a> {
         let v = self.global_var(p, sc);
         self.b
             .decorate(v, Decoration::Location, [SOp::LiteralBit32(location)]);
+        v
+    }
+
+    /// Scalar interface variable at (`location`, `component`).
+    fn io_scalar_var(
+        &mut self,
+        sc: StorageClass,
+        t: IoType,
+        location: u32,
+        component: u32,
+    ) -> Word {
+        let st = self.io_scalar_ty(t);
+        let p = self.b.type_pointer(None, sc, st);
+        let v = self.global_var(p, sc);
+        self.b
+            .decorate(v, Decoration::Location, [SOp::LiteralBit32(location)]);
+        if component != 0 {
+            self.b
+                .decorate(v, Decoration::Component, [SOp::LiteralBit32(component)]);
+        }
         v
     }
 
@@ -321,39 +320,59 @@ impl<'a> E<'a> {
                         "VS system-value output other than position/clip/cull".into()
                     ));
                 }
+                let mut out_vars: HashMap<(u8, u32), Word> = HashMap::new();
                 for p in &vs.params {
                     if let ParamKind::Other(k) = p.kind {
                         return Err(bad(format!("VS param kind {k}")));
                     }
-                    let t = reg_type(&g.outputs, p.reg as u32).map_err(bad)?;
-                    let var = self.io_var(StorageClass::Output, t, p.reg as u32);
-                    gx.iface.push(var);
-                    let mask = g
-                        .outputs
-                        .iter()
-                        .filter(|e| e.register == p.reg as u32)
-                        .fold(0, |m, e| m | e.mask);
-                    gx.io.push(IoVar {
-                        kind: IoKind::VertexOutput,
-                        location: p.reg as u32,
-                        mask,
-                        ty: t,
-                        interp: Interp::Smooth,
-                        centroid: false,
-                        sample: false,
-                    });
-                    gx.params.insert(p.param, (var, t));
+                    let mut comps = [None; 4];
+                    for c in 0..4u32 {
+                        let Some(e) = g
+                            .outputs
+                            .iter()
+                            .find(|e| e.register == p.reg as u32 && e.mask >> c & 1 != 0)
+                        else {
+                            continue;
+                        };
+                        let t = io_type(e.comp);
+                        // Params sharing a register share its variables.
+                        let var = match out_vars.get(&(p.reg, c)) {
+                            Some(&v) => v,
+                            None => {
+                                let v =
+                                    self.io_scalar_var(StorageClass::Output, t, p.reg as u32, c);
+                                out_vars.insert((p.reg, c), v);
+                                gx.iface.push(v);
+                                gx.io.push(IoVar {
+                                    kind: IoKind::VertexOutput,
+                                    location: p.reg as u32,
+                                    mask: 1 << c,
+                                    ty: t,
+                                    interp: Interp::Smooth,
+                                    centroid: false,
+                                    sample: false,
+                                });
+                                v
+                            }
+                        };
+                        comps[c as usize] = Some((var, t));
+                    }
+                    gx.params.insert(p.param, comps);
                 }
             }
             Stage::Pixel => {
                 let ps = g.ps.clone().unwrap_or_default();
                 let lay = ps_vgpr_layout(ps.input_ena);
-                // Interpolation per slot from the I/J VGPRs used.
+                // Interpolation per slot from the I/J VGPRs used; channels read.
                 let mut mode: HashMap<u8, (Interp, bool, bool)> = HashMap::new();
+                let mut used: Vec<(u8, u8)> = vec![];
                 for i in &self.fe.insts {
-                    let Extra::Vintrp { attr, .. } = i.extra else {
+                    let Extra::Vintrp { attr, chan, .. } = i.extra else {
                         continue;
                     };
+                    if !used.contains(&(attr, chan)) {
+                        used.push((attr, chan));
+                    }
                     let m = if i.name == "v_interp_mov_f32" {
                         (Interp::Flat, false, false)
                     } else {
@@ -386,23 +405,70 @@ impl<'a> E<'a> {
                         )));
                     }
                 }
-                for r in &ps.interps {
-                    let t = reg_type(&g.inputs, r.reg as u32).map_err(bad)?;
-                    let (interp, centroid, sample) = mode.get(&r.slot).copied().unwrap_or((
-                        if t == IoType::Float {
-                            Interp::Smooth
-                        } else {
-                            Interp::Flat
-                        },
-                        false,
-                        false,
-                    ));
+                used.sort();
+                for (slot, chan) in used {
+                    let Some(r) = ps.interps.iter().find(|r| r.slot == slot) else {
+                        return Err(bad(format!(
+                            "v_interp slot {slot} without an interpolant record"
+                        )));
+                    };
+                    let reg = r.reg as u32;
+                    // The element covering the channel; channels beyond every element
+                    // mask (read but undeclared) map through the register's element.
+                    let e = g
+                        .inputs
+                        .iter()
+                        .find(|e| e.register == reg && e.mask >> chan & 1 != 0)
+                        .or_else(|| {
+                            g.inputs
+                                .iter()
+                                .filter(|e| {
+                                    e.register == reg && e.mask.trailing_zeros() <= chan as u32
+                                })
+                                .max_by_key(|e| e.mask.trailing_zeros())
+                        })
+                        .ok_or_else(|| {
+                            bad(format!(
+                                "interpolant r{reg}.{chan} not in the input signature"
+                            ))
+                        })?;
+                    let t = io_type(e.comp);
+                    // Link by semantic against the VS outputs when the pipeline gives them.
+                    let (location, component) = match &g.link {
+                        Some(vs_out) => {
+                            let k = chan as u32 - e.mask.trailing_zeros();
+                            let o = vs_out
+                                .iter()
+                                .find(|o| {
+                                    o.name.eq_ignore_ascii_case(&e.name) && o.index == e.index
+                                })
+                                .ok_or_else(|| {
+                                    bad(format!(
+                                        "{}{} not written by the vertex shader",
+                                        e.name, e.index
+                                    ))
+                                })?;
+                            let comp = o.mask.trailing_zeros() + k;
+                            if comp > 3 {
+                                return Err(bad(format!(
+                                    "{}{} component {k} beyond the VS output",
+                                    e.name, e.index
+                                )));
+                            }
+                            (o.register, comp)
+                        }
+                        None => (reg, chan as u32),
+                    };
+                    let (interp, centroid, sample) =
+                        mode.get(&slot)
+                            .copied()
+                            .unwrap_or((Interp::Smooth, false, false));
                     let interp = if t != IoType::Float {
                         Interp::Flat
                     } else {
                         interp
                     };
-                    let var = self.io_var(StorageClass::Input, t, r.reg as u32);
+                    let var = self.io_scalar_var(StorageClass::Input, t, location, component);
                     match interp {
                         Interp::Flat => self.b.decorate(var, Decoration::Flat, []),
                         Interp::NoPerspective => {
@@ -420,14 +486,14 @@ impl<'a> E<'a> {
                     gx.iface.push(var);
                     gx.io.push(IoVar {
                         kind: IoKind::PixelInput,
-                        location: r.reg as u32,
-                        mask: r.mask,
+                        location,
+                        mask: 1 << component,
                         ty: t,
                         interp,
                         centroid,
                         sample,
                     });
-                    gx.slots.insert(r.slot, (var, t));
+                    gx.slots.insert((slot, chan), (var, t));
                 }
                 // Position / face / coverage VGPRs.
                 let v4 = self.t.v4f32;
@@ -540,11 +606,16 @@ impl<'a> E<'a> {
     }
 
     /// Stores component `c` of output vector variable `var`.
+    /// Stores component `c` of output vector `var` (`c == u32::MAX`: `var` is scalar).
     fn store_comp(&mut self, var: Word, t: IoType, c: u32, bits: Word) -> R<()> {
         let st = self.io_scalar_ty(t);
-        let p = self.b.type_pointer(None, StorageClass::Output, st);
-        let cc = self.u(c);
-        let ptr = self.b.access_chain(p, None, var, [cc]).map_err(berr)?;
+        let ptr = if c == u32::MAX {
+            var
+        } else {
+            let p = self.b.type_pointer(None, StorageClass::Output, st);
+            let cc = self.u(c);
+            self.b.access_chain(p, None, var, [cc]).map_err(berr)?
+        };
         let v = if t == IoType::Uint {
             bits
         } else {
@@ -619,13 +690,20 @@ impl<'a> E<'a> {
                 }
             }
             (Some(Stage::Vertex), 32..=63) => {
-                let Some(&(var, t)) = self.gfx.as_ref().unwrap().params.get(&(target - 32)) else {
+                let Some(comps) = self
+                    .gfx
+                    .as_ref()
+                    .unwrap()
+                    .params
+                    .get(&(target - 32))
+                    .copied()
+                else {
                     // Dummy export (a VS without parameter outputs still exports param0).
                     return Ok(());
                 };
                 for (c, v) in vals.iter().enumerate() {
-                    if let Some(v) = v {
-                        stores.push((var, t, c as u32, *v));
+                    if let (Some(v), Some((var, t))) = (v, comps[c]) {
+                        stores.push((var, t, u32::MAX, *v));
                     }
                 }
             }
@@ -671,17 +749,14 @@ impl<'a> E<'a> {
         let Extra::Vintrp { attr, chan, .. } = i.extra else {
             return unsup(i, "interp");
         };
-        let Some(&(var, t)) = self.gfx.as_ref().and_then(|g| g.slots.get(&attr)) else {
+        let Some(&(var, t)) = self.gfx.as_ref().and_then(|g| g.slots.get(&(attr, chan))) else {
             return unsup(i, "interpolant without an FSSM record");
         };
         if i.name == "v_interp_mov_f32" && !matches!(i.src.first(), Some(Operand::Int(_)) | None) {
             // src0 selects P10 / P20 / P0; only P0 (2) is a plain flat read.
         }
         let st = self.io_scalar_ty(t);
-        let p = self.b.type_pointer(None, StorageClass::Input, st);
-        let cc = self.u(chan as u32);
-        let ptr = self.b.access_chain(p, None, var, [cc]).map_err(berr)?;
-        let x = self.b.load(st, None, ptr, None, vec![]).map_err(berr)?;
+        let x = self.b.load(st, None, var, None, vec![]).map_err(berr)?;
         let bits = if t == IoType::Uint { x } else { self.bc_u(x)? };
         let Some(Operand::Vreg { idx, .. }) = i.dst.first().copied() else {
             return unsup(i, "interp destination");

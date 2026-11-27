@@ -1,4 +1,4 @@
-# vispot-rdna2 — containers, gfx10.3 decoder, analysis (tranche 1), SPIR-V emission (tranche 2), in-title execution (tranche 3)
+# vispot-rdna2 — containers, gfx10.3 decoder, analysis (tranche 1), SPIR-V emission (tranche 2), in-title execution (tranche 3), title graphics shaders (tranche 4)
 Crate: `crates/vispot-rdna2` (MIT OR Apache-2.0, edition 2024). Clean-room: the spec is AMD's public
 *RDNA 2 ISA Reference Guide* plus empirical reading of the shipped binaries. No shadPS4 code was consulted.
 `llvm-mc -mcpu=gfx1030` is used only as an offline test oracle; library code never links or runs it.
@@ -366,14 +366,207 @@ title would:
 - Executor: whether Xbox lists use the desktop root-setter slots 31/37 is unverified in-title; no
   title dispatch has run yet.
 - Unexplained but recorded: HwState w0/w1, ShaderId word, trailer "+5"; binding kind/`count` bytes inferred.
-- Exe shaders: the Xbox code is not in the DXBC containers. Next steps are to inflate `XBCH` and follow
-  the `PRIV` lookup (exe `0x140fa0a00`) into `shaders.rpf`.
+- Title shaders: resolved in §10. The code is in `XBCH` (`FSSM`), not behind a `PRIV` lookup.
 - Integer-dot `op_sel`, `cvt_pk_u8` rounding, gfx10 zeroing of the f16 high half, d16 store channels
   and `v_cmp` ordering are interpretations. CPU and GPU agree with each other, but only real RDNA2
   hardware (or vendor documentation) can confirm them.
 - Coverage is input-limited. `main` (#1) reaches 29–53% of its instructions and writes 1 dword under
   synthetic constant buffers. Realistic CB contents from boot traces are needed to drive every path.
-- Only compute is translated. The dispatch-loop CFG costs performance; the next step is structured
+- The dispatch-loop CFG costs performance (compute and graphics). The next step is structured
   emission from the §3 merge plan plus `SPV_KHR_integer_dot_product`.
 - wave64 on subgroup-64 hardware (AMD) could run natively; for now the emulation is used everywhere.
-- MTBUF/FLAT/EXP/VINTRP are verified only by synthetic vectors; `shaders.rpf` graphics shaders will exercise them.
+- MTBUF, EXP and VINTRP are now exercised by title shaders (§10); FLAT is still verified only by synthetic vectors.
+
+
+## 10. Tranche 4: title graphics shaders (`title.rs`, `fssm.rs`, `sig.rs`, `spirv_gfx.rs`, `spirv_img.rs`)
+
+### Where the native code lives
+`shaders.rpf` stores RAGE effect files. Each shader blob is a packed record found by in-memory scanning
+(`title.rs`); nothing is extracted. The record is `u16 0xdce7, u16 13, u32 packed, u32 unpacked`
+followed by raw deflate, and it inflates to one DXBC container with
+`SFI0 ISG1 OSG1 PSV0 HASH DXIL PRIV`. 26,503 containers inflate without error:
+
+| DXIL kind | Count |
+|---|---|
+| PS | 12,101 |
+| mesh (stream tag 0x18) | 9,282 |
+| CS | 2,689 |
+| VS | 2,236 (195 run on the ES stage, feeding a GS) |
+| GS | 195 |
+
+The `DXIL` chunk is stripped (`NOBC`). Its `XDAT` entry `0x0d` is `XBCH`
+(`u32 3, u64 packed, u64 unpacked`, then zlib), which holds the native package `FSSM`. The containers
+the title passes to device slot 86 are these same containers. The code travels inside them, so the
+translator needs no external lookup. `PRIV` (`dc e2 <ver 0..5> <0|1>`, high-entropy, not deflate) is
+the title's own compact root-signature description, consumed at `0x140fa09f0` to build the root
+signature it gives to device slot 16. FSSM binding records point at that root signature's parameters
+(`root_param`).
+
+### FSSM layout
+The layout below is checked over the whole archive by `tests/title_corpus.rs`. Offsets are relative to
+the package.
+
+- `+0` holds `'FSSM'`, `u16 1, u16 1` and the size.
+- `+0x10` holds `u64 6`; `+0x18` holds six `u64` body offsets (+0x10) for the hardware stages LS, HS,
+  ES, GS, VS, PS. `0xdeadbeefdeadbeef` marks an absent stage. Mesh and CS packages use other slots
+  (not decoded yet).
+- Stage record fields:
+  - `+0x0/+0x8`: code offset and size.
+  - `+0x14` flags: bit 5 = wave32 (927 PS; all others wave64), bit 2 = fetch shader at `s[4:5]`,
+    bits [23:16] = user-SGPR count.
+  - `+0x30/+0x3c`: binding records (5 dwords each). They use the ACCC `HwBinding` layout
+    `{kind, table dword offset, register, dimension, dwords | sgpr<<8 | root<<16}`:
+
+    | Kind | Meaning |
+    |---|---|
+    | `0x300` | SRV in table |
+    | `0x302` | CBV in table |
+    | `0x303` | UAV in table |
+    | `0x401` | static sampler |
+    | `0x2`, `0x100` | root CBV / SRV with a 4-dword V# in user SGPRs |
+
+- VS records:
+  - `+0x78`: fetch records, 5 bytes each: `{6, ISG1 register, mask, first VGPR, ncomp-1}`.
+    `+0x118` holds their count, which equals the ISG1 attributes with `rw_mask != 0` in all 2,041 VS.
+  - `+0x11c`: param records, 6 bytes each: `{6 generic | 7 clip | 8 cull, OSG1 register, param}`.
+    `+0x1dc` holds their count. A VS without params still exports a dummy `param0`.
+  - `+0x1e0`: `SPI_SHADER_PGM_RSRC2_VS`.
+- PS records:
+  - `+0x78`: interpolant records, 8 bytes each: `{6, ISG1 register, mask, attribute slot}{flags}`;
+    `+0x178` holds their count.
+  - `+0x17c`: `SPI_SHADER_PGM_RSRC2_PS`. The prim mask arrives in `s[user_sgprs]`.
+  - `+0x188`: `SPI_PS_INPUT_ENA`. VGPRs are packed in ENA order, which matches the live-in registers.
+  - `+0x18c`: `DB_SHADER_CONTROL`; `+0x190`: `CB_SHADER_MASK`.
+  - `+0x1a0`: eight MRT blocks of 404 bytes. Each is a patch dword offset (`0xffffffff` = unused) plus
+    10 variants in `SPI_SHADER_COL_FORMAT` order (ZERO, 32_R, 32_GR, 32_AR, FP16, UNORM16, SNORM16,
+    UINT16, SINT16, 32_ABGR). A variant is 10 dwords: 4 ALU (`v_cvt_pk*`/`s_nop`), `exp`, padding. The
+    stored code holds one variant at each site. The translator patches 32_ABGR, a lossless 4×32-bit
+    export, and lets Vulkan convert to the attachment format.
+- The code starts with a 2-`v_nop_e64` hash prologue (0x18 bytes) and may carry inline constant data
+  after the last `s_endpgm`. The program end is found by following branches.
+
+### Scarlett ISA delta
+Title code uses the gfx10.1 `v_mac_f32`, `v_madmk_f32`, `v_madak_f32` (VOP2 0x1f–0x21) and `v_mad_f32`
+(VOP3 0x141). They were removed on gfx1030, and `llvm-mc -mcpu=gfx1010` decodes them identically.
+They are unfused multiply-adds (the product is rounded first). `s_setreg` writes to MODE rounding bits
+(around f16 packing) and to the gfx1030-named `FLAT_SCR_LO/HI` (20/21) are treated as no-ops.
+
+### Stage semantics (`spirv_gfx.rs`)
+**Waves.** "Narrow wave64": wave64 code runs one lane per invocation on a 32-wide subgroup.
+`EXEC_HI`/`VCC_HI` read as 0 and lane masks have zero high halves. One invocation is one vertex or
+pixel, as fragment shaders require. `EXEC` at entry is `ballot(true)`.
+
+**VS inputs.** `v0` = VertexIndex, `v3` = InstanceIndex − BaseInstance (D3D `SV_InstanceID`). The
+fetch-shader call `s_swappc_b64 s[4:5], s[4:5]` becomes `x_vertex_fetch`, which writes each fetch
+record's VGPRs from a vertex input at `Location = ISG1 register`. Formats and strides come from the
+pipeline's input layout.
+
+**VS outputs.**
+- `exp pos0` → Position.
+- `pos1`/`pos2` → ClipDistance/CullDistance, in OSG1 order with clip first.
+- `exp paramN` → one scalar output per component at `Location = OSG1 register of param N`,
+  `Component = c`. Params sharing a register share variables.
+
+**Vertex pulling.** Typed `tbuffer_load_format_*` loads are implemented for the gfx10 unified formats
+used (8888, 1616, 2101010, 16x4, 32xN; unorm/snorm/uint/sint/float), in both the emitter and the
+interpreter.
+
+**PS inputs.**
+- The ENA layout fills `POS_X/Y/Z` (FragCoord), `POS_W` (1/FragCoord.w = clip w), `FRONT_FACE`
+  (1/0) and `SAMPLE_COVERAGE`.
+- `v_interp_p1/p2/mov` (and the f16 forms) read a scalar input per (slot, channel). The interpolation
+  decoration comes from the I/J VGPR pair used: center, centroid or sample, perspective or
+  noperspective; `mov` is flat, and integer inputs are flat.
+- Linkage is by **semantic**. Given the VS output signature (`GraphicsStage::link`), each PS component
+  takes the Location/Component of the matching VS output element. Without it, `Location = register`.
+  Channels read beyond an element's mask map through that register's element.
+
+**PS outputs.**
+- `exp mrtN` → `vec4`/`uvec4`/`ivec4` at `Location N`. The type follows `EmitOptions::rt_uint` and
+  `rt_sint`, taken from the RT formats.
+- `mrtz.x` → FragDepth (DepthReplacing). Stencil and coverage exports are rejected.
+- The final `exp … done vm` demotes lanes outside EXEC: discard via `OpDemoteToHelperInvocation`.
+- `s_wqm` is quad-OR on the mask, and `ds_swizzle` maps to subgroup shuffles.
+
+### Graphics ABI (extends ABI v1; compute unchanged)
+- **Push constants**, one block for both stages (`abi::GFX_*`): `u64 table_window @0, u64 va_map @8,
+  u32 user[48] @16`. VS user SGPRs are `user[0..24]`, PS `user[24..48]`; 208 bytes in all.
+- **User SGPRs from binding records**, as in compute:
+  - table kinds (`0x300/0x302/0x303`): `user[sgpr] = (table GPU handle − heap start)`, the byte
+    offset into the descriptor-table window;
+  - `0x2`/`0x100`: `user[sgpr..+4]` = V# of the root CBV/SRV (base = buffer device address, size,
+    `RAW_VSHARP_WORD3`);
+  - the fetch-shader address `s[4:5]` is ignored.
+- **Descriptor window slots.** Buffer views hold a raw V#. Image and sampler-heap slots hold
+  `{dword0 = bindless index, dword1 = numeric class (0 float, 1 uint, 2 sint)}`. This is a new
+  host-side requirement. It lets table, bindless (dynamic-offset, 75% of the old PS gap) and copied
+  descriptors work: the shader reads the words it loaded.
+- **Bindless arrays.** All of them are chosen only by `abi::image_binding` / `abi::sampler_heap_binding`
+  (the pluggable binding model, to be replaced by the vkd3d-proton root-signature mapping):
+  - set 0 bindings 0–2 as in compute;
+  - 4: sampler heap;
+  - 8 + 3·dim + class: sampled image arrays for dims 1D, 1D-array, 2D, 2D-array, 3D, Cube;
+  - 32 + dim: shadow arrays;
+  - 40 + 2·dim (+1 for r32ui): storage arrays.
+- **Static samplers** (immediate S# in code) go to set 1 binding 0 `sampler[]`, in
+  `Emitted::samplers` order; compute keeps set 0 binding 3.
+- **Image operations.** Sample, `_lz/_l/_b/_d/_c/_cl` and gather4 are implemented, plus get_lod,
+  get_resinfo, load/load_mip, store, and atomics (add, or, and, xor, umin/umax, swap). Loads are
+  bounds-checked to match AMD's zero-for-OOB, and the view class is selected at run time. Cube
+  coordinates (s, t, face) are turned back into a direction.
+
+### Entry points
+- `translator::translate_graphics_stage(dxbc, vs_dxbc, opts, cache_dir)` returns SPIR-V, the stage,
+  interface variables (`Emitted::io`), static samplers, binding records, the user-SGPR count and the
+  fetch flag. It is cache-first; the key is HASH + options + VS link signature.
+- The C ABI is `vr2_translate_graphics(dxbc, len, vs_dxbc, vs_len, ftz32, rt_uint_mask, rt_sint_mask,
+  cache_dir, &m)`, plus `vr2_stage`, `vr2_io`, `vr2_binding` with new kinds `VR2_BIND_CBV_TABLE`,
+  `VR2_BIND_ROOT_VSHARP`, `vr2_words` and `vr2_sampler`.
+
+### What d3d12_xs passes / builds (slot 86 stream → Vulkan pipeline)
+1. Per stage, the VS/MS and PS DXBC from the stream (`+0x18/+0x20`, `+0x30/+0x38`), the VS container as
+   `vs_dxbc` for the PS, and RT-format integer masks from stream `+0x284` (UINT/SINT).
+2. Vertex input: for each `io` entry of kind 0 (`location = ISG1 register`), the stream input-layout
+   element with the same semantic gives the binding (InputSlot), format, offset and rate. The ISG1
+   register of a semantic comes from the VS container.
+3. Colour attachments come from `io` kind 3, depth from FragDepth. Topology, rasterizer, blend and
+   depth come from the stream. Rect lists (`0x11`) still need expansion.
+4. At bind/draw time:
+   - fill VS/PS `user[]` from the current root arguments through each stage's binding records;
+   - set `table_window` to the BDA of the AMD-slot mirror;
+   - write mirror image/sampler slots as `{index, class}`;
+   - bind the per-pipeline sampler set (set 1).
+
+### Verification
+- **Corpus** (`tests/title_corpus.rs`, `VISPOT_TITLE_ALL=1` for all; the default sample is 1/9):
+  - FSSM layout checks pass for all 26,503 containers, with no exceptions.
+  - PS: **11,563/12,101 (95.6%)** translate. VS: **1,953/2,236 (87.3%)**; 95.7% of the 2,041 VS-stage
+    shaders, the rest being 195 ES-stage VS.
+  - All **13,516** emitted modules pass `spirv-val --target-env vulkan1.3`.
+  - Top remaining gaps: `s_getpc_b64` inline constant data, `v_fmac_f16`, clip/cull exports beyond the
+    signature (misc-vector layout), MSAA image dims, sample offsets.
+- **GPU** (`tests/gpu_graphics.rs`, ignored/local, RTX 3050): a title fullscreen VS plus 24 title PS
+  (all wave64, i.e. narrow mode), picked at test time by fixed criteria, are rendered through a real
+  graphics pipeline with a D3D-flipped viewport. Every pixel is compared with the CPU interpreter
+  (`interp::run_graphics_wave`, the same PS on VS-interpolated inputs):
+  - **24/24 pass**; 75,776 components: 72,931 exact, 2,845 within tolerance, 0 mismatches.
+  - Filtered taps carry NVIDIA's 8-bit bilinear-weight precision.
+  - Test-data limits: synthetic constant buffers hold normal floats only, because integer dwords would
+    be fp32 denormals with device-defined handling. Shaders that convert CB dwords from integer are
+    therefore excluded.
+  - A title fetch-shader VS draws a triangle from a real vertex buffer. Coverage and colour match the
+    CPU raster on all 272 pixels.
+- The compute regression (`tests/gpu.rs`) still matches on 59/59 runs.
+
+### Open (graphics)
+- The 9,282 mesh shaders (tag 0x18; their FSSM stage slots are not decoded), ES/GS pipelines and the
+  2,689 FSSM compute shaders are not translated yet.
+- `s_getpc_b64`-addressed inline constants are unsupported.
+- Not handled yet:
+  - the misc-vector position export (RT index, viewport, point size);
+  - stencil/coverage `mrtz`;
+  - MSAA dims and sample offsets.
+- Two interpretations stay unverified: the MODE round bits are approximated by round-to-nearest, and
+  helper lanes count as active in `ballot(true)` at PS entry.
+- Graphics descriptors need the host to write `{index, class}` words into image and sampler slots;
+  `vkexec.c` writes zeros for images today.

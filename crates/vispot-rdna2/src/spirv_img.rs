@@ -476,8 +476,9 @@ impl<'a> E<'a> {
                 .map_err(berr)?;
             return self.write_texel(vd as u32, texel, &comps, d16, act);
         }
-        // Integer-addressed operations.
+        // Integer-addressed operations (resinfo's only address is the mip).
         let mut coords = vec![];
+        let ncoord = if n == "image_get_resinfo" { 0 } else { ncoord };
         for _ in 0..ncoord {
             coords.push(if a16 {
                 if cursor >= avail {
@@ -678,7 +679,30 @@ impl<'a> E<'a> {
                 let same = self.bin(Op::IEqual, class, c)?;
                 self.bin(Op::LogicalAnd, same, act)?
             };
+            let ncs = coords.len() as u32;
+            let coords_c = coords.clone();
             let vals = self.if_load(ok, 4, |e| {
+                // Hardware returns 0 for out-of-bounds loads; Vulkan fetches
+                // out of bounds are undefined, so bounds-check explicitly.
+                let u32t = e.t.u32;
+                let st = if ncs == 1 {
+                    u32t
+                } else {
+                    e.b.type_vector(u32t, ncs)
+                };
+                let sz = e.op(Op::ImageQuerySizeLod, st, &[img, lodv])?;
+                let lv = e.op(Op::ImageQueryLevels, u32t, &[img])?;
+                let mut inb = e.bin(Op::ULessThan, lodv, lv)?;
+                for (c, &x) in coords_c.iter().enumerate() {
+                    let m = if ncs == 1 {
+                        sz
+                    } else {
+                        e.b.composite_extract(u32t, None, sz, [c as u32])
+                            .map_err(berr)?
+                    };
+                    let lt = e.bin(Op::ULessThan, x, m)?;
+                    inb = e.bin(Op::LogicalAnd, inb, lt)?;
+                }
                 let t =
                     e.b.image_fetch(
                         vt,
@@ -690,6 +714,7 @@ impl<'a> E<'a> {
                     )
                     .map_err(berr)?;
                 let mut out = vec![];
+                let z = e.u(0);
                 for c in 0..4 {
                     let et = match cl {
                         1 => e.t.u32,
@@ -697,7 +722,8 @@ impl<'a> E<'a> {
                         _ => e.t.f32,
                     };
                     let x = e.b.composite_extract(et, None, t, [c]).map_err(berr)?;
-                    out.push(if cl == 1 { x } else { e.bc_u(x)? });
+                    let x = if cl == 1 { x } else { e.bc_u(x)? };
+                    out.push(e.sel(u32t, inb, x, z)?);
                 }
                 Ok(out)
             })?;

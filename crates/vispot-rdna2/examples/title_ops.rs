@@ -29,6 +29,9 @@ fn main() {
             }
             let k = match i.extra {
                 Extra::Mimg { dim, .. } => format!("{} dim{dim}", i.name),
+                Extra::Mubuf {
+                    format: Some(f), ..
+                } => format!("{} fmt{f}", i.name),
                 _ => i.name.to_string(),
             };
             h.entry(k.clone()).or_default().0 += 1;

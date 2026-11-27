@@ -13,14 +13,25 @@
 //! int vr2_binding(const vr2_module *, uint32_t i, vr2_binding *);
 //! int vr2_sampler(const vr2_module *, uint32_t i, uint32_t words[4]);
 //! void vr2_free(vr2_module *);
+//! /* Graphics (title VS/PS DXBC from the PSO stream; FSSM inside XBCH): */
+//! int vr2_translate_graphics(const void *dxbc, size_t len, const void *vs_dxbc, size_t vs_len,
+//!                            int ftz32, uint32_t rt_uint_mask, uint32_t rt_sint_mask,
+//!                            const char *cache_dir, vr2_module **out);
+//! /* vs_dxbc (may be NULL): for a PS, the pipeline's VS container, linking
+//!    PS inputs to VS outputs by semantic. */
+//! uint32_t vr2_stage(const vr2_module *);     /* 0 compute, 1 vertex, 2 fragment */
+//! int vr2_io(const vr2_module *, uint32_t i, vr2_io *); /* interface variables */
 //! ```
+//! Graphics binding records use the same `vr2_binding` with the extra kinds
+//! `VR2_BIND_CBV_TABLE` (CBV in a descriptor table) and `VR2_BIND_ROOT_VSHARP`
+//! (root CBV/SRV whose 4-dword V# the host writes into user SGPRs).
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
 use vispot_rdna2::accc::BindingClass;
 use vispot_rdna2::cache::ShaderCache;
 use vispot_rdna2::dxbc::{Container, FourCC};
-use vispot_rdna2::spirv::{EmitOptions, Emitted, emit};
+use vispot_rdna2::spirv::{EmitOptions, Emitted, ModuleStage, emit};
 use vispot_rdna2::translator::{ShaderMetadata, frontend};
 
 /// `vr2_translate` result codes.
@@ -35,6 +46,24 @@ pub const VR2_BIND_UAV_TABLE: u32 = 1;
 pub const VR2_BIND_ROOT_CBV: u32 = 2;
 pub const VR2_BIND_STATIC_SAMPLER: u32 = 3;
 pub const VR2_BIND_OTHER: u32 = 4;
+pub const VR2_BIND_CBV_TABLE: u32 = 5;
+pub const VR2_BIND_ROOT_VSHARP: u32 = 6;
+
+/// One graphics interface variable (`spirv::IoVar`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Vr2Io {
+    /// 0 vertex input, 1 vertex output, 2 pixel input, 3 pixel output.
+    pub kind: u32,
+    pub location: u32,
+    pub mask: u32,
+    /// 0 float, 1 uint, 2 sint.
+    pub ty: u32,
+    /// 0 smooth, 1 noperspective, 2 flat.
+    pub interp: u32,
+    pub centroid: u32,
+    pub sample: u32,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -67,6 +96,174 @@ pub struct Vr2Module {
     emitted: Emitted,
     info: Vr2Info,
     bindings: Vec<Vr2Binding>,
+}
+
+fn binding_of(b: &vispot_rdna2::accc::HwBinding) -> Vr2Binding {
+    Vr2Binding {
+        kind: match (b.class(), b.kind) {
+            (BindingClass::SrvInTable, _) => VR2_BIND_SRV_TABLE,
+            (BindingClass::UavInTable, _) => VR2_BIND_UAV_TABLE,
+            (BindingClass::RootCbv, _) => VR2_BIND_ROOT_CBV,
+            (BindingClass::StaticSampler, _) => VR2_BIND_STATIC_SAMPLER,
+            (_, 0x302) => VR2_BIND_CBV_TABLE,
+            (_, 0x2 | 0x100) if b.dwords == 4 => VR2_BIND_ROOT_VSHARP,
+            _ => VR2_BIND_OTHER,
+        },
+        user_sgpr: b.user_sgpr as u32,
+        root_param: b.root_param as u32,
+        register: b.register,
+        table_byte_offset: b.table_byte_offset(),
+        dimension: b.dimension,
+    }
+}
+
+/// Safe core of [`vr2_translate_graphics`].
+pub fn translate_graphics(
+    blob: &[u8],
+    vs: Option<&[u8]>,
+    ftz32: bool,
+    rt_uint: u8,
+    rt_sint: u8,
+    cache_dir: Option<&str>,
+) -> Result<Box<Vr2Module>, (i32, String)> {
+    let opts = EmitOptions {
+        ftz32,
+        rt_uint,
+        rt_sint,
+    };
+    let t = vispot_rdna2::translator::translate_graphics_stage(
+        blob,
+        vs,
+        opts,
+        cache_dir.map(std::path::Path::new),
+    )
+    .map_err(|e| match e {
+        vispot_rdna2::translator::ShaderError::Parse(_)
+        | vispot_rdna2::translator::ShaderError::MissingChunk(_) => {
+            (VR2_PARSE_ERROR, e.to_string())
+        }
+        _ => (VR2_UNSUPPORTED, e.to_string()),
+    })?;
+    let bindings: Vec<Vr2Binding> = t.bindings.iter().map(binding_of).collect();
+    let e = &t.emitted;
+    let info = Vr2Info {
+        local_size: e.local_size,
+        subgroup_size: e.subgroup_size,
+        wave_size: e.wave_size,
+        lanes_per_invocation: e.lanes_per_invocation,
+        lds_bytes: e.lds_bytes,
+        user_sgprs: t.user_sgprs as u32,
+        nbindings: bindings.len() as u32,
+        nsamplers: e.samplers.len() as u32,
+        from_cache: 0,
+        fourcc: [0; 8],
+    };
+    Ok(Box::new(Vr2Module {
+        emitted: t.emitted,
+        info,
+        bindings,
+    }))
+}
+
+/// # Safety
+/// `dxbc` must point to `len` readable bytes; `cache_dir` is NULL or a NUL-terminated
+/// UTF-8 path; `out` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_translate_graphics(
+    dxbc: *const u8,
+    len: usize,
+    vs_dxbc: *const u8,
+    vs_len: usize,
+    ftz32: i32,
+    rt_uint_mask: u32,
+    rt_sint_mask: u32,
+    cache_dir: *const c_char,
+    out: *mut *mut Vr2Module,
+) -> i32 {
+    if dxbc.is_null() || out.is_null() {
+        set_error("null argument".into());
+        return VR2_PARSE_ERROR;
+    }
+    // SAFETY: caller contract.
+    let blob = unsafe { std::slice::from_raw_parts(dxbc, len) };
+    let vs = (!vs_dxbc.is_null()).then(|| unsafe { std::slice::from_raw_parts(vs_dxbc, vs_len) });
+    let dir = if cache_dir.is_null() {
+        None
+    } else {
+        unsafe { CStr::from_ptr(cache_dir) }.to_str().ok()
+    };
+    let r = std::panic::catch_unwind(|| {
+        translate_graphics(
+            blob,
+            vs,
+            ftz32 != 0,
+            rt_uint_mask as u8,
+            rt_sint_mask as u8,
+            dir,
+        )
+    });
+    match r {
+        Ok(Ok(m)) => {
+            unsafe { *out = Box::into_raw(m) };
+            VR2_OK
+        }
+        Ok(Err((code, msg))) => {
+            set_error(msg);
+            unsafe { *out = std::ptr::null_mut() };
+            code
+        }
+        Err(_) => {
+            set_error("panic in translator".into());
+            unsafe { *out = std::ptr::null_mut() };
+            VR2_UNSUPPORTED
+        }
+    }
+}
+
+/// # Safety
+/// `m` must come from `vr2_translate*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_stage(m: *const Vr2Module) -> u32 {
+    match unsafe { &*m }.emitted.stage {
+        ModuleStage::Compute => 0,
+        ModuleStage::Vertex => 1,
+        ModuleStage::Fragment => 2,
+    }
+}
+
+/// # Safety
+/// `m` must come from `vr2_translate*`; `out` writable. Returns 0 if `i` is out of range.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_io(m: *const Vr2Module, i: u32, out: *mut Vr2Io) -> i32 {
+    use vispot_rdna2::spirv::{Interp, IoKind, IoType};
+    let Some(v) = unsafe { &*m }.emitted.io.get(i as usize) else {
+        return 0;
+    };
+    unsafe {
+        *out = Vr2Io {
+            kind: match v.kind {
+                IoKind::VertexInput => 0,
+                IoKind::VertexOutput => 1,
+                IoKind::PixelInput => 2,
+                IoKind::PixelOutput => 3,
+            },
+            location: v.location,
+            mask: v.mask as u32,
+            ty: match v.ty {
+                IoType::Float => 0,
+                IoType::Uint => 1,
+                IoType::Sint => 2,
+            },
+            interp: match v.interp {
+                Interp::Smooth => 0,
+                Interp::NoPerspective => 1,
+                Interp::Flat => 2,
+            },
+            centroid: v.centroid as u32,
+            sample: v.sample as u32,
+        }
+    };
+    1
 }
 
 thread_local! {

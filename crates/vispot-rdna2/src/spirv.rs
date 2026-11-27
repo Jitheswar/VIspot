@@ -974,7 +974,7 @@ impl<'a> E<'a> {
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => self.salu(i),
             Encoding::Smem => self.smem(i, k),
             Encoding::Ds => self.halves(|e| e.ds(i)),
-            Encoding::Mubuf => self.halves(|e| e.mubuf(i)),
+            Encoding::Mubuf | Encoding::Mtbuf => self.halves(|e| e.mubuf(i)),
             Encoding::Mimg if self.gfx.is_some() => self.mimg_gfx(i, k),
             Encoding::Mimg => self.halves(|e| e.mimg(i, k)),
             Encoding::Vop3 if i.name.starts_with("v_interp") => self.vintrp(i),
@@ -1744,10 +1744,108 @@ impl<'a> E<'a> {
         let istr64 = self.op(Op::UConvert, self.t.u64, &[istr])?;
         let base = self.op(Op::IAdd, self.t.u64, &[base, istr64])?;
         let dwords = crate::isa::mem_dwords(n) as u32;
-        if atomic {
-            if n != "buffer_atomic_add" {
-                return unsup(i, "buffer atomic");
+        if n.starts_with("tbuffer_load_format") {
+            let Extra::Mubuf {
+                format: Some(f), ..
+            } = i.extra
+            else {
+                return unsup(i, "tbuffer format");
+            };
+            let Some((bits, numk)) = abi::buf_format(f) else {
+                return unsup(i, "tbuffer format");
+            };
+            let total: u32 = bits.iter().sum();
+            let elem_dw = total.div_ceil(32);
+            let last = self.u(4 * elem_dw - 1);
+            let olast = self.bin(Op::IAdd, off, last)?;
+            let ok0 = self.vs_in_range(off, index, stride, num, oob)?;
+            let ok1 = self.vs_in_range(olast, index, stride, num, oob)?;
+            let ok = self.bin(Op::LogicalAnd, ok0, ok1)?;
+            let ok = self.bin(Op::LogicalAnd, ok, act)?;
+            let raw = self.if_load(ok, elem_dw as usize, |e| {
+                let mut v = vec![];
+                for d in 0..elem_dw {
+                    let c = e.u(4 * d);
+                    let o = e.bin(Op::IAdd, off, c)?;
+                    let ad = e.add64(base, o)?;
+                    v.push(e.psb_load(ad)?);
+                }
+                Ok(v)
+            })?;
+            let mut at = 0u32;
+            for c in 0..dwords.min(count as u32) {
+                let val = if (c as usize) < bits.len() {
+                    let w = bits[c as usize];
+                    let word = raw[(at / 32) as usize];
+                    let (o, wd) = (self.u(at % 32), self.u(w));
+                    at += w;
+                    let x = if w == 32 {
+                        word
+                    } else {
+                        self.op(Op::BitFieldUExtract, self.t.u32, &[word, o, wd])?
+                    };
+                    let max = ((1u64 << w) - 1) as f32;
+                    match numk {
+                        abi::BufNum::Uint | abi::BufNum::Float if w == 32 => x,
+                        abi::BufNum::Uint => x,
+                        abi::BufNum::Sint => {
+                            if w == 32 {
+                                x
+                            } else {
+                                let xi = self.op(Op::Bitcast, self.t.i32, &[word])?;
+                                let r = self.op(Op::BitFieldSExtract, self.t.i32, &[xi, o, wd])?;
+                                self.bc_u(r)?
+                            }
+                        }
+                        abi::BufNum::Float => {
+                            let f = self.h2f(x, false)?;
+                            self.bc_u(f)?
+                        }
+                        abi::BufNum::Unorm => {
+                            let f = self.op(Op::ConvertUToF, self.t.f32, &[x])?;
+                            let k = self.fc(1.0 / max);
+                            let r = self.bin(Op::FMul, f, k)?;
+                            self.bc_u(r)?
+                        }
+                        abi::BufNum::Snorm => {
+                            let xi = self.op(Op::Bitcast, self.t.i32, &[word])?;
+                            let si = self.op(Op::BitFieldSExtract, self.t.i32, &[xi, o, wd])?;
+                            let f = self.op(Op::ConvertSToF, self.t.f32, &[si])?;
+                            let k = self.fc(1.0 / (((1u64 << (w - 1)) - 1) as f32));
+                            let r = self.bin(Op::FMul, f, k)?;
+                            let m1 = self.fc(-1.0);
+                            let r = self.ext(self.t.f32, GLOp::NMax, &[r, m1])?;
+                            self.bc_u(r)?
+                        }
+                    }
+                } else if c == 3 {
+                    // Missing alpha reads as 1.
+                    if matches!(numk, abi::BufNum::Uint | abi::BufNum::Sint) {
+                        self.u(1)
+                    } else {
+                        self.u(1.0f32.to_bits())
+                    }
+                } else {
+                    self.u(0)
+                };
+                self.wr_v_pred(vd as u32 + c, val, act)?;
             }
+            return Ok(());
+        }
+        if atomic {
+            let aop = match n {
+                "buffer_atomic_add" => Op::AtomicIAdd,
+                "buffer_atomic_sub" => Op::AtomicISub,
+                "buffer_atomic_umax" => Op::AtomicUMax,
+                "buffer_atomic_umin" => Op::AtomicUMin,
+                "buffer_atomic_smax" => Op::AtomicSMax,
+                "buffer_atomic_smin" => Op::AtomicSMin,
+                "buffer_atomic_or" => Op::AtomicOr,
+                "buffer_atomic_and" => Op::AtomicAnd,
+                "buffer_atomic_xor" => Op::AtomicXor,
+                "buffer_atomic_swap" => Op::AtomicExchange,
+                _ => return unsup(i, "buffer atomic"),
+            };
             let ok = self.vs_in_range(off, index, stride, num, oob)?;
             let ok = self.bin(Op::LogicalAnd, ok, act)?;
             let val = self.rd_v(vd as u32)?;
@@ -1756,10 +1854,7 @@ impl<'a> E<'a> {
                 let p = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[ad])?;
                 let sc = e.u(spirv::Scope::Device as u32);
                 let sem = e.u(0);
-                Ok(vec![
-                    e.b.atomic_i_add(e.t.u32, None, p, sc, sem, val)
-                        .map_err(berr)?,
-                ])
+                Ok(vec![e.op(aop, e.t.u32, &[p, sc, sem, val])?])
             })?;
             if glc {
                 self.wr_v_pred(vd as u32, r[0], act)?;

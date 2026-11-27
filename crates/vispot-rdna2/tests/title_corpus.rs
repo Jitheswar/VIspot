@@ -249,5 +249,5 @@ fn title_vs_ps_translate_and_validate() {
         &a.invalid[..a.invalid.len().min(5)]
     );
     // Coverage floors (raise as coverage grows; regressions fail).
-    assert!(pct(0) >= 85.0 && pct(1) >= 40.0, "coverage regression");
+    assert!(pct(0) >= 88.0 && pct(1) >= 80.0, "coverage regression");
 }
