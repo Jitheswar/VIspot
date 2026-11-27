@@ -421,21 +421,27 @@ impl E<'_> {
         Ok(true)
     }
 
-    pub(super) fn vkd3d_check_buffer(&self, i: &Instruction, k: usize) -> R<()> {
-        let lowering = self.vkd3d.as_ref().unwrap();
-        if let Some(Origin::RootVa { user_sgpr, .. }) = self
+    pub(super) fn vkd3d_vector_buffer_error(&self, i: &Instruction, k: usize) -> EmitError {
+        let origin = self
             .uses
             .get(&k)
-            .and_then(|v| v.iter().find(|u| u.role == Role::Resource))
-            .map(|u| &u.origin)
-            && matches!(
-                lowering.root_binding(*user_sgpr),
-                Some((_, RootData::Address(_)))
-            )
-        {
-            return Ok(());
+            .and_then(|uses| uses.iter().find(|u| u.role == Role::Resource))
+            .map(|u| (&u.origin, u.binding));
+        EmitError::Unsupported {
+            offset: i.offset,
+            what: format!(
+                "vkd3d vector buffer needs a mapped root address or byte-addressed CBV ({origin:?})"
+            ),
         }
-        unsup(i, "vkd3d vector buffer needs a mapped root address")
+    }
+
+    pub(super) fn vkd3d_is_root_address(&self, k: usize) -> bool {
+        let lowering = self.vkd3d.as_ref().unwrap();
+        matches!(
+            self.uses.get(&k).and_then(|v| v.iter().find(|u| u.role == Role::Resource)).map(|u| &u.origin),
+            Some(Origin::RootVa { user_sgpr, .. })
+                if matches!(lowering.root_binding(*user_sgpr), Some((_, RootData::Address(_))))
+        )
     }
 
     fn vkd3d_constant(&mut self, word: u32, count: u32, byte: Word) -> R<Word> {
@@ -450,11 +456,12 @@ impl E<'_> {
         })?[0])
     }
 
-    pub(super) fn vkd3d_scalar_buffer(
+    pub(super) fn vkd3d_buffer_word(
         &mut self,
         i: &Instruction,
         k: usize,
         off: Word,
+        descriptor_sgpr: u8,
     ) -> R<Option<Word>> {
         let layout = self.vkd3d.as_ref().unwrap();
         let use_ = self
@@ -484,15 +491,32 @@ impl E<'_> {
             Origin::Table { .. } | Origin::DynamicTable { .. } => {
                 let d = layout
                     .table_descriptor(use_, RangeType::Cbv, 9)
-                    .ok_or_else(|| berr(format!("unmapped CBV table slot {:?}", use_.origin)))?;
+                    .ok_or_else(|| {
+                        let native = match use_.origin {
+                            Origin::Table {
+                                user_sgpr,
+                                byte_offset,
+                            } => layout.bindings.iter().find(|b| {
+                                b.user_sgpr == user_sgpr
+                                    && b.table_dword_offset as i64 * 4 == byte_offset as i64
+                            }),
+                            _ => None,
+                        };
+                        let record = native.map(|b| (b.kind, b.register, b.root_param));
+                        berr(format!(
+                            "unmapped CBV table slot {:?}, FSSM (kind, register, param) {record:?}",
+                            use_.origin
+                        ))
+                    })?;
                 if use_.modified {
                     return unsup(i, "modified table CBV");
                 }
                 let ssbo = layout.cbv_ssbo;
-                let Operand::Sreg { idx, .. } = i.src[0] else {
-                    return unsup(i, "CBV table operand");
-                };
-                (d.descriptor, Some(self.vkd3d_table_index(d, idx)?), ssbo)
+                (
+                    d.descriptor,
+                    Some(self.vkd3d_table_index(d, descriptor_sgpr)?),
+                    ssbo,
+                )
             }
             _ => {
                 return unsup(

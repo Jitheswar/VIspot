@@ -1568,7 +1568,7 @@ impl<'a> E<'a> {
                 let c4 = self.u(4 * d as u32);
                 let o = self.bin(Op::IAdd, off, c4)?;
                 if self.vkd3d.is_some()
-                    && let Some(v) = self.vkd3d_scalar_buffer(i, k, o)?
+                    && let Some(v) = self.vkd3d_buffer_word(i, k, o, base)?
                 {
                     vals.push(v);
                     continue;
@@ -1727,9 +1727,6 @@ impl<'a> E<'a> {
         else {
             return unsup(i, "MUBUF");
         };
-        if self.vkd3d.is_some() {
-            self.vkd3d_check_buffer(i, k)?;
-        }
         let n = i.name;
         let store = n.contains("store");
         let atomic = n.contains("atomic");
@@ -1746,7 +1743,6 @@ impl<'a> E<'a> {
             return unsup(i, "vdata");
         };
         let act = self.active()?;
-        let (base, stride, num, oob) = self.vsharp(rs)?;
         let soff = self.cval(&soffset, 0, false)?;
         let mut off = self.u(offset as u32);
         off = self.bin(Op::IAdd, off, soff)?;
@@ -1759,6 +1755,24 @@ impl<'a> E<'a> {
             let vo = self.cval(&vaddr, if idxen { 1 } else { 0 }, false)?;
             off = self.bin(Op::IAdd, off, vo)?;
         }
+        if self.vkd3d.is_some() && !self.vkd3d_is_root_address(k) {
+            if idxen || !n.starts_with("buffer_load_dword") {
+                return Err(self.vkd3d_vector_buffer_error(i, k));
+            }
+            for d in 0..(crate::isa::mem_dwords(n) as u32).min(count as u32) {
+                let delta = self.u(4 * d);
+                let byte = self.bin(Op::IAdd, off, delta)?;
+                let value = self.if_load(act, 1, |e| {
+                    let Some(word) = e.vkd3d_buffer_word(i, k, byte, rs)? else {
+                        return unsup(i, "vkd3d vector buffer has no descriptor");
+                    };
+                    Ok(vec![word])
+                })?[0];
+                self.wr_v_pred(vd as u32 + d, value, act)?;
+            }
+            return Ok(());
+        }
+        let (base, stride, num, oob) = self.vsharp(rs)?;
         let istr = self.bin(Op::IMul, index, stride)?;
         let istr64 = self.op(Op::UConvert, self.t.u64, &[istr])?;
         let base = self.op(Op::IAdd, self.t.u64, &[base, istr64])?;
