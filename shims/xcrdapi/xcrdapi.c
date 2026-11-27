@@ -6,6 +6,7 @@
 #include "vs_tracer.h"
 #include "vs_texture_write.h"
 #include "inflate.h"
+#include "../xmem/physmem.h"
 
 #define DLL "XCRDAPI.dll"
 #define READ_ERROR HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)
@@ -26,6 +27,8 @@ enum {
     OPT_MEMORY = 0x400000,
     OPT_SOURCE_PAGES = 0x800000,
     OPT_NO_AUTO_SUBMIT = 1,
+    OPT_SUPPORTED = OPT_MEMORY | OPT_ZLIB | OPT_BCPACK | OPT_DEST_PAGES,
+    PAGE_BYTES = 65536,
 };
 
 typedef struct {
@@ -33,7 +36,7 @@ typedef struct {
     union {
         void *destination;
         struct {
-            ULONG_PTR *destination_pages;
+            const uint64_t *destination_pages; /* 4 KiB frame numbers of 64 KiB xmem pages */
             UINT16 destination_page_offset;
         };
     };
@@ -68,6 +71,7 @@ typedef struct {
 } ds_queue_info1;
 
 _Static_assert(sizeof(ds_request) == 0x48, "Xbox request ABI");
+_Static_assert(offsetof(ds_request, destination_page_offset) == 0x10, "Xbox request page offset");
 _Static_assert(offsetof(ds_request, destination_size) == 0x18, "Xbox request destination");
 _Static_assert(offsetof(ds_request, source) == 0x20, "Xbox request source");
 _Static_assert(offsetof(ds_request, offset) == 0x28, "Xbox request file offset");
@@ -100,6 +104,8 @@ typedef struct {
     HRESULT result;
     BOOL cancelled, file_reserved;
     ds_file *file;
+    uint64_t inline_frame;
+    uint64_t *frames;
     union {
         ds_request read;
         struct { ds_status *array; UINT32 index; } status;
@@ -430,18 +436,159 @@ static HRESULT positional_read(ds_file *file, UINT64 offset, void *dest, UINT32 
     return hr;
 }
 
+static size_t destination_page_count(const ds_request *request) {
+    return ((uint64_t)request->destination_page_offset + request->destination_size + PAGE_BYTES - 1) / PAGE_BYTES;
+}
+
+static HRESULT capture_destination_pages(ds_command *cmd) {
+    const ds_request *r = &cmd->read;
+    if (!r->destination_pages || !r->destination_size) return E_INVALIDARG;
+    size_t count = destination_page_count(r);
+    uint64_t *frames = &cmd->inline_frame;
+    if (count > 1) {
+        cmd->frames = alloc(count * sizeof(*frames));
+        if (!cmd->frames) return E_OUTOFMEMORY;
+        frames = cmd->frames;
+    }
+    if (!ReadProcessMemory(GetCurrentProcess(), r->destination_pages, frames, count * sizeof(*frames), NULL))
+        return E_INVALIDARG;
+    return S_OK;
+}
+
+/* The destination is either the caller's linear buffer or scratch space
+ * owned by the worker until the entire paged payload has decoded. */
+static HRESULT read_payload(const ds_command *cmd, void *destination) {
+    const ds_request *r = &cmd->read;
+    if (!(r->options & OPT_ZLIB)) {
+        if (cmd->file) return positional_read(cmd->file, r->offset, destination, r->source_size);
+        memmove(destination, r->source, r->source_size);
+        return S_OK;
+    }
+
+    const void *source = r->source;
+    void *compressed = NULL;
+    HRESULT hr = S_OK;
+    if (cmd->file) {
+        compressed = alloc(r->source_size);
+        if (!compressed) return E_OUTOFMEMORY;
+        hr = positional_read(cmd->file, r->offset, compressed, r->source_size);
+        source = compressed;
+    }
+    if (SUCCEEDED(hr) &&
+        !ds_inflate_zlib(source, r->source_size, destination, r->destination_size))
+        hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    dealloc(compressed);
+    return hr;
+}
+
+static BOOL trace_enabled(void) {
+    static volatile LONG enabled = -1;
+    if (enabled < 0) {
+        char value[4];
+        DWORD length = GetEnvironmentVariableA("VISPOT_XCRD_TRACE", value, sizeof value);
+        InterlockedExchange(&enabled, length == 1 && value[0] == '1');
+    }
+    return enabled;
+}
+
+static void trace_read(const ds_command *cmd, HRESULT hr) {
+    const ds_request *r = &cmd->read;
+    vs_log(DLL "!trace options=%#llx path=%ls offset=%#llx source=%u intermediate=%u destination=%u "
+           "target=%p page-offset=%u hr=%#lx name=%s",
+           (unsigned long long)r->options, cmd->file ? cmd->file->path : L"(memory)",
+           (unsigned long long)r->offset, r->source_size, r->intermediate_size, r->destination_size,
+           r->destination, r->options & OPT_DEST_PAGES ? (unsigned)r->destination_page_offset : 0,
+           (unsigned long)hr, cmd->name[0] ? cmd->name : "-");
+}
+
+typedef struct {
+    const BYTE *payload; /* NULL writes the BCPack fallback */
+    size_t count, size, first_offset;
+    vs_texture_io_fn notify;
+} page_write;
+
+static vs_texture_io page_range(const page_write *write, void *page, size_t index, size_t *source_offset) {
+    size_t start = index ? 0 : write->first_offset;
+    *source_offset = index ? index * PAGE_BYTES - write->first_offset : 0;
+    size_t size = write->size - *source_offset;
+    if (size > PAGE_BYTES - start) size = PAGE_BYTES - start;
+    return (vs_texture_io){.address = (BYTE *)page + start, .size = size};
+}
+
+static void write_bytes(const vs_texture_io *range, const BYTE *payload, size_t offset) {
+    if (payload) memcpy((void *)range->address, payload + offset, (size_t)range->size);
+    else memset((void *)range->address, 0, (size_t)range->size);
+}
+
+static HRESULT WINAPI scatter_pages(void *context, void *const *pages,
+                                    const vispot_xmem_alias *aliases, size_t alias_count) {
+    const page_write *write = context;
+    vs_texture_io local[16], *notices = local;
+    if (write->notify) {
+        if (alias_count > ARRAYSIZE(local)) {
+            if (alias_count > SIZE_MAX / sizeof(*notices)) return E_OUTOFMEMORY;
+            notices = alloc(alias_count * sizeof(*notices));
+            if (!notices) return E_OUTOFMEMORY;
+        }
+        for (size_t i = 0; i < alias_count; ++i) {
+            size_t offset;
+            notices[i] = page_range(write, aliases[i].address, aliases[i].page_index, &offset);
+            write->notify(&notices[i], VS_TEXTURE_IO_BEGIN);
+        }
+    }
+    for (size_t i = 0; i < write->count; ++i) {
+        size_t offset;
+        vs_texture_io range = page_range(write, pages[i], i, &offset);
+        write_bytes(&range, write->payload, offset);
+    }
+    if (write->notify)
+        for (size_t i = 0; i < alias_count; ++i)
+            write->notify(&notices[i], VS_TEXTURE_IO_COMPLETE);
+    if (notices != local) dealloc(notices);
+    return S_OK;
+}
+
+static HRESULT execute_paged_read(const ds_command *cmd, BOOL zero_fill, vs_texture_io_fn notify) {
+    HMODULE xmem = GetModuleHandleA("xmem.dll");
+    vispot_xmem_access_pages_fn access_pages = xmem
+        ? (vispot_xmem_access_pages_fn)(void *)GetProcAddress(xmem, "VispotXMemAccessPages") : NULL;
+    if (!access_pages) {
+        static volatile LONG calls;
+        VS_LOG_ONCE_PER_POW2(calls, "UNIMPL " DLL "!EnqueueRequest: physical xmem backend unavailable");
+        return E_NOTIMPL;
+    }
+
+    const ds_request *r = &cmd->read;
+    BYTE *payload = NULL;
+    HRESULT hr = S_OK;
+    if (!zero_fill) {
+        payload = alloc(r->destination_size);
+        if (!payload) return E_OUTOFMEMORY;
+        hr = read_payload(cmd, payload);
+    }
+    if (SUCCEEDED(hr)) {
+        page_write write = {
+            .payload = payload, .count = destination_page_count(r), .size = r->destination_size,
+            .first_offset = r->destination_page_offset, .notify = notify,
+        };
+        hr = access_pages(cmd->frames ? cmd->frames : &cmd->inline_frame, write.count, scatter_pages, &write);
+    }
+    dealloc(payload);
+    return hr;
+}
+
 static HRESULT execute_read(const ds_command *cmd) {
     const ds_request *r = &cmd->read;
     BOOL zlib = !!(r->options & OPT_ZLIB);
     unsigned bcpack = (r->options & OPT_BCPACK) >> 1;
-    static volatile LONG compression_calls[2][16], unsupported_calls, reads, rpf_reads;
+    static volatile LONG compression_calls[2][16], unsupported_calls, bcpack_calls, reads, rpf_reads;
     if (zlib || bcpack) {
         VS_LOG_ONCE_PER_POW2(compression_calls[zlib][bcpack],
             DLL "!EnqueueRequest zlib=%d BCPack=%u source=%u destination=%u",
             zlib, bcpack, r->source_size, r->destination_size);
     }
 
-    if (r->options & ~(UINT64)(OPT_MEMORY | OPT_ZLIB)) {
+    if (r->options & ~(UINT64)OPT_SUPPORTED) {
         VS_LOG_ONCE_PER_POW2(unsupported_calls,
             "UNIMPL " DLL "!EnqueueRequest options=%#llx zlib=%d BCPack=%u swizzle=%u pages=%d/%d",
             (unsigned long long)r->options, zlib, bcpack,
@@ -450,46 +597,34 @@ static HRESULT execute_read(const ds_command *cmd) {
         return E_NOTIMPL;
     }
     if (!r->destination || !r->source || !r->source_size || !r->destination_size ||
-        (!zlib && r->source_size != r->destination_size))
+        (!zlib && !bcpack && r->source_size != r->destination_size))
         return E_INVALIDARG;
 
-    const void *source = r->source;
-    void *compressed = NULL;
-    if (cmd->file && zlib) {
-        compressed = alloc(r->source_size);
-        if (!compressed) return E_OUTOFMEMORY;
-        source = compressed;
+    if (bcpack) {
+        VS_LOG_ONCE_PER_POW2(bcpack_calls,
+            "UNIMPL " DLL "!EnqueueRequest BCPack=%u zlib=%d %ls+%#llx source=%u destination=%u",
+            bcpack, zlib, cmd->file ? cmd->file->path : L"(memory)",
+            (unsigned long long)r->offset, r->source_size, r->destination_size);
     }
-    vs_texture_io copy = {.address = r->destination, .size = r->destination_size};
+
     vs_texture_io_fn texture_io = vs_texture_io_callback();
-    if (texture_io) texture_io(&copy, VS_TEXTURE_IO_BEGIN);
-    HRESULT hr = S_OK;
-    if (cmd->file) {
-        hr = positional_read(cmd->file, r->offset, compressed ? compressed : r->destination, r->source_size);
-    } else if (!zlib) {
-        memmove(r->destination, source, r->source_size);
+    if (r->options & OPT_DEST_PAGES) {
+        HRESULT hr = execute_paged_read(cmd, bcpack != 0, texture_io);
+        return SUCCEEDED(hr) && bcpack ? E_NOTIMPL : hr;
     }
-    if (SUCCEEDED(hr) && zlib &&
-        !ds_inflate_zlib(source, r->source_size, r->destination, r->destination_size))
-        hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-    dealloc(compressed);
+
+    vs_texture_io copy = {.address = r->destination, .size = r->destination_size};
+    if (bcpack) {
+        /* This deliberately publishes a write, even though the request fails. */
+        if (texture_io) texture_io(&copy, VS_TEXTURE_IO_BEGIN);
+        write_bytes(&copy, NULL, 0);
+        if (texture_io) texture_io(&copy, VS_TEXTURE_IO_COMPLETE);
+        return E_NOTIMPL;
+    }
+    if (texture_io) texture_io(&copy, VS_TEXTURE_IO_BEGIN);
+    HRESULT hr = read_payload(cmd, r->destination);
     if (texture_io) texture_io(&copy, SUCCEEDED(hr) ? VS_TEXTURE_IO_COMPLETE : VS_TEXTURE_IO_FAILED);
 
-    /* Diagnostics: VISPOT_XCRD_TRACE=1 logs every request (destination, file
-     * offset, sizes, result, first destination bytes). Off by default. */
-    static int trace = -1;
-    if (trace < 0) {
-        char v[4];
-        DWORD n = GetEnvironmentVariableA("VISPOT_XCRD_TRACE", v, sizeof v);
-        trace = n == 1 && v[0] == '1';
-    }
-    if (trace) {
-        const unsigned char *d = r->destination;
-        vs_log(DLL "!trace %ls+%#llx src=%u -> dst=%p..%p (%u) zlib=%d hr=%#lx [%02x%02x%02x%02x %02x%02x%02x%02x]",
-               cmd->file ? cmd->file->path : L"(memory)", (unsigned long long)r->offset, r->source_size,
-               r->destination, (char *)r->destination + r->destination_size, r->destination_size, zlib,
-               (unsigned long)hr, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
-    }
     if (SUCCEEDED(hr) && cmd->file && vs_verbose()) {
         VS_LOG_ONCE_PER_POW2(reads, DLL "!Read(%ls, offset=%#llx, source=%u, destination=%u) -> S_OK",
             cmd->file->path, (unsigned long long)r->offset, r->source_size, r->destination_size);
@@ -505,6 +640,7 @@ static void cleanup_command(const ds_command *cmd) {
     if (cmd->file_reserved) finish_file(cmd->file);
     if (cmd->file) file_release(cmd->file);
     switch (cmd->type) {
+    case COMMAND_READ: dealloc(cmd->frames); break;
     case COMMAND_STATUS: status_release(cmd->status.array); break;
     case COMMAND_FENCE: ID3D12Fence_Release(cmd->signal.fence); break;
     case COMMAND_EVENT: CloseHandle(cmd->event); break;
@@ -581,6 +717,8 @@ static void CALLBACK queue_worker(PTP_CALLBACK_INSTANCE instance, void *context,
             default: break;
             }
         }
+        if (!closed && !cmd.cancelled && cmd.type == COMMAND_READ && trace_enabled())
+            trace_read(&cmd, hr);
 
         AcquireSRWLockExclusive(&self->lock);
         if (cmd.type == COMMAND_STATUS || cmd.type == COMMAND_FENCE) self->interval_result = S_OK;
@@ -678,6 +816,9 @@ static void STDMETHODCALLTYPE queue_enqueue_read(ds_queue *self, const ds_reques
                 cmd.file = file;
             } else cmd.result = E_INVALIDARG;
         }
+        if (SUCCEEDED(cmd.result) && (request->options & OPT_DEST_PAGES) &&
+            !(request->options & ~(UINT64)OPT_SUPPORTED))
+            cmd.result = capture_destination_pages(&cmd);
     }
     enqueue_or_dispose(self, &cmd);
 }

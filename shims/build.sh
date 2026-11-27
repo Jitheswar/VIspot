@@ -6,6 +6,11 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/target/win64-dlls"
 cc="${VISPOT_MINGW_CC:-x86_64-w64-mingw32-gcc}"
 mkdir -p "$out"
+# Never rewrite DLLs mapped into a live title run: share scripts/run.sh's lock
+# (bounded by VISPOT_RUN_LOCK_WAIT, default 1200 s).
+mkdir -p "$root/.cache/run"
+exec 8>"$root/.cache/run/run.lock"
+flock -w "${VISPOT_RUN_LOCK_WAIT:-1200}" 8 || { echo "build.sh: a title run holds the lock" >&2; exit 75; }
 
 # Export names as declared in source; PE file name casing follows the importer.
 declare -A pe_name=(

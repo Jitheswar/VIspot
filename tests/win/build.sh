@@ -14,4 +14,5 @@ cc="${VISPOT_MINGW_CC:-x86_64-w64-mingw32-gcc}"
 "$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" \
   -o "$out/d3d12_texture_upload.exe" "$root/tests/win/d3d12_texture_upload.c" -ldxguid
 "$cc" -O2 -Wall -Wextra -Werror -o "$out/gameinput_smoke.exe" "$root/tests/win/gameinput_smoke.c"
-echo "built $out/{d3d12_smoke,d3d12_present,d3d12_texture_upload,placeholder_probe,xmem_phys,xgameruntime_smoke,gameinput_smoke}.exe"
+"$cc" -O2 -Wall -Wextra -Werror -o "$out/xcrdapi_pages.exe" "$root/shims/xcrdapi/tests/pages.c"
+echo "built $out/{d3d12_smoke,d3d12_present,d3d12_texture_upload,placeholder_probe,xmem_phys,xgameruntime_smoke,gameinput_smoke,xcrdapi_pages}.exe"

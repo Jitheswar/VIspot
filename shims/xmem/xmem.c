@@ -267,6 +267,20 @@ __declspec(dllexport) BOOL VispotXMemMappedRun(const void *va, void **base, uint
     return phys_mapped_run(va, base, size);
 }
 
+/* VIspot-internal export for physical DirectStorage destinations. */
+__declspec(dllexport) HRESULT WINAPI VispotXMemAccessPages(const uint64_t *frames, size_t count,
+                                                         vispot_xmem_page_callback callback, void *context) {
+    if (!frames || !count || count > SIZE_MAX / sizeof(*frames) || !callback) return E_INVALIDARG;
+    for (size_t i = 0; i < count; ++i)
+        if (frames[i] & ((1u << FRAMES_PER_PAGE_SHIFT) - 1)) return E_INVALIDARG;
+    uint64_t local[8];
+    uint64_t *pages = to_pages(frames, count, local, ARRAYSIZE(local));
+    if (!pages) return E_OUTOFMEMORY;
+    HRESULT hr = phys_access_pages(pages, count, callback, context);
+    free_pages_copy(pages, local);
+    return hr;
+}
+
 /* ---- Soft-assert handling -------------------------------------------------
  * The profile-build title raises `int3` on failed HRESULT checks and then
  * continues (int3; jmp next). Under Wine an unhandled breakpoint terminates the

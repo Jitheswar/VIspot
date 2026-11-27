@@ -1,5 +1,8 @@
 # Xbox DirectStorage (XCRDAPI.dll)
 
+Later paged-request support and BCPack findings are recorded in
+[DirectStorage destination pages](directstorage.md).
+
 ## Verified boot frontier
 
 With the game directory mounted read-only at Wine's `G:` and networking
@@ -111,7 +114,7 @@ requests before the fault.
   The shim logs the vtable owner when it can resolve the module. The smoke
   test used a test fence. The Xbox D3D12 shim's fence ABI remains unverified.
 - Unsupported options report `E_NOTIMPL` and log the format. Remaining gaps
-  include BCPack, swizzle, physical-page buffers, alternate interface IIDs,
+  include BCPack decoding, swizzle, physical-page source buffers, alternate interface IIDs,
   factory affinity/debug/stats, and console priority scheduling. Staging size
   is validated; compressed file reads use per-request buffers.
 - Sources for interface shapes and decompression are the public

@@ -1,6 +1,7 @@
 /* xmem physical-page backend interface (MIT OR Apache-2.0). */
 #ifndef VISPOT_PHYSMEM_H
 #define VISPOT_PHYSMEM_H
+#include <windows.h>
 #include <stdint.h>
 
 #define PHYS_NO_PAGE (~(uint64_t)0)
@@ -13,4 +14,19 @@ int phys_map_scatter(void *const *vas, uint64_t count, const uint64_t *pfns);
 uint64_t phys_pages_in_use(void);
 int phys_mapped_run(const void *va, void **base, uint64_t *size);
 int phys_alias(void *dst, const void *src, uint64_t count);  /* src NULL => unmap */
+
+typedef struct {
+    size_t page_index;
+    void *address;
+} vispot_xmem_alias;
+
+/* The callback sees backing pages in request order and all their mapped
+ * aliases. Addresses are valid during the callback, which must not reenter
+ * xmem. A page may have no aliases and still have writable backing. */
+typedef HRESULT (WINAPI *vispot_xmem_page_callback)(void *context, void *const *pages,
+                                                   const vispot_xmem_alias *aliases, size_t alias_count);
+typedef HRESULT (WINAPI *vispot_xmem_access_pages_fn)(const uint64_t *frames, size_t count,
+                                                    vispot_xmem_page_callback callback, void *context);
+HRESULT phys_access_pages(const uint64_t *indices, size_t count,
+                          vispot_xmem_page_callback callback, void *context);
 #endif

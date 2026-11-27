@@ -22,6 +22,7 @@ run xmem_sse4a 'PASS xmem sse4a' $R "$t/xmem_sse4a.exe"
 run d3d12_smoke 'PASS d3d12 smoke' $R "$t/d3d12_smoke.exe"
 run d3d12_smoke_xbox 'PASS title-ABI' $R "$t/d3d12_smoke.exe" --xbox
 run d3d12_texture_upload 'PASS D3D12.X tiled BC3 upload' $R "$t/d3d12_texture_upload.exe"
+run xcrdapi_pages 'PASS XCRDAPI destination pages' $R "$t/xcrdapi_pages.exe"
 run d3d12_frame_events 'PASS D3D12.X frame events' $R "$t/d3d12_present.exe" --timing-only
 if [ -n "${WAYLAND_DISPLAY:-}" ]; then
   run d3d12_present 'PASS D3D12.X PresentX' "$root/scripts/run.sh" --timeout 90 -- "$t/d3d12_present.exe"

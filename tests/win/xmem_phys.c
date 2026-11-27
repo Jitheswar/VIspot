@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include "../../shims/xmem/physmem.h"
 
 typedef void *(*PFN_VA)(void *, uint64_t, uint32_t, uint64_t, uint32_t);
 typedef BOOL (*PFN_ALLOC)(uint64_t, uint64_t *, uint64_t *);
@@ -13,6 +14,21 @@ typedef BOOL (*PFN_MAP)(void *, uint64_t, const uint64_t *);
 typedef BOOL (*PFN_SCAT)(void *const *, uint64_t, const uint64_t *);
 #define PG 65536
 #define CHECK(c, m) do { if (!(c)) { printf("FAIL %s (line %d)\n", m, __LINE__); return 1; } } while (0)
+
+static HRESULT WINAPI check_aliases(void *context, void *const *pages,
+                                    const vispot_xmem_alias *aliases, size_t count) {
+    void *const *expected = context;
+    BOOL first = FALSE, second = FALSE;
+    if (count != 2) return E_FAIL;
+    for (size_t i = 0; i < count; ++i) {
+        if (aliases[i].page_index != 0) return E_FAIL;
+        first |= aliases[i].address == expected[0];
+        second |= aliases[i].address == expected[1];
+    }
+    if (!first || !second) return E_FAIL;
+    ((char *)pages[0])[100] = 7;
+    return S_OK;
+}
 
 int main(void) {
     HMODULE x = LoadLibraryA("xmem.dll");
@@ -23,7 +39,9 @@ int main(void) {
     PFN_FREE fr = (PFN_FREE)(void *)GetProcAddress(x, "XMemFreePhysicalPages");
     PFN_MAP map = (PFN_MAP)(void *)GetProcAddress(x, "XMemMapPhysicalPages");
     PFN_SCAT sc = (PFN_SCAT)(void *)GetProcAddress(x, "XMemMapPhysicalPagesScatter");
-    CHECK(va && al && fr && map && sc, "exports");
+    vispot_xmem_access_pages_fn access_pages =
+        (vispot_xmem_access_pages_fn)(void *)GetProcAddress(x, "VispotXMemAccessPages");
+    CHECK(va && al && fr && map && sc && access_pages, "exports");
     char *r = va(NULL, (uint64_t)24 << 30, 0x20402000, 0x21, 4);
     CHECK(r, "24 GiB MEM_PHYSICAL reserve");
     uint64_t n = 8, p[8];
@@ -36,8 +54,9 @@ int main(void) {
     void *alias = r + ((uint64_t)16 << 30);
     CHECK(sc(&alias, 1, &p[3]), "scatter alias page 3");
     CHECK(((char *)alias)[100] == 0x42, "alias sees data");
-    ((char *)alias)[100] = 7;
-    CHECK(r[3 * PG + 100] == 7, "alias coherent");
+    void *expected_aliases[] = {r + 3 * PG, alias};
+    CHECK(access_pages(&p[3], 1, check_aliases, expected_aliases) == S_OK, "enumerate both physical aliases");
+    CHECK(r[3 * PG + 100] == 7 && ((char *)alias)[100] == 7, "backing write visible through both aliases");
     uint64_t swap[2] = {p[1], p[0]};
     CHECK(map(r, 2, swap), "remap swapped pages");
     r[0] = 1; CHECK(r[PG] == 0x42 && r[0] == 1, "remap took effect");

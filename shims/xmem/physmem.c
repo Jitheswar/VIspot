@@ -14,6 +14,7 @@
  */
 #include "vispot_shim.h"
 #include "physmem.h"
+#include <stdlib.h>
 
 #define PG ((uint64_t)64 * 1024)
 #define CHUNK_PAGES 4096u /* 256 MiB per section: allocation granularity, not a limit */
@@ -507,4 +508,90 @@ int phys_alias(void *dst, const void *src, uint64_t count) {
     int ok = phys_map(dst, count, pfns);
     HeapFree(GetProcessHeap(), 0, pfns);
     return ok;
+}
+
+typedef struct {
+    uint64_t pfn;
+    size_t index;
+} requested_page;
+
+static int compare_pages(const void *left, const void *right) {
+    const requested_page *a = left, *b = right;
+    return (a->pfn > b->pfn) - (a->pfn < b->pfn);
+}
+
+static size_t first_requested_page(const requested_page *sorted, size_t count, uint64_t pfn) {
+    size_t lo = 0, hi = count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (sorted[mid].pfn < pfn) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+HRESULT phys_access_pages(const uint64_t *indices, size_t count,
+                          vispot_xmem_page_callback callback, void *context) {
+    requested_page local_sorted[8], *sorted = local_sorted;
+    void *local_pages[8], **pages = local_pages;
+    vispot_xmem_alias local_aliases[16], *aliases = local_aliases;
+    size_t alias_count = 0, capacity = ARRAYSIZE(local_aliases);
+    HANDLE heap = GetProcessHeap();
+    HRESULT hr = E_OUTOFMEMORY;
+    if (count > ARRAYSIZE(local_sorted)) {
+        if (count > SIZE_MAX / sizeof(*sorted)) return E_INVALIDARG;
+        sorted = HeapAlloc(heap, 0, count * sizeof(*sorted));
+        pages = HeapAlloc(heap, 0, count * sizeof(*pages));
+        if (!sorted || !pages) goto out;
+    }
+
+    /* Serialize writes and keep the backing and all aliases stable for the
+     * callback. File I/O and decompression happen before acquiring this lock. */
+    AcquireSRWLockExclusive(&lock);
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t pfn = indices[i];
+        if (!page_valid(pfn)) {
+            hr = E_INVALIDARG;
+            goto unlock;
+        }
+        pages[i] = chunks[pfn / CHUNK_PAGES]->view + (pfn % CHUNK_PAGES) * PG;
+        sorted[i] = (requested_page){pfn, i};
+    }
+    if (count > 1) qsort(sorted, count, sizeof(*sorted), compare_pages);
+
+    for (uint32_t r = 0; r < nregions; ++r) {
+        const region_t *region = &regions[r];
+        for (uint32_t s = 0; s < region->nspans; ++s) {
+            const struct span *span = &region->spans[s];
+            if (!span->view) continue;
+            /* Each mapped span holds consecutive physical pages. Search the
+             * requested pages by PFN, preserving their scatter order via index. */
+            uint64_t first = region->slot[span->start];
+            size_t i = first_requested_page(sorted, count, first);
+            for (; i < count && sorted[i].pfn < first + span->len; ++i) {
+                if (alias_count == capacity) {
+                    if (capacity > SIZE_MAX / sizeof(*aliases) / 2) goto unlock;
+                    capacity *= 2;
+                    vispot_xmem_alias *grown = aliases == local_aliases
+                        ? HeapAlloc(heap, 0, capacity * sizeof(*aliases))
+                        : HeapReAlloc(heap, 0, aliases, capacity * sizeof(*aliases));
+                    if (!grown) goto unlock;
+                    if (aliases == local_aliases) memcpy(grown, aliases, alias_count * sizeof(*aliases));
+                    aliases = grown;
+                }
+                aliases[alias_count++] = (vispot_xmem_alias){
+                    sorted[i].index, region->base + (span->start + sorted[i].pfn - first) * PG,
+                };
+            }
+        }
+    }
+    hr = callback(context, pages, aliases, alias_count);
+
+unlock:
+    ReleaseSRWLockExclusive(&lock);
+out:
+    if (aliases != local_aliases) HeapFree(heap, 0, aliases);
+    if (pages && pages != local_pages) HeapFree(heap, 0, pages);
+    if (sorted && sorted != local_sorted) HeapFree(heap, 0, sorted);
+    return hr;
 }
