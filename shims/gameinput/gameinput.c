@@ -258,7 +258,7 @@ static gi_reading *dev_sample(gi_dev *d) {
     d->hist[d->nhist++] = r;
     if (g_trace || r->seq == 1) {
         if (r->kind == GI_KIND_KEYBOARD) {
-            char b[256]; int o = 0;
+            char b[256] = ""; int o = 0;
             for (uint32_t i = 0; i < r->nkeys && o < 240; i++)
                 o += snprintf(b + o, sizeof b - (size_t)o, " %02x/%x", r->keys[i].virtualKey, r->keys[i].scanCode);
             vs_log("gameinput: %s reading #%llu keys=%u%s", d->label, (unsigned long long)r->seq, r->nkeys, b);
