@@ -35,11 +35,11 @@ sys32="$WINEPREFIX/drive_c/windows/system32"
 # mounts read-only (a symlink inside the private prefix; nothing is copied).
 prefix_version=2
 if [ "$(cat "$WINEPREFIX/.vispot-init" 2>/dev/null)" != "$prefix_version" ]; then
-  [ -d "$sys32" ] || WINEDEBUG=-all wineboot -i >/dev/null 2>&1
+  [ -d "$sys32" ] || WINEDEBUG=-all wineboot -i >/dev/null 2>&1 9>&-
   # The title's device-type probe reads OEM\ConsoleMode; 0x64 = Xbox Series X.
-  WINEDEBUG=-all wine reg add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM' /v ConsoleMode /t REG_DWORD /d 0x64 /f >/dev/null 2>&1
+  WINEDEBUG=-all wine reg add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM' /v ConsoleMode /t REG_DWORD /d 0x64 /f >/dev/null 2>&1 9>&-
   # Crashes print a text backtrace instead of opening winedbg's dialog.
-  WINEDEBUG=-all wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1
+  WINEDEBUG=-all wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1 9>&-
   echo "$prefix_version" > "$WINEPREFIX/.vispot-init"
 fi
 ln -sfn "$game" "$WINEPREFIX/dosdevices/g:"
@@ -84,7 +84,7 @@ if [ "$headless" = 0 ]; then
   ws=$("$root/scripts/hypr-place.sh" pick || true)
   if [ -n "$ws" ]; then
     echo "run.sh: game window -> Hyprland workspace $ws" >&2
-    "$root/scripts/hypr-place.sh" watch "$ws" "$VISPOT_RUN_ID" "${timeout_s/#0/3600}" &
+    "$root/scripts/hypr-place.sh" watch "$ws" "$VISPOT_RUN_ID" "${timeout_s/#0/3600}" 9>&- &
     trap 'kill $! 2>/dev/null' EXIT
   fi
 fi
@@ -93,4 +93,4 @@ ulimit -c 0
 cmd=(bwrap --dev-bind / / --ro-bind "$game" "$game" --unshare-net --die-with-parent
      --chdir "$c/run" wine "$@")
 if [ "$timeout_s" != 0 ]; then cmd=(timeout -k 5 "$timeout_s" "${cmd[@]}"); fi
-"${cmd[@]}"
+"${cmd[@]}" 9>&-
