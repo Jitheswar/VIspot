@@ -113,6 +113,23 @@ static HRESULT WINAPI dev_query_interface(void *obj, const GUID *iid, void **out
  * fallback. Body is generous so stray field writes stay inside our allocation. */
 #define LIST_BODY 0x4000
 
+typedef struct {
+    D3D12_INDEX_BUFFER_VIEW ib;
+    D3D12_VERTEX_BUFFER_VIEW vb_title, vb_backend;
+    BOOL rectlist;
+    int native_slot;
+    uint32_t native_serial;
+    ID3D12PipelineState *slot86;
+    UINT num_rtvs;
+    DXGI_FORMAT rtv[8], dsv;
+    ID3D12PipelineState *native_bound;
+} list_draw_state;
+
+/* Keep shim state after the Xbox-visible command-list body. */
+static list_draw_state *draw_state(void *list) {
+    return (list_draw_state *)((char *)list + sizeof(void *) + LIST_BODY);
+}
+
 static void WINAPI list_set_descriptor_heaps(void *, UINT, void *const *);
 static void WINAPI list_draw(void *, UINT, UINT, UINT, UINT);
 static void WINAPI list_draw_indexed(void *, UINT, UINT, UINT, INT, UINT);
@@ -382,7 +399,8 @@ static HRESULT WINAPI list_reset(void *obj, void *alloc, void *pso) {
     tex_reset_journal(&vs_meta(obj)->texture_ops);
     disable_inline_recording(obj);
     vkx_graphics_reset(obj);
-    vs_meta(obj)->flags &= ~LIST_FLAG_GRAPHICS_PSO;
+    *draw_state(obj) = (list_draw_state){0};
+    vs_meta(obj)->flags &= ~(LIST_FLAG_GRAPHICS_PSO | LIST_FLAG_NATIVE57 | LIST_FLAG_PRESENT_RT);
     if (pso) { list_set_pso(obj, pso); return hr; }
     vs_xmeta *m = vs_meta(obj);
     if (m->flags & LIST_FLAG_RDNA2_PSO) vkx_list_set_pso(obj, NULL);
@@ -474,32 +492,32 @@ typedef void(WINAPI *PFN_RootVA)(void *, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
         void *r = vs_real(obj); ((PFN_RootVA)(*(void ***)r)[dslot])(r, p, mem_translate_va(va)); }
 ROOT_VA(list_root_cs_srv, 39)
 ROOT_VA(list_root_cs_uav, 41)
-static _Thread_local D3D12_INDEX_BUFFER_VIEW last_ib_title;
 static void WINAPI list_ia_set_index_buffer(void *obj, const D3D12_INDEX_BUFFER_VIEW *v) {
     D3D12_INDEX_BUFFER_VIEW t;
-    if (v) last_ib_title = *v;
-    if (v) { t = *v; t.BufferLocation = mem_translate_va(t.BufferLocation); v = &t; }
+    draw_state(obj)->ib = v ? *v : (D3D12_INDEX_BUFFER_VIEW){0};
+    if (v) {
+        t = *v;
+        t.BufferLocation = mem_translate_vertex_va(t.BufferLocation, t.SizeInBytes);
+        v = &t;
+    }
     ID3D12GraphicsCommandList_IASetIndexBuffer((ID3D12GraphicsCommandList *)vs_real(obj), v);
 }
-static _Thread_local D3D12_VERTEX_BUFFER_VIEW last_vb_title, last_vb_backend;
 static void WINAPI list_ia_set_vertex_buffers(void *obj, UINT first, UINT n, const D3D12_VERTEX_BUFFER_VIEW *v) {
     D3D12_VERTEX_BUFFER_VIEW t[32];
-    if (v && n && first == 0) last_vb_title = v[0];
+    if (n && first == 0) draw_state(obj)->vb_title = v ? v[0] : (D3D12_VERTEX_BUFFER_VIEW){0};
     if (v && n <= 32) {
         for (UINT i = 0; i < n; i++) {
             t[i] = v[i];
             t[i].BufferLocation = mem_translate_vertex_va(t[i].BufferLocation, t[i].SizeInBytes);
         }
         v = t;
-        if (n && first == 0) last_vb_backend = t[0];
     }
+    if (n && first == 0) draw_state(obj)->vb_backend = v ? v[0] : (D3D12_VERTEX_BUFFER_VIEW){0};
     ID3D12GraphicsCommandList_IASetVertexBuffers((ID3D12GraphicsCommandList *)vs_real(obj), first, n, v);
 }
 
-static _Thread_local void *rectlist_list; /* list whose current topology is RECTLIST */
 static void WINAPI list_ia_set_topology(void *obj, D3D12_PRIMITIVE_TOPOLOGY topology) {
-    if (topology == 0x11) rectlist_list = obj;
-    else if (rectlist_list == obj) rectlist_list = NULL;
+    draw_state(obj)->rectlist = topology == 0x11;
     if (topology == 0x11) {
         static volatile LONG calls;
         if (InterlockedIncrement(&calls) == 1)
@@ -553,7 +571,7 @@ static ULONG WINAPI list_release(void *obj) {
 }
 
 static void *wrap_list(void *real, int type) {
-    void *l = vs_xobj_new("d3d12_xs.dll", list_type_name(type), real, 26, LIST_BODY);
+    void *l = vs_xobj_new("d3d12_xs.dll", list_type_name(type), real, 26, LIST_BODY + sizeof(list_draw_state));
     if (l) {
         disable_inline_recording(l);
         vs_xmeta *m = vs_meta(l);
@@ -667,8 +685,7 @@ static HRESULT WINAPI dev_create_list_x(void *obj, const uint8_t *desc, void *al
 /* ---- Unidentified Xbox device methods: dump arguments ------------------- */
 /* Device +0x230 (slot 70): CreateShaderResourceViewX(resourceDesc, srvDescX, handle).
  * srvDescX = desktop D3D12_SHADER_RESOURCE_VIEW_DESC (40 B) + u64 GPU VA at +40
- * (observed: raw R32_TYPELESS buffer view over the 182 MB title buffer).
- * The VA is resolved to the backend resource created at that address. */
+ * A texture view of title memory can precede any explicit resource creation. */
 static void WINAPI dev_create_srv_x(void *obj, const D3D12_RESOURCE_DESC *rdesc, const uint8_t *srvx,
                                     D3D12_CPU_DESCRIPTOR_HANDLE h) {
     D3D12_SHADER_RESOURCE_VIEW_DESC d;
@@ -676,12 +693,20 @@ static void WINAPI dev_create_srv_x(void *obj, const D3D12_RESOURCE_DESC *rdesc,
     memcpy(&d, srvx, sizeof d);
     memcpy(&va, srvx + sizeof d, sizeof va);
     uint64_t base = 0;
-    ID3D12Resource *res = mem_resource_at(va, &base);
+    BOOL buffer = d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER ||
+                  d.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN;
+    ID3D12Resource *res = buffer ? mem_resource_at(va, &base) : mem_texture_at(va);
+    if (!res && !buffer) res = mem_materialize_texture(obj, va, rdesc);
     if (!res) {
         static volatile LONG n;
-        if (InterlockedIncrement(&n) <= 8)
-            vs_log("d3d12_xs: CreateShaderResourceViewX: no resource at va %#llx (dim %d)", (unsigned long long)va,
-                   d.ViewDimension);
+        if (InterlockedIncrement(&n) <= 8) {
+            D3D12_RESOURCE_DESC resource = {0};
+            if (rdesc) ReadProcessMemory(GetCurrentProcess(), rdesc, &resource, sizeof resource, NULL);
+            vs_log("d3d12_xs: CreateShaderResourceViewX: no resource at VA %#llx (view %d fmt %d, resource %d %llux%u "
+                   "fmt %d samples %u layout %#x, caller %p)", (unsigned long long)va, d.ViewDimension, d.Format,
+                   resource.Dimension, (unsigned long long)resource.Width, resource.Height, resource.Format,
+                   resource.SampleDesc.Count, resource.Layout, __builtin_return_address(0));
+        }
         return;
     }
     if (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && va > base) {
@@ -766,9 +791,9 @@ static void *placeholder_pso(const char *kind, const void *code, size_t len) {
     m->def_ret = S_OK;
     static volatile LONG n;
     LONG k = InterlockedIncrement(&n);
-    if (vs_should_log(k))
+    if (vs_should_log(k) && code && len)
         vs_log("d3d12_xs: UNTRANSLATED %s pipeline #%ld (shader %zu B, fnv %016llx): work using it is skipped",
-               kind, k, len, (unsigned long long)(code && len ? fnv1a(code, len) : 0));
+               kind, k, len, (unsigned long long)fnv1a(code, len));
     return p;
 }
 
@@ -1001,17 +1026,6 @@ static HRESULT WINAPI dev_create_pso_x55(void *obj, void *base, UINT count, cons
  * desc layout not yet confirmed (graphics PSO with native shaders): placeholder. */
 /* Xbox native pipelines (device slots 57 / 67). Layout probe: logs the caller,
  * the descriptor and the blocks it points to (first calls only). */
-static _Thread_local int xnative_last_slot;
-static _Thread_local uint32_t xnative_last_serial;
-static _Thread_local ID3D12PipelineState *xbound86; /* backend PSO of a bound slot-86 pipeline */
-/* Render-target formats last bound on this thread's list (slot-57 pipelines
- * are created per format set at draw time) and the backend PSO bound for it. */
-static _Thread_local struct {
-    void *list;
-    UINT n;
-    DXGI_FORMAT rtv[8], dsv;
-    ID3D12PipelineState *bound;
-} xrt;
 static void hexlog_all(const char *what, const void *p, size_t n) {
     char tag[64];
     for (size_t o = 0; o < n; o += 64) {
@@ -1023,8 +1037,8 @@ static void hex16(const uint8_t d[16], char out[33]) {
     for (int i = 0; i < 16; i++) snprintf(out + 2 * i, 3, "%02x", d[i]);
 }
 /* First draw of each distinct slot-57 PSO into the present target: what it is. */
-static void xnative_describe_present_draw(void) {
-    uint32_t k = xnative_last_serial;
+static void xnative_describe_present_draw(void *obj) {
+    uint32_t k = draw_state(obj)->native_serial;
     static volatile LONG seen[NGFX_MAX / 32];
     const uint64_t *q = ngfx_desc(k);
     if (!q || (InterlockedOr(&seen[k / 32], 1L << (k % 32)) & (1L << (k % 32)))) return;
@@ -1072,8 +1086,12 @@ static HRESULT native_pso(ID3D12Device *dev, int slot, const void *d, void **out
         return S_OK;
     }
     LONG k = InterlockedIncrement(&xnative_failed[slot == 57]);
-    if (vs_should_log(k))
-        vs_log("d3d12_xs: native PSO slot %d placeholder #%ld [translated %ld]", slot, k, (long)xnative_made[slot == 57]);
+    if (vs_should_log(k)) {
+        if (slot == 57)
+            vs_log("d3d12_xs: native graphics PSO #%ld registered for draw-time translation", k);
+        else
+            vs_log("d3d12_xs: native PSO slot 67 placeholder #%ld [translated %ld]", k, (long)xnative_made[0]);
+    }
     *out = placeholder_pso(slot == 67 ? "native(+0x218)" : "native(+0x1c8)", NULL, 0);
     /* flags: slot | placeholder serial << 8; the reason is kept for bind diagnostics. */
     if (*out) vs_meta(*out)->flags = (uint64_t)slot | (uint64_t)k << 8;
@@ -1143,7 +1161,11 @@ static HRESULT WINAPI dev_create_graphics_pso(void *obj, const D3D12_GRAPHICS_PI
 static void WINAPI list_set_pso(void *obj, void *pso) {
     vs_xmeta *m = vs_meta(obj);
     m->flags &= ~(LIST_FLAG_GRAPHICS_PSO | LIST_FLAG_NATIVE57);
-    if (xrt.list == obj) xrt.bound = NULL;
+    list_draw_state *state = draw_state(obj);
+    state->native_bound = NULL;
+    state->native_slot = 0;
+    state->native_serial = 0;
+    state->slot86 = NULL;
     vkx_graphics_set_pso(obj, NULL);
     /* The separate vkexec compute PSOs only run through list_dispatch. */
     if (vkx_is_pso(pso)) {
@@ -1158,8 +1180,8 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
         m->flags |= LIST_FLAG_UNTRANSLATED_PSO;
         int ns = (int)(vs_meta(pso)->flags & 0xff);
         uint32_t serial = (uint32_t)(vs_meta(pso)->flags >> 8);
-        xnative_last_slot = ns;
-        xnative_last_serial = ns == 57 ? serial : 0;
+        state->native_slot = ns;
+        state->native_serial = ns == 57 ? serial : 0;
         if (ns == 57) m->flags |= LIST_FLAG_NATIVE57;
         if (ns == 57 || ns == 67) {
             LONG k = InterlockedIncrement(&xnative_binds[ns == 57]);
@@ -1176,11 +1198,9 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
         }
         return;
     }
-    xnative_last_slot = 0;
     m->flags &= ~LIST_FLAG_UNTRANSLATED_PSO;
-    xbound86 = NULL;
     if (is_graphics_pso(pso)) {
-        xbound86 = vs_real(pso);
+        state->slot86 = vs_real(pso);
         static volatile LONG binds;
         VS_LOG_ONCE_PER_POW2(binds, "d3d12_xs: slot 86 graphics PSO bind (list=%p)", obj);
         m->flags |= LIST_FLAG_GRAPHICS_PSO;
@@ -1189,8 +1209,8 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
     }
     ID3D12GraphicsCommandList_SetPipelineState((ID3D12GraphicsCommandList *)m->real, pso);
 }
-static void xnative_count(int draw) {
-    int ns = xnative_last_slot;
+static void xnative_count(void *obj, int draw) {
+    int ns = draw_state(obj)->native_slot;
     if (ns != 57 && ns != 67) return;
     volatile LONG *c = draw ? &xnative_draw[ns == 57] : &xnative_dispatch[ns == 57];
     LONG k = InterlockedIncrement(c);
@@ -1210,16 +1230,16 @@ static int skip_draw(void *obj) {
     int k = (f & LIST_FLAG_NATIVE57) ? (skip ? ST_DRAW57_SKIP : ST_DRAW57)
           : (f & LIST_FLAG_GRAPHICS_PSO) ? (skip ? ST_DRAW86_SKIP : ST_DRAW86)
           : !skip ? ST_DRAW_BACKEND
-          : xnative_last_slot == PH_KIND_STREAM ? ST_DRAW_PH_STREAM
-          : xnative_last_slot == PH_KIND_MESH ? ST_DRAW_PH_MESH : ST_DRAW_PH_OTHER;
+          : draw_state(obj)->native_slot == PH_KIND_STREAM ? ST_DRAW_PH_STREAM
+          : draw_state(obj)->native_slot == PH_KIND_MESH ? ST_DRAW_PH_MESH : ST_DRAW_PH_OTHER;
     InterlockedIncrement(&st[k]);
     if (vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT) {
         static volatile LONG done, skipped;
         LONG k = InterlockedIncrement(skip ? &skipped : &done);
-        if (skip && xnative_last_slot == 57) xnative_describe_present_draw();
+        if (skip && draw_state(obj)->native_slot == 57) xnative_describe_present_draw(obj);
         if (vs_should_log(k))
             vs_log("d3d12_xs: draw into present target %s #%ld (native slot %d, slot86=%d)", skip ? "SKIPPED" : "executed", k,
-                   (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) ? xnative_last_slot : 0,
+                   (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) ? draw_state(obj)->native_slot : 0,
                    !!(vs_meta(obj)->flags & LIST_FLAG_GRAPHICS_PSO));
     }
     return skip;
@@ -1228,24 +1248,22 @@ static int skip_draw(void *obj) {
  * targets and bind it through the slot-86 hybrid path (vkexec.c graphics). */
 static void native57_prepare_draw(void *obj) {
     vs_xmeta *m = vs_meta(obj);
-    UINT n = xrt.list == obj ? xrt.n : 0;
-    DXGI_FORMAT none[8] = {0};
+    list_draw_state *state = draw_state(obj);
     const char *why = "";
-    ID3D12PipelineState *pso = ngfx_resolve(xnative_last_serial, n, xrt.list == obj ? xrt.rtv : none,
-                                            xrt.list == obj ? xrt.dsv : DXGI_FORMAT_UNKNOWN, &why);
+    ID3D12PipelineState *pso = ngfx_resolve(state->native_serial, state->num_rtvs, state->rtv, state->dsv, &why);
     if (!pso) {
         m->flags |= LIST_FLAG_UNTRANSLATED_PSO;
-        uint32_t k = xnative_last_serial;
+        uint32_t k = state->native_serial;
         static volatile LONG seen[NGFX_MAX / 32], distinct;
         if (k < NGFX_MAX && !(InterlockedOr(&seen[k / 32], 1L << (k % 32)) & (1L << (k % 32))) &&
             InterlockedIncrement(&distinct) <= 64)
             vs_log("d3d12_xs: native graphics PSO #%u not drawable: %s", k, why);
         return;
     }
-    if (xrt.list != obj || xrt.bound != pso) {
+    if (state->native_bound != pso) {
         vkx_graphics_set_pso(obj, pso);
         ID3D12GraphicsCommandList_SetPipelineState((ID3D12GraphicsCommandList *)m->real, pso);
-        if (xrt.list == obj) xrt.bound = pso;
+        state->native_bound = pso;
     }
     m->flags &= ~LIST_FLAG_UNTRANSLATED_PSO;
     m->flags |= LIST_FLAG_GRAPHICS_PSO;
@@ -1269,7 +1287,7 @@ static int skip_draw_native(void *obj) {
 static int skip_draw_inner(void *obj) {
     static volatile LONG submitted, skipped;
     if (vs_meta(obj)->flags & LIST_FLAG_NATIVE57) native57_prepare_draw(obj);
-    if (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) xnative_count(1);
+    if (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) xnative_count(obj, 1);
     const int trace = GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0) != 0;
     if (skip_work(obj) || !vkx_graphics_begin(obj, vs_real(obj))) {
         LONG n = InterlockedIncrement(&skipped);
@@ -1287,10 +1305,10 @@ static void trace_present_draw(void *obj, const char *kind, UINT count, UINT fir
     if (!(vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT) || !GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0)) return;
     static volatile LONG n;
     if (InterlockedIncrement(&n) > 4) return;
-    const D3D12_VERTEX_BUFFER_VIEW *t = &last_vb_title;
+    const D3D12_VERTEX_BUFFER_VIEW *t = &draw_state(obj)->vb_title;
     vs_log("d3d12_xs: present draw %s count %u first %u: VB title %#llx (%u B, stride %u) -> backend %#llx", kind, count,
            first, (unsigned long long)t->BufferLocation, t->SizeInBytes, t->StrideInBytes,
-           (unsigned long long)last_vb_backend.BufferLocation);
+           (unsigned long long)draw_state(obj)->vb_backend.BufferLocation);
     MEMORY_BASIC_INFORMATION mbi;
     const float *f = (const float *)(uintptr_t)(t->BufferLocation + (uint64_t)first * t->StrideInBytes);
     if (t->BufferLocation && VirtualQuery(f, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT)
@@ -1301,11 +1319,12 @@ static void trace_present_draw(void *obj, const char *kind, UINT count, UINT fir
  * slot-57 and slot-86 pipelines; else they stay degraded to one triangle. */
 static int rectlist_draw(void *obj, const D3D12_INDEX_BUFFER_VIEW *ib, UINT count, UINT first, INT base, UINT inst,
                          UINT first_inst) {
-    if (rectlist_list != obj) return 0;
+    list_draw_state *state = draw_state(obj);
+    if (!state->rectlist) return 0;
     uint64_t f = vs_meta(obj)->flags;
     D3D12_VERTEX_BUFFER_VIEW rect;
-    UINT n = (f & LIST_FLAG_NATIVE57) ? ngfx_expand_rects(xnative_last_serial, &last_vb_title, ib, count, first, base, &rect)
-           : (f & LIST_FLAG_GRAPHICS_PSO) ? ngfx_expand_rects_pso(xbound86, &last_vb_title, ib, count, first, base, &rect)
+    UINT n = (f & LIST_FLAG_NATIVE57) ? ngfx_expand_rects(state->native_serial, &state->vb_title, ib, count, first, base, &rect)
+           : (f & LIST_FLAG_GRAPHICS_PSO) ? ngfx_expand_rects_pso(state->slot86, &state->vb_title, ib, count, first, base, &rect)
            : 0;
     static volatile LONG done, failed;
     if (!n) {
@@ -1318,7 +1337,7 @@ static int rectlist_draw(void *obj, const D3D12_INDEX_BUFFER_VIEW *ib, UINT coun
     ID3D12GraphicsCommandList *real = (ID3D12GraphicsCommandList *)vs_real(obj);
     ID3D12GraphicsCommandList_IASetVertexBuffers(real, 0, 1, &rect);
     ID3D12GraphicsCommandList_DrawInstanced(real, n, inst, 0, first_inst);
-    ID3D12GraphicsCommandList_IASetVertexBuffers(real, 0, 1, &last_vb_backend);
+    ID3D12GraphicsCommandList_IASetVertexBuffers(real, 0, 1, &state->vb_backend);
     vkx_graphics_end(obj, real);
     LONG k = InterlockedIncrement(&done);
     if (vs_should_log(k))
@@ -1335,7 +1354,7 @@ static void WINAPI list_draw(void *obj, UINT a, UINT b, UINT c, UINT d) {
 static void WINAPI list_draw_indexed(void *obj, UINT a, UINT b, UINT c, INT d, UINT e) {
     trace_present_draw(obj, "DrawIndexedInstanced", a, (UINT)d);
     if (skip_draw(obj)) return;
-    if (rectlist_draw(obj, &last_ib_title, a, c, d, b, e)) return;
+    if (rectlist_draw(obj, &draw_state(obj)->ib, a, c, d, b, e)) return;
     ID3D12GraphicsCommandList_DrawIndexedInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d, e);
     vkx_graphics_end(obj, vs_real(obj));
 }
@@ -1344,12 +1363,12 @@ static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
         InterlockedIncrement(&st[vkx_dispatch(obj, vs_real(obj), x, y, z) ? ST_DISP_RDNA2 : ST_DISP_RDNA2_SKIP]);
         return;
     }
-    if (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) xnative_count(0);
+    if (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) xnative_count(obj, 0);
     if (!skip_work(obj)) {
         InterlockedIncrement(&st[ST_DISP_BACKEND]);
         ID3D12GraphicsCommandList_Dispatch((ID3D12GraphicsCommandList *)vs_real(obj), x, y, z);
     } else {
-        InterlockedIncrement(&st[xnative_last_slot == 67 ? ST_DISP_PH67 : ST_DISP_PH_OTHER]);
+        InterlockedIncrement(&st[draw_state(obj)->native_slot == 67 ? ST_DISP_PH67 : ST_DISP_PH_OTHER]);
     }
 }
 void d3d12_xs_stats(void) {
@@ -1372,7 +1391,7 @@ static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *arg
         unsupported = FAILED(ID3D12CommandSignature_GetPrivateData((ID3D12CommandSignature *)sig,
                              &draw_only_signature_key, &size, &draw_only)) || !draw_only;
     }
-    if (rectlist_list == obj) {
+    if (draw_state(obj)->rectlist) {
         static volatile LONG k;
         VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: RECTLIST ExecuteIndirect #%ld: not expanded (one triangle per rectangle)", k);
     }
@@ -1494,12 +1513,12 @@ static void WINAPI list_om_set_render_targets(void *obj, UINT n, const D3D12_CPU
         r[i].ptr = (SIZE_T)desc_resolve_cpu(single ? rtv[0].ptr + (SIZE_T)i * 32 : rtv[i].ptr);
     if (dsv) d.ptr = (SIZE_T)desc_resolve_cpu(dsv->ptr);
     vs_meta(obj)->flags &= ~LIST_FLAG_PRESENT_RT;
-    xrt.list = obj;
-    xrt.n = n < 8 ? n : 8;
-    xrt.bound = NULL;
+    list_draw_state *state = draw_state(obj);
+    state->num_rtvs = n < 8 ? n : 8;
+    state->native_bound = NULL;
     for (UINT i = 0; i < 8; i++)
-        xrt.rtv[i] = i < xrt.n ? (DXGI_FORMAT)desc_format_of_cpu(single ? rtv[0].ptr + (SIZE_T)i * 32 : rtv[i].ptr) : 0;
-    xrt.dsv = dsv ? (DXGI_FORMAT)desc_format_of_cpu(dsv->ptr) : DXGI_FORMAT_UNKNOWN;
+        state->rtv[i] = i < state->num_rtvs ? (DXGI_FORMAT)desc_format_of_cpu(single ? rtv[0].ptr + (SIZE_T)i * 32 : rtv[i].ptr) : 0;
+    state->dsv = dsv ? (DXGI_FORMAT)desc_format_of_cpu(dsv->ptr) : DXGI_FORMAT_UNKNOWN;
     for (UINT i = 0; i < n && i < 8; i++) {
         void *res = desc_resource_of_cpu(single ? rtv[0].ptr + (SIZE_T)i * 32 : rtv[i].ptr);
         if (present_is_source(res)) {

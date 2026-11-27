@@ -78,6 +78,7 @@ int desc_rec_id(const void *p, uint32_t *id);
 int desc_shader_visible_deltas(uint64_t *out, int max);
 void d3d12_xs_stats(void);
 ID3D12Resource *mem_texture_at(uint64_t va);
+ID3D12Resource *mem_materialize_texture(void *device, uint64_t va, const D3D12_RESOURCE_DESC *desc);
 void desc_log_views_of(void *res);
 /* Resources the title has presented (present.c), for target tracing. */
 int present_is_source(const void *res);

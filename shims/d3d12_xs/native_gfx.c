@@ -23,7 +23,8 @@ typedef struct {
     uint64_t q[13];
     /* Creation-time copies: the blocks the descriptor points to are reused
      * by the title after the call (the code itself stays resident). */
-    uint8_t state[0x200], iface[0xbc];
+    uint8_t state[0x200];
+    uint8_t *iface;
     uint32_t state_len;
     uint8_t digest[2][16]; /* [0] VS, [1] PS */
     int has[2];
@@ -101,7 +102,10 @@ void ngfx_record(ID3D12Device *dev, uint32_t serial, const uint64_t q[13]) {
         memcpy(g->state, (const void *)(uintptr_t)q[1], (size_t)q[2]);
         g->state_len = (uint32_t)q[2];
     }
-    if (q[3] && q[4] == sizeof g->iface) memcpy(g->iface, (const void *)(uintptr_t)q[3], sizeof g->iface);
+    if (q[3] && q[4] >= 0x50 && q[4] <= 0x50 + 16 * (4 + 31 + 24)) {
+        g->iface = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)q[4]);
+        if (g->iface) memcpy(g->iface, (const void *)(uintptr_t)q[3], (SIZE_T)q[4]);
+    }
     if (g->state_len && GetEnvironmentVariableA("VISPOT_NATIVE_STATE_DUMP", NULL, 0)) {
         /* RE aid: each distinct register block once (title metadata, no code). */
         static uint64_t seen[1024];
@@ -229,7 +233,7 @@ int ngfx_decode_state(const uint32_t *st, uint32_t len, D3D12_RASTERIZER_DESC *r
     return 1;
 }
 
-/* Interface block (0xbc): u32 count at +0x4c, then per element
+/* Interface block: u32 count at +0x4c, then per element
  * {u32 name length (with NUL), name, u32 semantic index, format, slot,
  * byte offset, slot class, step rate} (unaligned). */
 int ngfx_decode_input(const uint8_t *b, size_t n, D3D12_INPUT_ELEMENT_DESC *el, char names[][32], UINT max, UINT *count) {
@@ -274,9 +278,9 @@ static int prepare(ngfx *g) {
             return 0;
         }
     }
-    if (g->q[4] != sizeof g->iface || !ngfx_decode_input(g->iface, sizeof g->iface, g->el, g->names, 16, &g->nel)) {
-        snprintf(g->why, sizeof g->why, "input layout block not decoded");
-        if (GetEnvironmentVariableA("VISPOT_NATIVE_PROBE", NULL, 0) && g->q[4] == sizeof g->iface) {
+    if (!g->iface || !ngfx_decode_input(g->iface, (size_t)g->q[4], g->el, g->names, 16, &g->nel)) {
+        snprintf(g->why, sizeof g->why, "input layout block not decoded (%llu bytes)", (unsigned long long)g->q[4]);
+        if (GetEnvironmentVariableA("VISPOT_NATIVE_PROBE", NULL, 0) && g->iface) {
             const uint8_t *b = g->iface;
             for (size_t o = 0; o < g->q[4]; o += 32) {
                 char line[3 * 32 + 1];
@@ -449,6 +453,20 @@ static int committed(const void *p, uint64_t n) {
     return 1;
 }
 
+/* Reserve a contiguous aligned span. Wrapping must advance the shared cursor
+ * past the tail padding because different draws reserve different sizes. */
+static uint64_t rect_reserve(uint64_t bytes) {
+    LONG64 cursor = InterlockedCompareExchange64(&rect_next, 0, 0);
+    for (;;) {
+        uint64_t start = (uint64_t)cursor % RECT_RING_BYTES;
+        uint64_t padding = start + bytes > RECT_RING_BYTES ? RECT_RING_BYTES - start : 0;
+        LONG64 next = cursor + (LONG64)(padding + bytes);
+        LONG64 previous = InterlockedCompareExchange64(&rect_next, next, cursor);
+        if (previous == cursor) return padding ? 0 : start;
+        cursor = previous;
+    }
+}
+
 UINT ngfx_rect_expand(const ngfx_rect_attr *attr, UINT nattr, const D3D12_VERTEX_BUFFER_VIEW *vb,
                       const D3D12_INDEX_BUFFER_VIEW *ib, UINT count, UINT first, INT base_vertex,
                       D3D12_VERTEX_BUFFER_VIEW *out) {
@@ -465,7 +483,7 @@ UINT ngfx_rect_expand(const ngfx_rect_attr *attr, UINT nattr, const D3D12_VERTEX
     if (ib) {
         isz = ib->Format == DXGI_FORMAT_R16_UINT ? 2 : ib->Format == DXGI_FORMAT_R32_UINT ? 4 : 0;
         idx = (const uint8_t *)(uintptr_t)ib->BufferLocation;
-        if (!isz || !idx || (uint64_t)(first + 3 * rects) * isz > ib->SizeInBytes ||
+        if (!isz || !idx || ((uint64_t)first + 3ull * rects) * isz > ib->SizeInBytes ||
             !committed(idx + (uint64_t)first * isz, (uint64_t)3 * rects * isz))
             return 0;
     } else if ((uint64_t)first + 3 * rects > nverts) {
@@ -473,9 +491,7 @@ UINT ngfx_rect_expand(const ngfx_rect_attr *attr, UINT nattr, const D3D12_VERTEX
     }
     if (!rect_ring_ready()) return 0;
     uint64_t step = (need + 255) & ~255ull;
-    uint64_t at = (uint64_t)InterlockedAdd64(&rect_next, (LONG64)step) - step;
-    at %= RECT_RING_BYTES - need;
-    at &= ~255ull;
+    uint64_t at = rect_reserve(step);
     uint8_t *dst = rect_map + at;
     for (UINT r = 0; r < rects; r++) {
         const uint8_t *v[3];

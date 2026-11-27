@@ -35,7 +35,12 @@ typedef struct {
     ID3D12Heap *heap;
     ID3D12Resource *implicit;
 } heap_ent;
-typedef struct { uint64_t va, size, gpu; ID3D12Resource *res; int buffer; } range_ent;
+typedef struct {
+    uint64_t va, size, gpu;
+    ID3D12Resource *res;
+    int buffer;
+    uint64_t buffer_end; /* highest exclusive buffer end at or before this entry */
+} range_ent;
 /* Placed buffers whose title offset is not 64 KiB aligned start `delta` bytes
  * early in the backend; resource-relative offsets are shifted by it. */
 #define MAX_DELTAS 4096
@@ -97,12 +102,27 @@ static heap_ent *heap_for(const uint8_t *va, uint64_t size) {
     return &heaps[nheaps++];
 }
 
+/* Caller holds lock. Keep the predecessor search bounded when another
+ * placement lies inside a larger buffer's title-VA interval. */
+static void update_buffer_ends(unsigned first) {
+    uint64_t end = first ? ranges[first - 1].buffer_end : 0;
+    for (unsigned i = first; i < nranges; ++i) {
+        range_ent *r = &ranges[i];
+        if (r->buffer) {
+            uint64_t limit = r->size > UINT64_MAX - r->va ? UINT64_MAX : r->va + r->size;
+            if (limit > end) end = limit;
+        }
+        r->buffer_end = end;
+    }
+}
+
 static void add_range(uint64_t va, uint64_t size, uint64_t gpu, ID3D12Resource *res, int buffer) {
     if (nranges >= MAX_RANGES) return;
     unsigned i = nranges;
     while (i > 0 && ranges[i - 1].va > va) { ranges[i] = ranges[i - 1]; i--; }
-    ranges[i] = (range_ent){va, size, gpu, res, buffer};
+    ranges[i] = (range_ent){.va = va, .size = size, .gpu = gpu, .res = res, .buffer = buffer};
     nranges++;
+    update_buffer_ends(i);
 }
 
 /* Caller holds lock. */
@@ -119,8 +139,14 @@ static uint64_t translate_buffer_range(uint64_t va, uint64_t size) {
     AcquireSRWLockShared(&lock);
     const range_ent *r = range_at_or_before(va);
     uint64_t out = va;
-    if (r && r->buffer && size <= r->size && va - r->va <= r->size - size)
-        out = r->gpu + (va - r->va);
+    while (r && va <= r->buffer_end && size <= r->buffer_end - va) {
+        if (r->buffer && size <= r->size && va - r->va <= r->size - size) {
+            out = r->gpu + (va - r->va);
+            break;
+        }
+        if (r == ranges) break;
+        --r;
+    }
     ReleaseSRWLockShared(&lock);
     return out;
 }
@@ -232,6 +258,7 @@ static ULONG release_texture_resource(void *res, BOOL staging) {
             if (ranges[j].res != res) continue;
             --nranges;
             memmove(ranges + j, ranges + j + 1, (nranges - j) * sizeof(*ranges));
+            update_buffer_ends(j);
             break;
         }
     }
@@ -380,9 +407,38 @@ ID3D12Resource *mem_texture_at(uint64_t va) {
     ID3D12Resource *r0 = NULL;
     AcquireSRWLockShared(&lock);
     const range_ent *r = range_at_or_before(va);
-    if (r && r->va == va && !r->buffer) r0 = r->res;
+    while (r && r->va == va) {
+        if (!r->buffer) { r0 = r->res; break; }
+        if (r == ranges) break;
+        --r;
+    }
     ReleaseSRWLockShared(&lock);
     return r0;
+}
+
+ID3D12Resource *mem_materialize_texture(void *device, uint64_t va, const D3D12_RESOURCE_DESC *desc) {
+    MEMORY_BASIC_INFORMATION mbi;
+    D3D12_RESOURCE_DESC d;
+    if (!va || !desc || !ReadProcessMemory(GetCurrentProcess(), desc, &d, sizeof d, NULL) ||
+        d.Dimension < D3D12_RESOURCE_DIMENSION_TEXTURE1D || d.Dimension > D3D12_RESOURCE_DIMENSION_TEXTURE3D ||
+        !d.Width || !d.Height || !d.DepthOrArraySize || d.Format == DXGI_FORMAT_UNKNOWN ||
+        d.SampleDesc.Count != 1 || !VirtualQuery((const void *)(uintptr_t)va, &mbi, sizeof mbi) ||
+        mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        return NULL;
+
+    static SRWLOCK view_lock = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&view_lock);
+    ID3D12Resource *res = mem_texture_at(va);
+    if (!res) {
+        /* VA-only SRVs have no title resource object. Keep the placement's
+         * creation reference because the title can copy its descriptor bytes. */
+        void *resource = NULL;
+        if (SUCCEEDED(dev_create_placed_resource_x(device, va, &d, D3D12_RESOURCE_STATE_COMMON,
+                                                  NULL, &IID_ID3D12Resource, &resource)))
+            res = resource;
+    }
+    ReleaseSRWLockExclusive(&view_lock);
+    return res;
 }
 
 ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base) {
