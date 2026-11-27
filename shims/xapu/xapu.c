@@ -22,4 +22,9 @@ __declspec(dllexport) HRESULT WINAPI XApuConnect(uint64_t *a, uint64_t *b, uint6
 VS_STUB("xapu.dll", XApuDisconnect, VS_E_NOTIMPL)
 VS_STUB("xapu.dll", XApuEnqueueCommand, VS_E_NOTIMPL)
 VS_STUB("xapu.dll", XApuDequeueResult, VS_E_NOTIMPL)
-VS_STUB("xapu.dll", XApuGetResultCount, VS_E_NOTIMPL)
+
+/* The caller uses this return value directly as a count. The software-only
+ * channel has no pending APU results. */
+__declspec(dllexport) UINT WINAPI XApuGetResultCount(uint64_t handle, UINT flags) {
+    return 0;
+}
