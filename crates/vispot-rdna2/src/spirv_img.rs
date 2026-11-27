@@ -51,8 +51,12 @@ fn deriv_count(d: ImageDim) -> u32 {
 
 impl<'a> E<'a> {
     /// Bindless array variable for `kind` (created on first use).
-    fn image_array(&mut self, kind: ImageKind) -> R<(Word, Word)> {
-        if let Some(&v) = self.img_vars.get(&kind) {
+    fn image_array(
+        &mut self,
+        kind: ImageKind,
+        descriptor: Option<vkd3d::Descriptor>,
+    ) -> R<(Word, Word)> {
+        if let Some(&v) = self.img_vars.get(&(kind, descriptor)) {
             return Ok(v);
         }
         let (dim, arrayed) = spv_dim(kind.dim);
@@ -79,23 +83,28 @@ impl<'a> E<'a> {
         }
         let ra = self.b.type_runtime_array(it);
         let p = self.b.type_pointer(None, StorageClass::UniformConstant, ra);
-        let id = self.b.id();
-        let inst = SInst::new(
-            Op::Variable,
-            Some(p),
-            Some(id),
-            vec![SOp::StorageClass(StorageClass::UniformConstant)],
-        );
-        self.b.module_mut().types_global_values.push(inst);
-        let (set, binding) = abi::image_binding(kind);
-        self.b
-            .decorate(id, Decoration::DescriptorSet, [SOp::LiteralBit32(set)]);
-        self.b
-            .decorate(id, Decoration::Binding, [SOp::LiteralBit32(binding)]);
+        let id = if let Some(descriptor) = descriptor {
+            self.vkd3d_variable(p, StorageClass::UniformConstant, descriptor)
+        } else {
+            let id = self.b.id();
+            let inst = SInst::new(
+                Op::Variable,
+                Some(p),
+                Some(id),
+                vec![SOp::StorageClass(StorageClass::UniformConstant)],
+            );
+            self.b.module_mut().types_global_values.push(inst);
+            let (set, binding) = abi::image_binding(kind);
+            self.b
+                .decorate(id, Decoration::DescriptorSet, [SOp::LiteralBit32(set)]);
+            self.b
+                .decorate(id, Decoration::Binding, [SOp::LiteralBit32(binding)]);
+            id
+        };
         if kind.storage {
             self.b.decorate(id, Decoration::Coherent, []);
         }
-        self.img_vars.insert(kind, (id, it));
+        self.img_vars.insert((kind, descriptor), (id, it));
         Ok((id, it))
     }
 
@@ -123,19 +132,33 @@ impl<'a> E<'a> {
     }
 
     /// Loads image `kind` at bindless `index`.
-    fn load_image(&mut self, kind: ImageKind, index: Word) -> R<(Word, Word)> {
-        let (var, it) = self.image_array(kind)?;
+    fn load_image(
+        &mut self,
+        kind: ImageKind,
+        index: Word,
+        descriptor: Option<vkd3d::Descriptor>,
+    ) -> R<(Word, Word)> {
+        let (var, it) = self.image_array(kind, descriptor)?;
         let p = self.b.type_pointer(None, StorageClass::UniformConstant, it);
         let ip = self.b.access_chain(p, None, var, [index]).map_err(berr)?;
         if kind.storage {
+            if descriptor.is_some() {
+                self.vkd3d_nonuniform(ip, Capability::StorageImageArrayNonUniformIndexing);
+            }
             return Ok((ip, it));
         }
         let img = self.b.load(it, None, ip, None, vec![]).map_err(berr)?;
+        if descriptor.is_some() {
+            self.vkd3d_nonuniform(img, Capability::SampledImageArrayNonUniformIndexing);
+        }
         Ok((img, it))
     }
 
     /// The sampler for a sample/gather instruction.
     fn sampler_for(&mut self, i: &Instruction, k: usize) -> R<Word> {
+        if self.vkd3d.is_some() {
+            return self.vkd3d_sampler(i, k);
+        }
         let uses = self.uses.get(&k).cloned().unwrap_or_default();
         let su = uses.iter().find(|u| u.role == Role::Sampler);
         if let Some(su) = su
@@ -216,7 +239,17 @@ impl<'a> E<'a> {
         let Operand::Sreg { idx: rs, .. } = regs[rsrc_pos] else {
             return unsup(i, "image resource operand");
         };
-        let index = self.rd_s(rs)?;
+        let (index, descriptor) = if self.vkd3d.is_some() {
+            // Untyped FSSM MIMG loads/stores need a view numeric class. Samples
+            // use float images, and the supported image atomics use R32_UINT.
+            if !sample && n != "image_get_lod" && !atomic {
+                return unsup(i, "image numeric class unavailable in vkd3d layout");
+            }
+            let table = self.vkd3d_image_descriptor(i, k, store || atomic)?;
+            (self.vkd3d_table_index(table, rs)?, Some(table.descriptor))
+        } else {
+            (self.rd_s(rs)?, None)
+        };
         let addr_regs: Vec<Operand> = regs[1..rsrc_pos].to_vec();
         // Address dword reader (packed 16-bit halves when a16).
         let mut cursor = 0usize;
@@ -332,10 +365,13 @@ impl<'a> E<'a> {
                 depth: dref.is_some(),
                 storage: false,
             };
-            let (img, it) = self.load_image(kind, index)?;
+            let (img, it) = self.load_image(kind, index, descriptor)?;
             let smp = self.sampler_for(i, k)?;
             let sit = self.b.type_sampled_image(it);
             let simg = self.b.sampled_image(sit, None, img, smp).map_err(berr)?;
+            if descriptor.is_some() {
+                self.vkd3d_nonuniform(simg, Capability::SampledImageArrayNonUniformIndexing);
+            }
             let fragment = self
                 .gfx
                 .as_ref()
@@ -460,10 +496,13 @@ impl<'a> E<'a> {
                 depth: false,
                 storage: false,
             };
-            let (img, it) = self.load_image(kind, index)?;
+            let (img, it) = self.load_image(kind, index, descriptor)?;
             let smp = self.sampler_for(i, k)?;
             let sit = self.b.type_sampled_image(it);
             let simg = self.b.sampled_image(sit, None, img, smp).map_err(berr)?;
+            if descriptor.is_some() {
+                self.vkd3d_nonuniform(simg, Capability::SampledImageArrayNonUniformIndexing);
+            }
             let v2 = self.t.v2f32;
             let q = self.op(Op::ImageQueryLod, v2, &[simg, coord])?;
             let z = self.fc(0.0);
@@ -546,7 +585,7 @@ impl<'a> E<'a> {
                 depth: false,
                 storage: false,
             };
-            let (img, _) = self.load_image(kind, index)?;
+            let (img, _) = self.load_image(kind, index, descriptor)?;
             let nsz = match idim {
                 ImageDim::D1 => 1,
                 ImageDim::D2 | ImageDim::D1Array | ImageDim::Cube => 2,
@@ -588,7 +627,7 @@ impl<'a> E<'a> {
                 depth: false,
                 storage: true,
             };
-            let (ptr, it) = self.load_image(kind, index)?;
+            let (ptr, it) = self.load_image(kind, index, descriptor)?;
             let xy = ct(self, &coords)?;
             if atomic {
                 let val = self.rd_v(vd as u32)?;
@@ -665,7 +704,7 @@ impl<'a> E<'a> {
                 depth: false,
                 storage: false,
             };
-            let (img, _) = self.load_image(kind, index)?;
+            let (img, _) = self.load_image(kind, index, descriptor)?;
             let vt = match cl {
                 1 => self.t.v4u32,
                 2 => {

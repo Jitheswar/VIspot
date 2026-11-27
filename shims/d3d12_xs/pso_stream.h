@@ -30,4 +30,7 @@ int pso_stream_decode(const void *stream, size_t size, xbox_gfx_pso *out);
 void pso_stream_describe(const xbox_gfx_pso *p, char *buf, size_t n);
 int pso_dxil_has_bitcode(const D3D12_SHADER_BYTECODE *b);
 void pso_stream_to_desktop(const xbox_gfx_pso *p, D3D12_GRAPHICS_PIPELINE_STATE_DESC *d);
+HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
+                                  ID3D12PipelineState **out, const char **why);
+extern const GUID pso_root_blob_key;
 #endif

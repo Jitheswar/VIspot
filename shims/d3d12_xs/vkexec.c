@@ -81,6 +81,7 @@ static struct {
     PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2;
     VK_DEVICE_FNS(DECL_FN)
     int ftz32, subgroup_ctl, full_subgroups;
+    uint32_t vspv_flags;
     uint32_t subgroup_size, max_images;
     UINT inc;
     VkDescriptorSetLayout dsl;
@@ -257,6 +258,34 @@ static void scan_features(const VkPhysicalDeviceFeatures2 *f, int *uab, int *bda
     }
 }
 
+/* Mirror the pinned vkd3d legacy root-layout policy using Vulkan driver IDs. */
+static uint32_t vspv_layout(const VkPhysicalDeviceVulkan12Properties *p12,
+                            const VkPhysicalDeviceFeatures2 *features) {
+    int descriptor_buffer = 0, uniform_uab = 0;
+    for (const VkBaseInStructure *s = features ? (const void *)features->pNext : NULL; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT)
+            descriptor_buffer = ((const VkPhysicalDeviceDescriptorBufferFeaturesEXT *)s)->descriptorBuffer;
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+            const VkPhysicalDeviceVulkan12Features *v = (const void *)s;
+            uniform_uab = v->descriptorBindingUniformBufferUpdateAfterBind && v->shaderUniformBufferArrayNonUniformIndexing;
+        }
+    }
+    const VkDriverId driver = p12->driverID;
+    const int push_cbv = driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY || driver == VK_DRIVER_ID_MESA_NVK ||
+        driver == VK_DRIVER_ID_QUALCOMM_PROPRIETARY || driver == VK_DRIVER_ID_MESA_TURNIP;
+    char config[1024];
+    DWORD n = GetEnvironmentVariableA("VKD3D_CONFIG", config, sizeof config);
+    const int force_raw = n && n < sizeof config && strstr(config, "force_raw_va_cbv");
+    const int raw_cbv = force_raw || !push_cbv;
+    const int table_cbv_ssbo = !descriptor_buffer && (!uniform_uab ||
+        p12->maxPerStageDescriptorUpdateAfterBindUniformBuffers < D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2);
+    return (p12->shaderDenormFlushToZeroFloat32 ? 1u : 0u) | (raw_cbv ? 2u : 0u) | (table_cbv_ssbo ? 4u : 0u) | 8u;
+}
+
+uint32_t vkx_vspv_flags(void) {
+    return g.vspv_flags;
+}
+
 static uint32_t umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
 
 void vkx_init(void *real_device) {
@@ -292,6 +321,7 @@ void vkx_init(void *real_device) {
     g.vkGetPhysicalDeviceProperties2(g.phys, &p);
     const VkPhysicalDeviceFeatures2 *feat = NULL;
     IOP(PFN_IopFeatures, IOP_GET_DEVICE_FEATURES)(g.interop, &feat);
+    g.vspv_flags = p11.subgroupSize == 32 ? vspv_layout(&p12, feat) : 0;
     int uab = 0, bda = 0;
     scan_features(feat, &uab, &bda);
     if (!(p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT)) g.subgroup_ctl = 0;
@@ -776,7 +806,8 @@ void vkx_list_set_pso(void *list, void *pso) {
 static void WINAPI rs_table(void *obj, UINT p, D3D12_GPU_DESCRIPTOR_HANDLE h) {
     lstate *s = list_state(obj, 1);
     if (s && p < MAX_ROOT) s->table[p] = h.ptr;
-    ID3D12GraphicsCommandList_SetComputeRootDescriptorTable((ID3D12GraphicsCommandList *)vs_real(obj), p, h);
+    ID3D12GraphicsCommandList_SetComputeRootDescriptorTable((ID3D12GraphicsCommandList *)vs_real(obj), p,
+                                                            desc_resolve_gpu(h));
 }
 /* Root CBV: the title VA is translated to a backend VA (memory.c) for both
  * the backend and the executor. */

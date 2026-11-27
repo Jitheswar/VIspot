@@ -460,6 +460,167 @@ pub unsafe extern "C" fn vr2_free(m: *mut Vr2Module) {
     }
 }
 
+/// Inflates one packed `shaders.rpf` record payload (raw deflate, the bytes
+/// after the 12-byte `0xdce7` header) into `out` (`unpacked` bytes). Returns 1
+/// on success (a DXBC container of exactly `unpacked` bytes), else 0.
+///
+/// # Safety
+/// `packed` must point to `len` readable bytes and `out` to `unpacked` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_inflate_record(
+    packed: *const u8,
+    len: usize,
+    unpacked: usize,
+    out: *mut u8,
+) -> i32 {
+    if packed.is_null() || out.is_null() {
+        return 0;
+    }
+    let src = unsafe { std::slice::from_raw_parts(packed, len) };
+    let rec = vispot_rdna2::title::PackedRecord {
+        offset: 0,
+        packed: src,
+        unpacked_size: unpacked,
+    };
+    match rec.inflate() {
+        Some(v) => {
+            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), out, v.len()) };
+            1
+        }
+        None => 0,
+    }
+}
+
+/// Builds a DXBC envelope with stage signatures and the VSPV v1 payload.
+fn pack_vspv(c: &Container<'_>, words: &[u32], relocations: &[[u32; 6]]) -> Option<Vec<u8>> {
+    let signatures: Vec<_> = c
+        .chunks
+        .iter()
+        .filter(|ch| {
+            matches!(
+                &ch.fourcc.0,
+                b"ISGN" | b"ISG1" | b"OSGN" | b"OSG1" | b"OSG5"
+            )
+        })
+        .collect();
+    let count = signatures.len() + 1;
+    let mut out = vec![0; 32 + 4 * count];
+    out[..4].copy_from_slice(b"DXBC");
+    out[20..24].copy_from_slice(&1u32.to_le_bytes());
+    out[28..32].copy_from_slice(&(count as u32).to_le_bytes());
+    for (i, ch) in signatures.iter().enumerate() {
+        let offset = u32::try_from(out.len()).ok()?;
+        out[32 + 4 * i..36 + 4 * i].copy_from_slice(&offset.to_le_bytes());
+        out.extend(ch.fourcc.0);
+        out.extend(u32::try_from(ch.data.len()).ok()?.to_le_bytes());
+        out.extend(ch.data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    let offset = u32::try_from(out.len()).ok()?;
+    out[28 + 4 * count..32 + 4 * count].copy_from_slice(&offset.to_le_bytes());
+    out.extend(b"VSPV");
+    let payload_bytes = 4 * (2 + 6 * relocations.len() + words.len());
+    out.extend(u32::try_from(payload_bytes).ok()?.to_le_bytes());
+    out.extend(1u32.to_le_bytes());
+    out.extend(u32::try_from(relocations.len()).ok()?.to_le_bytes());
+    for w in relocations.iter().flatten().chain(words) {
+        out.extend(w.to_le_bytes());
+    }
+    let size = u32::try_from(out.len()).ok()?;
+    out[24..28].copy_from_slice(&size.to_le_bytes());
+    Some(out)
+}
+
+/// Translates a title VS/PS into a VSPV DXBC for the live vkd3d root layout.
+/// The result (if non-null) must be released with `vr2_free_vspv`.
+///
+/// # Safety
+/// Each non-null input must point to its specified length of readable bytes.
+/// `size` must point to a writable `usize`. The VS link and root blob may be
+/// null (length zero); the latter represents an empty root signature.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_translate_vspv(
+    dxbc: *const u8,
+    len: usize,
+    vs_dxbc: *const u8,
+    vs_len: usize,
+    root_dxbc: *const u8,
+    root_len: usize,
+    flags: u32,
+    rt_uint_mask: u32,
+    rt_sint_mask: u32,
+    size: *mut usize,
+) -> *mut u8 {
+    use vispot_rdna2::rts0::RootSignature;
+    use vispot_rdna2::spirv::Vkd3dLayout;
+    if dxbc.is_null() || size.is_null() {
+        set_error("null VSPV argument".into());
+        return std::ptr::null_mut();
+    }
+    unsafe { *size = 0 };
+    let blob = unsafe { std::slice::from_raw_parts(dxbc, len) };
+    let vs = (!vs_dxbc.is_null()).then(|| unsafe { std::slice::from_raw_parts(vs_dxbc, vs_len) });
+    let root =
+        (!root_dxbc.is_null()).then(|| unsafe { std::slice::from_raw_parts(root_dxbc, root_len) });
+    let result = std::panic::catch_unwind(|| -> Result<_, String> {
+        let c = Container::parse(blob).map_err(|e| e.to_string())?;
+        let root = if let Some(bytes) = root {
+            let rs_dxbc = Container::parse(bytes).map_err(|e| e.to_string())?;
+            let rts0 = rs_dxbc.chunk(FourCC::RTS0).ok_or("root blob has no RTS0")?;
+            RootSignature::parse(rts0.data).map_err(|e| e.to_string())?
+        } else {
+            RootSignature {
+                version: 1,
+                flags: 0,
+                parameters: vec![],
+                static_samplers: vec![],
+            }
+        };
+        let opts = EmitOptions {
+            ftz32: flags & 1 != 0,
+            rt_uint: rt_uint_mask as u8,
+            rt_sint: rt_sint_mask as u8,
+        };
+        let layout = Vkd3dLayout {
+            raw_cbv: flags & 2 != 0,
+            table_cbv_ssbo: flags & 4 != 0,
+        };
+        let (stage, relocations) =
+            vispot_rdna2::translator::translate_graphics_vkd3d(blob, vs, opts, &root, layout)
+                .map_err(|e| e.to_string())?;
+        pack_vspv(&c, &stage.emitted.words, &relocations)
+            .ok_or_else(|| "VSPV container is too large".into())
+    });
+    match result {
+        Ok(Ok(bytes)) => {
+            unsafe { *size = bytes.len() };
+            Box::into_raw(bytes.into_boxed_slice()).cast::<u8>()
+        }
+        Ok(Err(err)) => {
+            set_error(err);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_error("panic in VSPV translator".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// A non-null `data` must come from `vr2_translate_vspv` and `size` must be
+/// its original length. The result must not be used again after this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_free_vspv(data: *mut u8, size: usize) {
+    if !data.is_null() {
+        unsafe {
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                data, size,
+            )))
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

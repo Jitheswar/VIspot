@@ -172,6 +172,23 @@ void *desc_backend_heap(void *obj) {
     return desc_is_heap(obj) ? ((dheap_t *)vs_meta(obj)->user)->shadow : obj;
 }
 
+/* The title advances through its 32-byte slots, independent of the backend
+ * descriptor size. A handle from a non-emulated heap goes through unchanged. */
+D3D12_GPU_DESCRIPTOR_HANDLE desc_resolve_gpu(D3D12_GPU_DESCRIPTOR_HANDLE h) {
+    AcquireSRWLockShared(&lock);
+    for (uint32_t i = 0; i < nheaps; ++i) {
+        const dheap_t *heap = heaps[i];
+        if (!heap->shadow_gpu || h.ptr < heap->shadow_gpu) continue;
+        uint64_t offset = h.ptr - heap->shadow_gpu;
+        if (offset < heap->bytes && offset % SLOT == 0) {
+            h.ptr = heap->shadow_gpu + offset / SLOT * inc[heap->desc.Type];
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&lock);
+    return h;
+}
+
 HRESULT desc_create_heap(const D3D12_DESCRIPTOR_HEAP_DESC *desc, void **out) {
     if (!desc || !out) return E_INVALIDARG;
     *out = NULL;

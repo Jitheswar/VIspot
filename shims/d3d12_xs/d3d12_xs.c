@@ -117,6 +117,7 @@ static void WINAPI list_draw(void *, UINT, UINT, UINT, UINT);
 static void WINAPI list_draw_indexed(void *, UINT, UINT, UINT, INT, UINT);
 static void WINAPI list_dispatch(void *, UINT, UINT, UINT);
 #define LIST_FLAG_UNTRANSLATED_PSO 1ull
+#define LIST_FLAG_GRAPHICS_PSO 4ull
 #define LIST_FLAG_RDNA2_PSO 2ull /* translated compute PSO (vkexec.c); dispatches run it */
 static void WINAPI list_set_pso(void *, void *);
 static void WINAPI list_execute_indirect(void *, void *, UINT, void *, UINT64, void *, UINT64);
@@ -266,6 +267,9 @@ static HRESULT WINAPI dev_create_allocator(void *obj, int type, const GUID *iid,
 static HRESULT WINAPI dev_create_root_signature(void *obj, UINT mask, const void *blob, SIZE_T len, const GUID *iid,
                                                 void **out) {
     HRESULT hr = ID3D12Device_CreateRootSignature((ID3D12Device *)vs_real(obj), 0, blob, len, iid, out);
+    if (SUCCEEDED(hr) && out && *out && blob && len <= UINT32_MAX) {
+        ID3D12RootSignature_SetPrivateData((ID3D12RootSignature *)*out, &pso_root_blob_key, (UINT)len, blob);
+    }
     static volatile LONG n, bad;
     LONG k = InterlockedIncrement(&n);
     if (FAILED(hr)) {
@@ -304,6 +308,7 @@ static HRESULT WINAPI list_reset(void *obj, void *alloc, void *pso) {
     if (FAILED(hr)) return hr;
     tex_reset_journal(&vs_meta(obj)->texture_ops);
     disable_inline_recording(obj);
+    vs_meta(obj)->flags &= ~LIST_FLAG_GRAPHICS_PSO;
     if (pso) { list_set_pso(obj, pso); return hr; }
     vs_xmeta *m = vs_meta(obj);
     if (m->flags & LIST_FLAG_RDNA2_PSO) vkx_list_set_pso(obj, NULL);
@@ -388,6 +393,11 @@ static HRESULT WINAPI list_reset_x(void *obj, void *alloc, uint64_t a2, uint64_t
     return list_reset(obj, alloc, NULL);
 }
 
+static void WINAPI list_root_gfx_table(void *obj, UINT param, D3D12_GPU_DESCRIPTOR_HANDLE gpu) {
+    ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable((ID3D12GraphicsCommandList *)vs_real(obj), param,
+                                                             desc_resolve_gpu(gpu));
+}
+
 /* Root views and IA buffer views carry title GPU VAs: translate to backend VAs. */
 typedef void(WINAPI *PFN_RootVA)(void *, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
 #define ROOT_VA(name, dslot) \
@@ -420,7 +430,7 @@ static void WINAPI list_ia_set_topology(void *obj, D3D12_PRIMITIVE_TOPOLOGY topo
         static volatile LONG calls;
         if (InterlockedIncrement(&calls) == 1)
             vs_log("UNIMPL d3d12_xs.dll!IASetPrimitiveTopology: RECTLIST geometry expansion pending");
-        /* Use a valid backend state while graphics PSOs are placeholders. */
+        /* Degrade each three-vertex rectangle to one triangle. */
         topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     }
     ID3D12GraphicsCommandList_IASetPrimitiveTopology((ID3D12GraphicsCommandList *)vs_real(obj), topology);
@@ -484,6 +494,7 @@ static void *wrap_list(void *real, int type) {
         m->slots[48 + XL_SHIFT] = (void *)list_clear_rtv;       /* provisional */
         m->slots[49 + XL_SHIFT] = (void *)list_clear_uav_uint;  /* provisional */
         m->slots[50 + XL_SHIFT] = (void *)list_clear_uav_float; /* provisional */
+        m->slots[32 + XL_SHIFT] = (void *)list_root_gfx_table;
         m->slots[38 + XL_SHIFT] = (void *)list_root_gfx_cbv;
         m->slots[39 + XL_SHIFT] = (void *)list_root_cs_srv;
         m->slots[40 + XL_SHIFT] = (void *)list_root_gfx_srv;
@@ -720,15 +731,56 @@ static HRESULT WINAPI dev_create_compute_pso(void *obj, const D3D12_COMPUTE_PIPE
     *out = placeholder_pso("compute", d->CS.pShaderBytecode, d->CS.BytecodeLength);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
-/* Device +0x2b0 (slot 86): CreatePipelineState(D3D12_PIPELINE_STATE_STREAM_DESC
- * {SizeInBytes, pStream}, riid = IID_ID3D12PipelineState, out). Streams carry
- * native RDNA2 shaders: placeholder until vispot-rdna2 emits SPIR-V. */
+/* The title reads 32 bytes of inline PSO state and uses the fallback list
+ * slots when the packet buffer is full. Keep these bytes zero, as for stubs. */
+static const char graphics_pso_tag[] = "backend-graphics-pso";
+static int is_graphics_pso(void *o) {
+    return o && *(void ***)o == vs_meta(o)->slots && vs_meta(o)->user == (void *)graphics_pso_tag;
+}
+
+static HRESULT WINAPI gfx_pso_qi(void *obj, const GUID *iid, void **out) {
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_ID3D12Object) &&
+        !IsEqualGUID(iid, &IID_ID3D12DeviceChild) && !IsEqualGUID(iid, &IID_ID3D12Pageable) &&
+        !IsEqualGUID(iid, &IID_ID3D12PipelineState))
+        return E_NOINTERFACE;
+    *out = obj;
+    ph_addref(obj);
+    return S_OK;
+}
+
+static ULONG WINAPI gfx_pso_release(void *obj) {
+    vs_xmeta *m = vs_meta(obj);
+    LONG refs = InterlockedDecrement(&m->refs);
+    if (!refs) {
+        ID3D12PipelineState_Release((ID3D12PipelineState *)m->real);
+        VirtualFree(m, 0, MEM_RELEASE);
+    }
+    return (ULONG)refs;
+}
+
+static void *wrap_graphics_pso(ID3D12PipelineState *pso) {
+    void *obj = vs_xobj_new("d3d12_xs.dll", "ID3D12PipelineStateX(graphics)", pso, 9, 0x30 - sizeof(void *));
+    if (!obj) return NULL;
+    vs_xmeta *m = vs_meta(obj);
+    m->user = (void *)graphics_pso_tag;
+    m->slots[0] = (void *)gfx_pso_qi;
+    m->slots[1] = (void *)ph_addref;
+    m->slots[2] = (void *)gfx_pso_release;
+    return obj;
+}
+
+/* Device +0x2b0 (slot 86): Scarlett graphics stream with native VS/PS. */
 static _Thread_local int trace_variant_fallback;
 static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_STATE_STREAM_DESC *d, const GUID *iid,
                                               void **out) {
     if (!out || !d) return E_INVALIDARG;
+    *out = NULL;
     xbox_gfx_pso x;
-    static volatile LONG decoded, bad;
+    const char *reason = "unrecognized stream";
+    static volatile LONG decoded, translated, fallback;
+    HRESULT hr = E_NOTIMPL;
     if (pso_stream_decode(d->pPipelineStateSubobjectStream, d->SizeInBytes, &x)) {
         LONG k = InterlockedIncrement(&decoded);
         if (k <= 8 || vs_should_log(k)) {
@@ -736,35 +788,30 @@ static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_ST
             pso_stream_describe(&x, line, sizeof line);
             vs_log("d3d12_xs: graphics PSO stream #%ld%s: %s", k, trace_variant_fallback ? " (after slot 55)" : "", line);
         }
-        /* The title's graphics stages are DXBC with a DXIL chunk (no ACCC): when the
-         * DXIL carries bitcode, the backend can compile the pipeline directly
-         * (VISPOT_GFX_BACKEND=1 while this path is being validated). */
-        char v[4];
-        int vs_bc = pso_dxil_has_bitcode(&x.stage[XPSO_VS]), ps_bc = pso_dxil_has_bitcode(&x.stage[XPSO_PS]);
-        if (k <= 8 || vs_should_log(k)) vs_log("d3d12_xs:   DXIL bitcode: VS %d PS %d", vs_bc, ps_bc);
-        if (GetEnvironmentVariableA("VISPOT_GFX_BACKEND", v, sizeof v) == 1 && v[0] == '1' && !x.mesh &&
-            !x.amplification) {
-            D3D12_GRAPHICS_PIPELINE_STATE_DESC g;
-            pso_stream_to_desktop(&x, &g);
-            for (int i = 0; i < 8; i++) g.RTVFormats[i] = mem_format_to_desktop(g.RTVFormats[i]);
-            g.DSVFormat = mem_format_to_desktop(g.DSVFormat);
-            HRESULT hr = ID3D12Device_CreateGraphicsPipelineState((ID3D12Device *)vs_real(obj), &g,
-                                                                   &IID_ID3D12PipelineState, out);
-            static volatile LONG ok, fail;
-            if (SUCCEEDED(hr)) {
-                LONG n = InterlockedIncrement(&ok);
-                if (vs_should_log(n)) vs_log("d3d12_xs: graphics PSO #%ld compiled by the backend (DXIL)", n);
-                trace_variant_fallback = 0;
-                return hr;
+        ID3D12PipelineState *pso = NULL;
+        hr = pso_stream_create_graphics(vs_real(obj), &x, &pso, &reason);
+        if (SUCCEEDED(hr)) {
+            void *wrapper = wrap_graphics_pso(pso);
+            if (!wrapper) {
+                ID3D12PipelineState_Release(pso);
+                return E_OUTOFMEMORY;
             }
-            LONG n = InterlockedIncrement(&fail);
-            if (vs_should_log(n)) vs_log("d3d12_xs: backend graphics PSO failed %#lx [%ld failed]", (unsigned long)hr, n);
+            hr = gfx_pso_qi(wrapper, iid ? iid : &IID_ID3D12PipelineState, out);
+            gfx_pso_release(wrapper);
+            trace_variant_fallback = 0;
+            if (SUCCEEDED(hr)) {
+                LONG n = InterlockedIncrement(&translated);
+                if (vs_should_log(n) || GetEnvironmentVariableA("VISPOT_PSO_STREAM_TRACE", NULL, 0))
+                    vs_log("d3d12_xs: slot 86 backend graphics PSO #%ld", n);
+            }
+            return hr;
         }
-    } else if (vs_should_log(InterlockedIncrement(&bad))) {
-        vs_log("d3d12_xs: slot 86 stream of %zu B not in the known 15-tag layout", (size_t)d->SizeInBytes);
     }
+    LONG n = InterlockedIncrement(&fallback);
+    if (vs_should_log(n) || GetEnvironmentVariableA("VISPOT_PSO_STREAM_TRACE", NULL, 0))
+        vs_log("d3d12_xs: slot 86 graphics placeholder #%ld: %s (%#lx)", n, reason, (unsigned long)hr);
     trace_variant_fallback = 0;
-    *out = placeholder_pso("stream(+0x2b0)", d->pPipelineStateSubobjectStream, d->SizeInBytes);
+    *out = placeholder_pso("stream(+0x2b0)", NULL, 0);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -828,12 +875,16 @@ static HRESULT WINAPI dev_create_graphics_pso(void *obj, const D3D12_GRAPHICS_PI
  * 14 Dispatch, 59 ExecuteIndirect). */
 static void WINAPI list_set_pso(void *obj, void *pso) {
     vs_xmeta *m = vs_meta(obj);
-    /* Translated PSOs run only through list_dispatch; draws and ExecuteIndirect
-     * with one bound are skipped like untranslated work. */
+    m->flags &= ~LIST_FLAG_GRAPHICS_PSO;
+    /* The separate vkexec compute PSOs only run through list_dispatch. */
     if (vkx_is_pso(pso)) { m->flags |= LIST_FLAG_RDNA2_PSO | LIST_FLAG_UNTRANSLATED_PSO; vkx_list_set_pso(obj, pso); return; }
     if (m->flags & LIST_FLAG_RDNA2_PSO) { m->flags &= ~LIST_FLAG_RDNA2_PSO; vkx_list_set_pso(obj, NULL); }
     if (is_placeholder_pso(pso)) { m->flags |= LIST_FLAG_UNTRANSLATED_PSO; return; }
     m->flags &= ~LIST_FLAG_UNTRANSLATED_PSO;
+    if (is_graphics_pso(pso)) {
+        m->flags |= LIST_FLAG_GRAPHICS_PSO;
+        pso = vs_real(pso);
+    }
     ID3D12GraphicsCommandList_SetPipelineState((ID3D12GraphicsCommandList *)m->real, pso);
 }
 static int skip_work(void *obj) {
@@ -842,11 +893,25 @@ static int skip_work(void *obj) {
     if (vs_should_log(n)) vs_log("d3d12_xs: skipped %ld draws/dispatches with untranslated pipelines", n);
     return 1;
 }
+static int skip_draw(void *obj) {
+    static volatile LONG submitted, skipped;
+    const int trace = GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0) != 0;
+    if (skip_work(obj)) {
+        LONG n = InterlockedIncrement(&skipped);
+        if (vs_should_log(n) || trace) vs_log("d3d12_xs: direct draws skipped #%ld", n);
+        return 1;
+    }
+    if (vs_meta(obj)->flags & LIST_FLAG_GRAPHICS_PSO) {
+        LONG n = InterlockedIncrement(&submitted);
+        if (vs_should_log(n) || trace) vs_log("d3d12_xs: slot 86 direct draws submitted #%ld", n);
+    }
+    return 0;
+}
 static void WINAPI list_draw(void *obj, UINT a, UINT b, UINT c, UINT d) {
-    if (!skip_work(obj)) ID3D12GraphicsCommandList_DrawInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d);
+    if (!skip_draw(obj)) ID3D12GraphicsCommandList_DrawInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d);
 }
 static void WINAPI list_draw_indexed(void *obj, UINT a, UINT b, UINT c, INT d, UINT e) {
-    if (!skip_work(obj))
+    if (!skip_draw(obj))
         ID3D12GraphicsCommandList_DrawIndexedInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d, e);
 }
 static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
@@ -976,13 +1041,13 @@ static void WINAPI list_clear_rtv(void *obj, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
 static void WINAPI list_clear_uav_uint(void *obj, D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c,
                                        ID3D12Resource *res, const UINT *v, UINT nr, const D3D12_RECT *rects) {
     c.ptr = (SIZE_T)desc_resolve_cpu(c.ptr);
-    ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint((ID3D12GraphicsCommandList *)vs_real(obj), g, c, res, v,
+    ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint((ID3D12GraphicsCommandList *)vs_real(obj), desc_resolve_gpu(g), c, res, v,
                                                            nr, rects);
 }
 static void WINAPI list_clear_uav_float(void *obj, D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c,
                                         ID3D12Resource *res, const FLOAT *v, UINT nr, const D3D12_RECT *rects) {
     c.ptr = (SIZE_T)desc_resolve_cpu(c.ptr);
-    ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat((ID3D12GraphicsCommandList *)vs_real(obj), g, c, res, v,
+    ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat((ID3D12GraphicsCommandList *)vs_real(obj), desc_resolve_gpu(g), c, res, v,
                                                             nr, rects);
 }
 

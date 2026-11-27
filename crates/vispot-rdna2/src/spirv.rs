@@ -30,7 +30,10 @@ use std::fmt;
 mod gfx;
 #[path = "spirv_img.rs"]
 mod img;
+#[path = "spirv_vkd3d.rs"]
+mod vkd3d;
 pub use gfx::{Interp, IoKind, IoType, IoVar};
+pub use vkd3d::Vkd3dLayout;
 
 #[derive(Debug, Clone, Copy)]
 pub struct EmitOptions {
@@ -164,7 +167,11 @@ struct E<'a> {
     narrow: bool,
     opts: EmitOptions,
     gfx: Option<gfx::Gfx>,
-    img_vars: HashMap<abi::ImageKind, (Word, Word)>,
+    img_vars: HashMap<(abi::ImageKind, Option<vkd3d::Descriptor>), (Word, Word)>,
+    vkd3d: Option<vkd3d::Lowering<'a>>,
+    root_pc: Word,
+    relocations: Vec<(Word, vkd3d::Descriptor)>,
+    vkd3d_buffers: HashMap<vkd3d::Descriptor, Word>,
     sampler_heap_var: Word,
 }
 
@@ -974,7 +981,7 @@ impl<'a> E<'a> {
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => self.salu(i),
             Encoding::Smem => self.smem(i, k),
             Encoding::Ds => self.halves(|e| e.ds(i)),
-            Encoding::Mubuf | Encoding::Mtbuf => self.halves(|e| e.mubuf(i)),
+            Encoding::Mubuf | Encoding::Mtbuf => self.halves(|e| e.mubuf(i, k)),
             Encoding::Mimg if self.gfx.is_some() => self.mimg_gfx(i, k),
             Encoding::Mimg => self.halves(|e| e.mimg(i, k)),
             Encoding::Vop3 if i.name.starts_with("v_interp") => self.vintrp(i),
@@ -1538,8 +1545,11 @@ impl<'a> E<'a> {
         let off = self.bin(Op::IAdd, off, soff)?;
         let mut vals = vec![];
         if i.name.starts_with("s_load") {
+            if self.vkd3d.is_some() && self.vkd3d_smem(i, k, base, dst, count, off)? {
+                return Ok(());
+            }
             let lo = self.rd_s(base)?;
-            let addr = if self.window_fetch.contains(&k) {
+            let addr = if self.vkd3d.is_none() && self.window_fetch.contains(&k) {
                 let a = self.add64(self.window, lo)?;
                 self.add64(a, off)?
             } else {
@@ -1557,6 +1567,12 @@ impl<'a> E<'a> {
             for d in 0..count {
                 let c4 = self.u(4 * d as u32);
                 let o = self.bin(Op::IAdd, off, c4)?;
+                if self.vkd3d.is_some()
+                    && let Some(v) = self.vkd3d_scalar_buffer(i, k, o)?
+                {
+                    vals.push(v);
+                    continue;
+                }
                 let ok = self.bin(Op::ULessThan, o, num)?;
                 let v = self.if_load(ok, 1, |e| {
                     let ad = e.add64(a, o)?;
@@ -1700,7 +1716,7 @@ impl<'a> E<'a> {
     }
 
     // --------------------------------------------------------------- MUBUF
-    fn mubuf(&mut self, i: &Instruction) -> R<()> {
+    fn mubuf(&mut self, i: &Instruction, k: usize) -> R<()> {
         let Extra::Mubuf {
             offset,
             offen,
@@ -1711,6 +1727,9 @@ impl<'a> E<'a> {
         else {
             return unsup(i, "MUBUF");
         };
+        if self.vkd3d.is_some() {
+            self.vkd3d_check_buffer(i, k)?;
+        }
         let n = i.name;
         let store = n.contains("store");
         let atomic = n.contains("atomic");
@@ -3657,6 +3676,24 @@ pub(crate) fn f16_bits(x: f32) -> u16 {
 
 /// Translates a front-end result to a SPIR-V compute module.
 pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
+    Ok(emit_impl(fe, opts, None)?.0)
+}
+
+/// Emits a VS/PS and the VSPV descriptor relocation records for its live root signature.
+pub fn emit_vkd3d(
+    fe: &Frontend,
+    opts: EmitOptions,
+    root: &crate::rts0::RootSignature,
+    layout: Vkd3dLayout,
+) -> Result<(Emitted, Vec<[u32; 6]>), EmitError> {
+    emit_impl(fe, opts, Some(vkd3d::Lowering::new(root, fe, layout)?))
+}
+
+fn emit_impl<'a>(
+    fe: &'a Frontend,
+    opts: EmitOptions,
+    vkd3d: Option<vkd3d::Lowering<'a>>,
+) -> Result<(Emitted, Vec<[u32; 6]>), EmitError> {
     let hw = &fe.accc.hw;
     let wave64 = !hw.wave32();
     let gfx_if = fe.graphics.clone();
@@ -3743,7 +3780,9 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
 
     // Push constants. Compute: { uint user[16]; uint64_t table_window; uint64_t va_map; }
     // Graphics: { uint64_t table_window; uint64_t va_map; uint user[48]; } (abi.rs).
-    let (pc_struct, m_user, m_window) = if graphics {
+    let (pc_struct, m_user, m_window) = if let Some(layout) = &vkd3d {
+        vkd3d::push_block(&mut b, u32t, layout)
+    } else if graphics {
         let cn = b.constant_bit32(u32t, 2 * abi::GFX_MAX_USER_SGPRS as u32);
         let arr = b.type_array(u32t, cn);
         b.decorate(arr, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
@@ -3789,42 +3828,55 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
 
     // Bindless arrays.
     let mut imgs = [0; 3];
-    for (k, (ty, binding)) in [
-        (img_sampled, abi::BINDING_SAMPLED),
-        (img_storage, abi::BINDING_STORAGE),
-        (img_u32, abi::BINDING_STORAGE_U32),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let ra = b.type_runtime_array(ty);
-        let p = b.type_pointer(None, StorageClass::UniformConstant, ra);
-        let v = b.variable(p, None, StorageClass::UniformConstant, None);
-        b.decorate(v, Decoration::DescriptorSet, [SOp::LiteralBit32(abi::SET)]);
-        b.decorate(v, Decoration::Binding, [SOp::LiteralBit32(binding)]);
-        if ty != img_sampled {
-            b.decorate(v, Decoration::Coherent, []);
+    let mut samplers_var = 0;
+    if vkd3d.is_none() {
+        for (k, (ty, binding)) in [
+            (img_sampled, abi::BINDING_SAMPLED),
+            (img_storage, abi::BINDING_STORAGE),
+            (img_u32, abi::BINDING_STORAGE_U32),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ra = b.type_runtime_array(ty);
+            let p = b.type_pointer(None, StorageClass::UniformConstant, ra);
+            let v = b.variable(p, None, StorageClass::UniformConstant, None);
+            b.decorate(v, Decoration::DescriptorSet, [SOp::LiteralBit32(abi::SET)]);
+            b.decorate(v, Decoration::Binding, [SOp::LiteralBit32(binding)]);
+            if ty != img_sampled {
+                b.decorate(v, Decoration::Coherent, []);
+            }
+            imgs[k] = v;
         }
-        imgs[k] = v;
+        let ra = b.type_runtime_array(sampler);
+        let p = b.type_pointer(None, StorageClass::UniformConstant, ra);
+        samplers_var = b.variable(p, None, StorageClass::UniformConstant, None);
+        let (sset, sbind) = if graphics {
+            let ps = gfx_if
+                .as_ref()
+                .is_some_and(|g| g.stage == crate::translator::Stage::Pixel);
+            (
+                abi::GFX_SAMPLER_SET,
+                if ps {
+                    abi::GFX_SAMPLER_BINDING_PS
+                } else {
+                    abi::GFX_SAMPLER_BINDING
+                },
+            )
+        } else {
+            (abi::SET, abi::BINDING_SAMPLERS)
+        };
+        b.decorate(
+            samplers_var,
+            Decoration::DescriptorSet,
+            [SOp::LiteralBit32(sset)],
+        );
+        b.decorate(
+            samplers_var,
+            Decoration::Binding,
+            [SOp::LiteralBit32(sbind)],
+        );
     }
-    let ra = b.type_runtime_array(sampler);
-    let p = b.type_pointer(None, StorageClass::UniformConstant, ra);
-    let samplers_var = b.variable(p, None, StorageClass::UniformConstant, None);
-    let (sset, sbind) = if graphics {
-        (abi::GFX_SAMPLER_SET, abi::GFX_SAMPLER_BINDING)
-    } else {
-        (abi::SET, abi::BINDING_SAMPLERS)
-    };
-    b.decorate(
-        samplers_var,
-        Decoration::DescriptorSet,
-        [SOp::LiteralBit32(sset)],
-    );
-    b.decorate(
-        samplers_var,
-        Decoration::Binding,
-        [SOp::LiteralBit32(sbind)],
-    );
 
     // Built-ins.
     let mk_in = |b: &mut Builder, ty: Word, bi: BuiltIn| {
@@ -3919,6 +3971,10 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
         gfx: None,
         img_vars: HashMap::new(),
         sampler_heap_var: 0,
+        vkd3d,
+        root_pc: pcv,
+        relocations: vec![],
+        vkd3d_buffers: HashMap::new(),
     };
 
     // Entry: load built-ins / push constants, initialise registers.
@@ -3963,21 +4019,27 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
         });
     }
     for k in 0..nuser {
-        let ck = e.u((ubase + k) as u32);
-        let p =
-            e.b.access_chain(pc_u32, None, pcv, [cu, ck])
-                .map_err(berr)?;
-        let val = e.b.load(u32t, None, p, None, vec![]).map_err(berr)?;
+        let val = if e.vkd3d.is_some() {
+            e.vkd3d_user_word(k)?
+        } else {
+            let ck = e.u((ubase + k) as u32);
+            let p =
+                e.b.access_chain(pc_u32, None, pcv, [cu, ck])
+                    .map_err(berr)?;
+            e.b.load(u32t, None, p, None, vec![]).map_err(berr)?
+        };
         e.user.push(val);
         if k < hw.rsrc2.user_sgpr as usize {
             e.st(e.s[k], val)?;
         }
     }
-    let c1 = e.u(m_window);
-    let pw =
-        e.b.access_chain(e.t.ptr_pc_u64, None, pcv, [c1])
-            .map_err(berr)?;
-    e.window = e.b.load(u64t, None, pw, None, vec![]).map_err(berr)?;
+    if e.vkd3d.is_none() {
+        let c1 = e.u(m_window);
+        let pw =
+            e.b.access_chain(e.t.ptr_pc_u64, None, pcv, [c1])
+                .map_err(berr)?;
+        e.window = e.b.load(u64t, None, pw, None, vec![]).map_err(berr)?;
+    }
     for (axis, sg) in hw.rsrc2.system_sgprs().tgid.iter().enumerate() {
         if graphics {
             break;
@@ -4056,8 +4118,13 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
     e.b.end_function().map_err(berr)?;
 
     let local = hw.threads[0] as u32 / if wave64 && !graphics { 2 } else { 1 };
-    let mut iface = vec![pcv, bi_sid, samplers_var];
-    iface.extend(imgs);
+    let mut iface = vec![pcv, bi_sid];
+    if e.vkd3d.is_none() {
+        iface.push(samplers_var);
+        iface.extend(imgs);
+    } else {
+        iface.extend(e.relocations.iter().map(|&(var, _)| var));
+    }
     let (stage, io) = match e.gfx.take() {
         None => {
             iface.extend([lds, bi_sgid, bi_wg]);
@@ -4067,7 +4134,9 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
         }
         Some(g) => {
             iface.extend(g.iface.iter().copied());
-            iface.extend(e.img_vars.values().map(|v| v.0));
+            if e.vkd3d.is_none() {
+                iface.extend(e.img_vars.values().map(|v| v.0));
+            }
             if e.sampler_heap_var != 0 {
                 iface.push(e.sampler_heap_var);
             }
@@ -4100,17 +4169,22 @@ pub fn emit(fe: &Frontend, opts: EmitOptions) -> Result<Emitted, EmitError> {
     let samplers = e.samplers.clone();
     let module = e.b.module();
     use rspirv::binary::Assemble;
-    Ok(Emitted {
-        words: module.assemble(),
-        local_size: [local, 1, 1],
-        subgroup_size: 32,
-        wave_size: wave,
-        lanes_per_invocation: halves as u32,
-        lds_bytes: if graphics { 0 } else { lds_bytes },
-        samplers,
-        stage,
-        io,
-    })
+    let words = module.assemble();
+    let relocations = vkd3d::relocation_words(&words, &e.relocations);
+    Ok((
+        Emitted {
+            words,
+            local_size: [local, 1, 1],
+            subgroup_size: 32,
+            wave_size: wave,
+            lanes_per_invocation: halves as u32,
+            lds_bytes: if graphics { 0 } else { lds_bytes },
+            samplers,
+            stage,
+            io,
+        },
+        relocations,
+    ))
 }
 
 fn max_vgpr(insts: &[Instruction]) -> usize {

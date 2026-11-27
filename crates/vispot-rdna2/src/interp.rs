@@ -1463,7 +1463,7 @@ impl Ctx<'_> {
                 sample_bilinear(img, f32::from_bits(x), f32::from_bits(y), &s)
             } else {
                 let inb = x < img.width && y < img.height;
-                let t = (y * img.width + x) as usize;
+                let t = y as usize * img.width as usize + x as usize;
                 if atomic {
                     let old = if inb { img.uint[t] } else { 0 };
                     if inb {

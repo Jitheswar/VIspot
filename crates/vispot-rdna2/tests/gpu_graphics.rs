@@ -527,7 +527,7 @@ unsafe fn render(
                 vk::DescriptorType::SAMPLED_IMAGE
             }
         };
-        let set0: Vec<u32> = vec![
+        let mut set0: Vec<u32> = vec![
             abi::image_binding(abi::ImageKind {
                 dim: abi::ImageDim::D2,
                 class: 0,
@@ -535,22 +535,9 @@ unsafe fn render(
                 storage: false,
             })
             .1,
-            abi::image_binding(abi::ImageKind {
-                dim: abi::ImageDim::D2,
-                class: 1,
-                depth: false,
-                storage: false,
-            })
-            .1,
-            abi::image_binding(abi::ImageKind {
-                dim: abi::ImageDim::D2,
-                class: 2,
-                depth: false,
-                storage: false,
-            })
-            .1,
             abi::sampler_heap_binding().1,
         ];
+        set0.dedup();
         let lb: Vec<vk::DescriptorSetLayoutBinding> = set0
             .iter()
             .map(|&b| {
@@ -573,7 +560,7 @@ unsafe fn render(
             .unwrap();
         let nsamp = ps.samplers.len().max(1) as u32;
         let lb1 = [vk::DescriptorSetLayoutBinding::default()
-            .binding(abi::GFX_SAMPLER_BINDING)
+            .binding(abi::GFX_SAMPLER_BINDING_PS)
             .descriptor_type(vk::DescriptorType::SAMPLER)
             .descriptor_count(nsamp)
             .stage_flags(stages)];
@@ -622,7 +609,7 @@ unsafe fn render(
             d.update_descriptor_sets(
                 &[vk::WriteDescriptorSet::default()
                     .dst_set(sets[1])
-                    .dst_binding(abi::GFX_SAMPLER_BINDING)
+                    .dst_binding(abi::GFX_SAMPLER_BINDING_PS)
                     .dst_array_element(k as u32)
                     .descriptor_type(vk::DescriptorType::SAMPLER)
                     .image_info(&info)],
@@ -1296,4 +1283,95 @@ fn title_fetch_vs_renders_a_vertex_buffer_triangle() {
     );
     // Coverage must agree except along edges (top-left rule vs this CPU raster).
     assert!(covered > 100 && bad == 0 && edge <= 2 * (W + H) as usize);
+}
+
+#[test]
+#[ignore = "local: produces read-only archive offsets for the Windows slot-86 test"]
+fn slot86_fixture() {
+    use std::io::{Read, Seek, SeekFrom};
+    // Two verified records in the current Scarlett dump. The Windows side
+    // independently reads the same byte ranges through the launcher's G: drive.
+    const VS_OFFSET: u64 = 69_238;
+    const PS_OFFSET: u64 = 271_895_811;
+    let Some(dir) = vispot_rdna2::corpus::game_dir() else {
+        println!("SKIP slot86: game files unavailable");
+        return;
+    };
+    let Ok(mut archive) = std::fs::File::open(dir.join(title::SHADERS_RPF)) else {
+        println!("SKIP slot86: game files unavailable");
+        return;
+    };
+    let mut read = |offset| {
+        archive.seek(SeekFrom::Start(offset)).unwrap();
+        let mut header = [0; 12];
+        archive.read_exact(&mut header).unwrap();
+        assert_eq!(
+            header[..4],
+            title::RECORD_MAGIC,
+            "fixture record at {offset}"
+        );
+        let packed_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        let unpacked_size = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        assert!(packed_len <= 1 << 20 && unpacked_size <= 1 << 20);
+        let mut packed = vec![0; packed_len];
+        archive.read_exact(&mut packed).unwrap();
+        title::PackedRecord {
+            offset: offset as usize,
+            packed: &packed,
+            unpacked_size,
+        }
+        .inflate()
+        .expect("fixture DXBC")
+    };
+    fn validate(words: &[u32]) {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.3", "-"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("SPIR-V Tools validator");
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        child.stdin.take().unwrap().write_all(&bytes).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+    let vs = read(VS_OFFSET);
+    let ps = read(PS_OFFSET);
+    let vp = GraphicsProgram::from_container(&Container::parse(&vs).unwrap()).unwrap();
+    let pp = GraphicsProgram::from_container(&Container::parse(&ps).unwrap()).unwrap();
+    assert_eq!(vp.interface.stage, Stage::Vertex);
+    assert_eq!(pp.interface.stage, Stage::Pixel);
+    assert!(vp.bindings.is_empty() && pp.bindings.is_empty());
+
+    let opts = EmitOptions {
+        ftz32: false,
+        ..Default::default()
+    };
+    let root = vispot_rdna2::rts0::RootSignature {
+        version: 1,
+        flags: 0,
+        parameters: vec![],
+        static_samplers: vec![],
+    };
+    let layout = vispot_rdna2::spirv::Vkd3dLayout {
+        raw_cbv: false,
+        table_cbv_ssbo: false,
+    };
+    for (bytes, link) in [(&vs, None), (&ps, Some(vs.as_slice()))] {
+        let (t, relocations) =
+            vispot_rdna2::translator::translate_graphics_vkd3d(bytes, link, opts, &root, layout)
+                .unwrap();
+        assert!(relocations.is_empty());
+        validate(&t.emitted.words);
+    }
+
+    let vf = graphics_frontend(&vp).unwrap();
+    let pf = graphics_frontend(&pp).unwrap();
+    let result = cpu(&vf, &pp, &pf, &Res::default()).expect("CPU reference");
+    let center = result[((H / 2) * W + W / 2) as usize].expect("center pixel covered");
+    let rgba = center.map(|c| c.expect("shader writes RGBA"));
+    println!(
+        "slot86 {VS_OFFSET} {PS_OFFSET} {W} {H} {} {} {} {}",
+        rgba[0], rgba[1], rgba[2], rgba[3]
+    );
 }

@@ -229,6 +229,28 @@ pub fn translate_graphics_stage(
     opts: crate::spirv::EmitOptions,
     cache_dir: Option<&std::path::Path>,
 ) -> Result<GraphicsTranslation, ShaderError> {
+    Ok(translate_graphics(dxbc, vs_dxbc, opts, cache_dir, None)?.0)
+}
+
+/// Translates the given stage for VSPV injection. Layout-dependent output is
+/// built in memory for the current PSO, separate from the ABI v1 shader cache.
+pub fn translate_graphics_vkd3d(
+    dxbc: &[u8],
+    vs_dxbc: Option<&[u8]>,
+    opts: crate::spirv::EmitOptions,
+    root: &crate::rts0::RootSignature,
+    layout: crate::spirv::Vkd3dLayout,
+) -> Result<(GraphicsTranslation, Vec<[u32; 6]>), ShaderError> {
+    translate_graphics(dxbc, vs_dxbc, opts, None, Some((root, layout)))
+}
+
+fn translate_graphics(
+    dxbc: &[u8],
+    vs_dxbc: Option<&[u8]>,
+    opts: crate::spirv::EmitOptions,
+    cache_dir: Option<&std::path::Path>,
+    vkd3d: Option<(&crate::rts0::RootSignature, crate::spirv::Vkd3dLayout)>,
+) -> Result<(GraphicsTranslation, Vec<[u32; 6]>), ShaderError> {
     let c = Container::parse(dxbc)?;
     let mut p = GraphicsProgram::from_container(&c)?;
     let mut link_tag = String::new();
@@ -256,30 +278,37 @@ pub fn translate_graphics_stage(
     let cache = cache_dir.and_then(|d| crate::cache::ShaderCache::open(d).ok());
     let key = p
         .hash
-        .map(|h| crate::cache::ShaderCache::key(&h, opts) + &link_tag);
+        .map(|h| crate::cache::ShaderCache::key(&h, opts) + "-gfx2" + &link_tag);
     let hit = match (&cache, &key) {
         (Some(c), Some(k)) => c.get(k),
         _ => None,
     };
-    let emitted = match hit {
-        Some(e) => e,
+    let (emitted, relocations) = match hit {
+        Some(e) => (e, vec![]),
         None => {
             let fe = graphics_frontend(&p)?;
-            let e = crate::spirv::emit(&fe, opts).map_err(ShaderError::Emit)?;
+            let (e, relocations) = match vkd3d {
+                Some((root, layout)) => crate::spirv::emit_vkd3d(&fe, opts, root, layout),
+                None => crate::spirv::emit(&fe, opts).map(|e| (e, vec![])),
+            }
+            .map_err(ShaderError::Emit)?;
             if let (Some(c), Some(k)) = (&cache, &key) {
                 let _ = c.put(k, &e);
             }
-            e
+            (e, relocations)
         }
     };
-    Ok(GraphicsTranslation {
-        emitted,
-        stage: p.interface.stage,
-        user_sgprs: p.user_sgprs,
-        bindings: p.bindings.clone(),
-        hash: p.hash,
-        vertex_fetch: p.interface.vs.as_ref().is_some_and(|v| v.fetch_shader),
-    })
+    Ok((
+        GraphicsTranslation {
+            emitted,
+            stage: p.interface.stage,
+            user_sgprs: p.user_sgprs,
+            bindings: p.bindings.clone(),
+            hash: p.hash,
+            vertex_fetch: p.interface.vs.as_ref().is_some_and(|v| v.fetch_shader),
+        },
+        relocations,
+    ))
 }
 
 /// Front end for a title graphics program.

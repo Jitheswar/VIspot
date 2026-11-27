@@ -52,7 +52,10 @@ pub const GFX_PC_SIZE: u32 = GFX_PC_USER + 8 * GFX_MAX_USER_SGPRS as u32;
 /// Graphics static samplers live in a per-pipeline set (the compute ABI keeps
 /// them at set 0 binding 3).
 pub const GFX_SAMPLER_SET: u32 = 1;
+/// Static samplers of the vertex stage (set 1 binding 0) and of the pixel
+/// stage (set 1 binding 1), each in `Emitted::samplers` order.
 pub const GFX_SAMPLER_BINDING: u32 = 0;
+pub const GFX_SAMPLER_BINDING_PS: u32 = 1;
 
 pub const SET: u32 = 0;
 pub const BINDING_SAMPLED: u32 = 0;
@@ -156,40 +159,20 @@ pub const SLOT_INDEX_DWORD: u32 = 0;
 pub const SLOT_CLASS_DWORD: u32 = 1;
 
 /// The pluggable binding model: (set, binding) of each bindless image array.
-/// This is the vkexec / ABI v1 graphics layout; set 0 bindings 0..3 are the
-/// compute ABI's and keep their meaning. A vkd3d-proton root-signature
-/// mapping replaces this function (and [`sampler_heap_binding`]) only.
+/// Graphics uses descriptor aliasing (like vkd3d-proton): every sampled image
+/// type (any dim/class/shadow) is declared on binding 0 and every storage
+/// image type on binding 1; the array index is the descriptor-heap slot, so
+/// the host writes each slot's view once, with its real type. A vkd3d-proton
+/// root-signature mapping replaces this function (and [`sampler_heap_binding`]).
 pub fn image_binding(k: ImageKind) -> (u32, u32) {
-    use ImageDim::*;
-    let b = match (k.storage, k.dim, k.class, k.depth) {
-        (false, D2, 0, false) => BINDING_SAMPLED,
-        (true, D2, 1, _) => BINDING_STORAGE_U32,
-        (true, D2, _, _) => BINDING_STORAGE,
-        (false, dim, class, depth) => {
-            // Sampled: 8 + 3 * dim + class, shadow variants from 32.
-            let d = match dim {
-                D1 => 0,
-                D1Array => 1,
-                D2 => 2,
-                D2Array => 3,
-                D3 => 4,
-                Cube => 5,
-            };
-            if depth { 32 + d } else { 8 + 3 * d + class }
-        }
-        (true, dim, class, _) => {
-            let d = match dim {
-                D1 => 0,
-                D1Array => 1,
-                D2 => 2,
-                D2Array => 3,
-                D3 => 4,
-                Cube => 5,
-            };
-            40 + 2 * d + (class == 1) as u32
-        }
-    };
-    (SET, b)
+    (
+        SET,
+        if k.storage {
+            BINDING_STORAGE
+        } else {
+            BINDING_SAMPLED
+        },
+    )
 }
 
 /// Sampler descriptor heap (`sampler[]`, indexed by S# dword 0).

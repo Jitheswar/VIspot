@@ -12,6 +12,7 @@
 
 /* descriptors.c hooks */
 void vkx_init(void *real_device);
+uint32_t vkx_vspv_flags(void);
 typedef struct vkx_heap vkx_heap;
 /* Shader-visible CBV_SRV_UAV shadow heap (gpu_start = backend GPU handle start). */
 vkx_heap *vkx_heap_create(uint64_t gpu_start, uint32_t n);

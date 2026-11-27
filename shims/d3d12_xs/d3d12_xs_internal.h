@@ -67,6 +67,7 @@ void desc_create_rtv(void *res, const D3D12_RENDER_TARGET_VIEW_DESC *d, uint64_t
 void desc_create_dsv(void *res, const D3D12_DEPTH_STENCIL_VIEW_DESC *d, uint64_t h);
 void desc_create_sampler(const D3D12_SAMPLER_DESC *d, uint64_t h);
 uint64_t desc_resolve_cpu(uint64_t h);
+D3D12_GPU_DESCRIPTOR_HANDLE desc_resolve_gpu(D3D12_GPU_DESCRIPTOR_HANDLE h);
 void desc_copy_simple(UINT n, uint64_t dst, uint64_t src);
 void desc_copy(UINT ndst, const D3D12_CPU_DESCRIPTOR_HANDLE *dst, const UINT *dsz, UINT nsrc,
                const D3D12_CPU_DESCRIPTOR_HANDLE *src, const UINT *ssz);
