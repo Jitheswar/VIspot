@@ -10,7 +10,7 @@
  *    by the heap-import probe: the GPU reads title-written physical pages.
  *  - textures cannot alias host memory (tiled layouts; imported heaps are
  *    cross-adapter = buffers/row-major only): they get VRAM resources; data
- *    the title writes to their VA must be synchronised separately (TODO).
+ *    the title writes to their VA are uploaded by texture_upload.c.
  *  - title VAs differ from Vulkan device addresses, so an interval map
  *    translates title VAs for APIs taking GPU virtual addresses.
  */
@@ -134,11 +134,13 @@ typedef struct { uint64_t va; uint64_t cpu_map; } texture_placement;
 typedef uint64_t(WINAPI *PFN_GpuVa)(void *);
 typedef HRESULT(WINAPI *PFN_Map)(void *, UINT, const D3D12_RANGE *, void **);
 typedef void(WINAPI *PFN_Unmap)(void *, UINT, const D3D12_RANGE *);
+typedef ULONG(WINAPI *PFN_ReleaseResource)(void *);
 static struct {
     void **vtbl;
     PFN_Map map;
     PFN_Unmap unmap;
     PFN_GpuVa gpu_va;
+    PFN_ReleaseResource release;
 } texture_hooks[4];
 static volatile LONG ntexture_hooks;
 
@@ -172,6 +174,7 @@ static HRESULT WINAPI res_map(void *res, UINT subresource, const D3D12_RANGE *re
             (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
             return E_INVALIDARG;
         if (data) *data = ptr;
+        tex_watch_mapped(res);
         if (GetEnvironmentVariableA("VISPOT_TEXTURE_MAP_TRACE", NULL, 0))
             vs_log("d3d12_xs: Map linear placed texture %p -> title memory %p", res, ptr);
         return S_OK;
@@ -188,8 +191,36 @@ static void WINAPI res_unmap(void *res, UINT subresource, const D3D12_RANGE *wri
     if (i >= 0) texture_hooks[i].unmap(res, subresource, written);
 }
 
+static ULONG release_texture_resource(void *res, BOOL staging) {
+    LONG i = texture_hook_index(res);
+    if (i < 0) return 0;
+    if (!get_texture_placement(res).va) return texture_hooks[i].release(res);
+    AcquireSRWLockExclusive(&lock);
+    tex_lock();
+    ULONG refs = texture_hooks[i].release(res);
+    if (tex_release_placement(res, refs, staging)) {
+        for (unsigned j = 0; j < nranges; ++j) {
+            if (ranges[j].res != res) continue;
+            --nranges;
+            memmove(ranges + j, ranges + j + 1, (nranges - j) * sizeof(*ranges));
+            break;
+        }
+    }
+    tex_unlock();
+    ReleaseSRWLockExclusive(&lock);
+    return refs;
+}
+
+static ULONG WINAPI res_release(void *res) {
+    return release_texture_resource(res, FALSE);
+}
+
+void mem_release_staged_texture(ID3D12Resource *res) {
+    release_texture_resource(res, TRUE);
+}
+
 /* Caller holds lock. */
-static void record_tex_va(ID3D12Resource *res, uint64_t va, const D3D12_RESOURCE_DESC *desc) {
+static BOOL record_tex_va(ID3D12Resource *res, uint64_t va, const D3D12_RESOURCE_DESC *desc) {
     /* Only expose the base of single-subresource linear placements. Other
      * layouts need subresource addressing and, for tiled images, detiling. */
     const UINT xbox_linear = 0x100; /* XG_LAYOUT_SWIZZLED | ADDR_SW_LINEAR */
@@ -197,23 +228,26 @@ static void record_tex_va(ID3D12Resource *res, uint64_t va, const D3D12_RESOURCE
         (desc->Layout == xbox_linear || desc->Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR) &&
         desc->MipLevels == 1 && desc->DepthOrArraySize == 1 &&
         !(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)};
-    if (FAILED(ID3D12Resource_SetPrivateData(res, &texture_placement_id, sizeof placement, &placement)))
-        return;
-    if (texture_hook_index(res) >= 0 || ntexture_hooks >= (LONG)ARRAYSIZE(texture_hooks)) return;
+    if (texture_hook_index(res) >= 0)
+        return SUCCEEDED(ID3D12Resource_SetPrivateData(res, &texture_placement_id, sizeof placement, &placement));
+    if (ntexture_hooks >= (LONG)ARRAYSIZE(texture_hooks)) return FALSE;
 
     void **vt = *(void ***)res;
     DWORD old;
-    if (!VirtualProtect(&vt[8], 4 * sizeof(void *), PAGE_READWRITE, &old)) return;
+    if (!VirtualProtect(&vt[2], 10 * sizeof(void *), PAGE_READWRITE, &old)) return FALSE;
     LONG i = ntexture_hooks;
     texture_hooks[i].vtbl = vt;
     texture_hooks[i].map = (PFN_Map)vt[8];
     texture_hooks[i].unmap = (PFN_Unmap)vt[9];
     texture_hooks[i].gpu_va = (PFN_GpuVa)vt[11];
+    texture_hooks[i].release = (PFN_ReleaseResource)vt[2];
     InterlockedIncrement(&ntexture_hooks);
     InterlockedExchangePointer(&vt[8], (void *)res_map);
     InterlockedExchangePointer(&vt[9], (void *)res_unmap);
     InterlockedExchangePointer(&vt[11], (void *)res_gpu_va);
-    VirtualProtect(&vt[8], 4 * sizeof(void *), old, &old);
+    InterlockedExchangePointer(&vt[2], (void *)res_release);
+    VirtualProtect(&vt[2], 10 * sizeof(void *), old, &old);
+    return SUCCEEDED(ID3D12Resource_SetPrivateData(res, &texture_placement_id, sizeof placement, &placement));
 }
 
 /* Device +0x428 (slot 133). */
@@ -279,7 +313,7 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
                 vs_log("d3d12_xs: texture fmt %d %llux%u: flags %#x unsupported by backend, retried with %#x -> %#lx",
                        d.Format, (unsigned long long)d.Width, d.Height, was, d.Flags, (unsigned long)hr);
         }
-        if (SUCCEEDED(hr)) record_tex_va(res, va, desc);
+        if (SUCCEEDED(hr) && record_tex_va(res, va, desc)) tex_register(real, res, va, desc);
     }
     if (SUCCEEDED(hr)) {
         uint64_t size = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? d.Width : 0;
@@ -408,17 +442,8 @@ void mem_desc_to_desktop(D3D12_RESOURCE_DESC *d) {
  * title places textures in its own pools sized for Xbox layouts, which are far
  * smaller than desktop requirements (e.g. 4 MiB MSAA alignment). */
 static int xg_texture_info(const D3D12_RESOURCE_DESC *d, D3D12_RESOURCE_ALLOCATION_INFO *out) {
-    typedef HRESULT(WINAPI *create_t)(const D3D12_RESOURCE_DESC *, void **);
-    static create_t create;
-    static int resolved;
-    if (!resolved) {
-        HMODULE m = GetModuleHandleA("xg_xs.dll");
-        if (!m) m = LoadLibraryA("xg_xs.dll");
-        create = m ? (create_t)(void *)GetProcAddress(m, "XGCreateTextureComputer") : NULL;
-        resolved = 1;
-    }
-    void *c = NULL;
-    if (!create || d->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || FAILED(create(d, &c)) || !c) return 0;
+    VispotXGComputer *c = NULL;
+    if (d->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || FAILED(xg_texture_computer(d, &c))) return 0;
     void **vt = *(void ***)c;
     out->SizeInBytes = ((uint64_t(WINAPI *)(void *))vt[3])(c);
     out->Alignment = ((uint64_t(WINAPI *)(void *))vt[4])(c);

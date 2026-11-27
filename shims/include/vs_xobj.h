@@ -30,7 +30,8 @@ typedef struct vs_xmeta {
     uint32_t body_size;    /* +0x1c */
     void *user;            /* +0x20: implementation state */
     uint64_t flags;        /* +0x28: implementation flags */
-    char pad[0x40 - 0x30];
+    void *texture_ops;     /* +0x30: D3D12.X list's recorded texture barriers */
+    char pad[0x40 - 0x38];
     volatile LONG calls[VS_XSLOTS]; /* +0x40 */
     void *slots[VS_XSLOTS];
     char name[48];

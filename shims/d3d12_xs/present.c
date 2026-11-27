@@ -3,6 +3,7 @@
 #include "vispot_shim.h"
 #include "vs_xobj.h"
 #include "present.h"
+#include "d3d12_xs_internal.h"
 #include <dxgi1_4.h>
 
 _Static_assert(offsetof(xs_present_plane, resources) == 0x10, "plane resource array");
@@ -354,6 +355,7 @@ static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12R
         if (elapsed)
             vs_log("d3d12_xs: PresentX submitted %llu DXGI presents (%.1f/s since first)",
                    (unsigned long long)p->presents, (p->presents - 1) * 1000.0 / elapsed);
+        tex_report();
     }
     return hr;
 }
@@ -490,6 +492,7 @@ static ULONG WINAPI queue_release(void *obj) {
     if (!refs) {
         if (meta->user) destroy_presenter(meta->user);
         ID3D12CommandQueue_Release((ID3D12CommandQueue *)meta->real);
+        tex_collect();
         VirtualFree(meta, 0, MEM_RELEASE);
     }
     return refs;

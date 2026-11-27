@@ -28,7 +28,7 @@ call-site disassembly. Status labels: **[V]** verified at runtime, **[D]** desig
 - **Textures** cannot alias host memory, for two reasons: imported heaps are
   cross-adapter (buffers or row-major only), and AMD and NVIDIA tiling differ. They are
   VRAM resources. Data the title writes to their VAs needs explicit upload or detiling,
-  which is still open.
+  as described in [placed texture uploads](texture-upload.md).
 - **GPU virtual addresses**: title VAs are not Vulkan device addresses. An interval map
   translates them (`mem_translate_va`). This applies to every API taking a GPU VA (CBV,
   root views, VB/IB, indirect args) and to translated shaders.

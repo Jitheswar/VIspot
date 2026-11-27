@@ -158,7 +158,11 @@ __declspec(dllexport) void *XMemVirtualAlloc(void *addr, uint64_t size, uint32_t
     uint32_t t = type & (MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN);
     if (!(t & (MEM_COMMIT | MEM_RESERVE))) t |= MEM_RESERVE;
     uint32_t pr = (t & MEM_COMMIT) ? sanitize_protect(protect) : PAGE_NOACCESS;
-    void *p = VirtualAlloc(addr, (SIZE_T)size, t, pr);
+    /* Watch ordinary graphics allocations for CPU writes to placed textures.
+     * File-backed physical-page views do not support MEM_WRITE_WATCH. */
+    uint32_t watch = (t & MEM_RESERVE) && (protect & 0x7800u) ? MEM_WRITE_WATCH : 0;
+    void *p = VirtualAlloc(addr, (SIZE_T)size, t | watch, pr);
+    if (!p && watch) p = VirtualAlloc(addr, (SIZE_T)size, t, pr);
     (void)calls; VS_INFO("xmem: XMemVirtualAlloc(%p, %#llx, type=%#x, attrs=%#llx, prot=%#x) -> %p (err=%lu)",
                          addr, (unsigned long long)size, type, (unsigned long long)attrs, protect, p, p ? 0ul : GetLastError());
     watch_alloc(p);

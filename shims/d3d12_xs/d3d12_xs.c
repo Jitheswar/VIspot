@@ -146,16 +146,21 @@ static int is_xlist(void *obj) {
     return *(void ***)obj == m->slots && m->user == (void *)list_type_name;
 }
 
-typedef void(WINAPI *PFN_Execute)(void *q, UINT n, void *const *lists);
-
 static void WINAPI queue_execute(void *obj, UINT n, void *const *lists) {
-    void *real = vs_real(obj);
+    ID3D12CommandQueue *real = vs_real(obj);
     desc_sync(); /* title-written descriptor records -> backend shadow heaps */
-    void *stack[64] = {0};
-    void **unwrapped = n <= 64 ? stack : HeapAlloc(GetProcessHeap(), 0, n * sizeof(void *));
+    ID3D12CommandList *stack[128];
+    ID3D12CommandList **unwrapped = n <= 64 ? stack : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)n * 2 * sizeof(void *));
     if (!unwrapped) return;
-    for (UINT i = 0; i < n; i++) unwrapped[i] = is_xlist(lists[i]) ? vs_real(lists[i]) : lists[i];
-    ((PFN_Execute)(*(void ***)real)[10])(real, n, unwrapped);
+    void **journals = (void **)(unwrapped + n);
+    for (UINT i = 0; i < n; i++) {
+        BOOL wrapped = is_xlist(lists[i]);
+        unwrapped[i] = wrapped ? vs_real(lists[i]) : lists[i];
+        journals[i] = wrapped ? vs_meta(lists[i])->texture_ops : NULL;
+    }
+    D3D12_COMMAND_QUEUE_DESC desc;
+    real->lpVtbl->GetDesc(real, &desc);
+    tex_execute(real, desc.Type, n, unwrapped, journals);
     cpuw_submit(real, n, lists); /* GPU-ordered writes into CPU memory (fence.c) */
     if (unwrapped != stack) HeapFree(GetProcessHeap(), 0, unwrapped);
 }
@@ -296,6 +301,7 @@ static HRESULT WINAPI list_reset(void *obj, void *alloc, void *pso) {
     HRESULT hr = ((HRESULT(WINAPI *)(void *, void *, void *))(*(void ***)real)[10])(real, unwrap_alloc(alloc), NULL);
     cpuw_reset(obj);
     if (FAILED(hr)) return hr;
+    tex_reset_journal(&vs_meta(obj)->texture_ops);
     disable_inline_recording(obj);
     if (pso) { list_set_pso(obj, pso); return hr; }
     vs_xmeta *m = vs_meta(obj);
@@ -442,6 +448,17 @@ static void WINAPI list_copy_resource(void *obj, ID3D12Resource *dst, ID3D12Reso
         ID3D12GraphicsCommandList_CopyResource(l, dst, src);
 }
 
+static void WINAPI list_barrier(void *obj, UINT count, const D3D12_RESOURCE_BARRIER *barriers) {
+    tex_record_barriers(&vs_meta(obj)->texture_ops, count, barriers);
+    ID3D12GraphicsCommandList_ResourceBarrier((ID3D12GraphicsCommandList *)vs_real(obj), count, barriers);
+}
+
+static ULONG WINAPI list_release(void *obj) {
+    ULONG refs = ID3D12GraphicsCommandList_Release((ID3D12GraphicsCommandList *)vs_real(obj));
+    if (!refs) tex_reset_journal(&vs_meta(obj)->texture_ops);
+    return refs;
+}
+
 static void *wrap_list(void *real, int type) {
     void *l = vs_xobj_new("d3d12_xs.dll", list_type_name(type), real, 26, LIST_BODY);
     if (l) {
@@ -449,6 +466,7 @@ static void *wrap_list(void *real, int type) {
         vs_xmeta *m = vs_meta(l);
         m->user = (void *)list_type_name; /* tag for is_xlist */
         for (unsigned x = XL_SHIFT_FIRST; x <= XL_SHIFT_LAST; x++) m->slots[x] = vs_fwd_table[x - XL_SHIFT];
+        m->slots[2] = (void *)list_release;
         m->slots[10] = (void *)list_reset;
         m->slots[12] = (void *)list_draw;
         m->slots[13] = (void *)list_draw_indexed;
@@ -458,6 +476,7 @@ static void *wrap_list(void *real, int type) {
         m->slots[17] = (void *)list_copy_resource;
         m->slots[20] = (void *)list_ia_set_topology;
         m->slots[25] = (void *)list_set_pso;
+        m->slots[26 + XL_SHIFT] = (void *)list_barrier;
         m->slots[28 + XL_SHIFT] = (void *)list_set_descriptor_heaps;
         m->slots[46 + XL_SHIFT] = (void *)list_om_set_render_targets;
         m->slots[47 + XL_SHIFT] = (void *)list_clear_dsv;       /* provisional */

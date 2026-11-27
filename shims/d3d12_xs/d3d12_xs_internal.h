@@ -27,6 +27,20 @@ uint64_t mem_translate_va(uint64_t va);
 uint64_t mem_translate_vertex_va(uint64_t va, UINT size);
 uint64_t mem_buffer_delta(void *res, uint64_t *width);
 #ifdef __d3d12_h__
+#include "../xg_xs/xg_xs.h"
+HRESULT xg_texture_computer(const D3D12_RESOURCE_DESC *desc, VispotXGComputer **out);
+void tex_register(ID3D12Device *dev, ID3D12Resource *res, uint64_t va, const D3D12_RESOURCE_DESC *desc);
+void tex_lock(void);
+void tex_unlock(void);
+BOOL tex_release_placement(ID3D12Resource *res, ULONG refs, BOOL staging);
+void mem_release_staged_texture(ID3D12Resource *res);
+void tex_watch_mapped(ID3D12Resource *res);
+void tex_record_barriers(void **journal, UINT count, const D3D12_RESOURCE_BARRIER *barriers);
+void tex_reset_journal(void **journal);
+void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT count,
+                 ID3D12CommandList *const *lists, void *const *journals);
+void tex_report(void);
+void tex_collect(void);
 ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base);
 void mem_desc_to_desktop(D3D12_RESOURCE_DESC *d);
 DXGI_FORMAT mem_format_to_desktop(DXGI_FORMAT f);

@@ -11,6 +11,14 @@ extern "C" {
 
 typedef struct VispotXGComputer VispotXGComputer;
 
+/* Conservative interval containing one subresource's tiled bytes. Mips in
+ * the same tail can share an interval. A volume can span disjoint blocks. */
+HRESULT VispotXGSubresourceSpan(const VispotXGComputer *computer, UINT subresource,
+                               uint64_t *offset, uint64_t *size);
+BOOL VispotXGSubresourceTouches(const VispotXGComputer *computer, UINT subresource,
+                                uint64_t begin, uint64_t end);
+BOOL VispotXGSameLayout(const VispotXGComputer *a, const VispotXGComputer *b);
+
 /* The computer retains the Xbox swizzle and mip/array placement. The source is
  * the complete backing allocation. Destination is one linear D3D subresource,
  * in texel-block order for BC formats. Pitch arguments are bytes. Buffers

@@ -4,6 +4,7 @@
 #include <d3d12.h>
 #include <stddef.h>
 #include "vs_tracer.h"
+#include "vs_texture_write.h"
 #include "inflate.h"
 
 #define DLL "XCRDAPI.dll"
@@ -454,16 +455,17 @@ static HRESULT execute_read(const ds_command *cmd) {
 
     const void *source = r->source;
     void *compressed = NULL;
+    if (cmd->file && zlib) {
+        compressed = alloc(r->source_size);
+        if (!compressed) return E_OUTOFMEMORY;
+        source = compressed;
+    }
+    vs_texture_io copy = {.address = r->destination, .size = r->destination_size};
+    vs_texture_io_fn texture_io = vs_texture_io_callback();
+    if (texture_io) texture_io(&copy, VS_TEXTURE_IO_BEGIN);
     HRESULT hr = S_OK;
     if (cmd->file) {
-        void *destination = r->destination;
-        if (zlib) {
-            compressed = alloc(r->source_size);
-            if (!compressed) return E_OUTOFMEMORY;
-            destination = compressed;
-            source = compressed;
-        }
-        hr = positional_read(cmd->file, r->offset, destination, r->source_size);
+        hr = positional_read(cmd->file, r->offset, compressed ? compressed : r->destination, r->source_size);
     } else if (!zlib) {
         memmove(r->destination, source, r->source_size);
     }
@@ -471,6 +473,7 @@ static HRESULT execute_read(const ds_command *cmd) {
         !ds_inflate_zlib(source, r->source_size, r->destination, r->destination_size))
         hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     dealloc(compressed);
+    if (texture_io) texture_io(&copy, SUCCEEDED(hr) ? VS_TEXTURE_IO_COMPLETE : VS_TEXTURE_IO_FAILED);
 
     /* Diagnostics: VISPOT_XCRD_TRACE=1 logs every request (destination, file
      * offset, sizes, result, first destination bytes). Off by default. */

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 #include "vispot_shim.h"
+#include "vs_texture_write.h"
 #include "xg_layout.h"
 #include "addrinterface.h"
 #include "amdgpu_asic_addr.h"
@@ -345,6 +346,30 @@ HRESULT copy_subresource(const VispotXGComputer *c, UINT plane, UINT subresource
 
     const bool linear_mode = c->input.swizzleMode == ADDR_SW_LINEAR ||
                              c->input.swizzleMode == ADDR_SW_LINEAR_GENERAL;
+    // AddrLib's block copy avoids recomputing the surface for every texel.
+    // Keep the coordinate path for volumes (including interleaved mip tails).
+    if (detile && !linear_mode && !volume) {
+        ADDR2_COPY_MEMSURFACE_INPUT input = {};
+        input.size = sizeof input;
+        input.swizzleMode = c->input.swizzleMode;
+        input.format = ADDR_FMT_INVALID;
+        input.flags = c->input.flags;
+        input.resourceType = c->input.resourceType;
+        input.bpp = c->surface.bpp;
+        input.unAlignedDims = {width_at(c, 0), height_at(c, 0), c->input.numSlices};
+        input.numMipLevels = c->input.numMipLevels;
+        input.numSamples = 1;
+        input.pMappedSurface = tiled;
+        ADDR2_COPY_MEMSURFACE_REGION region = {};
+        region.size = sizeof region;
+        region.slice = item;
+        region.mipId = mip;
+        region.copyDims = {width, rows, 1};
+        region.pMem = linear;
+        region.memRowPitch = row_pitch;
+        region.memSlicePitch = slice_pitch;
+        if (Addr2CopySurfaceToMem(addr, &input, &region, 1) == ADDR_OK) return S_OK;
+    }
     const UINT step = linear_mode ? width : 1;
     const size_t bytes = linear_mode ? row_bytes : c->format.bytes;
     for (UINT z = 0; z < slices; ++z) {
@@ -368,6 +393,7 @@ HRESULT copy_into(const VispotXGComputer *c, void *dst, UINT plane, UINT subreso
                                   const_cast<void *>(src), SIZE_MAX, row_pitch, slice_pitch, false);
     static volatile LONG successes, failures;
     if (SUCCEEDED(hr)) {
+        vs_notify_texture_subresource(dst, c, subresource);
         if (InterlockedIncrement(&successes) == 1)
             VS_INFO("xg_xs: CopyIntoSubresource succeeded layout=%#x row=%u slice=%u caller=%p",
                     XG_LAYOUT_SWIZZLED | c->input.swizzleMode, row_pitch, slice_pitch,
@@ -536,4 +562,64 @@ extern "C" __declspec(dllexport) HRESULT VispotXGDetileSubresource(
     void *dst, size_t dst_size, size_t row_pitch, size_t slice_pitch) {
     return copy_subresource(computer, plane, subresource, const_cast<void *>(src), src_size,
                             dst, dst_size, row_pitch, slice_pitch, true);
+}
+
+extern "C" __declspec(dllexport) HRESULT VispotXGSubresourceSpan(
+    const VispotXGComputer *c, UINT subresource, uint64_t *offset, uint64_t *size) {
+    if (!c || !offset || !size) return E_POINTER;
+    if (c->format.stencil || c->input.flags.depth || c->input.numSamples != 1) return E_NOTIMPL;
+    const UINT mips = c->input.numMipLevels, mip = subresource % mips, item = subresource / mips;
+    const bool volume = is_volume(c);
+    if (item >= (volume ? 1 : c->input.numSlices)) return E_INVALIDARG;
+    if (volume) {
+        *offset = 0;
+        *size = c->surface.surfSize;
+        return S_OK;
+    }
+    const bool linear = c->input.swizzleMode == ADDR_SW_LINEAR ||
+                        c->input.swizzleMode == ADDR_SW_LINEAR_GENERAL;
+    const auto start = [c, linear](UINT i) {
+        return linear ? c->mip[i].offset : c->mip[i].macroBlockOffset;
+    };
+    // Do not depend on the ordering of mips. All members of an interleaved
+    // tail share their macroblock's start.
+    const uint64_t begin = start(mip);
+    uint64_t end = c->surface.sliceSize;
+    for (UINT i = 0; i < mips; ++i)
+        if (start(i) > begin && start(i) < end) end = start(i);
+    if (end <= begin) return E_FAIL;
+    *offset = item * c->surface.sliceSize + begin;
+    *size = end - begin;
+    return S_OK;
+}
+
+extern "C" __declspec(dllexport) BOOL VispotXGSubresourceTouches(
+    const VispotXGComputer *c, UINT subresource, uint64_t begin, uint64_t end) {
+    uint64_t offset, size;
+    if (begin >= end || FAILED(VispotXGSubresourceSpan(c, subresource, &offset, &size)) ||
+        begin >= offset + size || end <= offset) return FALSE;
+    if (begin <= offset && end >= offset + size) return TRUE;
+    const UINT mip = subresource % c->input.numMipLevels;
+    const UINT item = subresource / c->input.numMipLevels;
+    const bool volume = is_volume(c);
+    const UINT depth = volume ? slices_at(c, mip) : 1;
+    const UINT rows = height_at(c, mip), width = width_at(c, mip);
+    for (UINT z = 0; z < depth; ++z)
+        for (UINT y = 0; y < rows; ++y)
+            for (UINT x = 0; x < width; ++x) {
+                const uint64_t byte = texel_offset(c, 0, mip, x, y, volume ? z : item, 0, nullptr);
+                if (byte < end && begin < byte + c->format.bytes) return TRUE;
+            }
+    return FALSE;
+}
+
+extern "C" __declspec(dllexport) BOOL VispotXGSameLayout(const VispotXGComputer *a, const VispotXGComputer *b) {
+    return a && b && a->input.swizzleMode == b->input.swizzleMode &&
+           a->input.resourceType == b->input.resourceType && a->input.width == b->input.width &&
+           a->input.height == b->input.height && a->input.numSlices == b->input.numSlices &&
+           a->input.numMipLevels == b->input.numMipLevels && a->input.numSamples == b->input.numSamples &&
+           a->format.bytes == b->format.bytes && a->format.block_width == b->format.block_width &&
+           a->format.block_height == b->format.block_height && a->surface.sliceSize == b->surface.sliceSize &&
+           a->surface.surfSize == b->surface.surfSize &&
+           !memcmp(a->mip, b->mip, a->input.numMipLevels * sizeof(a->mip[0]));
 }
