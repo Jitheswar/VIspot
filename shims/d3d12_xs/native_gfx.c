@@ -326,7 +326,15 @@ ID3D12PipelineState *ngfx_resolve(uint32_t serial, UINT nrt, const DXGI_FORMAT r
     x.stage[XPSO_VS] = (D3D12_SHADER_BYTECODE){g->dxbc[0], g->dxbc_len[0]};
     x.stage[XPSO_PS] = (D3D12_SHADER_BYTECODE){g->dxbc[1], g->dxbc_len[1]};
     x.blend = g->blend;
-    if (GetEnvironmentVariableA("VISPOT_NATIVE_BLEND_DEBUG", NULL, 0)) {
+    char dbg_id[24] = "";
+    int dbg = GetEnvironmentVariableA("VISPOT_NATIVE_BLEND_DEBUG", NULL, 0) != 0;
+    if (!dbg && GetEnvironmentVariableA("VISPOT_NATIVE_BLEND_DEBUG_ID", dbg_id, sizeof dbg_id)) {
+        /* Only the PSO whose VS digest starts with this hex prefix. */
+        char hex[33];
+        for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", g->digest[0][i]);
+        dbg = g->has[0] && !strncmp(hex, dbg_id, strlen(dbg_id));
+    }
+    if (dbg) {
         /* Debug: every covered pixel becomes the blend factor (geometry test). */
         for (int i = 0; i < 8; i++) {
             D3D12_RENDER_TARGET_BLEND_DESC *rt = &x.blend.RenderTarget[i];
@@ -540,3 +548,19 @@ UINT ngfx_expand_rects_pso(ID3D12PipelineState *pso, const D3D12_VERTEX_BUFFER_V
     if (!pso || FAILED(ID3D12PipelineState_GetPrivateData(pso, &ngfx_rect_layout_key, &size, a)) || !size) return 0;
     return ngfx_rect_expand(a, size / sizeof *a, vb, ib, count, first, base_vertex, out);
 }
+
+/* Diagnosis: the decoded input layout of a slot-57 PSO, once per PSO. */
+void ngfx_log_layout(uint32_t serial) {
+    ngfx *g = ng && serial < NGFX_MAX ? ng[serial] : NULL;
+    static volatile LONG seen[NGFX_MAX / 32];
+    if (!g || g->prepared <= 0 || (InterlockedOr(&seen[serial / 32], 1L << (serial % 32)) & (1L << (serial % 32))))
+        return;
+    char line[512];
+    int o = snprintf(line, sizeof line, "d3d12_xs: layout PSO #%u (VS %02x%02x%02x%02x):", serial, g->digest[0][0],
+                     g->digest[0][1], g->digest[0][2], g->digest[0][3]);
+    for (UINT i = 0; i < g->nel && o < (int)sizeof line - 48; i++)
+        o += snprintf(line + o, sizeof line - o, " %s%u fmt %d +%u slot %u;", g->el[i].SemanticName,
+                      g->el[i].SemanticIndex, g->el[i].Format, g->el[i].AlignedByteOffset, g->el[i].InputSlot);
+    vs_log("%s", line);
+}
+

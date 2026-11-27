@@ -187,6 +187,8 @@ typedef struct {
     BOOL aux_pending;
 } presenter;
 
+volatile LONG64 d3d12_present_count;
+
 static BOOL present_probe_enabled(void) {
     static int enabled = -1;
     if (enabled < 0) {
@@ -239,6 +241,22 @@ static void aux_report(presenter *p) {
             alpha += (row[x] >> 24) != 0;
         }
     }
+    if (p->aux_fp.Footprint.Format == DXGI_FORMAT_A8_UNORM || p->aux_fp.Footprint.Format == DXGI_FORMAT_R8_UNORM) {
+        char grid[32][65];
+        UINT64 nz = 0;
+        UINT64 digest = 1469598103934665603ull;
+        memset(grid, '.', sizeof grid);
+        for (UINT y = 0; y < h; y++)
+            for (UINT x = 0; x < w; x++) {
+                BYTE value = data[(SIZE_T)y * p->aux_fp.Footprint.RowPitch + x];
+                digest = (digest ^ value) * 1099511628211ull;
+                if (value) { nz++; grid[(UINT64)y * 32 / h][(UINT64)x * 64 / w] = '#'; }
+            }
+        vs_log("d3d12_xs: gpu texture probe #%llu %p %ux%u fmt=%u: %llu bytes non-zero fnv=%016llx",
+               (unsigned long long)p->presents, (void *)p->aux, w, h, p->aux_fp.Footprint.Format,
+               (unsigned long long)nz, (unsigned long long)digest);
+        for (int r = 0; r < 32; r++) { grid[r][64] = 0; vs_log("d3d12_xs:   g|%s|", grid[r]); }
+    }
     UINT32 centre = ((const UINT32 *)(data + (SIZE_T)(h / 2) * p->aux_fp.Footprint.RowPitch))[w / 2];
     D3D12_RANGE none = {0, 0};
     ID3D12Resource_Unmap(p->aux_probe, 0, &none);
@@ -247,8 +265,47 @@ static void aux_report(presenter *p) {
            total ? 100.0 * nonzero / total : 0.0, total ? 100.0 * alpha / total : 0.0, centre);
 }
 
+/* VISPOT_PROBE_VA=va:bytes:pitch (diagnosis): occupancy of a title-memory
+ * image (e.g. a linear glyph atlas) as a 64x32 grid of '#' (any non-zero byte). */
+static void va_probe(UINT64 presents) {
+    char v[96];
+    if (!GetEnvironmentVariableA("VISPOT_PROBE_VA", v, sizeof v)) return;
+    unsigned long long va = 0, bytes = 0, pitch = 0;
+    if (sscanf(v, "%llx:%llu:%llu", &va, &bytes, &pitch) != 3 || !va || !bytes || !pitch) return;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((void *)(uintptr_t)va, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return;
+    const BYTE *b = (const BYTE *)(uintptr_t)va;
+    UINT64 rows = bytes / pitch, nz = 0;
+    UINT64 digest = 1469598103934665603ull;
+    char grid[32][65];
+    memset(grid, '.', sizeof grid);
+    for (UINT64 y = 0; y < rows; y++)
+        for (UINT64 x = 0; x < pitch; x++) {
+            BYTE value = b[y * pitch + x];
+            digest = (digest ^ value) * 1099511628211ull;
+            if (value) {
+                nz++;
+                grid[y * 32 / rows][x * 64 / pitch] = '#';
+            }
+        }
+    vs_log("d3d12_xs: va probe #%llu %#llx: %llu of %llu bytes non-zero fnv=%016llx",
+           (unsigned long long)presents, va, (unsigned long long)nz, (unsigned long long)(rows * pitch),
+           (unsigned long long)digest);
+    for (int r = 0; r < 32; r++) {
+        grid[r][64] = 0;
+        vs_log("d3d12_xs:   |%s|", grid[r]);
+    }
+}
+
+static ID3D12Resource *va_probe_texture(void) {
+    char v[96];
+    unsigned long long va = 0;
+    if (!GetEnvironmentVariableA("VISPOT_PROBE_VA", v, sizeof v) || sscanf(v, "%llx", &va) != 1) return NULL;
+    return mem_texture_at(va);
+}
 static void aux_record(presenter *p) {
-    ID3D12Resource *aux = vkx_probe_aux;
+    ID3D12Resource *aux = va_probe_texture();
+    if (!aux) aux = vkx_probe_aux;
     if (!aux) return;
     D3D12_RESOURCE_DESC desc;
     aux->lpVtbl->GetDesc(aux, &desc);
@@ -467,6 +524,7 @@ static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12R
         if (present_probe_enabled() && (p->presents % 120 == 119 || p->presents < 3)) {
             probe_record(p, source, region);
             aux_record(p);
+            if (p->presents % 1200 == 1199) va_probe(p->presents);
         }
         for (UINT i = 0; i < 2; i++) {
             barriers[i].Transition.StateBefore = barriers[i].Transition.StateAfter;
@@ -492,6 +550,7 @@ static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12R
         return hr;
     }
     hr = IDXGISwapChain3_Present(p->swapchain, 0, 0);
+    InterlockedIncrement64(&d3d12_present_count);
     if (hr == S_OK && ++p->presents == 1) {
         p->first_present_ms = GetTickCount64();
         vs_log("d3d12_xs: PresentX submitted first DXGI present");

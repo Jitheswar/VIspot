@@ -215,7 +215,94 @@ void cpuw_record(void *list, uint64_t va, uint64_t value, int size) {
     if (!ok) apply(&w); /* overflow: best effort, immediately */
 }
 
+/* ---- Xbox list waits on memory (slots 73/74) ------------------------------
+ * WaitOnMemory32/64(va, comparison, reference): the queue does not run later
+ * work in the list until *va <comparison> reference holds (D3D12 comparison
+ * codes: 1 never, 2 <, 3 ==, 4 <=, 5 >, 6 !=, 7 >=, 8 always). Recorded per
+ * list and checked on the CPU just before the submission reaches the backend
+ * (stricter than mid-list, never weaker). Bounded by VISPOT_MEMWAIT_MS
+ * (default 100): a wait that cannot be met in time is logged and released so a
+ * value produced later in the same submission cannot deadlock the title. */
+#define WAITS_PER_LIST 32
+typedef struct { uint64_t va, ref; int size, cmp; } mem_wait;
+typedef struct { void *list; UINT n; mem_wait w[WAITS_PER_LIST]; } list_waits;
+static list_waits lwait[MAX_LISTS];
+static unsigned nlwait;
+static SRWLOCK waitlock = SRWLOCK_INIT;
+
+static list_waits *wait_slot(void *list, int create) {
+    for (unsigned i = 0; i < nlwait; i++) if (lwait[i].list == list) return &lwait[i];
+    if (!create || nlwait >= MAX_LISTS) return NULL;
+    lwait[nlwait] = (list_waits){.list = list};
+    return &lwait[nlwait++];
+}
+
+void memwait_record(void *list, uint64_t va, int cmp, uint64_t ref, int size) {
+    AcquireSRWLockExclusive(&waitlock);
+    list_waits *l = wait_slot(list, 1);
+    if (l && l->n < WAITS_PER_LIST) l->w[l->n++] = (mem_wait){va, ref, size, cmp};
+    ReleaseSRWLockExclusive(&waitlock);
+}
+
+static int wait_met(const mem_wait *w) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!w->va || !VirtualQuery((void *)(uintptr_t)w->va, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        return 1; /* unmapped: nothing to wait for */
+    uint64_t v = w->size == 8 ? *(volatile uint64_t *)(uintptr_t)w->va : *(volatile uint32_t *)(uintptr_t)w->va;
+    uint64_t r = w->size == 8 ? w->ref : (uint32_t)w->ref;
+    switch (w->cmp) {
+    case 1: return 0;
+    case 2: return v < r;
+    case 3: return v == r;
+    case 4: return v <= r;
+    case 5: return v > r;
+    case 6: return v != r;
+    case 7: return v >= r;
+    default: return 1; /* 8 always, unknown codes: treat as met */
+    }
+}
+
+/* Before the backend submission of `lists`: honour their recorded waits. */
+void memwait_before_submit(UINT n, void *const *lists) {
+    static int limit_ms = -1;
+    if (limit_ms < 0) {
+        char v[12];
+        DWORD k = GetEnvironmentVariableA("VISPOT_MEMWAIT_MS", v, sizeof v);
+        limit_ms = k && k < sizeof v ? atoi(v) : 100;
+    }
+    static volatile LONG met, waited, timeouts;
+    for (UINT i = 0; i < n; i++) {
+        mem_wait w[WAITS_PER_LIST];
+        UINT c = 0;
+        AcquireSRWLockExclusive(&waitlock);
+        list_waits *l = wait_slot(lists[i], 0);
+        if (l) { c = l->n; memcpy(w, l->w, c * sizeof *w); l->n = 0; }
+        ReleaseSRWLockExclusive(&waitlock);
+        for (UINT k = 0; k < c; k++) {
+            if (wait_met(&w[k])) { VS_LOG_ONCE_PER_POW2(met, "d3d12_xs: memory waits met at submit #%ld", met); continue; }
+            ULONGLONG end = GetTickCount64() + (ULONGLONG)limit_ms;
+            while (!wait_met(&w[k]) && GetTickCount64() < end) SwitchToThread();
+            if (wait_met(&w[k])) {
+                VS_LOG_ONCE_PER_POW2(waited, "d3d12_xs: memory waits satisfied after waiting #%ld", waited);
+            } else {
+                LONG t = InterlockedIncrement(&timeouts);
+                if (vs_should_log(t))
+                    vs_log("d3d12_xs: memory wait timed out #%ld: [%#llx] %s cmp %d ref %#llx (now %#llx)", t,
+                           (unsigned long long)w[k].va, w[k].size == 8 ? "u64" : "u32", w[k].cmp,
+                           (unsigned long long)w[k].ref,
+                           (unsigned long long)(w[k].size == 8 ? *(volatile uint64_t *)(uintptr_t)w[k].va
+                                                               : *(volatile uint32_t *)(uintptr_t)w[k].va));
+            }
+        }
+    }
+}
+
 void cpuw_reset(void *list) {
+    AcquireSRWLockExclusive(&waitlock);
+    list_waits *lw2 = wait_slot(list, 0);
+    if (lw2) lw2->n = 0;
+    ReleaseSRWLockExclusive(&waitlock);
     AcquireSRWLockExclusive(&wlock);
     list_writes *l = list_slot(list, 0);
     if (l) l->n = 0;

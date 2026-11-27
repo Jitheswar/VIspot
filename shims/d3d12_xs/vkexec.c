@@ -882,6 +882,17 @@ static uint64_t reserve_graphics_data(vkx_heap *h) {
  * tables log each view record with its resource. */
 static _Thread_local int trace_tables;
 void vkx_trace_tables(int on) { trace_tables = on; }
+/* VISPOT_DRAW_FP: a run-comparable fingerprint of what a draw reads: view
+ * formats/sizes, the title's bytes behind raw V#s, root constant values. */
+static _Thread_local int fp_on;
+static _Thread_local uint64_t fp_tables, fp_consts;
+static uint64_t fp_mix(uint64_t h, const void *p, size_t n) {
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+void vkx_fp_begin(int on) { fp_on = on; fp_tables = fp_consts = 1469598103934665603ull; }
+void vkx_fp_end(uint64_t *tables, uint64_t *consts) { *tables = fp_tables; *consts = fp_consts; fp_on = 0; }
 /* VISPOT_PRESENT_PROBE: first image of the present-target draw's raw table
  * (the composite source), read back next to the present image (present.c). */
 static _Thread_local int probe_tables;
@@ -895,9 +906,9 @@ static void trace_view(uint32_t k, uint32_t id, const vview *v) {
         void *fn = abi_original(vt, 10);
         ((D3D12_RESOURCE_DESC * (WINAPI *)(void *, D3D12_RESOURCE_DESC *))(fn ? fn : vt[10]))(r, &d);
     }
-    vs_log("d3d12_xs:   raw slot %u: view %u %s res %p dim %d fmt %d %llux%u", k, id,
+    vs_log("d3d12_xs:   raw slot %u: view %u %s res %p dim %d fmt %d %llux%ux%u mips %u flags %#x", k, id,
            v ? (v->image ? "image" : "buffer") : "?", (void *)r, d.Dimension, d.Format, (unsigned long long)d.Width,
-           d.Height);
+           d.Height, d.DepthOrArraySize, d.MipLevels, d.Flags);
 }
 /* Returns the mirror byte offset of the translated copy, or UINT64_MAX. */
 static uint64_t raw_table(vkx_heap *h, uint64_t va) {
@@ -923,9 +934,34 @@ static uint64_t raw_table(vkx_heap *h, uint64_t va) {
     for (uint32_t k = 0; k < GFX_RAW_TABLE_SLOTS; k++) {
         uint32_t w[8], id;
         memcpy(w, src + 8 * k, sizeof w);
+        if (fp_on) {
+            uint32_t fid;
+            if (desc_rec_id(w, &fid)) {
+                ID3D12Resource *r = desc_view_resource(fid);
+                D3D12_RESOURCE_DESC d = {0};
+                if (r) {
+                    void **vt = *(void ***)r;
+                    void *fn = abi_original(vt, 10);
+                    ((D3D12_RESOURCE_DESC * (WINAPI *)(void *, D3D12_RESOURCE_DESC *))(fn ? fn : vt[10]))(r, &d);
+                }
+                uint32_t f4[4] = {k, (uint32_t)d.Format, (uint32_t)d.Width, d.Height};
+                fp_tables = fp_mix(fp_tables, f4, sizeof f4);
+            } else if (w[3] >> 28 < 8) {
+                for (int q = 0; q < 2; q++) {
+                    uint64_t base = w[4 * q] | (uint64_t)(w[4 * q + 1] & 0xffff) << 32;
+                    uint32_t stride = w[4 * q + 1] >> 16 & 0x3fff, num = w[4 * q + 2];
+                    uint64_t bytes = stride ? (uint64_t)num * stride : num;
+                    if (bytes > 4096) bytes = 4096;
+                    uint64_t cpu = base ? raw_cpu_of(base, (size_t)bytes) : 0;
+                    uint32_t hdr[2] = {k, (uint32_t)bytes};
+                    fp_tables = fp_mix(fp_tables, hdr, sizeof hdr);
+                    if (cpu && bytes) fp_tables = fp_mix(fp_tables, (const void *)(uintptr_t)cpu, (size_t)bytes);
+                }
+            }
+        }
         if (desc_rec_id(w, &id)) { /* a VIspot view record copied by the title */
             const vview *v = view_get(id, 0);
-            if (trace_tables) trace_view(k, id, v);
+            if (trace_tables || fp_on == 2) trace_view(k, id, v);
             if (probe_tables && v && v->image) {
                 ID3D12Resource *r = desc_view_resource(id);
                 if (r) vkx_probe_aux = r;
@@ -1547,6 +1583,7 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
                         for (uint64_t mask = written; mask; mask &= mask - 1) {
                             UINT bit = __builtin_ctzll(mask);
                             dst[bit] = s->gfx_args[param].words[bit];
+                        if (fp_on) fp_consts = fp_mix(fp_consts, s->gfx_args[param].words, bytes);
                         }
                         constants_va[param] = h->gfx_va + off;
                     }

@@ -54,6 +54,8 @@ int vkx_dispatch(void *list, void *real_list, unsigned x, unsigned y, unsigned z
 void vkx_hook_list_slots(void **slots, unsigned shift);
 void vkx_raw_trace_submit(void);
 void vkx_trace_tables(int on);
+void vkx_fp_begin(int on);
+void vkx_fp_end(uint64_t *tables, uint64_t *consts);
 void vkx_probe_tables(int on);
 extern void *volatile vkx_probe_aux;
 #endif

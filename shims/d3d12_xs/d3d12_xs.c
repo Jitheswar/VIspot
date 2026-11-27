@@ -120,6 +120,7 @@ typedef struct {
     int native_slot;
     uint32_t native_serial;
     ID3D12PipelineState *slot86;
+    uint64_t slot86_id;  /* shader-bytes hash of the bound slot-86 PSO (run-stable) */
     UINT num_rtvs;
     DXGI_FORMAT rtv[8], dsv;
     ID3D12PipelineState *native_bound;
@@ -191,6 +192,7 @@ static void WINAPI queue_execute(void *obj, UINT n, void *const *lists) {
     }
     D3D12_COMMAND_QUEUE_DESC desc;
     real->lpVtbl->GetDesc(real, &desc);
+    memwait_before_submit(n, lists); /* Xbox WaitOnMemory (slots 73/74) */
     tex_execute(real, desc.Type, n, unwrapped, journals);
     cpuw_submit(real, n, lists); /* GPU-ordered writes into CPU memory (fence.c) */
     if (unwrapped != stack) HeapFree(GetProcessHeap(), 0, unwrapped);
@@ -470,17 +472,19 @@ static void WINAPI list_write_timestamp_bop(void *obj, uint64_t va, uint64_t a, 
         cpuw_record(obj, va, ns, 8);
     }
 }
-/* Slot 74: (va, 7, value, 1): 64-bit value write at bottom of pipe (completion words). */
-static void WINAPI list_write64_bop(void *obj, uint64_t va, UINT op, uint64_t value, UINT flags) {
-    XL_ONCE("Write64BitValueBottomOfPipeX?[74]", va, op, value, flags);
-    uint64_t gva = mem_translate_va(va);
-    if (gva != va) {
-        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p[2] = {{gva, (UINT)value}, {gva + 4, (UINT)(value >> 32)}};
-        D3D12_WRITEBUFFERIMMEDIATE_MODE m[2] = {D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT};
-        ID3D12GraphicsCommandList2_WriteBufferImmediate((ID3D12GraphicsCommandList2 *)vs_real(obj), 2, p, m);
-    } else {
-        cpuw_record(obj, va, value, 16);
-    }
+/* Slots 73/74: WaitOnMemory32/64(va, comparison, reference, flags), observed
+ * as (va, 7, value, 1) = "wait until *va >= value" (D3D12 comparison codes).
+ * Until 2026-11-27 slot 74 was misread as a 64-bit write, which clobbered the
+ * title's progress counters and released dependent work early. See fence.c
+ * memwait_*; source of the reading: analysis/victory-reference.md D1.1,
+ * consistent with every logged call (comparison argument always 7). */
+static void WINAPI list_wait64(void *obj, uint64_t va, UINT cmp, uint64_t ref, UINT flags) {
+    XL_ONCE("WaitOnMemory64X[74]", va, cmp, ref, flags);
+    memwait_record(obj, va, (int)cmp, ref, 8);
+}
+static void WINAPI list_wait32(void *obj, uint64_t va, UINT cmp, uint64_t ref, UINT flags) {
+    XL_ONCE("WaitOnMemory32X[73]", va, cmp, ref, flags);
+    memwait_record(obj, va, (int)cmp, ref, 4);
 }
 /* Slots 131/132: GFX10 cache control (GCR_CNTL-like words, base, range). The
  * backend tracks hazards through barriers; 131 also appears mid-list, so it
@@ -632,7 +636,8 @@ static void *wrap_list(void *real, int type) {
         m->slots[70] = vs_fwd_table[62];  /* OMSetDepthBounds */
         m->slots[71] = (void *)list_write32_bop;
         m->slots[72] = (void *)list_write_timestamp_bop;
-        m->slots[74] = (void *)list_write64_bop;
+        m->slots[73] = (void *)list_wait32;
+        m->slots[74] = (void *)list_wait64;
         m->slots[126] = vs_fwd_table[77]; /* RSSetShadingRate */
         m->slots[131] = (void *)list_cache_131;
         m->slots[132] = (void *)list_cache_132;
@@ -1015,6 +1020,7 @@ static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_ST
                 ID3D12PipelineState_Release(pso);
                 return E_OUTOFMEMORY;
             }
+            vs_meta(wrapper)->flags = shaders; /* run-stable id (VISPOT_DRAW_FP) */
             hr = gfx_pso_qi(wrapper, iid ? iid : &IID_ID3D12PipelineState, out);
             gfx_pso_release(wrapper);
             trace_variant_fallback = 0;
@@ -1232,6 +1238,7 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
     m->flags &= ~LIST_FLAG_UNTRANSLATED_PSO;
     if (is_graphics_pso(pso)) {
         state->slot86 = vs_real(pso);
+        state->slot86_id = vs_meta(pso)->flags;
         static volatile LONG binds;
         VS_LOG_ONCE_PER_POW2(binds, "d3d12_xs: slot 86 graphics PSO bind (list=%p)", obj);
         m->flags |= LIST_FLAG_GRAPHICS_PSO;
@@ -1255,6 +1262,88 @@ static int skip_work(void *obj) {
 }
 static int skip_draw_inner(void *obj);
 static int skip_draw_native(void *obj);
+/* VISPOT_DRAW_FP=<first present>: fingerprint every draw of 3 frames. */
+static _Thread_local int fp_draw;
+static _Thread_local uint64_t fp_tables_h, fp_consts_h;
+static int draw_fp_window(void) {
+    static LONG64 from = -2;
+    if (from == -2) {
+        char v[24];
+        DWORD n = GetEnvironmentVariableA("VISPOT_DRAW_FP", v, sizeof v);
+        from = n && n < sizeof v ? _atoi64(v) : -1;
+    }
+    LONG64 p = d3d12_present_count;
+    /* 2 = also list each draw's table views (first frame of the window). */
+    return from >= 0 && p >= from && p < from + 3 ? (p == from ? 2 : 1) : 0;
+}
+static void draw_fp_log(void *obj, const char *kind, UINT count, UINT inst, UINT first, INT base) {
+    if (!fp_draw) return;
+    fp_draw = 0;
+    list_draw_state *st = draw_state(obj);
+    uint64_t f = vs_meta(obj)->flags, vb = 1469598103934665603ull, id = 0;
+    const D3D12_VERTEX_BUFFER_VIEW *t = &st->vb_title;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (t->BufferLocation && t->SizeInBytes && VirtualQuery((void *)(uintptr_t)t->BufferLocation, &mbi, sizeof mbi) &&
+        mbi.State == MEM_COMMIT) {
+        size_t n = t->SizeInBytes > 4096 ? 4096 : t->SizeInBytes;
+        uint64_t off = (uint64_t)first * t->StrideInBytes;
+        const uint8_t *b = (const uint8_t *)(uintptr_t)t->BufferLocation;
+        if (off < t->SizeInBytes) { b += off; if (n > t->SizeInBytes - off) n = (size_t)(t->SizeInBytes - off); }
+        for (size_t i = 0; i < n; i++) vb = (vb ^ b[i]) * 1099511628211ull;
+    }
+    if (f & LIST_FLAG_NATIVE57) {
+        const uint64_t *q = ngfx_desc(st->native_serial);
+        uint8_t d[16] = {0};
+        if (q && ngfx_code_digest(q[9], q[10], d)) memcpy(&id, d, 8);
+    } else if (f & LIST_FLAG_GRAPHICS_PSO) {
+        id = st->slot86_id;
+    }
+    float v[6] = {0};
+    uint32_t i0 = first, i1 = first + 1;
+    if (strcmp(kind, "indexed") == 0) { /* first two indices through the title index buffer */
+        const D3D12_INDEX_BUFFER_VIEW *ib = &st->ib;
+        UINT isz = ib->Format == DXGI_FORMAT_R16_UINT ? 2 : 4;
+        const uint8_t *ip = (const uint8_t *)(uintptr_t)ib->BufferLocation + (uint64_t)first * isz;
+        if (ib->BufferLocation && VirtualQuery(ip, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT) {
+            i0 = isz == 2 ? ((const uint16_t *)ip)[0] : ((const uint32_t *)ip)[0];
+            i1 = isz == 2 ? ((const uint16_t *)ip)[1] : ((const uint32_t *)ip)[1];
+            i0 += base; i1 += base;
+        }
+    }
+    if (t->BufferLocation && t->StrideInBytes >= 12 && VirtualQuery((void *)(uintptr_t)t->BufferLocation, &mbi, sizeof mbi) &&
+        mbi.State == MEM_COMMIT && (uint64_t)(i0 > i1 ? i0 : i1) * t->StrideInBytes + 12 <= t->SizeInBytes) {
+        const uint8_t *b = (const uint8_t *)(uintptr_t)t->BufferLocation;
+        memcpy(v, b + (uint64_t)i0 * t->StrideInBytes, 12);
+        memcpy(v + 3, b + (uint64_t)i1 * t->StrideInBytes, 12);
+    }
+    if (f & LIST_FLAG_NATIVE57) ngfx_log_layout(st->native_serial);
+    if (strcmp(kind, "indexed") == 0) { /* index range vs the IA view sizes */
+        const D3D12_INDEX_BUFFER_VIEW *ib = &st->ib;
+        UINT isz = ib->Format == DXGI_FORMAT_R16_UINT ? 2 : 4;
+        uint32_t lo = UINT32_MAX, hi = 0;
+        const uint8_t *ip = (const uint8_t *)(uintptr_t)ib->BufferLocation + (uint64_t)first * isz;
+        if (ib->BufferLocation && VirtualQuery(ip, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
+            (uint64_t)count * isz <= (uint64_t)((const uint8_t *)mbi.BaseAddress + mbi.RegionSize - ip)) {
+            for (UINT k = 0; k < count; k++) {
+                uint32_t x = isz == 2 ? ((const uint16_t *)ip)[k] : ((const uint32_t *)ip)[k];
+                if (x < lo) lo = x;
+                if (x > hi) hi = x;
+            }
+        }
+        vs_log("d3d12_xs: fp ib va=%#llx size=%u fmt=%d need=%llu idx=[%u,%u]+%d vbsize=%u need=%llu ibgpu=%#llx vbgpu=%#llx",
+               (unsigned long long)ib->BufferLocation, ib->SizeInBytes, (int)ib->Format,
+               (unsigned long long)(first + (uint64_t)count) * isz, lo, hi, base, t->SizeInBytes,
+               (unsigned long long)((uint64_t)hi + base + 1) * t->StrideInBytes,
+               (unsigned long long)mem_translate_vertex_va(ib->BufferLocation, ib->SizeInBytes),
+               (unsigned long long)st->vb_backend.BufferLocation);
+    }
+    vs_log("d3d12_xs: fp p=%lld %s kind=%s id=%016llx n=%u i=%u f=%u b=%d rt=%d vb=%016llx tbl=%016llx rc=%016llx "
+           "vbva=%#llx stride=%u v0=(%g,%g,%g) v1=(%g,%g,%g)",
+           (long long)d3d12_present_count, kind, (f & LIST_FLAG_NATIVE57) ? "57" : (f & LIST_FLAG_GRAPHICS_PSO) ? "86" : "?",
+           (unsigned long long)id, count, inst, first, base, st->num_rtvs ? st->rtv[0] : 0, (unsigned long long)vb,
+           (unsigned long long)fp_tables_h, (unsigned long long)fp_consts_h, (unsigned long long)t->BufferLocation,
+           t->StrideInBytes, v[0], v[1], v[2], v[3], v[4], v[5]);
+}
 static int skip_draw(void *obj) {
     int skip = skip_draw_native(obj);
     uint64_t f = vs_meta(obj)->flags;
@@ -1298,7 +1387,8 @@ static void native57_prepare_draw(void *obj) {
     }
     m->flags &= ~LIST_FLAG_UNTRANSLATED_PSO;
     m->flags |= LIST_FLAG_GRAPHICS_PSO;
-    if (GetEnvironmentVariableA("VISPOT_NATIVE_BLEND_DEBUG", NULL, 0)) {
+    if (GetEnvironmentVariableA("VISPOT_NATIVE_BLEND_DEBUG", NULL, 0) ||
+        GetEnvironmentVariableA("VISPOT_NATIVE_BLEND_DEBUG_ID", NULL, 0)) {
         static const FLOAT magenta[4] = {1, 0, 1, 1};
         ID3D12GraphicsCommandList_OMSetBlendFactor((ID3D12GraphicsCommandList *)m->real, magenta);
     }
@@ -1329,7 +1419,10 @@ static int skip_draw_inner(void *obj) {
     }
     vkx_trace_tables(trace_t);
     vkx_probe_tables(!!(vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT));
+    fp_draw = draw_fp_window();
+    vkx_fp_begin(fp_draw);
     int began = !skip_work(obj) && vkx_graphics_begin(obj, vs_real(obj));
+    vkx_fp_end(&fp_tables_h, &fp_consts_h);
     vkx_trace_tables(0);
     vkx_probe_tables(0);
     if (!began) {
@@ -1394,6 +1487,7 @@ static int rectlist_draw(void *obj, const D3D12_INDEX_BUFFER_VIEW *ib, UINT coun
 static void WINAPI list_draw(void *obj, UINT a, UINT b, UINT c, UINT d) {
     trace_present_draw(obj, "DrawInstanced", a, c);
     if (skip_draw(obj)) return;
+    draw_fp_log(obj, "draw", a, b, c, 0);
     if (rectlist_draw(obj, NULL, a, c, 0, b, d)) return;
     ID3D12GraphicsCommandList_DrawInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d);
     vkx_graphics_end(obj, vs_real(obj));
@@ -1401,6 +1495,7 @@ static void WINAPI list_draw(void *obj, UINT a, UINT b, UINT c, UINT d) {
 static void WINAPI list_draw_indexed(void *obj, UINT a, UINT b, UINT c, INT d, UINT e) {
     trace_present_draw(obj, "DrawIndexedInstanced", a, (UINT)d);
     if (skip_draw(obj)) return;
+    draw_fp_log(obj, "indexed", a, b, c, d);
     if (rectlist_draw(obj, &draw_state(obj)->ib, a, c, d, b, e)) return;
     ID3D12GraphicsCommandList_DrawIndexedInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d, e);
     vkx_graphics_end(obj, vs_real(obj));

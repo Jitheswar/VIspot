@@ -395,7 +395,15 @@ static BOOL snapshot_texture(const placed_texture *t) {
     return TRUE;
 }
 
+/* VISPOT_TEX_SCAN_ALL=1 (diagnosis): every CPU-written placed texture is a
+ * digest-scan candidate on every submission, whatever its write watch says. */
+static BOOL scan_all(void) {
+    static int on = -1;
+    if (on < 0) on = GetEnvironmentVariableA("VISPOT_TEX_SCAN_ALL", NULL, 0) != 0;
+    return on;
+}
 static BOOL inspect_subresource(const placed_texture *t, const texture_subresource *sub) {
+    if (scan_all() && t->scan_unwatched) return TRUE;
     return t->initial || sub->dirty || (t->watch && t->watch->valid ?
            watch_hit(t->watch, t->va + sub->offset, sub->size) : t->scan_unwatched);
 }
