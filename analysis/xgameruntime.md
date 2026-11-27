@@ -6,7 +6,7 @@ The GDK loader calls `InitializeApiImplEx2` with title OS build 26100 and obtain
 
 - Two task-queue ports support manual, thread pool, serialized thread pool and immediate execution. Submission supports timers, waiter handles and monitor notifications. Termination drains canceled work before completion and leaves a manually dispatched port under caller control. Composite queues and shared port handles still trace.
 - Async providers run their Begin, DoWork, GetResult, Cancel and Cleanup stages through the caller's queue or the process queue. Queue completion callbacks run on the completion port. The caller can poll with `E_PENDING`, wait on work status, or retrieve a payload with the matching provider identity. Queue closure or submission failure can force delivery of a completion callback on the completing thread.
-- A single local profile provides a gamertag and session local ID. User state reports signed out, XUID and token retrieval fail offline, and privilege checks deny access. User and connectivity registration tokens remain valid until unregistered. The shim does not generate sign-in or connectivity changes.
+- A single deterministic offline profile (gamertag `Player`, local ID 1, fixed XUID `0x0009000000000001`) is signed in from process start: not a guest, age group Adult. Token retrieval fails offline. Privilege checks grant only offline-safe privileges (profile privacy, Game DVR, local cloud-save equivalent, UGC) and deny multiplayer, sessions, crossplay, clubs and broadcast with reason Restricted. The title calls XUserAddAsync(AddDefaultUserSilently), XUserAddResult, XUserGetId, XUserDuplicateHandle, XUserGetGamertag, XUserGetIsGuest, XUserGetAgeGroup and XUserCheckPrivilege(185, 188, 190, 207), then lands on its "PLAYER (A)" screen, which waits for a button press. User and connectivity registration tokens remain valid until unregistered. The shim does not generate sign-in or connectivity changes.
 - Networking reports initialization complete with no connectivity and never opens sockets. Unimplemented HRESULT methods trace and return `E_NOTIMPL`. Known Boolean Store predicates trace and return false.
 - Persistent local storage resolves to `.cache/saves`. An optional `VISPOT_SAVE_DIR` must resolve within that directory. Game Save has local providers and atomic container and blob transactions with synchronous and asynchronous reads. Container names are encoded case-insensitively, and commits use a flushed temporary file and atomic replacement under a per-container mutex shared by processes in the same Wine prefix. Cloud sync, container metadata and enumeration, and several async save methods remain unimplemented. The smoke test uses an isolated save directory and removes it.
 - Title ID and package identity come from short read-only reads of the configured dump's metadata files. The current package can return the configured game directory as its mount path, be enumerated locally, and expose a completed installation snapshot. DLC enumeration returns no installed entries. Display initialization selects SDR. The launcher enforces read-only game access and isolates the network.
@@ -68,7 +68,7 @@ Provider `073b7dcb-1fcf-4030-94be-e3c9eb623428` and interface `073b7dcb-1fcf-403
 | 10 | `0x1455ddec8` | `0x1455ddf01` | 64 32 64 | void | XAsyncComplete | H |
 | 11 | `0x1455ddf48` | `0x1455ddf88` | 64 64 64 64 +2 | EAX | XAsyncGetResult | H |
 | 12 | `0x1455dd794` | `0x1455dd7d0` | 32 32 64 | EAX | XTaskQueueCreate | H |
-| 13 | `0x1455dd820` | `0x1455dd85e` | 64 64 64 | EAX | XTaskQueueCreateComposite | H |
+| 13 | `0x1455dd820` | `0x1455dd85e` | 64 64 64 | EAX | XTaskQueueCreateComposite (implemented) | H |
 | 14 | `0x1455dd8b0` | `0x1455dd8e7` | 64 32 64 | EAX | XTaskQueueGetPort | H |
 | 15 | `0x1455dd938` | `0x1455dd969` | 64 64 | EAX | XTaskQueueDuplicateHandle | H |
 | 16 | `0x1455dd9b0` | `0x1455dd9e8` | 64 32 32 | AL | XTaskQueueDispatch | H |
@@ -93,9 +93,9 @@ Provider `01acd177-91f9-4763-a38e-ccbb55ce32e0` and interface `01acd177-91f9-476
 | 10 | `0x1455de2b0` | `0x1455de2e7` | 64 64 | EAX | XUserFindUserByLocalId | M |
 | 11 | `0x1455dd04c` | `0x1455dd07d` | 64 64 | EAX | XUserGetId | M |
 | 12 | `0x1455de230` | `0x1455de267` | 64 64 | EAX | XUserFindUserById | M |
-| 13 | `0x1455de330` | `0x1455de361` | 64 64 | EAX | XUserGetIsGuest | L |
+| 13 | `0x1455de330` | `0x1455de361` | 64 64 | EAX | XUserGetIsGuest (REA: `bool*` out, caller `0x143db13a0`) | H |
 | 14 | `0x1455de3a8` | `0x1455de3d9` | 64 64 | EAX | XUserGetState | M |
-| 19 | `0x1455de4cc` | `0x1455de4fd` | 64 64 | EAX | XUserResolveIssueWithUiResult | L |
+| 19 | `0x1455de4cc` | `0x1455de4fd` | 64 64 | EAX | XUserGetAgeGroup (REA: enum out, caller keeps only 1..3) | H |
 | 20 | `0x1455de548` | `0x1455de587` | 64 32 32 64 +2 | EAX | XUserCheckPrivilege | H |
 | 21 | `0x1455de5f4` | `0x1455de633` | 64 32 32 64 +1 | EAX | XUserResolvePrivilegeWithUiAsync | H |
 | 22 | `0x1455de690` | `0x1455de6ba` | 64 | EAX | XUserResolvePrivilegeWithUiResult | M |
@@ -120,7 +120,7 @@ Provider `3e241977-6237-41e9-8559-102c2d9983f1` and interface `d722b373-8c4d-469
 | Slot | Thunk | Query call | Args | Return | API candidate | Confidence |
 |---:|---|---|---|---|---|:---:|
 | 8 | `0x1455dcef0` | `0x1455dcf2b` | 64 64 | EAX | Unresolved | — |
-| 9 | `0x1455dce7c` | `0x1455dceb1` | 64 | EAX | Unresolved | — |
+| 9 | `0x1455dce7c` | `0x1455dceb1` | 64 | EAX | Create handle; likely XSpeechSynthesizerCreate (caller `0x145a75f80` then enumerates 0x290-byte voice records via slot 8). Failure is soft; left unimplemented | L |
 | 10 | `0x1455ded5c` | `0x1455ded91` | 64 | EAX | Unresolved | — |
 | 11 | `0x1455dedd0` | `0x1455dee05` | 64 | EAX | Unresolved | — |
 | 12 | `0x1455dee44` | `0x1455dee7f` | 64 64 | EAX | Unresolved | — |
@@ -244,7 +244,7 @@ Provider `704c3f58-e629-4cc2-b197-30511b996fe2` and interface `1bfff3af-f14a-40a
 | 9 | `0x1455df410` | `0x1455df445` | 64 64 | EAX | XGameSaveGetRemainingQuota | M |
 | 11 | `0x1455df48c` | `0x1455df4c8` | 64 64 64 | EAX | XGameSaveCreateContainer | M |
 | 12 | `0x1455df518` | `0x1455df546` | 64 | EAX | Unresolved | — |
-| 13 | `0x1455df588` | `0x1455df5d2` | 64 64 64 64 +1 | EAX | XGameSaveEnumerateContainerInfoByName | L |
+| 13 | `0x1455df588` | `0x1455df5d2` | 64 64 64 64 +1 | EAX | XGameSaveEnumerateContainerInfoByName (REA: prefix, context, found-flag callback from `0x1428d2e50`) | H |
 | 14 | `0x1455df62c` | `0x1455df66e` | 64 64 64 | EAX | XGameSaveEnumerateContainerInfo | L |
 | 16 | `0x1455df6c0` | `0x1455df702` | 64 64 64 | EAX | XGameSaveEnumerateBlobInfo | L |
 | 17 | `0x1455df754` | `0x1455df784` | 64 | void | XGameSaveCloseContainer | M |
