@@ -112,6 +112,10 @@ int main(int argc, char **argv) {
     ID3D12PipelineState *pso;
     const DXGI_FORMAT format = DXGI_FORMAT_R32G32B32A32_FLOAT;
     CHECK(create_graphics(dev, root, vs, ps, format, &pso));
+    ID3D12PipelineState *again;
+    CHECK(create_graphics(dev, root, vs, ps, format, &again));
+    REQUIRE(pso != again);
+    ID3D12PipelineState_Release(again);
     free((void *)vs.pShaderBytecode);
     free((void *)ps.pShaderBytecode);
 

@@ -262,13 +262,19 @@ static HRESULT WINAPI dev_create_allocator(void *obj, int type, const GUID *iid,
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
+static const GUID gfx_root_generation_key = {0xddbb9eeb, 0x43ea, 0x46c2, {0xb3, 0xaf, 0x9a, 0x6a, 0x7b, 0xbc, 0x28, 0xf1}};
+
 /* Device slot 16: CreateRootSignature. The title derives root signatures from
  * each shader's PRIV chunk; a failure discards the whole graphics program. */
 static HRESULT WINAPI dev_create_root_signature(void *obj, UINT mask, const void *blob, SIZE_T len, const GUID *iid,
                                                 void **out) {
     HRESULT hr = ID3D12Device_CreateRootSignature((ID3D12Device *)vs_real(obj), 0, blob, len, iid, out);
     if (SUCCEEDED(hr) && out && *out && blob && len <= UINT32_MAX) {
-        ID3D12RootSignature_SetPrivateData((ID3D12RootSignature *)*out, &pso_root_blob_key, (UINT)len, blob);
+        ID3D12RootSignature *root = *out;
+        static volatile LONG64 next_generation;
+        const uint64_t generation = InterlockedIncrement64(&next_generation);
+        if (SUCCEEDED(ID3D12RootSignature_SetPrivateData(root, &pso_root_blob_key, (UINT)len, blob)))
+            ID3D12RootSignature_SetPrivateData(root, &gfx_root_generation_key, sizeof generation, &generation);
     }
     static volatile LONG n, bad;
     LONG k = InterlockedIncrement(&n);
@@ -773,7 +779,7 @@ static void *wrap_graphics_pso(ID3D12PipelineState *pso) {
 
 /* Hash the shader bytes and decoded state, excluding call-scoped pointers.
  * The root COM identity is significant within one process. */
-static uint64_t stream_hash(ID3D12Device *dev, const xbox_gfx_pso *x, uint64_t *shader_hash) {
+static uint64_t stream_hash(ID3D12Device *dev, const xbox_gfx_pso *x, uint64_t generation, uint64_t *shader_hash) {
     uint64_t stages[XPSO_STAGES * 2] = {0};
     for (unsigned i = 0; i < XPSO_STAGES; ++i) {
         stages[2 * i] = x->stage[i].BytecodeLength;
@@ -785,7 +791,7 @@ static uint64_t stream_hash(ID3D12Device *dev, const xbox_gfx_pso *x, uint64_t *
     memcpy(&state, x, sizeof state);
     memset(state.stage, 0, sizeof state.stage);
     state.input_layout.pInputElementDescs = NULL;
-    uint64_t hash[4] = {(uintptr_t)dev, *shader_hash, fnv1a((const uint8_t *)&state, sizeof state), 0};
+    uint64_t hash[5] = {(uintptr_t)dev, *shader_hash, fnv1a((const uint8_t *)&state, sizeof state), 0, generation};
     if (x->input_layout.pInputElementDescs && x->input_layout.NumElements <= 32) {
         for (UINT i = 0; i < x->input_layout.NumElements; ++i) {
             const D3D12_INPUT_ELEMENT_DESC *e = &x->input_layout.pInputElementDescs[i];
@@ -800,6 +806,49 @@ static uint64_t stream_hash(ID3D12Device *dev, const xbox_gfx_pso *x, uint64_t *
     return fnv1a((const uint8_t *)hash, sizeof hash);
 }
 
+/* A bounded process-local stream cache. Backend COM objects have one cache
+ * reference, and callers receive independent Xbox wrappers on a hit. */
+typedef struct {
+    uint64_t key;
+    ID3D12PipelineState *pso;
+    char failure[384];
+} gfx_cache_entry;
+static gfx_cache_entry gfx_cache[1024];
+static SRWLOCK gfx_cache_lock = SRWLOCK_INIT;
+
+static HRESULT cached_graphics(ID3D12Device *dev, const xbox_gfx_pso *x, uint64_t key,
+                               ID3D12PipelineState **out, const char **reason,
+                               char failure[384], BOOL *hit) {
+    if (!key) return pso_stream_create_graphics(dev, x, out, reason);
+    gfx_cache_entry *entry = &gfx_cache[key % (sizeof gfx_cache / sizeof *gfx_cache)];
+    AcquireSRWLockShared(&gfx_cache_lock);
+    if (entry->key == key) {
+        *hit = TRUE;
+        *out = entry->pso;
+        if (*out) ID3D12PipelineState_AddRef(*out);
+        else {
+            memcpy(failure, entry->failure, sizeof entry->failure);
+            *reason = failure;
+        }
+        ReleaseSRWLockShared(&gfx_cache_lock);
+        return *out ? S_OK : E_NOTIMPL;
+    }
+    ReleaseSRWLockShared(&gfx_cache_lock);
+
+    HRESULT hr = pso_stream_create_graphics(dev, x, out, reason);
+    /* Backend failures and process configuration errors may be transient. */
+    if (FAILED(hr) && (hr != E_NOTIMPL || strncmp(*reason, "emit: ", 6))) return hr;
+    AcquireSRWLockExclusive(&gfx_cache_lock);
+    ID3D12PipelineState *evicted = entry->pso;
+    entry->key = key;
+    entry->pso = *out;
+    if (*out) ID3D12PipelineState_AddRef(*out);
+    else snprintf(entry->failure, sizeof entry->failure, "%s", *reason);
+    ReleaseSRWLockExclusive(&gfx_cache_lock);
+    if (evicted) ID3D12PipelineState_Release(evicted);
+    return hr;
+}
+
 /* Device +0x2b0 (slot 86): Scarlett graphics stream with native VS/PS. */
 static _Thread_local int trace_variant_fallback;
 static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_STATE_STREAM_DESC *d, const GUID *iid,
@@ -811,6 +860,8 @@ static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_ST
     static volatile LONG decoded, translated, fallback;
     HRESULT hr = E_NOTIMPL;
     uint64_t stream = 0, shaders = 0;
+    BOOL cache_hit = FALSE;
+    char failure[384];
     BOOL trace = GetEnvironmentVariableA("VISPOT_PSO_STREAM_TRACE", NULL, 0) != 0;
     if (pso_stream_decode(d->pPipelineStateSubobjectStream, d->SizeInBytes, &x)) {
         LONG k = InterlockedIncrement(&decoded);
@@ -819,9 +870,15 @@ static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_ST
             pso_stream_describe(&x, line, sizeof line);
             vs_log("d3d12_xs: graphics PSO stream #%ld%s: %s", k, trace_variant_fallback ? " (after slot 55)" : "", line);
         }
-        if (trace) stream = stream_hash(vs_real(obj), &x, &shaders);
+        uint64_t generation = 0;
+        UINT gen_size = sizeof generation;
+        if (x.root_signature)
+            ID3D12RootSignature_GetPrivateData((ID3D12RootSignature *)x.root_signature,
+                                               &gfx_root_generation_key, &gen_size, &generation);
+        if (trace || generation) stream = stream_hash(vs_real(obj), &x, generation, &shaders);
         ID3D12PipelineState *pso = NULL;
-        hr = pso_stream_create_graphics(vs_real(obj), &x, &pso, &reason);
+        hr = cached_graphics(vs_real(obj), &x, generation ? stream : 0, &pso, &reason, failure, &cache_hit);
+        if (trace && cache_hit) vs_log("d3d12_xs: slot 86 stream cache hit %016llx", (unsigned long long)stream);
         if (SUCCEEDED(hr)) {
             void *wrapper = wrap_graphics_pso(pso);
             if (!wrapper) {
@@ -916,6 +973,8 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
     if (is_placeholder_pso(pso)) { m->flags |= LIST_FLAG_UNTRANSLATED_PSO; return; }
     m->flags &= ~LIST_FLAG_UNTRANSLATED_PSO;
     if (is_graphics_pso(pso)) {
+        static volatile LONG binds;
+        VS_LOG_ONCE_PER_POW2(binds, "d3d12_xs: slot 86 graphics PSO bind (list=%p)", obj);
         m->flags |= LIST_FLAG_GRAPHICS_PSO;
         pso = vs_real(pso);
     }
@@ -953,13 +1012,20 @@ static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
     if (!skip_work(obj)) ID3D12GraphicsCommandList_Dispatch((ID3D12GraphicsCommandList *)vs_real(obj), x, y, z);
 }
 static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *args, UINT64 off, void *cnt, UINT64 coff) {
-    if (is_placeholder_sig(sig)) {
-        LONG k = InterlockedIncrement(&skipped_work);
-        if (vs_should_log(k)) vs_log("d3d12_xs: skipped %ld draws/dispatches (unsupported indirect signature)", k);
+    static volatile LONG submitted, skipped;
+    const BOOL trace = GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0) != 0;
+    const BOOL unsupported = is_placeholder_sig(sig);
+    if (unsupported || skip_work(obj)) {
+        LONG k = InterlockedIncrement(&skipped);
+        if (vs_should_log(k) || trace)
+            vs_log("d3d12_xs: indirect skips #%ld (%s)", k, unsupported ? "unsupported signature" : "untranslated PSO");
         return;
     }
-    if (!skip_work(obj))
-        ID3D12GraphicsCommandList_ExecuteIndirect((ID3D12GraphicsCommandList *)vs_real(obj), sig, n, args, off, cnt, coff);
+    LONG k = InterlockedIncrement(&submitted);
+    if (vs_should_log(k) || trace)
+        vs_log("d3d12_xs: indirect submissions #%ld (max commands %u, slot86=%d)", k, n,
+               !!(vs_meta(obj)->flags & LIST_FLAG_GRAPHICS_PSO));
+    ID3D12GraphicsCommandList_ExecuteIndirect((ID3D12GraphicsCommandList *)vs_real(obj), sig, n, args, off, cnt, coff);
 }
 
 /* Device +0x3f8 (slot 127): matches desktop ID3D12Device10::CreateCommittedResource3

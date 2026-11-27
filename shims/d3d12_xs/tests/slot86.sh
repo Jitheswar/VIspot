@@ -15,7 +15,8 @@ fi
 read -r -a args <<< "$(sed -n 's/^slot86 //p' <<< "$fixture")"
 [[ ${#args[@]} == 8 ]]
 rc=0
-log="$("$root/scripts/run.sh" --headless --timeout 60 -- "$out/slot86.exe" 'G:\shaders.rpf' "${args[@]}" 2>&1)" || rc=$?
+log="$(VISPOT_PSO_STREAM_TRACE=1 "$root/scripts/run.sh" --headless --timeout 60 -- "$out/slot86.exe" 'G:\shaders.rpf' "${args[@]}" 2>&1)" || rc=$?
 grep -E '^PASS|^FAIL|^center|slot 86|direct draws|Unhandled page fault' <<< "$log"
 [[ $rc == 0 && "$log" != *"Unhandled page fault"* ]]
 grep -q '^PASS slot86 title graphics readback' <<< "$log"
+grep -q 'slot 86 stream cache hit' <<< "$log"
