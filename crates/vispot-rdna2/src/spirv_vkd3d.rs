@@ -36,6 +36,7 @@ pub(super) struct Lowering<'a> {
     root: &'a RootSignature,
     data: Vec<RootData>,
     bindings: Vec<HwBinding>,
+    resources: Vec<crate::psv0::PsvResource>,
     visibility: u32,
     cbv_ssbo: bool,
     push_words: u32,
@@ -117,9 +118,23 @@ impl<'a> Lowering<'a> {
             root,
             data,
             bindings: fe.accc.bindings.hw().copied().collect(),
+            resources: vec![],
             visibility,
             cbv_ssbo: layout.table_cbv_ssbo,
             push_words,
+        })
+    }
+
+    pub(super) fn with_resources(mut self, resources: &[crate::psv0::PsvResource]) -> Self {
+        self.resources = resources.to_vec();
+        self
+    }
+
+    fn reflected_in(&self, ty: RangeType, register: u32, space: u32) -> bool {
+        self.resources.iter().any(|r| {
+            r.res_type.register_class() == ty.register_class()
+                && r.space == space
+                && (r.lower_bound..=r.upper_bound).contains(&register)
         })
     }
 
@@ -190,6 +205,32 @@ impl<'a> Lowering<'a> {
                     .find(|b| b.user_sgpr == sgpr && b.kind & 0xf00 == 0x300)
             })?
             .root_param;
+        if let Some(mapped) = self.table_range(table, ty, flags, kind, exact, xbox_byte) {
+            return Some(mapped);
+        }
+        // A stage's compiler-side table numbering can differ after the title
+        // combines stage layouts. Recover only an unambiguous register in
+        // the actual stage-visible root layout, never an arbitrary table slot.
+        let exact = exact?;
+        let mut candidates = (0..self.root.parameters.len())
+            .filter(|&param| param != table as usize)
+            .filter_map(|param| {
+                self.table_range(param as u8, ty, flags, kind, Some(exact), xbox_byte)
+                    .filter(|m| self.reflected_in(ty, exact.register, m.descriptor.space))
+            });
+        let mapped = candidates.next()?;
+        candidates.next().is_none().then_some(mapped)
+    }
+
+    fn table_range(
+        &self,
+        table: u8,
+        ty: RangeType,
+        flags: u32,
+        kind: u32,
+        exact: Option<&HwBinding>,
+        xbox_byte: Option<u32>,
+    ) -> Option<TableDescriptor> {
         let p = self.root.parameters.get(table as usize)?;
         let RootData::Table(word) = self.param(table)? else {
             return None;
@@ -234,6 +275,15 @@ impl<'a> Lowering<'a> {
             } else {
                 continue;
             };
+            if exact.is_some()
+                && self.resources.iter().any(|r| {
+                    r.res_type.register_class() == ty.register_class()
+                        && (r.lower_bound..=r.upper_bound).contains(&register)
+                })
+                && !self.reflected_in(ty, register, range.space)
+            {
+                continue;
+            }
             if found.is_some() {
                 return None;
             }
@@ -444,7 +494,12 @@ impl E<'_> {
                 };
                 (d.descriptor, Some(self.vkd3d_table_index(d, idx)?), ssbo)
             }
-            _ => return unsup(i, "unresolved vkd3d buffer origin"),
+            _ => {
+                return unsup(
+                    i,
+                    &format!("unresolved vkd3d buffer origin {:?}", use_.origin),
+                );
+            }
         };
         self.vkd3d_cbv_load(descriptor, index, ssbo, off).map(Some)
     }
@@ -811,6 +866,35 @@ mod tests {
                 }
             );
         }
+        // Combined root layouts may move the stage's descriptor range to
+        // another parameter. PSV0 supplies the space required to recover it.
+        let mut merged = root.clone();
+        merged.parameters.swap(0, 1);
+        let d3d = Vkd3dLayout {
+            raw_cbv: true,
+            table_cbv_ssbo: false,
+        };
+        let moved = Lowering::new(&merged, &fe, d3d).unwrap();
+        assert!(
+            moved
+                .table_descriptor(&resource, RangeType::Cbv, 9)
+                .is_none()
+        );
+        let moved = moved.with_resources(&[crate::psv0::PsvResource {
+            res_type: crate::psv0::PsvResourceType::Cbv,
+            space: 3,
+            lower_bound: 5,
+            upper_bound: 5,
+            kind: None,
+            flags: None,
+        }]);
+        assert_eq!(
+            moved
+                .table_descriptor(&resource, RangeType::Cbv, 9)
+                .unwrap()
+                .index,
+            Some((7, 3))
+        );
         for table_cbv_ssbo in [false, true] {
             use std::io::Write;
             use std::process::{Command, Stdio};

@@ -531,6 +531,13 @@ fn pack_vspv(c: &Container<'_>, words: &[u32], relocations: &[[u32; 6]]) -> Opti
     Some(out)
 }
 
+// Many distinct graphics states share the same stages and layout. Keep a
+// bounded process-local memo of translation failures. The stage and linked
+// VS retain no raw pointers across calls, and nothing is stored on disk.
+static VSPV_FAILURES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u64, String>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// Translates a title VS/PS into a VSPV DXBC for the live vkd3d root layout.
 /// The result (if non-null) must be released with `vr2_free_vspv`.
 ///
@@ -562,6 +569,14 @@ pub unsafe extern "C" fn vr2_translate_vspv(
     let vs = (!vs_dxbc.is_null()).then(|| unsafe { std::slice::from_raw_parts(vs_dxbc, vs_len) });
     let root =
         (!root_dxbc.is_null()).then(|| unsafe { std::slice::from_raw_parts(root_dxbc, root_len) });
+    use std::hash::{Hash, Hasher};
+    let mut fingerprint = std::hash::DefaultHasher::new();
+    (blob, vs, root, flags, rt_uint_mask, rt_sint_mask).hash(&mut fingerprint);
+    let key = fingerprint.finish();
+    if let Some(error) = VSPV_FAILURES.lock().unwrap().get(&key).cloned() {
+        set_error(error);
+        return std::ptr::null_mut();
+    }
     let result = std::panic::catch_unwind(|| -> Result<_, String> {
         let c = Container::parse(blob).map_err(|e| e.to_string())?;
         let root = if let Some(bytes) = root {
@@ -597,6 +612,10 @@ pub unsafe extern "C" fn vr2_translate_vspv(
             Box::into_raw(bytes.into_boxed_slice()).cast::<u8>()
         }
         Ok(Err(err)) => {
+            let mut failures = VSPV_FAILURES.lock().unwrap();
+            if failures.len() < 4096 {
+                failures.entry(key).or_insert_with(|| err.clone());
+            }
             set_error(err);
             std::ptr::null_mut()
         }

@@ -3686,7 +3686,18 @@ pub fn emit_vkd3d(
     root: &crate::rts0::RootSignature,
     layout: Vkd3dLayout,
 ) -> Result<(Emitted, Vec<[u32; 6]>), EmitError> {
-    emit_impl(fe, opts, Some(vkd3d::Lowering::new(root, fe, layout)?))
+    emit_vkd3d_reflected(fe, opts, root, layout, &[])
+}
+
+pub(crate) fn emit_vkd3d_reflected(
+    fe: &Frontend,
+    opts: EmitOptions,
+    root: &crate::rts0::RootSignature,
+    layout: Vkd3dLayout,
+    resources: &[crate::psv0::PsvResource],
+) -> Result<(Emitted, Vec<[u32; 6]>), EmitError> {
+    let lowering = vkd3d::Lowering::new(root, fe, layout)?.with_resources(resources);
+    emit_impl(fe, opts, Some(lowering))
 }
 
 fn emit_impl<'a>(

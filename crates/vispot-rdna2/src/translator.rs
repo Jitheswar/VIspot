@@ -288,7 +288,18 @@ fn translate_graphics(
         None => {
             let fe = graphics_frontend(&p)?;
             let (e, relocations) = match vkd3d {
-                Some((root, layout)) => crate::spirv::emit_vkd3d(&fe, opts, root, layout),
+                Some((root, layout)) => {
+                    let psv = c
+                        .chunk(FourCC::PSV0)
+                        .and_then(|ch| crate::psv0::Psv0::parse(ch.data).ok());
+                    crate::spirv::emit_vkd3d_reflected(
+                        &fe,
+                        opts,
+                        root,
+                        layout,
+                        psv.as_ref().map_or(&[], |p| p.resources.as_slice()),
+                    )
+                }
                 None => crate::spirv::emit(&fe, opts).map(|e| (e, vec![])),
             }
             .map_err(ShaderError::Emit)?;
