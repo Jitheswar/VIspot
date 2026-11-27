@@ -307,8 +307,11 @@ HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
         return E_INVALIDARG;
     }
 
-    if (p->topology_type < D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT ||
-        p->topology_type > D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) {
+    /* Xbox topology class 19 goes with RECTLIST (0x11) draws, which are
+     * expanded to triangle lists at draw time (native_gfx.c). */
+    UINT topology_type = p->topology_type == 19 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE : p->topology_type;
+    if (topology_type < D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT ||
+        topology_type > D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) {
         static _Thread_local char buf[96];
         snprintf(buf, sizeof buf, "unsupported graphics topology class %u (IL %u, PS %zu B)", p->topology_type,
                  p->input_layout.NumElements, (size_t)p->stage[XPSO_PS].BytecodeLength);
@@ -325,6 +328,7 @@ HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC g;
     pso_stream_to_desktop(p, &g);
+    g.PrimitiveTopologyType = (D3D12_PRIMITIVE_TOPOLOGY_TYPE)topology_type;
     D3D12_INPUT_ELEMENT_DESC input[D3D12_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT];
     if (g.InputLayout.NumElements) {
         if (!g.InputLayout.pInputElementDescs) {

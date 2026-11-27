@@ -146,6 +146,10 @@ data on the backend PSO.
 `ExecuteIndirect` under RECTLIST is only counted for now, because its
 arguments may be GPU-written.
 
+Slot-86 streams with topology class **19** are the Xbox class that goes with
+RECTLIST. Since rectangles are expanded at draw time, class 19 is created as
+a TRIANGLE pipeline.
+
 ### Result (tranche 7, ~170 s run)
 
 - All slot-57 draws execute: ≥32,768 executed, 0 skipped.
