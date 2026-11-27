@@ -27,13 +27,18 @@
 //!   of [`crate::spirv::Emitted::samplers`] (the host makes them immutable
 //!   samplers from the S# words). ABI 1 had them at set 0 binding 3, which a
 //!   shared bindless set cannot hold per pipeline.
+//! * **Non-2D compute images** (ABI 3): image slots of the table window hold
+//!   `{slot index, class}` (as in graphics); 1D, 2D-array and 3D accesses use
+//!   arrays of those types that alias bindings [`BINDING_SAMPLED`] /
+//!   [`BINDING_STORAGE`] (descriptor aliasing), indexed by T# dword 0. The
+//!   host writes each slot's view with its real view type.
 //! * **Address translation hook**: addresses read from title memory (not from
 //!   user SGPRs or V# words) would still be title VAs. None occur in the
 //!   FidelityFX corpus; the emitter rejects nothing on that basis, but the
 //!   contract reserves push-constant bytes 72..80 for a future
 //!   translation-table BDA (`va_map`, sorted `{title_va, size, device_addr}`).
 
-pub const TRANSLATOR_ABI: u32 = 2;
+pub const TRANSLATOR_ABI: u32 = 3;
 
 pub const PC_USER_SGPRS: u32 = 0;
 pub const MAX_USER_SGPRS: usize = 16;

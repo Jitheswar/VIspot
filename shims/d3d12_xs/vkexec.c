@@ -32,7 +32,7 @@
 #define MAX_BINDINGS 32u
 
 /* ---- vispot_rdna2.dll C ABI (crates/vispot-rdna2-capi) ------------------ */
-#define VR2_ABI 2u
+#define VR2_ABI 3u
 enum { VR2_OK = 0, VR2_NOT_ACCC = 1, VR2_PARSE_ERROR = 2, VR2_UNSUPPORTED = 3 };
 enum { VR2_BIND_SRV_TABLE, VR2_BIND_UAV_TABLE, VR2_BIND_ROOT_CBV, VR2_BIND_STATIC_SAMPLER, VR2_BIND_OTHER,
        VR2_BIND_CBV_TABLE, VR2_BIND_ROOT_VSHARP, VR2_BIND_SAMPLER_TABLE };
@@ -142,6 +142,10 @@ struct vkx_heap {
     uint64_t mirror_va;
     VkDescriptorPool pool;
     VkDescriptorSet set;
+    volatile LONG ring_next;     /* compute raw-table ring after the n mirror slots */
+    SRWLOCK raw_lk;              /* raw-table image indices (top of the image arrays) */
+    uint32_t raw_used;
+    struct { uint32_t id, index; } raw_img[4096];
 };
 static vkx_heap *heaps[1024];
 static volatile LONG nheaps;
@@ -500,7 +504,16 @@ static void classify_gfx_image(vview *v, DXGI_FORMAT vf) {
 }
 
 /* Image view for binding `b` (0 sampled, 1 storage float, 2 storage r32ui). */
+static void encode_image_view(vview *v, ID3D12Resource *res, DXGI_FORMAT vf, UINT mip, UINT levels, UINT swz,
+                              int storage, VkImageViewType vtype, UINT first_layer, UINT layers);
 static void encode_image(vview *v, ID3D12Resource *res, DXGI_FORMAT vf, UINT mip, UINT levels, UINT swz, int storage) {
+    encode_image_view(v, res, vf, mip, levels, swz, storage, VK_IMAGE_VIEW_TYPE_2D, 0, 1);
+}
+/* View of any dimension. Non-2D views are written into the same slot
+ * bindings as 2D ones (descriptor aliasing; abi.rs ABI 3): the shader picks
+ * the array type from the instruction's dimension. */
+static void encode_image_view(vview *v, ID3D12Resource *res, DXGI_FORMAT vf, UINT mip, UINT levels, UINT swz,
+                              int storage, VkImageViewType vtype, UINT first_layer, UINT layers) {
     /* Texture views by VA (+0x230) can resolve to the implicit buffer over title
      * memory; its interop handle is a VkBuffer, never usable as a VkImage. */
     {
@@ -521,7 +534,7 @@ static void encode_image(vview *v, ID3D12Resource *res, DXGI_FORMAT vf, UINT mip
     if (FAILED(IOP(PFN_IopResInfo1, IOP_GET_RESOURCE_INFO1)(g.interop, res, &handle, &off, &rf)) || !handle) return;
     VkFormat f = is_depth(rf) ? rf : vk_format(vf);
     if (f == VK_FORMAT_UNDEFINED) f = rf;
-    int b = !storage ? 0 : (f == VK_FORMAT_R32_UINT || f == VK_FORMAT_R32_SINT) ? 2 : 1;
+    int b = !storage ? 0 : (vtype == VK_IMAGE_VIEW_TYPE_2D && (f == VK_FORMAT_R32_UINT || f == VK_FORMAT_R32_SINT)) ? 2 : 1;
     if (b == 2) f = VK_FORMAT_R32_UINT;
     static const VkComponentSwizzle sw[6] = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B,
                                              VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE};
@@ -531,10 +544,11 @@ static void encode_image(vview *v, ID3D12Resource *res, DXGI_FORMAT vf, UINT mip
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .pNext = &usage,
         .image = (VkImage)(uintptr_t)handle,
-        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .viewType = vtype,
         .format = f,
         .subresourceRange = {is_depth(f) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, mip,
-                             levels == (UINT)-1 ? VK_REMAINING_MIP_LEVELS : (levels ? levels : 1), 0, 1},
+                             levels == (UINT)-1 ? VK_REMAINING_MIP_LEVELS : (levels ? levels : 1), first_layer,
+                             layers == (UINT)-1 ? VK_REMAINING_ARRAY_LAYERS : (layers ? layers : 1)},
     };
     if (!storage) {
         VkComponentSwizzle *c[4] = {&ci.components.r, &ci.components.g, &ci.components.b, &ci.components.a};
@@ -559,14 +573,21 @@ static void encode_image(vview *v, ID3D12Resource *res, DXGI_FORMAT vf, UINT mip
     v->layout[b] = layout;
 }
 
-/* Default (NULL-desc) view: Texture2D over the whole resource. */
-static int res_is_tex2d(ID3D12Resource *res, DXGI_FORMAT *fmt) {
+/* Default (NULL-desc) view over the whole resource, any dimension. */
+static int default_image(vview *v, ID3D12Resource *res, int storage) {
     D3D12_RESOURCE_DESC d;
     void **vt = *(void ***)res;
     void *fn = abi_original(vt, 10);
     ((D3D12_RESOURCE_DESC * (WINAPI *)(void *, D3D12_RESOURCE_DESC *))(fn ? fn : vt[10]))(res, &d);
-    *fmt = d.Format;
-    return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1;
+    VkImageViewType t;
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && d.DepthOrArraySize == 1) t = VK_IMAGE_VIEW_TYPE_1D;
+    else if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) t = d.DepthOrArraySize == 1 ? VK_IMAGE_VIEW_TYPE_2D : VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    else if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) t = VK_IMAGE_VIEW_TYPE_3D;
+    else return 0;
+    classify_gfx_image(v, d.Format);
+    encode_image_view(v, res, d.Format, 0, storage ? 1 : (UINT)-1, storage ? 0 : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                      storage, t, 0, t == VK_IMAGE_VIEW_TYPE_2D_ARRAY ? (UINT)-1 : 1);
+    return 1;
 }
 
 void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const void *c) {
@@ -575,7 +596,6 @@ void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const
     if (!v) return;
     memset(v, 0, sizeof *v);
     ID3D12Resource *res = (ID3D12Resource *)a;
-    DXGI_FORMAT df;
     if (kind == 0) { /* CBV: BufferLocation already translated to a backend VA */
         const D3D12_CONSTANT_BUFFER_VIEW_DESC *d = a;
         if (d && d->BufferLocation) encode_buffer(v, d->BufferLocation, d->SizeInBytes);
@@ -583,11 +603,7 @@ void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const
         const D3D12_SHADER_RESOURCE_VIEW_DESC *d = b;
         if (!res) return; /* null descriptor: zero V# (num_records 0) */
         if (!d) {
-            if (res_is_tex2d(res, &df)) {
-                classify_gfx_image(v, df);
-                encode_image(v, res, df, 0, (UINT)-1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
-            }
-            else unsupported_view("SRV(default)", -1);
+            if (!default_image(v, res, 0)) unsupported_view("SRV(default)", -1);
         } else if (d->ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
             UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride
                           : (d->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4 : fmt_bytes(d->Format);
@@ -596,17 +612,37 @@ void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const
             v->structured_stride = d->Buffer.StructureByteStride;
         } else {
             classify_gfx_image(v, d->Format);
-            if (d->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D)
-                encode_image(v, res, d->Format, d->Texture2D.MostDetailedMip, d->Texture2D.MipLevels,
-                         d->Shader4ComponentMapping, 0);
-            else unsupported_view("SRV", d->ViewDimension);
+            UINT swz = d->Shader4ComponentMapping;
+            switch (d->ViewDimension) {
+            case D3D12_SRV_DIMENSION_TEXTURE2D:
+                encode_image(v, res, d->Format, d->Texture2D.MostDetailedMip, d->Texture2D.MipLevels, swz, 0);
+                break;
+            case D3D12_SRV_DIMENSION_TEXTURE1D:
+                encode_image_view(v, res, d->Format, d->Texture1D.MostDetailedMip, d->Texture1D.MipLevels, swz, 0,
+                                  VK_IMAGE_VIEW_TYPE_1D, 0, 1);
+                break;
+            case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+                encode_image_view(v, res, d->Format, d->Texture2DArray.MostDetailedMip, d->Texture2DArray.MipLevels, swz,
+                                  0, VK_IMAGE_VIEW_TYPE_2D_ARRAY, d->Texture2DArray.FirstArraySlice,
+                                  d->Texture2DArray.ArraySize);
+                break;
+            case D3D12_SRV_DIMENSION_TEXTURE3D:
+                encode_image_view(v, res, d->Format, d->Texture3D.MostDetailedMip, d->Texture3D.MipLevels, swz, 0,
+                                  VK_IMAGE_VIEW_TYPE_3D, 0, 1);
+                break;
+            case D3D12_SRV_DIMENSION_TEXTURECUBE:
+                encode_image_view(v, res, d->Format, d->TextureCube.MostDetailedMip, d->TextureCube.MipLevels, swz, 0,
+                                  VK_IMAGE_VIEW_TYPE_CUBE, 0, 6);
+                break;
+            default:
+                unsupported_view("SRV", d->ViewDimension);
+            }
         }
     } else if (kind == 2) {
         const D3D12_UNORDERED_ACCESS_VIEW_DESC *d = c;
         if (!res) return;
         if (!d) {
-            if (res_is_tex2d(res, &df)) encode_image(v, res, df, 0, 1, 0, 1);
-            else unsupported_view("UAV(default)", -1);
+            if (!default_image(v, res, 1)) unsupported_view("UAV(default)", -1);
         } else if (d->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
             UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride
                           : (d->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) ? 4 : fmt_bytes(d->Format);
@@ -615,9 +651,23 @@ void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const
             v->structured_stride = d->Buffer.StructureByteStride;
         } else {
             classify_gfx_image(v, d->Format);
-            if (d->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D)
+            switch (d->ViewDimension) {
+            case D3D12_UAV_DIMENSION_TEXTURE2D:
                 encode_image(v, res, d->Format, d->Texture2D.MipSlice, 1, 0, 1);
-            else unsupported_view("UAV", d->ViewDimension);
+                break;
+            case D3D12_UAV_DIMENSION_TEXTURE1D:
+                encode_image_view(v, res, d->Format, d->Texture1D.MipSlice, 1, 0, 1, VK_IMAGE_VIEW_TYPE_1D, 0, 1);
+                break;
+            case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+                encode_image_view(v, res, d->Format, d->Texture2DArray.MipSlice, 1, 0, 1, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                  d->Texture2DArray.FirstArraySlice, d->Texture2DArray.ArraySize);
+                break;
+            case D3D12_UAV_DIMENSION_TEXTURE3D: /* the whole depth range (W slices) */
+                encode_image_view(v, res, d->Format, d->Texture3D.MipSlice, 1, 0, 1, VK_IMAGE_VIEW_TYPE_3D, 0, 1);
+                break;
+            default:
+                unsupported_view("UAV", d->ViewDimension);
+            }
         }
     }
 }
@@ -631,6 +681,7 @@ vkx_heap *vkx_heap_create(uint64_t gpu_start, uint32_t n, int sampler) {
     h->sampler = sampler;
     h->n = n;
     InitializeSRWLock(&h->lk);
+    InitializeSRWLock(&h->raw_lk);
     h->slot_id = VirtualAlloc(NULL, (SIZE_T)n * sizeof(uint32_t), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!h->slot_id) { HeapFree(GetProcessHeap(), 0, h); return NULL; }
     LONG k = InterlockedIncrement(&nheaps) - 1;
@@ -675,6 +726,11 @@ static void write_slot(vkx_heap *h, uint32_t index, uint32_t id) {
     const vview *v = id ? view_get(id, 0) : NULL;
     if (!v) v = &zero;
     memcpy(h->map + (uint64_t)index * SLOT, v->w, SLOT);
+    if (v->image) { /* abi.rs ABI 3: image slots carry {slot index, class} */
+        uint32_t *w = (uint32_t *)(h->map + (uint64_t)index * SLOT);
+        w[0] = index;
+        w[1] = v->image_class;
+    }
     if (index >= g.max_images) return;
     VkDescriptorImageInfo ii[3];
     VkWriteDescriptorSet w[3];
@@ -822,6 +878,27 @@ static uint64_t reserve_graphics_data(vkx_heap *h) {
     return ((uint64_t)h->n + at % GFX_RING_SLOTS) * SLOT;
 }
 
+/* VISPOT_DRAW_TRACE: d3d12_xs marks traced (present-target) draws; their raw
+ * tables log each view record with its resource. */
+static _Thread_local int trace_tables;
+void vkx_trace_tables(int on) { trace_tables = on; }
+/* VISPOT_PRESENT_PROBE: first image of the present-target draw's raw table
+ * (the composite source), read back next to the present image (present.c). */
+static _Thread_local int probe_tables;
+void vkx_probe_tables(int on) { probe_tables = on; }
+void *volatile vkx_probe_aux;
+static void trace_view(uint32_t k, uint32_t id, const vview *v) {
+    ID3D12Resource *r = desc_view_resource(id);
+    D3D12_RESOURCE_DESC d = {0};
+    if (r) {
+        void **vt = *(void ***)r;
+        void *fn = abi_original(vt, 10);
+        ((D3D12_RESOURCE_DESC * (WINAPI *)(void *, D3D12_RESOURCE_DESC *))(fn ? fn : vt[10]))(r, &d);
+    }
+    vs_log("d3d12_xs:   raw slot %u: view %u %s res %p dim %d fmt %d %llux%u", k, id,
+           v ? (v->image ? "image" : "buffer") : "?", (void *)r, d.Dimension, d.Format, (unsigned long long)d.Width,
+           d.Height);
+}
 /* Returns the mirror byte offset of the translated copy, or UINT64_MAX. */
 static uint64_t raw_table(vkx_heap *h, uint64_t va) {
     va = raw_cpu_of(va, GFX_RAW_TABLE_SLOTS * SLOT);
@@ -848,6 +925,12 @@ static uint64_t raw_table(vkx_heap *h, uint64_t va) {
         memcpy(w, src + 8 * k, sizeof w);
         if (desc_rec_id(w, &id)) { /* a VIspot view record copied by the title */
             const vview *v = view_get(id, 0);
+            if (trace_tables) trace_view(k, id, v);
+            if (probe_tables && v && v->image) {
+                ID3D12Resource *r = desc_view_resource(id);
+                if (r) vkx_probe_aux = r;
+                probe_tables = 0;
+            }
             uint32_t index = v && v->image ? desc_raw_view_index(h->gpu_start, id) : 0;
             gfx_slot_of_view(index == UINT32_MAX ? NULL : v, index, w);
             if (v && v->image && index != UINT32_MAX) InterlockedIncrement(&images);
@@ -904,13 +987,86 @@ static uint64_t materialize_gfx(vkx_heap *h) {
     return va;
 }
 
+#define CS_RING_SLOTS 65536u
+static int materialize(vkx_heap *h);
+/* Compute image of view `id` referenced from a raw table: written into this
+ * heap's descriptor set at a reserved index at the top of the image arrays
+ * (raw_img; once per view). Returns the index or UINT32_MAX. */
+static uint32_t cs_raw_image(vkx_heap *h, uint32_t id, const vview *v) {
+    uint32_t out = UINT32_MAX;
+    AcquireSRWLockExclusive(&h->raw_lk);
+    for (uint32_t i = 0; i < h->raw_used && out == UINT32_MAX; i++)
+        if (h->raw_img[i].id == id) out = h->raw_img[i].index;
+    if (out == UINT32_MAX && h->raw_used < 4096 && g.max_images > 8192) {
+        out = g.max_images - 1 - h->raw_used;
+        h->raw_img[h->raw_used].id = id;
+        h->raw_img[h->raw_used++].index = out;
+        VkDescriptorImageInfo ii[3];
+        VkWriteDescriptorSet w[3];
+        uint32_t nw = 0;
+        for (uint32_t b = 0; b < 3; b++) {
+            if (!v->view[b]) continue;
+            ii[nw] = (VkDescriptorImageInfo){VK_NULL_HANDLE, v->view[b], v->layout[b]};
+            w[nw] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = h->set,
+                                           .dstBinding = b, .dstArrayElement = out, .descriptorCount = 1,
+                                           .descriptorType = b ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                               : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                           .pImageInfo = &ii[nw]};
+            nw++;
+        }
+        if (nw) g.vkUpdateDescriptorSets(g.vk, nw, w, 0, NULL);
+        static volatile LONG logged;
+        if (InterlockedIncrement(&logged) <= 4)
+            vs_log("d3d12_xs: RDNA2 executor: raw-table view %u -> compute image index %u", id, out);
+    }
+    ReleaseSRWLockExclusive(&h->raw_lk);
+    return out;
+}
+/* Compute counterpart of raw_table: copies the raw descriptor table at title
+ * VA `va` into the ring after the compute mirror slots, in compute-ABI form
+ * (buffer views: V# with device address; images: {index, class}; raw V#
+ * bases translated). Returns the mirror byte offset or UINT64_MAX. */
+static uint64_t cs_raw_table(vkx_heap *h, uint64_t va) {
+    va = raw_cpu_of(va, GFX_RAW_TABLE_SLOTS * SLOT);
+    if (!va || va % 16 || !h->map) return UINT64_MAX;
+    const uint32_t *src = (const uint32_t *)(uintptr_t)va;
+    uint32_t at = (uint32_t)InterlockedAdd(&h->ring_next, GFX_RAW_TABLE_SLOTS) - GFX_RAW_TABLE_SLOTS;
+    at %= CS_RING_SLOTS - GFX_RAW_TABLE_SLOTS;
+    uint32_t *dst = (uint32_t *)(h->map + ((uint64_t)h->n + at) * SLOT);
+    for (uint32_t k = 0; k < GFX_RAW_TABLE_SLOTS; k++) {
+        uint32_t w[8], id;
+        memcpy(w, src + 8 * k, sizeof w);
+        if (desc_rec_id(w, &id)) {
+            const vview *v = view_get(id, 0);
+            if (trace_tables) trace_view(k, id, v);
+            memset(w, 0, sizeof w);
+            if (v && v->image) {
+                uint32_t index = cs_raw_image(h, id, v);
+                if (index != UINT32_MAX) {
+                    w[0] = index;
+                    w[1] = v->image_class;
+                }
+            } else if (v) {
+                memcpy(w, v->w, sizeof w);
+            }
+        } else if (w[3] >> 28 >= 8) { /* raw T#: no compute view for it yet */
+            memset(w, 0, sizeof w);
+        } else {
+            raw_vsharp(w);
+            raw_vsharp(w + 4);
+        }
+        memcpy(dst + 8 * k, w, sizeof w);
+    }
+    return ((uint64_t)h->n + at) * SLOT;
+}
 static int materialize(vkx_heap *h) {
     if (h->live) return 1;
     AcquireSRWLockExclusive(&h->lk);
     if (!h->live && !h->failed) {
         h->failed = 1;
         D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_UPLOAD};
-        D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = (UINT64)h->n * SLOT,
+        D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+                                  .Width = ((UINT64)h->n + (h->sampler ? 0 : CS_RING_SLOTS)) * SLOT,
                                   .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
                                   .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
         HRESULT hr = ID3D12Device_CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
@@ -1520,6 +1676,23 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     const vpso *p = (const vpso *)(uintptr_t)vs_meta(s->pso)->flags;
     uint32_t pc[20] = {0};
     vkx_heap *heap = NULL;
+    /* Heap of the dispatch: that of its heap tables, else (raw tables only)
+     * the first shader-visible CBV/SRV/UAV heap. */
+    for (uint32_t i = 0; i < p->nb && !heap; i++) {
+        const vr2_binding *b = &p->b[i];
+        if (b->kind == VR2_BIND_SRV_TABLE || b->kind == VR2_BIND_UAV_TABLE || b->kind == VR2_BIND_CBV_TABLE)
+            heap = s->table[b->root_param] ? heap_for(s->table[b->root_param]) : NULL;
+    }
+    for (LONG i = 0; i < nheaps && !heap; i++)
+        if (heaps[i] && !heaps[i]->sampler && heaps[i] != g.null_heap) heap = heaps[i];
+    if (heap && !materialize(heap)) return skip("descriptor mirror unavailable", p, 0);
+    uint64_t raw_off[MAX_ROOT] = {0}; /* mirror offset + 1 of a translated raw table */
+    /* VISPOT_DRAW_TRACE: the first dispatches of each PSO log their raw tables. */
+    static volatile LONG traced[4096];
+    int tr = GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0) && p->serial < 4096 &&
+             InterlockedIncrement(&traced[p->serial]) <= 2;
+    if (tr) vs_log("d3d12_xs: RDNA2 dispatch PSO #%u (%ux%ux%u) tables:", p->serial, x, y, z);
+    trace_tables = tr;
     for (uint32_t i = 0; i < p->nb; i++) {
         const vr2_binding *b = &p->b[i];
         if (b->kind == VR2_BIND_STATIC_SAMPLER) continue; /* immutable, set 1 */
@@ -1543,12 +1716,20 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
             uint64_t t = s->table[b->root_param];
             vkx_heap *h = t ? heap_for(t) : NULL;
             if (!t) return skip("descriptor table not set", p, b->root_param);
+            if (!h && heap) {
+                /* Raw descriptor table in title memory (graphics: raw_table). */
+                if (!raw_off[b->root_param]) raw_off[b->root_param] = cs_raw_table(heap, t) + 1;
+                if (!raw_off[b->root_param]) return skip("raw descriptor table unreadable", p, b->root_param);
+                pc[b->user_sgpr] = (uint32_t)(raw_off[b->root_param] - 1);
+                continue;
+            }
             if (!h) return skip("descriptor table outside shader-visible CBV/SRV/UAV heaps", p, b->root_param);
             if (heap && h != heap) return skip("descriptor tables in different heaps", p, b->root_param);
             heap = h;
             pc[b->user_sgpr] = (uint32_t)((t - h->gpu_start) / g.inc * SLOT);
         }
     }
+    trace_tables = 0;
     if (!heap) heap = g.null_heap;
     if (!heap || !materialize(heap)) return skip("descriptor mirror unavailable", p, 0);
     pc[16] = (uint32_t)heap->mirror_va; /* abi.rs PC_TABLE_WINDOW */

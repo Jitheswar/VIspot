@@ -203,3 +203,27 @@ The remaining gaps, in order:
   per-pipeline **set 1 binding 0** of immutable samplers built from the S#
   (`abi::SAMPLER_SET`). The executor also accepts table CBVs and root-V#
   bindings, and records compute root SRV/UAV VAs.
+
+## Tranche 9: non-2D compute images, compute raw tables (ABI 3)
+
+- **Non-2D images.** Compute shaders that access 1D, 3D or 2D-array images
+  (MIMG dim 0/2/5), 2D images through dynamic tables, and `image_sample_l`
+  now translate.
+  - The emitter declares arrays of those image types that **alias** set 0
+    bindings 0 (sampled) and 1 (storage), the graphics descriptor-aliasing
+    model. It indexes them with dword 0 of the T# the shader loaded.
+  - The compute mirror's image slots now hold `{slot index, class}`.
+  - vkexec creates 1D / 2D-array / 3D / cube SRV and UAV views (explicit and
+    default) with their real view type into the slot bindings.
+  - The title CS corpus goes from 32.2% to 39.5% translated, all
+    `spirv-val`-clean.
+- **Compute raw tables.** The slot-67 shaders the title runs after setup bind
+  root descriptor tables in the same per-frame ring as slot 57. `vkx_dispatch`
+  translates them into a ring after the compute mirror:
+  - view records become compute-ABI words;
+  - images get reserved indices at the top of the image arrays (`cs_raw_image`);
+  - raw V#s get backend addresses.
+- **Result.** After first-run setup, every slot-57/86 draw and every RDNA2
+  dispatch executes (0 skipped, 0 placeholders). The present image is still
+  0.000% after "Confirm" (see the tranche-9 report).
+

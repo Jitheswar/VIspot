@@ -288,6 +288,15 @@ static void note_view_resource(uint32_t id, view_kind k, void *res, uint32_t fmt
     ReleaseSRWLockExclusive(&lock);
 }
 
+/* Resource of view `id` (SRV/UAV/RTV/DSV; NULL if unknown). */
+void *desc_view_resource(uint32_t id) {
+    void *r = NULL;
+    AcquireSRWLockShared(&lock);
+    if (id < id_res_cap) r = id_res[id];
+    ReleaseSRWLockShared(&lock);
+    return r;
+}
+
 /* Resource of the view recorded at a title CPU handle (NULL if unknown). */
 void *desc_resource_of_cpu(uint64_t h) {
     uint32_t id, index;

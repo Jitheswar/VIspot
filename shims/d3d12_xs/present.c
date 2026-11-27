@@ -3,6 +3,7 @@
 #include "vispot_shim.h"
 #include "vs_xobj.h"
 #include "present.h"
+#include "vkexec.h"
 #include "d3d12_xs_internal.h"
 #include <dxgi1_4.h>
 
@@ -179,6 +180,11 @@ typedef struct {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT probe_fp;
     UINT probe_rows;
     BOOL probe_pending;
+    /* Composite source of the present-target draw (vkx_probe_aux), probed alongside. */
+    ID3D12Resource *aux, *aux_probe;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT aux_fp;
+    UINT aux_rows;
+    BOOL aux_pending;
 } presenter;
 
 static BOOL present_probe_enabled(void) {
@@ -215,6 +221,71 @@ static void probe_report(presenter *p) {
     vs_log("d3d12_xs: present probe #%llu %ux%u fmt=%u nonzero=%.3f%% centre=%#x first_nonzero=%#x",
            (unsigned long long)p->presents, w, h, p->probe_fp.Footprint.Format,
            total ? 100.0 * nonzero / total : 0.0, centre, first);
+}
+
+static void aux_report(presenter *p) {
+    if (!p->aux_pending) return;
+    p->aux_pending = FALSE;
+    BYTE *data = NULL;
+    D3D12_RANGE range = {0, (SIZE_T)p->aux_fp.Footprint.RowPitch * p->aux_rows};
+    if (FAILED(ID3D12Resource_Map(p->aux_probe, 0, &range, (void **)&data)) || !data) return;
+    const UINT w = p->aux_fp.Footprint.Width, h = p->aux_rows;
+    UINT64 nonzero = 0, alpha = 0, total = 0;
+    for (UINT y = 0; y < h; y += 4) {
+        const UINT32 *row = (const UINT32 *)(data + (SIZE_T)y * p->aux_fp.Footprint.RowPitch);
+        for (UINT x = 0; x < w; x += 4) {
+            total++;
+            nonzero += (row[x] & 0x00ffffffu) != 0;
+            alpha += (row[x] >> 24) != 0;
+        }
+    }
+    UINT32 centre = ((const UINT32 *)(data + (SIZE_T)(h / 2) * p->aux_fp.Footprint.RowPitch))[w / 2];
+    D3D12_RANGE none = {0, 0};
+    ID3D12Resource_Unmap(p->aux_probe, 0, &none);
+    vs_log("d3d12_xs: composite-source probe #%llu %p %ux%u fmt=%u rgb-nonzero=%.3f%% alpha-nonzero=%.3f%% centre=%#x",
+           (unsigned long long)p->presents, (void *)p->aux, w, h, p->aux_fp.Footprint.Format,
+           total ? 100.0 * nonzero / total : 0.0, total ? 100.0 * alpha / total : 0.0, centre);
+}
+
+static void aux_record(presenter *p) {
+    ID3D12Resource *aux = vkx_probe_aux;
+    if (!aux) return;
+    D3D12_RESOURCE_DESC desc;
+    aux->lpVtbl->GetDesc(aux, &desc);
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1) return;
+    ID3D12Device *device = NULL;
+    if (FAILED(ID3D12Resource_GetDevice(aux, &IID_ID3D12Device, (void **)&device))) return;
+    if (p->aux_probe && (p->aux_fp.Footprint.Width != desc.Width || p->aux_fp.Footprint.Format != desc.Format)) {
+        ID3D12Resource_Release(p->aux_probe);
+        p->aux_probe = NULL;
+    }
+    if (!p->aux_probe) {
+        UINT64 bytes = 0;
+        ID3D12Device_GetCopyableFootprints(device, &desc, 0, 1, 0, &p->aux_fp, &p->aux_rows, NULL, &bytes);
+        D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC buf = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes, .Height = 1,
+                                   .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+                                   .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        if (FAILED(ID3D12Device_CreateCommittedResource(device, &heap, D3D12_HEAP_FLAG_NONE, &buf,
+                                                        D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
+                                                        (void **)&p->aux_probe)))
+            p->aux_probe = NULL;
+    }
+    ID3D12Device_Release(device);
+    if (!p->aux_probe) return;
+    p->aux = aux;
+    /* Debug readback: the composite last read it as a shader resource. */
+    D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                .Transition = {aux, 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                               D3D12_RESOURCE_STATE_COPY_SOURCE}};
+    ID3D12GraphicsCommandList_ResourceBarrier(p->list, 1, &b);
+    D3D12_TEXTURE_COPY_LOCATION dst = {p->aux_probe, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {.PlacedFootprint = p->aux_fp}};
+    D3D12_TEXTURE_COPY_LOCATION src = {aux, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = 0}};
+    ID3D12GraphicsCommandList_CopyTextureRegion(p->list, &dst, 0, 0, 0, &src, NULL);
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    ID3D12GraphicsCommandList_ResourceBarrier(p->list, 1, &b);
+    p->aux_pending = TRUE;
 }
 
 static void probe_record(presenter *p, ID3D12Resource *source, const D3D12_BOX *region) {
@@ -354,7 +425,7 @@ static HRESULT wait_for_copy(presenter *p) {
     }
     if (completed < p->submitted) return WAIT_TIMEOUT_HR;
     release_copy_resources(p);
-    if (completed != UINT64_MAX) probe_report(p);
+    if (completed != UINT64_MAX) { probe_report(p); aux_report(p); }
     return completed == UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
 }
 
@@ -393,8 +464,10 @@ static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12R
         D3D12_TEXTURE_COPY_LOCATION dst = {target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = 0}};
         D3D12_TEXTURE_COPY_LOCATION src = {source, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = 0}};
         ID3D12GraphicsCommandList_CopyTextureRegion(p->list, &dst, 0, 0, 0, &src, region);
-        if (present_probe_enabled() && (p->presents % 120 == 119 || p->presents < 3))
+        if (present_probe_enabled() && (p->presents % 120 == 119 || p->presents < 3)) {
             probe_record(p, source, region);
+            aux_record(p);
+        }
         for (UINT i = 0; i < 2; i++) {
             barriers[i].Transition.StateBefore = barriers[i].Transition.StateAfter;
             barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;

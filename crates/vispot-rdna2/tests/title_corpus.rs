@@ -376,7 +376,7 @@ fn title_cs_translate_and_validate() {
         &a.invalid[..a.invalid.len().min(5)]
     );
     // Coverage floor (raise as coverage grows; regressions fail).
-    assert!(pct >= 30.0, "coverage regression");
+    assert!(pct >= 38.0, "coverage regression");
 }
 
 /// The digest index (`title::build_index`) covers the archive and every

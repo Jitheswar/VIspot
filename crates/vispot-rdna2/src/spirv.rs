@@ -168,6 +168,8 @@ struct E<'a> {
     opts: EmitOptions,
     gfx: Option<gfx::Gfx>,
     img_vars: HashMap<(abi::ImageKind, Option<vkd3d::Descriptor>), (Word, Word)>,
+    /// Non-2D compute image arrays (dim, arrayed, storage) -> (variable, image type).
+    dim_imgs: HashMap<(u32, u32, bool), (Word, Word)>,
     vkd3d: Option<vkd3d::Lowering<'a>>,
     root_pc: Word,
     hybrid: bool,
@@ -2088,6 +2090,289 @@ impl<'a> E<'a> {
     }
 
     // ---------------------------------------------------------------- MIMG
+    /// Compute image access of a non-2D dimension (ABI 3). The view's slot
+    /// index is dword 0 of the T# the shader loaded (the host writes
+    /// `{index, class}` into image slots of the table window); the arrays
+    /// alias the 2D bindings (descriptor aliasing: the host writes each
+    /// slot's view with its real type).
+    fn mimg_dim(&mut self, i: &Instruction, k: usize) -> R<()> {
+        let Extra::Mimg {
+            dmask,
+            dim,
+            a16,
+            d16,
+            nsa,
+            ..
+        } = i.extra
+        else {
+            return unsup(i, "MIMG");
+        };
+        let n = i.name;
+        // (coordinate count, SPIR-V dim, arrayed)
+        let (ncoord, sdim, arrayed) = match dim {
+            0 => (1usize, Dim::Dim1D, 0u32),
+            1 => (2, Dim::Dim2D, 0),
+            2 => (3, Dim::Dim3D, 0),
+            5 => (3, Dim::Dim2D, 1),
+            _ => return unsup(i, &format!("image dim {dim} (compute)")),
+        };
+        let store = n.starts_with("image_store");
+        let sample = n == "image_sample_lz" || n == "image_sample_l";
+        if !(store || sample || n.starts_with("image_load")) || n.starts_with("image_load_mip") {
+            return unsup(i, "image op (non-2D compute)");
+        }
+        let uses = self.uses.get(&k).cloned().unwrap_or_default();
+        let res = uses.iter().find(|u| u.role == Role::Resource).cloned();
+        let class = res.as_ref().and_then(|r| r.binding).map(|b| b.class());
+        let storage = store || (!sample && class != Some(BindingClass::SrvInTable));
+        let regs: Vec<Operand> = if store {
+            i.src.clone()
+        } else {
+            [i.dst.clone(), i.src.clone()].concat()
+        };
+        let Operand::Vreg { idx: vd, .. } = regs[0] else {
+            return unsup(i, "image vdata");
+        };
+        let Some(&Operand::Sreg { idx: rsrc, .. }) = regs
+            .iter()
+            .skip(1)
+            .find(|o| matches!(o, Operand::Sreg { count, .. } if *count >= 4))
+        else {
+            return unsup(i, "image resource operand");
+        };
+        let addr_regs: Vec<Operand> = regs[1..]
+            .iter()
+            .take_while(|o| matches!(o, Operand::Vreg { .. }))
+            .copied()
+            .collect();
+        let coord = |e: &mut Self, c: usize| -> R<Word> {
+            if a16 {
+                let w = if nsa {
+                    e.cval(&addr_regs[c / 2], 0, false)?
+                } else {
+                    e.cval(&addr_regs[0], (c / 2) as u8, false)?
+                };
+                let (o, s16) = (e.u(16 * (c as u32 % 2)), e.u(16));
+                e.op(Op::BitFieldUExtract, e.t.u32, &[w, o, s16])
+            } else if nsa {
+                e.cval(&addr_regs[c], 0, false)
+            } else {
+                e.cval(&addr_regs[0], c as u8, false)
+            }
+        };
+        let act = self.active()?;
+        let index = self.rd_s(rsrc)?;
+        let (var, ty) = self.compute_image_array(sdim, arrayed, storage)?;
+        let pimg = self.b.type_pointer(None, StorageClass::UniformConstant, ty);
+        let ip = self
+            .b
+            .access_chain(pimg, None, var, [index])
+            .map_err(berr)?;
+        let img = self.b.load(ty, None, ip, None, vec![]).map_err(berr)?;
+        let comps: Vec<u32> = (0..4).filter(|c| dmask >> c & 1 != 0).collect();
+        let mut cs = vec![];
+        for c in 0..ncoord {
+            cs.push(coord(self, c)?);
+        }
+        let vec_of = |e: &mut Self, scalar: Word, v: Vec<Word>| -> R<Word> {
+            if v.len() == 1 {
+                return Ok(v[0]);
+            }
+            let vt = e.b.type_vector(scalar, v.len() as u32);
+            e.b.composite_construct(vt, None, v).map_err(berr)
+        };
+        if sample {
+            let Some(su) = uses.iter().find(|u| u.role == Role::Sampler) else {
+                return unsup(i, "sampler");
+            };
+            let Origin::Immediate(words) = &su.origin else {
+                return unsup(i, &format!("non-immediate sampler {:?}", su.origin));
+            };
+            let desc = SamplerDesc::decode([words[0], words[1], words[2], words[3]]);
+            let si = match self.samplers.iter().position(|s| *s == desc) {
+                Some(p) => p,
+                None => {
+                    self.samplers.push(desc);
+                    self.samplers.len() - 1
+                }
+            } as u32;
+            let mut fs = vec![];
+            for &c in &cs {
+                fs.push(self.bc_f(c)?);
+            }
+            let lod = if n == "image_sample_l" {
+                let c = coord(self, ncoord)?;
+                self.bc_f(c)?
+            } else {
+                self.fc(0.0)
+            };
+            let f32t = self.t.f32;
+            let uv = vec_of(self, f32t, fs)?;
+            let psamp = self
+                .b
+                .type_pointer(None, StorageClass::UniformConstant, self.t.sampler);
+            let sic = self.u(si);
+            let sp = self
+                .b
+                .access_chain(psamp, None, self.samplers_var, [sic])
+                .map_err(berr)?;
+            let smp = self
+                .b
+                .load(self.t.sampler, None, sp, None, vec![])
+                .map_err(berr)?;
+            let sit = self.b.type_sampled_image(ty);
+            let simg = self.b.sampled_image(sit, None, img, smp).map_err(berr)?;
+            let texel = self
+                .b
+                .image_sample_explicit_lod(
+                    self.t.v4f32,
+                    None,
+                    simg,
+                    uv,
+                    spirv::ImageOperands::LOD,
+                    [SOp::IdRef(lod)],
+                )
+                .map_err(berr)?;
+            return self.write_texel(vd as u32, texel, &comps, d16, act);
+        }
+        // Bounds: every coordinate below the view size (layers included).
+        let u32t = self.t.u32;
+        let st = if ncoord == 1 {
+            u32t
+        } else {
+            self.b.type_vector(u32t, ncoord as u32)
+        };
+        let size = if storage {
+            self.op(Op::ImageQuerySize, st, &[img])?
+        } else {
+            let z = self.u(0);
+            self.op(Op::ImageQuerySizeLod, st, &[img, z])?
+        };
+        let mut ok = act;
+        for (c, &x) in cs.iter().enumerate() {
+            let lim = if ncoord == 1 {
+                size
+            } else {
+                self.b
+                    .composite_extract(u32t, None, size, [c as u32])
+                    .map_err(berr)?
+            };
+            let inb = self.bin(Op::ULessThan, x, lim)?;
+            ok = self.bin(Op::LogicalAnd, ok, inb)?;
+        }
+        let xyz = vec_of(self, u32t, cs)?;
+        if store {
+            if !matches!(dmask, 0x1 | 0x3 | 0x7 | 0xf) {
+                return unsup(i, "non-prefix image store dmask");
+            }
+            let nc = dmask.count_ones();
+            let mut c = vec![];
+            for d in 0..4u32 {
+                let f = if d >= nc {
+                    self.fc(0.0)
+                } else if d16 {
+                    let v = self.rd_v(vd as u32 + d / 2)?;
+                    self.h2f(v, d % 2 == 1)?
+                } else {
+                    let v = self.rd_v(vd as u32 + d)?;
+                    self.bc_f(v)?
+                };
+                c.push(f);
+            }
+            let texel = self
+                .b
+                .composite_construct(self.t.v4f32, None, c)
+                .map_err(berr)?;
+            self.if_then(ok, |e| {
+                e.b.image_write(img, xyz, texel, None, vec![]).map_err(berr)
+            })?;
+            return self.subgroup_barrier();
+        }
+        let vals = self.if_load(ok, 4, |e| {
+            let t = if storage {
+                e.b.image_read(e.t.v4f32, None, img, xyz, None, vec![])
+                    .map_err(berr)?
+            } else {
+                let z = e.u(0);
+                e.b.image_fetch(
+                    e.t.v4f32,
+                    None,
+                    img,
+                    xyz,
+                    Some(spirv::ImageOperands::LOD),
+                    [SOp::IdRef(z)],
+                )
+                .map_err(berr)?
+            };
+            let mut out = vec![];
+            for c in 0..4 {
+                let f = e.b.composite_extract(e.t.f32, None, t, [c]).map_err(berr)?;
+                out.push(e.bc_u(f)?);
+            }
+            Ok(out)
+        })?;
+        let mut fs = vec![];
+        for v in vals {
+            fs.push(self.bc_f(v)?);
+        }
+        let texel = self
+            .b
+            .composite_construct(self.t.v4f32, None, fs)
+            .map_err(berr)?;
+        self.write_texel(vd as u32, texel, &comps, d16, act)
+    }
+
+    /// Bindless array of a non-2D compute image type, aliasing the sampled
+    /// (binding 0) or storage (binding 1) slot-indexed array of set 0.
+    fn compute_image_array(&mut self, dim: Dim, arrayed: u32, storage: bool) -> R<(Word, Word)> {
+        let key = (dim as u32, arrayed, storage);
+        if let Some(&v) = self.dim_imgs.get(&key) {
+            return Ok(v);
+        }
+        let f32t = self.t.f32;
+        let it = self.b.type_image(
+            f32t,
+            dim,
+            0,
+            arrayed,
+            0,
+            if storage { 2 } else { 1 },
+            ImageFormat::Unknown,
+            None,
+        );
+        if dim == Dim::Dim1D {
+            self.b.capability(if storage {
+                Capability::Image1D
+            } else {
+                Capability::Sampled1D
+            });
+        }
+        let ra = self.b.type_runtime_array(it);
+        let p = self.b.type_pointer(None, StorageClass::UniformConstant, ra);
+        let id = self.b.id();
+        let inst = SInst::new(
+            Op::Variable,
+            Some(p),
+            Some(id),
+            vec![SOp::StorageClass(StorageClass::UniformConstant)],
+        );
+        self.b.module_mut().types_global_values.push(inst);
+        self.b
+            .decorate(id, Decoration::DescriptorSet, [SOp::LiteralBit32(abi::SET)]);
+        let binding = if storage {
+            abi::BINDING_STORAGE
+        } else {
+            abi::BINDING_SAMPLED
+        };
+        self.b
+            .decorate(id, Decoration::Binding, [SOp::LiteralBit32(binding)]);
+        if storage {
+            self.b.decorate(id, Decoration::Coherent, []);
+        }
+        self.dim_imgs.insert(key, (id, it));
+        Ok((id, it))
+    }
+
     fn mimg(&mut self, i: &Instruction, k: usize) -> R<()> {
         let Extra::Mimg {
             dmask,
@@ -2102,7 +2387,19 @@ impl<'a> E<'a> {
             return unsup(i, "MIMG");
         };
         if dim != 1 {
-            return unsup(i, "image dim (only 2D)");
+            return self.mimg_dim(i, k);
+        }
+        {
+            // 2D through a dynamic table, or image_sample_l: the generic path
+            // (index from T# dword 0).
+            let uses = self.uses.get(&k).cloned().unwrap_or_default();
+            let table = uses
+                .iter()
+                .find(|u| u.role == Role::Resource)
+                .is_some_and(|u| matches!(u.origin, Origin::Table { .. }));
+            if !table || i.name == "image_sample_l" {
+                return self.mimg_dim(i, k);
+            }
         }
         let n = i.name;
         let uses = self.uses.get(&k).cloned().unwrap_or_default();
@@ -4225,6 +4522,7 @@ fn emit_impl<'a>(
         opts,
         gfx: None,
         img_vars: HashMap::new(),
+        dim_imgs: HashMap::new(),
         sampler_heap_var: 0,
         vkd3d,
         root_pc: pcv,
@@ -4427,6 +4725,7 @@ fn emit_impl<'a>(
     if e.vkd3d.is_none() && !hybrid {
         iface.push(samplers_var);
         iface.extend(imgs);
+        iface.extend(e.dim_imgs.values().map(|v| v.0));
     } else {
         iface.extend(e.relocations.iter().map(|&(var, _)| var));
     }

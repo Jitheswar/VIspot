@@ -376,7 +376,21 @@ static HRESULT WINAPI dev_create_root_signature(void *obj, UINT mask, const void
 static HRESULT WINAPI dev_create_fence(void *obj, UINT64 init, D3D12_FENCE_FLAGS flags, const GUID *iid, void **out) {
     ID3D12Fence *f = NULL;
     HRESULT hr = ID3D12Device_CreateFence((ID3D12Device *)vs_real(obj), init, flags, &IID_ID3D12Fence, (void **)&f);
-    if (FAILED(hr) || !out) { if (out) *out = NULL; return hr; }
+    if (FAILED(hr) && (flags & D3D12_FENCE_FLAG_SHARED)) {
+        /* Xbox titles ask for SHARED fences (title 0x141d0b2b0) with no
+         * cross-process use; a backend refusal must not fail renderer init. */
+        HRESULT first = hr;
+        hr = ID3D12Device_CreateFence((ID3D12Device *)vs_real(obj), init, flags & ~D3D12_FENCE_FLAG_SHARED,
+                                      &IID_ID3D12Fence, (void **)&f);
+        vs_log("d3d12_xs: CreateFence(flags=%#x) -> %#lx; retried unshared -> %#lx", flags, (unsigned long)first,
+               (unsigned long)hr);
+    }
+    if (FAILED(hr) || !out) {
+        vs_log("d3d12_xs: CreateFence(init=%llu, flags=%#x) failed %#lx", (unsigned long long)init, flags,
+               (unsigned long)hr);
+        if (out) *out = NULL;
+        return hr;
+    }
     *out = fence_wrap(f);
     return S_OK;
 }
@@ -1289,7 +1303,19 @@ static int skip_draw_inner(void *obj) {
     if (vs_meta(obj)->flags & LIST_FLAG_NATIVE57) native57_prepare_draw(obj);
     if (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) xnative_count(obj, 1);
     const int trace = GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0) != 0;
-    if (skip_work(obj) || !vkx_graphics_begin(obj, vs_real(obj))) {
+    int trace_t = 0;
+    if ((vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT) && GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0)) {
+        static volatile LONG tk;
+        LONG k = InterlockedIncrement(&tk);
+        trace_t = k <= 2 || vs_should_log(k);
+        if (trace_t) vs_log("d3d12_xs: present draw tables #%ld:", k);
+    }
+    vkx_trace_tables(trace_t);
+    vkx_probe_tables(!!(vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT));
+    int began = !skip_work(obj) && vkx_graphics_begin(obj, vs_real(obj));
+    vkx_trace_tables(0);
+    vkx_probe_tables(0);
+    if (!began) {
         LONG n = InterlockedIncrement(&skipped);
         if (vs_should_log(n) || trace) vs_log("d3d12_xs: direct draws skipped #%ld", n);
         return 1;
@@ -1304,10 +1330,14 @@ static int skip_draw_inner(void *obj) {
 static void trace_present_draw(void *obj, const char *kind, UINT count, UINT first) {
     if (!(vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT) || !GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0)) return;
     static volatile LONG n;
-    if (InterlockedIncrement(&n) > 4) return;
+    LONG k = InterlockedIncrement(&n);
+    if (k > 4 && !vs_should_log(k)) return;
     const D3D12_VERTEX_BUFFER_VIEW *t = &draw_state(obj)->vb_title;
-    vs_log("d3d12_xs: present draw %s count %u first %u: VB title %#llx (%u B, stride %u) -> backend %#llx", kind, count,
-           first, (unsigned long long)t->BufferLocation, t->SizeInBytes, t->StrideInBytes,
+    uint64_t fl = vs_meta(obj)->flags;
+    vs_log("d3d12_xs: present draw #%ld %s count %u first %u (slot57=%d slot86=%d untranslated=%d rectlist=%d): VB title "
+           "%#llx (%u B, stride %u) -> backend %#llx", k, kind, count, first, !!(fl & LIST_FLAG_NATIVE57),
+           !!(fl & LIST_FLAG_GRAPHICS_PSO), !!(fl & LIST_FLAG_UNTRANSLATED_PSO), draw_state(obj)->rectlist,
+           (unsigned long long)t->BufferLocation, t->SizeInBytes, t->StrideInBytes,
            (unsigned long long)draw_state(obj)->vb_backend.BufferLocation);
     MEMORY_BASIC_INFORMATION mbi;
     const float *f = (const float *)(uintptr_t)(t->BufferLocation + (uint64_t)first * t->StrideInBytes);
