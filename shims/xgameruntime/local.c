@@ -241,12 +241,29 @@ static bool get_thread(vs_tracer *iface) {
     return time_sensitive;
 }
 
+/* Persistent local storage lives in <saves>\local\. The title appends
+ * folder names directly to the returned path ("settings\settings.xml"), so the
+ * path carries a trailing backslash; without it the title wrote siblings such
+ * as .cache\savessettings outside the save root. */
+static WCHAR pls[PATH_CAP];
+static HRESULT pls_dir(void) {
+    HRESULT hr = save_dir();
+    if (FAILED(hr)) return hr;
+    if (!path_join(pls, saves, L"\\local")) return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+    if (!CreateDirectoryW(pls, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return HRESULT_FROM_WIN32(GetLastError());
+    size_t n = wcslen(pls);
+    if (n + 1 >= PATH_CAP) return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+    pls[n] = L'\\';
+    pls[n + 1] = 0;
+    return S_OK;
+}
+
 static HRESULT pls_path(vs_tracer *iface, size_t size, char *out, size_t *used) {
     if (used) *used = 0;
     if (!out) return E_POINTER;
-    HRESULT hr = save_dir();
+    HRESULT hr = pls_dir();
     if (FAILED(hr)) return hr;
-    hr = wide_result(saves, size, out, used);
+    hr = wide_result(pls, size, out, used);
     if (hr == TOO_SMALL) return E_FAIL; /* Xbox contract. */
     if (SUCCEEDED(hr)) VS_INFO("xgameruntime: XPersistentLocalStorageGetPath -> %s", out);
     return hr;
@@ -255,8 +272,8 @@ static HRESULT pls_path(vs_tracer *iface, size_t size, char *out, size_t *used) 
 static HRESULT pls_size(vs_tracer *iface, size_t *size) {
     if (!size) return E_POINTER;
     *size = 0;
-    HRESULT hr = save_dir();
-    return FAILED(hr) ? hr : wide_result(saves, 0, NULL, size);
+    HRESULT hr = pls_dir();
+    return FAILED(hr) ? hr : wide_result(pls, 0, NULL, size);
 }
 
 typedef struct {

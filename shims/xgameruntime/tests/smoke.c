@@ -308,6 +308,26 @@ static void test_composite(Queue *queue) {
     SLOT(task, 17, Close)(task, composite);
 }
 
+/* XPersistentLocalStorageGetPath: a directory path ending in a backslash
+ * (the title appends "settings\\settings.xml" directly). */
+static void test_pls(Query query) {
+    static const GUID provider = {0xf4faf4d4, 0x2d04, 0x4fce, {0xb3,0xe0,0x47,0x4a,0x71,0x3a,0x3e,0x84}};
+    static const GUID iface = {0x41a4e10c, 0x5a7e, 0x41d9, {0x8c,0x37,0x37,0xbd,0xe6,0x2a,0x07,0xd6}};
+    vs_tracer *pls;
+    OK(query(&provider, &iface, (void **)&pls));
+    typedef HRESULT (*Size)(vs_tracer *, size_t *);
+    typedef HRESULT (*Path)(vs_tracer *, size_t, char *, size_t *);
+    size_t need = 0, used = 0;
+    OK(SLOT(pls, 3, Size)(pls, &need));
+    char path[1024];
+    assert(need > 1 && need <= sizeof path);
+    OK(SLOT(pls, 4, Path)(pls, sizeof path, path, &used));
+    size_t n = strlen(path);
+    assert(used == need && n + 1 == need && path[n - 1] == '\\');
+    DWORD attributes = GetFileAttributesA(path);
+    assert(attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY));
+}
+
 int main(void) {
     HMODULE library = LoadLibraryW(L"xgameruntime.dll");
     assert(library);
@@ -321,6 +341,7 @@ int main(void) {
     test_save(query, queue);
     test_user(query, queue);
     test_composite(queue);
+    test_pls(query);
 
     unsigned canceled = 0, terminated = 0;
     typedef HRESULT (*Submit)(vs_tracer *, Queue *, unsigned, DWORD, void *, QueueCallback);
