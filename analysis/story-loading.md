@@ -107,9 +107,19 @@ Story loading creates about 13,000 mesh-shader PSOs in 10 minutes.
   translated stages to `.cache/mesh-hang/` for offline reproduction.
 
 **Follow-ups.**
-- Emit much smaller SPIR-V for the giant programs: the real fix.
-- Persist backend pipeline blobs across boots (vkd3d's global pipeline cache
-  does not serialize driver binaries while its shader cache is on).
+- **Smaller SPIR-V (partly done).** The translator now computes each wave64
+  half's EXEC lane bit once per block, and the high half's lane index once.
+  Total mesh SPIR-V is down 18% (361M to 295M words) and the largest module
+  24% (950k to 723k words).
+- **Persisting pipelines across boots (measured, opt-in only).**
+  `VISPOT_PIPELINE_CACHE=1` switches vkd3d to application-cache mode and
+  stores slow pipelines' `GetCachedBlob` data under `.cache/pipelines/vispot`.
+  - The cold boot stored 958 blobs (724 MB).
+  - That mode also loses the NVIDIA disk cache for every ordinary pipeline:
+    mesh PSOs went from 1-3 ms to 23 ms-3.6 s each, and only about 2,000 were
+    created in 15 minutes.
+  - A per-PSO cache only for the giants needs a vkd3d-proton change, so it
+    stays off by default.
 
 ## 5. Map of tiled placed textures (fixed)
 

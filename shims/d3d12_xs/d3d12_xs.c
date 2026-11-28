@@ -23,6 +23,7 @@
 #include "present.h"
 #include "pso_stream.h"
 #include "native_gfx.h"
+#include "pipeline_cache.h"
 
 /* Struct-returning slots: Xbox titles pass (ret, this, ...); see abi.c. */
 VS_FWDSWAP(26) VS_FWDRET8(43)
@@ -39,6 +40,7 @@ static PFN_CreateDeserializer p_create_deserializer;
 
 /* Loads the desktop D3D12 backend (vkd3d-proton's d3d12.dll in the prefix). */
 static int load_backend(void) {
+    pcache_init(); /* before vkd3d reads its configuration */
     static volatile LONG done;
     if (InterlockedCompareExchange(&done, 1, 0) == 0) {
         backend = LoadLibraryA("d3d12.dll");
@@ -887,7 +889,7 @@ static void WINAPI dev_create_srv_x(void *obj, const D3D12_RESOURCE_DESC *rdesc,
 }
 
 /* ---- Argument probes for unidentified Xbox device slots ---------------- */
-static void dump_arg(const char *tag, uint64_t v) {
+static __attribute__((unused)) void dump_arg(const char *tag, uint64_t v) {
     MEMORY_BASIC_INFORMATION mbi;
     if (v > 0x10000 && VirtualQuery((void *)(uintptr_t)v, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
         !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
@@ -908,7 +910,6 @@ static void dump_arg(const char *tag, uint64_t v) {
         }                                                                                                 \
         return E_NOTIMPL;                                                                                 \
     }
-PROBE_SLOT(61)
 
 /* Device +0x250 (slot 74): observed (va, pageCount, ptr | flags, pageCount,
  * bytes) right after the title maps 99,776 physical pages (6.2 GiB) at va:
@@ -2192,6 +2193,74 @@ static void WINAPI dev_create_dsv(void *obj, ID3D12Resource *res, const D3D12_DE
 static void WINAPI dev_create_sampler(void *obj, const D3D12_SAMPLER_DESC *d, D3D12_CPU_DESCRIPTOR_HANDLE h) {
     desc_create_sampler(d, h.ptr);
 }
+/* Device slot 61: CreateSamplerX(D3D12XBOX_SAMPLER_DESC*, DestDescriptor)
+ * (official d3d12_xs.h). Our own layout of the 108-byte descriptor; the
+ * Xbox-only controls (min-mip filter, aniso threshold, degamma, coordinate
+ * truncation, performance mip/Z) have no desktop equivalent and are dropped. */
+typedef struct {
+    UINT flags, filter_mag, filter_min, filter_mip, filter_z, filter_mode;
+    D3D12_TEXTURE_ADDRESS_MODE address_u, address_v, address_w;
+    FLOAT min_lod, max_lod, mip_lod_bias, mip_lod_bias_secondary;
+    UINT max_anisotropy;
+    FLOAT anisotropy_bias;
+    UINT anisotropy_threshold;
+    D3D12_COMPARISON_FUNC comparison;
+    FLOAT border[4];
+    UINT performance_mip, performance_z;
+    UINT minmip_slope_u, minmip_offset_u, minmip_slope_vw, minmip_offset_vw;
+} xbox_sampler_desc;
+_Static_assert(sizeof(xbox_sampler_desc) == 108, "D3D12XBOX_SAMPLER_DESC");
+static void xbox_sampler_to_desktop(const xbox_sampler_desc *x, D3D12_SAMPLER_DESC *d) {
+    /* XY filter: 0 point, 1 bilinear, 2 aniso point, 3 aniso bilinear; mip: 0 none, 1 point, 2 linear. */
+    UINT mag = x->filter_mag & 1, min = x->filter_min & 1, mip = x->filter_mip == 2;
+    BOOL aniso = x->filter_min >= 2 || x->filter_mag >= 2;
+    UINT reduction = x->filter_mode == 1 ? D3D12_FILTER_REDUCTION_TYPE_MINIMUM
+                   : x->filter_mode == 2 ? D3D12_FILTER_REDUCTION_TYPE_MAXIMUM
+                   : x->comparison > D3D12_COMPARISON_FUNC_NEVER && x->comparison <= D3D12_COMPARISON_FUNC_ALWAYS
+                       ? D3D12_FILTER_REDUCTION_TYPE_COMPARISON : D3D12_FILTER_REDUCTION_TYPE_STANDARD;
+    memset(d, 0, sizeof *d);
+    d->Filter = aniso ? (D3D12_FILTER)(D3D12_ANISOTROPIC_FILTERING_BIT | (reduction << D3D12_FILTER_REDUCTION_TYPE_SHIFT) |
+                                       D3D12_ENCODE_BASIC_FILTER(1, 1, mip, 0))
+                      : D3D12_ENCODE_BASIC_FILTER(min, mag, mip, reduction);
+    d->AddressU = x->address_u;
+    d->AddressV = x->address_v;
+    d->AddressW = x->address_w;
+    d->MipLODBias = x->mip_lod_bias;
+    d->MaxAnisotropy = x->max_anisotropy < 1 ? 1 : x->max_anisotropy > 16 ? 16 : x->max_anisotropy;
+    d->ComparisonFunc = reduction == D3D12_FILTER_REDUCTION_TYPE_COMPARISON ? x->comparison : D3D12_COMPARISON_FUNC_NEVER;
+    memcpy(d->BorderColor, x->border, sizeof d->BorderColor);
+    d->MinLOD = x->min_lod;
+    d->MaxLOD = x->filter_mip == 0 ? x->min_lod : x->max_lod; /* no mip filter: the base level only */
+}
+static void WINAPI dev_create_sampler_x(void *obj, const xbox_sampler_desc *x, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    if (!x) return;
+    D3D12_SAMPLER_DESC d;
+    xbox_sampler_to_desktop(x, &d);
+    static volatile LONG n;
+    LONG k = InterlockedIncrement(&n);
+    if (k <= 4 || vs_should_log(k))
+        vs_log("d3d12_xs: CreateSamplerX #%ld: filter mag %u min %u mip %u mode %u cmp %d flags %#x -> D3D12 filter %#x",
+               (long)k, x->filter_mag, x->filter_min, x->filter_mip, x->filter_mode, x->comparison, x->flags,
+               (unsigned)d.Filter);
+    desc_create_sampler(&d, h.ptr);
+}
+
+/* Device slot 81: GetFrameStatisticsX(token, typeSet, *count, *stats)
+ * (official d3d12_xs.h), polled every frame. No present/display timing
+ * history is kept, so it reports "not available yet" (S_FALSE with no
+ * entries), as the runtime does for frames without statistics. */
+static HRESULT WINAPI dev_get_frame_statistics_x(void *obj, UINT64 token, UINT types, UINT *count, void *stats) {
+    const UINT known = 0x1 | 0x2 | 0x4 | 0x100 | 0x1000 | 0x10000 | 0x100000;
+    if (!count || !types || (types & ~known) || (*count && !stats)) return E_INVALIDARG;
+    *count = 0;
+    static volatile LONG n;
+    LONG k = InterlockedIncrement(&n);
+    if (k == 1)
+        vs_log("d3d12_xs: GetFrameStatisticsX(token %llu, types %#x): no statistics kept, returning S_FALSE",
+               (unsigned long long)token, types);
+    return S_FALSE;
+}
+
 static void WINAPI dev_copy_descriptors(void *obj, UINT ndst, const D3D12_CPU_DESCRIPTOR_HANDLE *dst,
                                         const UINT *dsz, UINT nsrc, const D3D12_CPU_DESCRIPTOR_HANDLE *src,
                                         const UINT *ssz, D3D12_DESCRIPTOR_HEAP_TYPE t) {
@@ -2351,7 +2420,8 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
     vs_meta(dev)->slots[24] = (void *)dev_copy_descriptors_simple;
     vs_meta(dev)->slots[70] = (void *)dev_create_srv_x; /* +0x230 */
     vs_meta(dev)->slots[62] = (void *)dev_create_compute_pso_x; /* +0x1f0 */
-    vs_meta(dev)->slots[61] = (void *)dev_probe_61;
+    vs_meta(dev)->slots[61] = (void *)dev_create_sampler_x;      /* +0x1e8 CreateSamplerX */
+    vs_meta(dev)->slots[81] = (void *)dev_get_frame_statistics_x; /* +0x288 GetFrameStatisticsX */
     vs_meta(dev)->slots[74] = (void *)dev_register_memory_x;    /* +0x250 */
     vs_meta(dev)->slots[86] = (void *)dev_create_pso_stream_x;  /* +0x2b0 */
     vs_meta(dev)->slots[67] = (void *)dev_create_pso_x67;       /* +0x218 */

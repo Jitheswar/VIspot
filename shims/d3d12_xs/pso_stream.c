@@ -9,6 +9,7 @@
 #include "vkexec.h"
 #include "native_gfx.h"
 #include "vispot_shim.h"
+#include "pipeline_cache.h"
 
 #define TAG(off) (*(const uint32_t *)(s + (off)))
 #define PTR(off) (*(void *const *)(s + (off)))
@@ -291,6 +292,7 @@ static HRESULT make_hybrid_root(ID3D12Device *device, vr2_module *const modules[
 #define MESH_SUBOBJECT(name, T) struct { _Alignas(void *) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; T v; } name
 static HRESULT create_mesh_pipeline(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *g,
                                     ID3D12PipelineState **out) {
+    /* g->CachedPSO is carried as a CACHED_PSO subobject (pipeline_cache.c). */
     struct {
         MESH_SUBOBJECT(root, ID3D12RootSignature *);
         MESH_SUBOBJECT(ms, D3D12_SHADER_BYTECODE);
@@ -303,6 +305,7 @@ static HRESULT create_mesh_pipeline(ID3D12Device *device, const D3D12_GRAPHICS_P
         MESH_SUBOBJECT(rtv, struct D3D12_RT_FORMAT_ARRAY); /* mingw declares no typedef */
         MESH_SUBOBJECT(samples, DXGI_SAMPLE_DESC);
         MESH_SUBOBJECT(topology, D3D12_PRIMITIVE_TOPOLOGY_TYPE);
+        MESH_SUBOBJECT(cached, D3D12_CACHED_PIPELINE_STATE);
     } stream = {
         .root = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, g->pRootSignature},
         .ms = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, g->VS},
@@ -315,6 +318,7 @@ static HRESULT create_mesh_pipeline(ID3D12Device *device, const D3D12_GRAPHICS_P
         .rtv = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, {.NumRenderTargets = g->NumRenderTargets}},
         .samples = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g->SampleDesc},
         .topology = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE},
+        .cached = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, g->CachedPSO},
     };
     for (UINT i = 0; i < 8; ++i) stream.rtv.v.RTFormats[i] = g->RTVFormats[i];
     ID3D12Device2 *d2 = NULL;
@@ -432,6 +436,64 @@ static int format_int_class(DXGI_FORMAT f) {
     }
 }
 
+/* Backend creation through the persistent pipeline cache: a stored blob is
+ * passed as CachedPSO (dropped and recompiled if the backend rejects it);
+ * slow compiles are stored for the next boot. */
+static HRESULT create_cached(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, BOOL mesh,
+                             ID3D12PipelineState **out) {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC g = *desc;
+    uint64_t key[2] = {0, 0};
+    void *blob = NULL;
+    size_t len = 0;
+    if (pcache_enabled()) {
+        /* State bytes: the desc with pointers cleared, then the input layout. */
+        struct {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC d;
+            uint32_t mesh;
+            uint32_t el[16][6];
+            uint64_t names[16];
+        } st;
+        memset(&st, 0, sizeof st);
+        st.d = g;
+        st.d.pRootSignature = NULL;
+        st.d.VS.pShaderBytecode = st.d.PS.pShaderBytecode = st.d.DS.pShaderBytecode = NULL;
+        st.d.HS.pShaderBytecode = st.d.GS.pShaderBytecode = NULL;
+        st.d.StreamOutput = (D3D12_STREAM_OUTPUT_DESC){0};
+        st.d.InputLayout.pInputElementDescs = NULL;
+        st.d.CachedPSO = (D3D12_CACHED_PIPELINE_STATE){0};
+        st.mesh = mesh;
+        for (UINT i = 0; i < g.InputLayout.NumElements && i < 16; i++) {
+            const D3D12_INPUT_ELEMENT_DESC *e = &g.InputLayout.pInputElementDescs[i];
+            st.el[i][0] = e->SemanticIndex;
+            st.el[i][1] = e->Format;
+            st.el[i][2] = e->InputSlot;
+            st.el[i][3] = e->AlignedByteOffset;
+            st.el[i][4] = e->InputSlotClass;
+            st.el[i][5] = e->InstanceDataStepRate;
+            for (const char *c = e->SemanticName; c && *c; c++) st.names[i] = (st.names[i] ^ (uint8_t)*c) * 1099511628211ull;
+        }
+        const D3D12_SHADER_BYTECODE stages[5] = {g.VS, g.PS, g.DS, g.HS, g.GS};
+        pcache_key(key, stages, 5, &st, sizeof st);
+        blob = pcache_load(key, &len);
+    }
+    ULONGLONG t0 = GetTickCount64();
+    HRESULT hr;
+    if (blob) {
+        g.CachedPSO = (D3D12_CACHED_PIPELINE_STATE){blob, len};
+        hr = mesh ? create_mesh_pipeline(device, &g, out)
+                  : ID3D12Device_CreateGraphicsPipelineState(device, &g, &IID_ID3D12PipelineState, (void **)out);
+        g.CachedPSO = (D3D12_CACHED_PIPELINE_STATE){0};
+        pcache_free(blob);
+        if (SUCCEEDED(hr)) return hr;
+        pcache_reject(key, hr);
+        t0 = GetTickCount64();
+    }
+    hr = mesh ? create_mesh_pipeline(device, &g, out)
+              : ID3D12Device_CreateGraphicsPipelineState(device, &g, &IID_ID3D12PipelineState, (void **)out);
+    if (SUCCEEDED(hr) && pcache_enabled()) pcache_store(key, *out, GetTickCount64() - t0);
+    return hr;
+}
+
 /* Deferred backend compile of a giant mesh pipeline. The job owns the
  * translated bytecode, the hybrid root reference and a device reference. */
 typedef struct mesh_job {
@@ -500,7 +562,7 @@ static void mesh_job_queue(mesh_job *j) {
 static void mesh_job_run(mesh_job *j) {
     ID3D12PipelineState *pso = NULL;
     int slot = mesh_begin(&j->g.VS, &j->g.PS);
-    HRESULT hr = create_mesh_pipeline(j->device, &j->g, &pso);
+    HRESULT hr = create_cached(j->device, &j->g, TRUE, &pso);
     mesh_end(slot);
     if (SUCCEEDED(hr) && j->hybrid.root) {
         hr = ID3D12PipelineState_SetPrivateDataInterface(pso, &hybrid_root_key, (IUnknown *)j->hybrid.root);
@@ -714,7 +776,7 @@ static HRESULT create_graphics(ID3D12Device *device, const xbox_gfx_pso *p, ID3D
     if (p->mesh) {
         *why = "backend CreatePipelineState (mesh)";
         int slot = mesh_begin(&g.VS, &g.PS);
-        hr = create_mesh_pipeline(device, &g, out);
+        hr = create_cached(device, &g, TRUE, out);
         mesh_end(slot);
         static volatile LONG ok, failed;
         if (SUCCEEDED(hr))
@@ -724,7 +786,7 @@ static HRESULT create_graphics(ID3D12Device *device, const xbox_gfx_pso *p, ID3D
             VS_LOG_ONCE_PER_POW2(failed, "d3d12_xs: mesh PSO creation failed #%ld: %#lx", failed, (unsigned long)hr);
     } else {
         *why = "backend CreateGraphicsPipelineState";
-        hr = ID3D12Device_CreateGraphicsPipelineState(device, &g, &IID_ID3D12PipelineState, (void **)out);
+        hr = create_cached(device, &g, FALSE, out);
     }
     if (SUCCEEDED(hr) && g.InputLayout.NumElements && g.InputLayout.NumElements <= 16) {
         /* For RECTLIST expansion at draw time (native_gfx.c). */
