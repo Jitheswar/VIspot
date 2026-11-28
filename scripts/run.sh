@@ -46,11 +46,29 @@ sys32="$WINEPREFIX/drive_c/windows/system32"
 prefix_version=2
 if [ "$(cat "$WINEPREFIX/.vispot-init" 2>/dev/null)" != "$prefix_version" ]; then
   [ -d "$sys32" ] || WINEDEBUG=-all wineboot -i >/dev/null 2>&1 9>&-
-  # The title's device-type probe reads OEM\ConsoleMode; 0x64 = Xbox Series X.
-  WINEDEBUG=-all wine reg add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM' /v ConsoleMode /t REG_DWORD /d 0x64 /f >/dev/null 2>&1 9>&-
   # Crashes print a text backtrace instead of opening winedbg's dialog.
   WINEDEBUG=-all wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1 9>&-
   echo "$prefix_version" > "$WINEPREFIX/.vispot-init"
+fi
+# Console profile: the title's device-type probe (and our XSystemGetDeviceType)
+# reads OEM\ConsoleMode. VISPOT_CONSOLE=s (default): Xbox Series S (Lockhart,
+# 0x60), which presents a 1920x1080 game plane plus an interface plane.
+# VISPOT_CONSOLE=x: Series X (Anaconda, 0x64), one 3840x2160 plane. The value
+# is read from system.reg (no Wine start) and rewritten only when it differs.
+case "${VISPOT_CONSOLE:-x}" in
+  s|S) console_mode=00000060 ;;
+  x|X) console_mode=00000064 ;;
+  *) echo "run.sh: VISPOT_CONSOLE must be s or x" >&2; exit 2 ;;
+esac
+current_mode="$(VISPOT_OEM_KEY='[Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM]' awk '
+  index($0, ENVIRON["VISPOT_OEM_KEY"]) == 1 { s = 1; next } /^\[/ { s = 0 }
+  s && /^"ConsoleMode"=dword:/ { sub(/^"ConsoleMode"=dword:/, ""); print; exit }' "$WINEPREFIX/system.reg" 2>/dev/null)"
+if [ "$current_mode" != "$console_mode" ]; then
+  WINEDEBUG=-all wine reg add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM' /v ConsoleMode /t REG_DWORD /d "0x$console_mode" /f >/dev/null 2>&1 9>&-
+  # Flush the registry to system.reg now, so the next run's check sees it.
+  timeout 30 wineserver -k 9>&- >/dev/null 2>&1 || true
+  timeout 30 wineserver -w 9>&- >/dev/null 2>&1 || true
+  echo "run.sh: console profile ${VISPOT_CONSOLE:-x} (ConsoleMode 0x$console_mode)" >&2
 fi
 ln -sfn "$game" "$WINEPREFIX/dosdevices/g:"
 shim_overrides=""
@@ -87,6 +105,21 @@ done
 # it XCRDAPI zero-fills BCPack requests.
 if [ -z "${VISPOT_BCPACK_DLL:-}" ] && [ -f "$root/target/gdkx/xbtc/BCPack.dll" ]; then
   export VISPOT_BCPACK_DLL="Z:$(printf '%s' "$root/target/gdkx/xbtc/BCPack.dll" | tr '/' '\\')"
+fi
+# Texture layouts come from the owner's licensed GDKX PC-tools xg_xs.dll when it
+# has been extracted to the gitignored target/gdkx/pc/ (never committed). Our shim
+# is also named xg_xs.dll, so the official one is loaded from a renamed copy
+# beside it. Without it xg_xs uses its clean-room AddrLib layouts.
+# VISPOT_XG_DLL= (empty) forces the clean-room path.
+official_xg="$root/target/gdkx/pc/xg_xs.dll"
+if [ -z "${VISPOT_XG_DLL+set}" ] && [ -f "$official_xg" ]; then
+  renamed_xg="$root/target/gdkx/pc/xg_xs_official.dll"
+  cmp -s "$official_xg" "$renamed_xg" 2>/dev/null || cp -f "$official_xg" "$renamed_xg"
+  export VISPOT_XG_DLL="Z:$(printf '%s' "$renamed_xg" | tr '/' '\\')"
+fi
+# XG hardware version follows the console profile: 4 Lockhart (S), 5 Anaconda (X).
+if [ -z "${VISPOT_XG_HARDWARE:-}" ]; then
+  case "${console_mode:-}" in 00000060) export VISPOT_XG_HARDWARE=4 ;; *) export VISPOT_XG_HARDWARE=5 ;; esac
 fi
 export WINEDLLOVERRIDES="mscoree,mshtml=;${shim_overrides:+$shim_overrides=n;}${WINEDLLOVERRIDES:-}"
 export WINEDEBUG="${WINEDEBUG:-err+all,fixme-all}"

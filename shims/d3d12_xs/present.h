@@ -5,6 +5,8 @@
 #include <d3d12.h>
 
 enum {
+    /* Device slot = D3D12Device_Function_Table index + 7 (IUnknown, ID3D12Object). */
+    XS_CREATE_COMMITTED_RESOURCE_X = 76,
     XS_SET_FRAME_INTERVAL = 78,
     XS_SCHEDULE_FRAME_EVENT = 79,
     XS_WAIT_FRAME_EVENT = 80,
@@ -32,5 +34,6 @@ typedef HRESULT (WINAPI *xs_wait_frame_event_fn)(void *, UINT, UINT, const UINT6
 typedef HRESULT (WINAPI *xs_present_fn)(void *, UINT, const xs_present_plane *, const void *);
 
 void present_device_slots(void **slots);
+void committed_x_device_slots(void **slots);
 void present_queue_slots(void **slots);
 #endif

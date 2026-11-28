@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Two-plane PresentX composition (GDKX "Hardware overlays"): plane 1 (HUD)
+// is premultiplied alpha over plane 0 (background); both fill the display.
+// Bilinear filtering by hand from four texel fetches (no sampler object):
+// a 2:1 downscale samples each 2x2 block centre, i.e. its exact average.
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Root constants b0 (8 dwords): per plane source rect origin and size;
+// then the vkd3d descriptor-table offset.
+layout(push_constant) uniform Constants {
+    ivec4 rect[2];
+    uint table;
+} pc;
+
+layout(set = 0, binding = 0) uniform texture2D planes[]; // t0 game, t1 HUD
+layout(set = 0, binding = 1) writeonly uniform image2D outputs[]; // u0
+
+vec4 bilinear(uint plane, vec2 uv) {
+    ivec4 r = pc.rect[plane];
+    vec2 pos = uv * vec2(r.zw) - 0.5;
+    ivec2 base = ivec2(floor(pos));
+    vec2 f = pos - vec2(base);
+    ivec2 lo = r.xy, hi = r.xy + r.zw - 1;
+    ivec2 a = clamp(r.xy + base, lo, hi), b = clamp(r.xy + base + 1, lo, hi);
+    uint i = pc.table + plane;
+    vec4 t00 = texelFetch(planes[i], ivec2(a.x, a.y), 0);
+    vec4 t10 = texelFetch(planes[i], ivec2(b.x, a.y), 0);
+    vec4 t01 = texelFetch(planes[i], ivec2(a.x, b.y), 0);
+    vec4 t11 = texelFetch(planes[i], ivec2(b.x, b.y), 0);
+    return mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
+}
+
+void main() {
+    uint o = pc.table + 2u;
+    ivec2 size = imageSize(outputs[o]);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(size);
+    vec3 game = bilinear(0u, uv).rgb;
+    vec4 hud = bilinear(1u, uv);
+    imageStore(outputs[o], p, vec4(hud.rgb + (1.0 - hud.a) * game, 1.0));
+}

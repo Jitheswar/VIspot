@@ -9,6 +9,53 @@
 #define REQUIRE(cond) do { if (!(cond)) { \
     printf("FAIL %s (line %d)\n", #cond, __LINE__); return 1; } } while (0)
 
+/* The shim logs to stderr. Forward it through a pipe and keep the last
+ * "present probe" line (VISPOT_PRESENT_PROBE=1 readback of the presented image). */
+static HANDLE real_stderr;
+static SRWLOCK probe_lock = SRWLOCK_INIT;
+static unsigned long long probe_frame;
+static unsigned probe_centre;
+
+static DWORD WINAPI stderr_pump(void *pipe) {
+    char buf[4096], line[1024];
+    size_t used = 0;
+    DWORD n, w;
+    while (ReadFile(pipe, buf, sizeof buf, &n, NULL) && n) {
+        WriteFile(real_stderr, buf, n, &w, NULL);
+        for (DWORD i = 0; i < n; i++) {
+            if (buf[i] != '\n') { if (used < sizeof line - 1) line[used++] = buf[i]; continue; }
+            line[used] = 0;
+            used = 0;
+            const char *at = strstr(line, "present probe #"), *c = strstr(line, "centre=");
+            unsigned long long frame;
+            unsigned centre;
+            if (at && c && sscanf(at, "present probe #%llu", &frame) == 1 && sscanf(c, "centre=%x", &centre) == 1) {
+                AcquireSRWLockExclusive(&probe_lock);
+                probe_frame = frame;
+                probe_centre = centre;
+                ReleaseSRWLockExclusive(&probe_lock);
+            }
+        }
+    }
+    return 0;
+}
+
+static void capture_stderr(void) {
+    HANDLE r, w;
+    real_stderr = GetStdHandle(STD_ERROR_HANDLE);
+    if (!CreatePipe(&r, &w, NULL, 1 << 16)) return;
+    SetStdHandle(STD_ERROR_HANDLE, w);
+    CloseHandle(CreateThread(NULL, 0, stderr_pump, r, 0, NULL));
+}
+
+static int pixel_close(unsigned a, unsigned b) {
+    for (int i = 0; i < 32; i += 8) {
+        int d = (int)((a >> i) & 0xff) - (int)((b >> i) & 0xff);
+        if (d < -2 || d > 2) return 0;
+    }
+    return 1;
+}
+
 static int test_page_mappings(ID3D12Device *device) {
     enum { page = 65536, pool_pages = 3, destination_pages = 6 };
     typedef void *(WINAPI *alloc_fn)(void *, UINT64, UINT, UINT64, UINT);
@@ -104,6 +151,8 @@ int main(int argc, char **argv) {
     ShowWindow(window, SW_SHOW);
     SetEnvironmentVariableW(L"VISPOT_OUTPUT_WIDTH", L"640");
     SetEnvironmentVariableW(L"VISPOT_OUTPUT_HEIGHT", L"360");
+    SetEnvironmentVariableW(L"VISPOT_PRESENT_PROBE", L"1");
+    capture_stderr();
 
     const D3D12_COMMAND_QUEUE_DESC qd = {.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
     const D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT};
@@ -115,8 +164,8 @@ int main(int argc, char **argv) {
     ID3D12CommandQueue *queue = NULL;
     ID3D12CommandAllocator *allocator = NULL;
     ID3D12GraphicsCommandList *list = NULL;
-    ID3D12Resource *source = NULL;
-    ID3D12DescriptorHeap *rtv = NULL;
+    ID3D12Resource *source = NULL, *hud = NULL;
+    ID3D12DescriptorHeap *rtv = NULL, *hud_rtv = NULL;
     CHECK(ID3D12Device_CreateCommandQueue(device, &qd, &IID_ID3D12CommandQueue, (void **)&queue));
     CHECK(ID3D12Device_CreateCommittedResource(device, &heap, D3D12_HEAP_FLAG_NONE, &desc,
                                               D3D12_RESOURCE_STATE_RENDER_TARGET, NULL,
@@ -126,16 +175,33 @@ int main(int argc, char **argv) {
     typedef SIZE_T (WINAPI *xbox_cpu_handle_fn)(ID3D12DescriptorHeap *);
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = {((xbox_cpu_handle_fn)(*(void ***)rtv)[9])(rtv)};
     ID3D12Device_CreateRenderTargetView(device, source, NULL, cpu);
+    /* Interface plane at twice the game plane's size (as on Series S). */
+    D3D12_RESOURCE_DESC hud_desc = desc;
+    hud_desc.Width *= 2;
+    hud_desc.Height *= 2;
+    CHECK(ID3D12Device_CreateCommittedResource(device, &heap, D3D12_HEAP_FLAG_NONE, &hud_desc,
+                                              D3D12_RESOURCE_STATE_RENDER_TARGET, NULL,
+                                              &IID_ID3D12Resource, (void **)&hud));
+    CHECK(ID3D12Device_CreateDescriptorHeap(device, &rtv_desc, &IID_ID3D12DescriptorHeap, (void **)&hud_rtv));
+    D3D12_CPU_DESCRIPTOR_HANDLE hud_cpu = {((xbox_cpu_handle_fn)(*(void ***)hud_rtv)[9])(hud_rtv)};
+    ID3D12Device_CreateRenderTargetView(device, hud, NULL, hud_cpu);
     CHECK(ID3D12Device_CreateCommandAllocator(device, qd.Type, &IID_ID3D12CommandAllocator, (void **)&allocator));
     CHECK(ID3D12Device_CreateCommandList(device, 0, qd.Type, allocator, NULL,
                                         &IID_ID3D12GraphicsCommandList, (void **)&list));
     typedef void (WINAPI *clear_rtv_fn)(void *, D3D12_CPU_DESCRIPTOR_HANDLE, const FLOAT *, UINT, const RECT *);
     typedef void (WINAPI *barrier_fn)(void *, UINT, const D3D12_RESOURCE_BARRIER *);
     const FLOAT color[] = {0.125f, 0.625f, 0.875f, 1.0f};
+    /* Premultiplied half-transparent red (alpha 128/255). */
+    const FLOAT hud_color[] = {128 / 255.0f, 0.0f, 0.0f, 128 / 255.0f};
     ((clear_rtv_fn)(*(void ***)list)[52])(list, cpu, color, 0, NULL);
-    const D3D12_RESOURCE_BARRIER barrier = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-            .Transition = {source, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT}};
-    ((barrier_fn)(*(void ***)list)[30])(list, 1, &barrier);
+    ((clear_rtv_fn)(*(void ***)list)[52])(list, hud_cpu, hud_color, 0, NULL);
+    const D3D12_RESOURCE_BARRIER barriers[] = {
+        {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+         .Transition = {source, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT}},
+        {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+         .Transition = {hud, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT}},
+    };
+    ((barrier_fn)(*(void ***)list)[30])(list, 2, barriers);
     CHECK(ID3D12GraphicsCommandList_Close(list));
     void *lists[] = {list};
     typedef void (WINAPI *execute_fn)(void *, UINT, void *const *, UINT64, UINT);
@@ -155,6 +221,27 @@ int main(int argc, char **argv) {
         plane.source = i >= frames / 2 ? &crop : NULL;
         CHECK(present(queue, 1, &plane, NULL));
     }
+    /* Two planes: HUD (plane 1) premultiplied over the game (plane 0),
+     * downscaled 2:1 into a game-plane-sized image. */
+    xs_present_plane planes[2] = {plane, {.resource_count = 1, .resources = &hud, .destination = &display}};
+    planes[0].source = NULL;
+    const UINT composed_frames = 130;
+    for (UINT i = 0; i < composed_frames; i++) {
+        MSG msg;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        CHECK(wait(device, 0, 1000, NULL, 0, &planes[0].token));
+        planes[1].token = planes[0].token;
+        CHECK(present(queue, 2, planes, NULL));
+    }
+    /* 32/255 etc. composited: rgb = hud + (1 - 128/255) * game. */
+    const unsigned expected = 0xff000000u | (unsigned)(0.4980392f * 224 + 0.5f) << 16 |
+                              (unsigned)(0.4980392f * 160 + 0.5f) << 8 | (unsigned)(128 + 0.4980392f * 32 + 0.5f);
+    AcquireSRWLockExclusive(&probe_lock);
+    const unsigned long long seen_frame = probe_frame;
+    const unsigned seen = probe_centre;
+    ReleaseSRWLockExclusive(&probe_lock);
+    printf("two-plane probe #%llu centre=%#x expected=%#x\n", seen_frame, seen, expected);
+    REQUIRE(seen_frame >= frames && pixel_close(seen, expected));
     RECT client;
     REQUIRE(GetClientRect(window, &client));
     /* The compositor may move/resize the window at any time (runs are placed on a
@@ -165,9 +252,11 @@ int main(int argc, char **argv) {
     ID3D12GraphicsCommandList_Release(list);
     ID3D12CommandAllocator_Release(allocator);
     ID3D12Resource_Release(source);
+    ID3D12Resource_Release(hud);
     ID3D12DescriptorHeap_Release(rtv);
+    ID3D12DescriptorHeap_Release(hud_rtv);
     ID3D12Device_Release(device);
     DestroyWindow(window);
-    printf("PASS D3D12.X PresentX (%u presents, crop and resize)\n", frames);
+    printf("PASS D3D12.X PresentX (%u presents, crop and resize; %u two-plane)\n", frames, composed_frames);
     return 0;
 }

@@ -1,4 +1,4 @@
-/* D3D12.X frame pacing and single-plane DXGI presentation (MIT OR Apache-2.0). */
+/* D3D12.X frame pacing and one- or two-plane DXGI presentation (MIT OR Apache-2.0). */
 #define COBJMACROS
 #include "vispot_shim.h"
 #include "vs_xobj.h"
@@ -6,9 +6,12 @@
 #include "vkexec.h"
 #include "d3d12_xs_internal.h"
 #include <dxgi1_4.h>
+#include "present_compose.h"
 
 _Static_assert(offsetof(xs_present_plane, resources) == 0x10, "plane resource array");
 _Static_assert(offsetof(xs_present_plane, source) == 0x18, "plane source");
+_Static_assert(offsetof(xs_present_plane, destination) == 0x20, "plane destination");
+_Static_assert(offsetof(xs_present_plane, color_space) == 0x28, "plane color space");
 _Static_assert(sizeof(xs_present_plane) == 0x48, "plane stride");
 
 enum { FRAME_ORIGIN = 0, FRAME_SECONDARY = 2, FRAME_EVENT_COUNT = 3 };
@@ -178,6 +181,15 @@ typedef struct {
     UINT64 submitted;
     ID3D12Resource *source_in_flight;
     ID3D12Resource *target_in_flight;
+    ID3D12Resource *planes_in_flight[2];
+    /* Two-plane composition (compute pass into `output`, then the usual copy). */
+    ID3D12RootSignature *compose_root;
+    ID3D12PipelineState *compose_pso;
+    ID3D12DescriptorHeap *compose_heap;
+    UINT compose_stride;
+    ID3D12Resource *output;
+    UINT output_width, output_height;
+    BOOL compose_failed;
     HRESULT submission_error;
     UINT64 first_present_ms;
     UINT64 presents;
@@ -475,6 +487,10 @@ static void release_copy_resources(presenter *p) {
     if (p->source_in_flight) ID3D12Resource_Release(p->source_in_flight);
     if (p->target_in_flight) ID3D12Resource_Release(p->target_in_flight);
     p->source_in_flight = p->target_in_flight = NULL;
+    for (UINT i = 0; i < 2; i++) {
+        if (p->planes_in_flight[i]) ID3D12Resource_Release(p->planes_in_flight[i]);
+        p->planes_in_flight[i] = NULL;
+    }
 }
 
 static HRESULT wait_for_copy(presenter *p) {
@@ -503,13 +519,174 @@ static void destroy_presenter(presenter *p) {
     if (p->completion) CloseHandle(p->completion);
     if (p->fence) ID3D12Fence_Release(p->fence);
     if (p->probe) ID3D12Resource_Release(p->probe);
+    if (p->output) ID3D12Resource_Release(p->output);
+    if (p->compose_heap) ID3D12DescriptorHeap_Release(p->compose_heap);
+    if (p->compose_pso) ID3D12PipelineState_Release(p->compose_pso);
+    if (p->compose_root) ID3D12RootSignature_Release(p->compose_root);
     if (p->list) ID3D12GraphicsCommandList_Release(p->list);
     if (p->allocator) ID3D12CommandAllocator_Release(p->allocator);
     HeapFree(GetProcessHeap(), 0, p);
 }
 
+/* Two planes per GDKX "Hardware overlays and swap resources": plane 0 is the
+ * background, plane 1 the HUD above it; both hold premultiplied alpha and,
+ * with destination [0,0,1,1], fill the display. On the Series S profile the
+ * title presents a 1920x1080 game plane plus a 3840x2160 interface plane. We
+ * composite both into one game-plane-sized texture (compute pass, SPIR-V
+ * injected through vkd3d-proton's VSPV import), then copy that to DXGI. */
+typedef struct {
+    ID3D12Resource *plane[2];
+    RECT rect[2];
+} compose_job;
+
+static DXGI_FORMAT srv_format(DXGI_FORMAT f) {
+    switch (f) {
+    /* Planes are already gamma-encoded (G22): read raw, blend as the scaler does. */
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R11G11B10_FLOAT: return f;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+static HRESULT compose_pipeline(presenter *p, ID3D12Device *device) {
+    const D3D12_DESCRIPTOR_RANGE ranges[] = {
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 2},
+    };
+    /* No static sampler: the shader filters from texel fetches. */
+    const D3D12_ROOT_PARAMETER parameters[] = {
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, 8}},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {2, ranges}},
+    };
+    const D3D12_ROOT_SIGNATURE_DESC desc = {.NumParameters = 2, .pParameters = parameters};
+    HMODULE backend = GetModuleHandleA("d3d12.dll");
+    typedef HRESULT (WINAPI *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob **, ID3DBlob **);
+    serialize_fn serialize = backend ? (void *)GetProcAddress(backend, "D3D12SerializeRootSignature") : NULL;
+    if (!serialize) return E_NOTIMPL;
+    ID3DBlob *blob = NULL;
+    HRESULT hr = serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL);
+    if (FAILED(hr)) return hr;
+    hr = ID3D12Device_CreateRootSignature(device, 0, ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob),
+                                          &IID_ID3D12RootSignature, (void **)&p->compose_root);
+    ID3D10Blob_Release(blob);
+    if (FAILED(hr)) return hr;
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC pso = {
+        .pRootSignature = p->compose_root, .CS = {present_compose_cs, sizeof present_compose_cs},
+    };
+    hr = ID3D12Device_CreateComputePipelineState(device, &pso, &IID_ID3D12PipelineState, (void **)&p->compose_pso);
+    if (FAILED(hr)) return hr;
+    const D3D12_DESCRIPTOR_HEAP_DESC heap = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3,
+                                             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    hr = ID3D12Device_CreateDescriptorHeap(device, &heap, &IID_ID3D12DescriptorHeap, (void **)&p->compose_heap);
+    if (FAILED(hr)) return hr;
+    p->compose_stride = ID3D12Device_GetDescriptorHandleIncrementSize(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    return S_OK;
+}
+
+static D3D12_CPU_DESCRIPTOR_HANDLE compose_slot(presenter *p, UINT slot) {
+    /* D3D12XboxCreateDevice patched the shared descriptor-heap vtable to the
+     * title ABI: 8-byte handles come back in RAX, no hidden return pointer. */
+    typedef SIZE_T (WINAPI *handle_fn)(ID3D12DescriptorHeap *);
+    D3D12_CPU_DESCRIPTOR_HANDLE h = {((handle_fn)(*(void ***)p->compose_heap)[9])(p->compose_heap)};
+    h.ptr += (SIZE_T)slot * p->compose_stride;
+    return h;
+}
+
+/* Creates the pipeline once and the output texture per output size. Called
+ * after the previous present completed, so the descriptors are free. */
+static HRESULT compose_prepare(presenter *p, ID3D12CommandQueue *queue, const compose_job *job) {
+    if (p->compose_failed) return E_FAIL;
+    const UINT width = job->rect[0].right - job->rect[0].left, height = job->rect[0].bottom - job->rect[0].top;
+    ID3D12Device *device = NULL;
+    HRESULT hr = ID3D12CommandQueue_GetDevice(queue, &IID_ID3D12Device, (void **)&device);
+    if (FAILED(hr)) return hr;
+    if (!p->compose_pso) {
+        hr = compose_pipeline(p, device);
+        vs_log("d3d12_xs: PresentX two-plane compose pipeline -> %#lx", (unsigned long)hr);
+    }
+    if (SUCCEEDED(hr) && (!p->output || p->output_width != width || p->output_height != height)) {
+        if (p->output) ID3D12Resource_Release(p->output);
+        p->output = NULL;
+        D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC desc = {
+            .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = width, .Height = height,
+            .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            .SampleDesc.Count = 1, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        hr = ID3D12Device_CreateCommittedResource(device, &heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL,
+                                                  &IID_ID3D12Resource, (void **)&p->output);
+        if (SUCCEEDED(hr)) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {.Format = desc.Format,
+                                                    .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
+            ID3D12Device_CreateUnorderedAccessView(device, p->output, NULL, &uav, compose_slot(p, 2));
+            p->output_width = width;
+            p->output_height = height;
+            vs_log("d3d12_xs: PresentX two-plane output %ux%u", width, height);
+        } else {
+            p->output = NULL;
+        }
+    }
+    for (UINT i = 0; SUCCEEDED(hr) && i < 2; i++) {
+        D3D12_RESOURCE_DESC desc;
+        job->plane[i]->lpVtbl->GetDesc(job->plane[i], &desc);
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv = {
+            .Format = srv_format(desc.Format), .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+            .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D = {.MipLevels = 1},
+        };
+        if (srv.Format == DXGI_FORMAT_UNKNOWN) {
+            vs_log("d3d12_xs: UNIMPL d3d12_xs.dll!PresentX plane %u format %u for composition", i, desc.Format);
+            hr = E_NOTIMPL;
+            break;
+        }
+        ID3D12Device_CreateShaderResourceView(device, job->plane[i], &srv, compose_slot(p, i));
+    }
+    ID3D12Device_Release(device);
+    if (FAILED(hr) && (!p->compose_pso || !p->output)) {
+        p->compose_failed = TRUE; /* permanent: the pipeline or output cannot be created */
+        vs_log("d3d12_xs: PresentX two-plane composition unavailable (%#lx); presenting plane 0 only",
+               (unsigned long)hr);
+    }
+    return hr;
+}
+
+static void compose_record(presenter *p, const compose_job *job) {
+    ID3D12GraphicsCommandList *l = p->list;
+    const UINT planes = job->plane[0] == job->plane[1] ? 1 : 2;
+    D3D12_RESOURCE_BARRIER b[2];
+    for (UINT i = 0; i < planes; i++)
+        b[i] = (D3D12_RESOURCE_BARRIER){.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            .Transition = {job->plane[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                           D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}};
+    ID3D12GraphicsCommandList_ResourceBarrier(l, planes, b);
+    UINT constants[8];
+    for (UINT i = 0; i < 2; i++) {
+        constants[4 * i + 0] = job->rect[i].left;
+        constants[4 * i + 1] = job->rect[i].top;
+        constants[4 * i + 2] = job->rect[i].right - job->rect[i].left;
+        constants[4 * i + 3] = job->rect[i].bottom - job->rect[i].top;
+    }
+    ID3D12GraphicsCommandList_SetDescriptorHeaps(l, 1, &p->compose_heap);
+    ID3D12GraphicsCommandList_SetComputeRootSignature(l, p->compose_root);
+    ID3D12GraphicsCommandList_SetPipelineState(l, p->compose_pso);
+    ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(l, 0, 8, constants, 0);
+    typedef UINT64 (WINAPI *handle_fn)(ID3D12DescriptorHeap *); /* title ABI, see compose_slot */
+    const D3D12_GPU_DESCRIPTOR_HANDLE table = {((handle_fn)(*(void ***)p->compose_heap)[10])(p->compose_heap)};
+    ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(l, 1, table);
+    ID3D12GraphicsCommandList_Dispatch(l, (p->output_width + 7) / 8, (p->output_height + 7) / 8, 1);
+    for (UINT i = 0; i < planes; i++) {
+        b[i].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        b[i].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+    }
+    ID3D12GraphicsCommandList_ResourceBarrier(l, planes, b);
+}
+
 static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12Resource *source,
-                                const D3D12_BOX *region) {
+                                const D3D12_BOX *region, const compose_job *job) {
     HRESULT hr = ID3D12CommandAllocator_Reset(p->allocator);
     if (FAILED(hr)) return hr;
     ID3D12Resource *target = NULL;
@@ -518,9 +695,13 @@ static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12R
     if (FAILED(hr)) return hr;
     hr = ID3D12GraphicsCommandList_Reset(p->list, p->allocator, NULL);
     if (SUCCEEDED(hr)) {
+        /* A composed frame's source is our output texture, kept in UAV state. */
+        const D3D12_RESOURCE_STATES source_state =
+            job ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_PRESENT;
+        if (job) compose_record(p, job);
         D3D12_RESOURCE_BARRIER barriers[] = {
             {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-             .Transition = {source, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE}},
+             .Transition = {source, 0, source_state, D3D12_RESOURCE_STATE_COPY_SOURCE}},
             {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
              .Transition = {target, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST}},
         };
@@ -537,6 +718,7 @@ static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12R
             barriers[i].Transition.StateBefore = barriers[i].Transition.StateAfter;
             barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
         }
+        barriers[0].Transition.StateAfter = source_state;
         ID3D12GraphicsCommandList_ResourceBarrier(p->list, 2, barriers);
         hr = ID3D12GraphicsCommandList_Close(p->list);
     }
@@ -548,6 +730,10 @@ static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12R
     ID3D12Resource_AddRef(source);
     p->source_in_flight = source;
     p->target_in_flight = target;
+    for (UINT i = 0; job && i < 2; i++) {
+        ID3D12Resource_AddRef(job->plane[i]);
+        p->planes_in_flight[i] = job->plane[i];
+    }
     ID3D12CommandList *list = (ID3D12CommandList *)p->list;
     ID3D12CommandQueue_ExecuteCommandLists(queue, 1, &list);
     hr = ID3D12CommandQueue_Signal(queue, p->fence, ++p->submitted);
@@ -587,23 +773,48 @@ static void note_present_source(ID3D12Resource *source) {
         }
 }
 
-static HRESULT present_plane(void *obj, ID3D12Resource *source, const RECT *rect) {
-    note_present_source(source);
-    D3D12_RESOURCE_DESC desc;
-    source->lpVtbl->GetDesc(source, &desc);
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 ||
-        desc.DepthOrArraySize != 1 || desc.Width > INT_MAX || desc.Height > INT_MAX) return E_INVALIDARG;
-    RECT rect_full = {0, 0, (LONG)desc.Width, (LONG)desc.Height};
+/* Validates a plane's source rectangle against its resource (empty or absent:
+ * the whole resource). */
+static HRESULT plane_rect(ID3D12Resource *source, const RECT *rect, D3D12_RESOURCE_DESC *desc, RECT *out) {
+    source->lpVtbl->GetDesc(source, desc);
+    if (desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc->SampleDesc.Count != 1 ||
+        desc->DepthOrArraySize != 1 || desc->Width > INT_MAX || desc->Height > INT_MAX) return E_INVALIDARG;
+    RECT rect_full = {0, 0, (LONG)desc->Width, (LONG)desc->Height};
     if (!rect || (!rect->left && !rect->top && !rect->right && !rect->bottom)) rect = &rect_full;
     if (IsRectEmpty(rect) || rect->left < 0 || rect->top < 0 || rect->right > rect_full.right ||
         rect->bottom > rect_full.bottom) return E_INVALIDARG;
-    const UINT width = rect->right - rect->left;
-    const UINT height = rect->bottom - rect->top;
-    D3D12_BOX region = {rect->left, rect->top, 0, rect->right, rect->bottom, 1};
+    *out = *rect;
+    return S_OK;
+}
+
+static BOOL single_plane_forced(void) {
+    static int forced = -1;
+    if (forced < 0) {
+        char v[4];
+        DWORD n = GetEnvironmentVariableA("VISPOT_PRESENT_PLANES", v, sizeof v);
+        forced = n == 1 && v[0] == '1';
+        if (forced) vs_log("d3d12_xs: VISPOT_PRESENT_PLANES=1: presenting plane 0 only");
+    }
+    return forced;
+}
+
+/* hud/hud_rect: optional plane 1, composited over plane 0. */
+static HRESULT present_plane(void *obj, ID3D12Resource *source, const RECT *rect,
+                             ID3D12Resource *hud, const RECT *hud_rect) {
+    note_present_source(source);
+    D3D12_RESOURCE_DESC desc;
+    compose_job job = {.plane = {source, hud}};
+    HRESULT hr = plane_rect(source, rect, &desc, &job.rect[0]);
+    if (FAILED(hr)) return hr;
+    if (hud) {
+        D3D12_RESOURCE_DESC hud_desc;
+        note_present_source(hud);
+        hr = plane_rect(hud, hud_rect, &hud_desc, &job.rect[1]);
+        if (FAILED(hr)) return hr;
+    }
 
     ID3D12CommandQueue *queue = vs_real(obj);
     presenter *p = vs_meta(obj)->user;
-    HRESULT hr;
     if (!p) {
         ID3D12Device *device = NULL;
         hr = ID3D12CommandQueue_GetDevice(queue, &IID_ID3D12Device, (void **)&device);
@@ -619,6 +830,19 @@ static HRESULT present_plane(void *obj, ID3D12Resource *source, const RECT *rect
     }
     hr = wait_for_copy(p);
     if (FAILED(hr)) return hr;
+
+    const compose_job *compose = NULL;
+    if (hud && !single_plane_forced() && SUCCEEDED(compose_prepare(p, queue, &job))) compose = &job;
+    const RECT *r = &job.rect[0];
+    D3D12_BOX region = {r->left, r->top, 0, r->right, r->bottom, 1};
+    UINT width = r->right - r->left, height = r->bottom - r->top;
+    DXGI_FORMAT format = desc.Format;
+    if (compose) {
+        source = p->output;
+        region = (D3D12_BOX){0, 0, 0, p->output_width, p->output_height, 1};
+        format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+
     if (p->swapchain && !IsWindow(p->window)) {
         IDXGISwapChain3_Release(p->swapchain);
         p->swapchain = NULL;
@@ -627,16 +851,16 @@ static HRESULT present_plane(void *obj, ID3D12Resource *source, const RECT *rect
         window_candidate best = {0};
         EnumWindows(find_window, (LPARAM)&best);
         if (!best.hwnd) return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
-        hr = open_swapchain(p, queue, best.hwnd, width, height, desc.Format);
+        hr = open_swapchain(p, queue, best.hwnd, width, height, format);
         if (FAILED(hr)) return hr;
-    } else if (width != p->desc.Width || height != p->desc.Height || desc.Format != p->desc.Format) {
-        hr = IDXGISwapChain3_ResizeBuffers(p->swapchain, 0, width, height, desc.Format, 0);
+    } else if (width != p->desc.Width || height != p->desc.Height || format != p->desc.Format) {
+        hr = IDXGISwapChain3_ResizeBuffers(p->swapchain, 0, width, height, format, 0);
         if (FAILED(hr)) return hr;
         p->desc.Width = width;
         p->desc.Height = height;
-        p->desc.Format = desc.Format;
+        p->desc.Format = format;
     }
-    return copy_and_present(p, queue, source, &region);
+    return copy_and_present(p, queue, source, &region, compose);
 }
 
 static SRWLOCK present_lock = SRWLOCK_INIT;
@@ -671,46 +895,50 @@ static HRESULT WINAPI queue_present_inner(void *obj, UINT count, const xs_presen
                                           const void *params) {
     static volatile LONG calls, failures, unsupported;
     LONG call = InterlockedIncrement(&calls);
-    xs_present_plane plane = {0};
-    RECT rect = {0};
-    xs_present_bounds dest = {0};
-    ID3D12Resource *source = NULL;
+    xs_present_plane plane[2] = {0};
+    RECT rect[2] = {0};
+    xs_present_bounds dest[2] = {0};
+    ID3D12Resource *source[2] = {0};
     HRESULT hr = S_OK;
-    if (count > 1) {
-        VS_LOG_ONCE_PER_POW2(unsupported, "UNIMPL d3d12_xs.dll!PresentX multi-plane count=%u", count);
+    if (count > 2) {
+        VS_LOG_ONCE_PER_POW2(unsupported, "UNIMPL d3d12_xs.dll!PresentX plane count=%u", count);
         hr = E_NOTIMPL;
-    } else if (count == 1) {
-        HANDLE process = GetCurrentProcess();
-        if (!ReadProcessMemory(process, planes, &plane, sizeof plane, NULL) ||
-            (plane.resource_count == 1 &&
-             !ReadProcessMemory(process, plane.resources, &source, sizeof source, NULL)) ||
-            (plane.source && !ReadProcessMemory(process, plane.source, &rect, sizeof rect, NULL)) ||
-            (plane.destination && !ReadProcessMemory(process, plane.destination, &dest, sizeof dest, NULL))) {
+    }
+    HANDLE process = GetCurrentProcess();
+    for (UINT i = 0; SUCCEEDED(hr) && i < count; i++) {
+        xs_present_plane *pl = &plane[i];
+        if (!ReadProcessMemory(process, planes + i, pl, sizeof *pl, NULL) ||
+            (pl->resource_count == 1 &&
+             !ReadProcessMemory(process, pl->resources, &source[i], sizeof source[i], NULL)) ||
+            (pl->source && !ReadProcessMemory(process, pl->source, &rect[i], sizeof rect[i], NULL)) ||
+            (pl->destination && !ReadProcessMemory(process, pl->destination, &dest[i], sizeof dest[i], NULL))) {
             hr = E_INVALIDARG;
-        } else if (plane.resource_count > 1) {
-            VS_LOG_ONCE_PER_POW2(unsupported, "UNIMPL d3d12_xs.dll!PresentX plane resource count=%u", plane.resource_count);
+        } else if (pl->resource_count > 1) {
+            VS_LOG_ONCE_PER_POW2(unsupported, "UNIMPL d3d12_xs.dll!PresentX plane resource count=%u", pl->resource_count);
             hr = E_NOTIMPL;
-        } else if (plane.color_space || (plane.destination &&
-                   (dest.left != 0.0f || dest.top != 0.0f || dest.right != 1.0f || dest.bottom != 1.0f))) {
+        } else if (pl->color_space || (pl->destination &&
+                   (dest[i].left != 0.0f || dest[i].top != 0.0f || dest[i].right != 1.0f || dest[i].bottom != 1.0f))) {
             VS_LOG_ONCE_PER_POW2(unsupported, "UNIMPL d3d12_xs.dll!PresentX destination or color conversion");
             hr = E_NOTIMPL;
-        } else if (!source) {
+        } else if (!source[i]) {
             hr = E_INVALIDARG;
-        } else {
-            AcquireSRWLockExclusive(&present_lock);
-            hr = present_plane(obj, source, plane.source ? &rect : NULL);
-            ReleaseSRWLockExclusive(&present_lock);
         }
     }
+    if (SUCCEEDED(hr) && count) {
+        AcquireSRWLockExclusive(&present_lock);
+        hr = present_plane(obj, source[0], plane[0].source ? &rect[0] : NULL,
+                           count == 2 ? source[1] : NULL, plane[1].source ? &rect[1] : NULL);
+        ReleaseSRWLockExclusive(&present_lock);
+    }
     if (vs_should_log(call) || (FAILED(hr) && vs_should_log(InterlockedIncrement(&failures)))) {
-        HANDLE process = GetCurrentProcess();
         UINT params_word = 0;
         if (params) ReadProcessMemory(process, (const BYTE *)params + 0x18, &params_word, sizeof params_word, NULL);
-        vs_log("d3d12_xs: PresentX #%ld(count=%u, params=%p, params[+0x18]=%#x, planeToken=%llu, resources=%u "
-               "resource=%p src=[%ld,%ld,%ld,%ld] dst=[%g,%g,%g,%g] color=%u) -> %#lx",
-               call, count, params, params_word, (unsigned long long)plane.token,
-               plane.resource_count, source, rect.left, rect.top, rect.right, rect.bottom,
-               dest.left, dest.top, dest.right, dest.bottom, plane.color_space, (unsigned long)hr);
+        for (UINT i = 0; i < (count ? (count > 2 ? 2 : count) : 1); i++)
+            vs_log("d3d12_xs: PresentX #%ld(count=%u, params=%p, params[+0x18]=%#x) plane %u: token=%llu, resources=%u "
+                   "resource=%p src=[%ld,%ld,%ld,%ld] dst=[%g,%g,%g,%g] color=%u -> %#lx",
+                   call, count, params, params_word, i, (unsigned long long)plane[i].token,
+                   plane[i].resource_count, source[i], rect[i].left, rect[i].top, rect[i].right, rect[i].bottom,
+                   dest[i].left, dest[i].top, dest[i].right, dest[i].bottom, plane[i].color_space, (unsigned long)hr);
     }
     return hr;
 }
@@ -756,6 +984,7 @@ void present_device_slots(void **slots) {
     slots[XS_SET_FRAME_INTERVAL] = (xs_set_frame_interval_fn)set_frame_interval;
     slots[XS_SCHEDULE_FRAME_EVENT] = (xs_schedule_frame_event_fn)schedule_frame_event;
     slots[XS_WAIT_FRAME_EVENT] = (xs_wait_frame_event_fn)wait_frame_event;
+    committed_x_device_slots(slots);
 }
 
 void present_queue_slots(void **slots) {

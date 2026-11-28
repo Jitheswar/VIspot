@@ -10,6 +10,7 @@
 #include <ctype.h>
 #include <malloc.h>
 #include <tlhelp32.h>
+#include <psapi.h>
 #include "physmem.h"
 
 #define MEM_PHYSICAL_ 0x00400000u
@@ -253,7 +254,38 @@ __declspec(dllexport) BOOL XMemMapPhysicalPagesScatter(void *const *vas, uint64_
     return ok;
 }
 VS_STUB("xmem.dll", XMemTransferMemory, VS_E_NOTIMPL)
-VS_STUB("xmem.dll", XMemGetWorkingSetStatistics, VS_E_NOTIMPL)
+/* XMEM_WORKING_SET_STATISTICS (GDKX xmem reference). */
+typedef struct {
+    SIZE_T game_limit, game_used, tools_limit, tools_used;
+    UINT32 stack_used, game_physical_pages;
+    SIZE_T gpu_optimal_limit, gpu_optimal_used, tools_gpu_optimal_limit, tools_gpu_optimal_used;
+    UINT32 kernel_pool_used, kernel_pool_limit, direct_storage_used, frame_preserve_size;
+    SIZE_T game_used_peak;
+    UINT32 gpu_page_table_size, cpu_page_table_size;
+    SIZE_T reserved1[2];
+} xmem_working_set_statistics;
+_Static_assert(sizeof(xmem_working_set_statistics) == 0x78, "XMEM_WORKING_SET_STATISTICS size");
+
+/* Host-derived figures: the limit is the host's physical memory (no fixed
+ * console constant), usage is this process's private commit plus the
+ * physical pages handed out through XMemAllocatePhysicalPages. */
+__declspec(dllexport) BOOL XMemGetWorkingSetStatistics(DWORD flags, xmem_working_set_statistics *stats) {
+    if (!stats) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    memset(stats, 0, sizeof *stats);
+    MEMORYSTATUSEX ms = {.dwLength = sizeof ms};
+    PROCESS_MEMORY_COUNTERS_EX pmc = {.cb = sizeof pmc};
+    GlobalMemoryStatusEx(&ms);
+    K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pmc, sizeof pmc);
+    const uint64_t pages = phys_pages_in_use();
+    stats->game_limit = stats->gpu_optimal_limit = (SIZE_T)ms.ullTotalPhys;
+    stats->game_used = stats->gpu_optimal_used = pmc.PrivateUsage + (SIZE_T)(pages << 16);
+    stats->game_used_peak = pmc.PeakPagefileUsage + (SIZE_T)(pages << 16);
+    stats->game_physical_pages = pages > UINT32_MAX ? UINT32_MAX : (UINT32)pages;
+    LOG_FIRST("XMemGetWorkingSetStatistics", "(flags=%#lx) -> limit %llu MiB, used %llu MiB, %llu physical pages",
+              (unsigned long)flags, (unsigned long long)(stats->game_limit >> 20),
+              (unsigned long long)(stats->game_used >> 20), (unsigned long long)pages);
+    return TRUE;
+}
 VS_STUB("xmem.dll", XMemIsToolsMemAvailable, 0)
 
 /* VIspot-internal export for d3d12_xs: point `count` 64 KiB pages at dst at the

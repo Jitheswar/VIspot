@@ -390,8 +390,34 @@ static HRESULT get_title_id(vs_tracer *iface, DWORD *out) {
     return S_OK;
 }
 
+/* XSystemDeviceType from the OEM ConsoleMode DWORD that scripts/run.sh writes
+ * (VISPOT_CONSOLE=s|x), mapped as the title's own probe maps it, so both
+ * agree: 0x60 Series S (Lockhart, 6), 0x64 Series X (Anaconda, 7). */
 __declspec(dllexport) uint32_t XSystemGetDeviceType(void) {
-    return 7; /* XboxScarlettAnaconda */
+    static volatile LONG cached = -1;
+    LONG type = cached;
+    if (type >= 0) return (uint32_t)type;
+    DWORD mode = 0, size = sizeof mode, kind = 0;
+    HKEY key;
+    type = 1; /* Pc: no ConsoleMode value */
+    if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM", 0,
+                       KEY_QUERY_VALUE, &key)) {
+        if (!RegQueryValueExW(key, L"ConsoleMode", NULL, &kind, (BYTE *)&mode, &size) && kind == REG_DWORD) {
+            switch (mode) {
+            case 0x10: case 0x20: case 0x21: case 0x30: case 0x31: type = 2; break; /* XboxOne */
+            case 0x40: type = 3; break; /* XboxOneS */
+            case 0x50: type = 4; break; /* XboxOneX */
+            case 0x58: type = 5; break; /* XboxOneXDevkit */
+            case 0x60: type = 6; break; /* XboxScarlettLockhart */
+            case 0x64: type = 7; break; /* XboxScarlettAnaconda */
+            case 0x68: type = 8; break; /* XboxScarlettDevkit */
+            default: type = 0; break;   /* Unknown */
+            }
+        }
+        RegCloseKey(key);
+    }
+    InterlockedExchange(&cached, type);
+    return (uint32_t)type;
 }
 
 static bool available(vs_tracer *iface, unsigned feature) {

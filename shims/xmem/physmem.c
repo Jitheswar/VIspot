@@ -19,7 +19,7 @@
 #define PG ((uint64_t)64 * 1024)
 #define CHUNK_PAGES 4096u /* 256 MiB per section: allocation granularity, not a limit */
 #define MAX_CHUNKS 4096u  /* address-space bookkeeping only (1 TiB of pages) */
-#define MAX_REGIONS 64u
+#define MAX_REGIONS 4096u /* the Series S profile makes ~300 small MEM_PHYSICAL reservations */
 
 #define SLOT_UNSPLIT 0xffffffffu  /* inside a placeholder that may span many pages */
 /* Runs of consecutive pages are mapped as one multi-page view: Wine's per-view
@@ -120,7 +120,13 @@ void *phys_reserve(void *addr, uint64_t size) {
             goto out;
         }
     }
-    if (!resolve() || nregions >= MAX_REGIONS) goto out;
+    if (!resolve()) goto out;
+    if (nregions >= MAX_REGIONS) {
+        static volatile LONG full;
+        VS_LOG_ONCE_PER_POW2(full, "xmem: placeholder region table full (%u regions); reserve %#llx fails",
+                             MAX_REGIONS, (unsigned long long)size);
+        goto out;
+    }
     size = (size + PG - 1) & ~(PG - 1);
     p = p_va2(NULL, addr, (SIZE_T)size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0);
     if (!p) {
