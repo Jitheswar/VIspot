@@ -163,6 +163,7 @@ static uint8_t *(*translate_vspv)(const void *, size_t, const void *, size_t, co
 static void (*free_vspv)(void *, size_t);
 static const char *(*last_error)(void);
 
+static INIT_ONCE vspv_once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK load_vspv(PINIT_ONCE once, PVOID param, PVOID *context) {
     HMODULE dll = LoadLibraryA("vispot_rdna2.dll");
     if (dll) {
@@ -505,6 +506,11 @@ typedef struct mesh_job {
     gfx_hybrid hybrid;
     pso_ready_fn ready;
     void *ctx;
+    /* Deferred translation: copies of the native MS and PS programs (one
+     * block; g.VS/g.PS point into it until the worker translates them). */
+    void *native;
+    BOOL native_ps;
+    uint32_t rt_uint, rt_sint;
 } mesh_job;
 /* FIFO of deferred compiles served by a fixed pool of workers (half the
  * logical processors, VISPOT_MESH_ASYNC_THREADS to override). */
@@ -542,9 +548,9 @@ static BOOL CALLBACK mesh_pool_init(INIT_ONCE *o, void *p, void **c) {
     vs_log("d3d12_xs: %d mesh PSO compile workers", threads);
     return TRUE;
 }
+static INIT_ONCE mesh_pool_once = INIT_ONCE_STATIC_INIT;
 static void mesh_job_queue(mesh_job *j) {
-    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
-    InitOnceExecuteOnce(&once, mesh_pool_init, NULL, NULL);
+    InitOnceExecuteOnce(&mesh_pool_once, mesh_pool_init, NULL, NULL);
     j->next = NULL;
     EnterCriticalSection(&mesh_q_lock);
     if (mesh_q_tail) mesh_q_tail->next = j;
@@ -556,8 +562,8 @@ static void mesh_job_queue(mesh_job *j) {
     static volatile LONG queued;
     LONG k = InterlockedIncrement(&queued);
     if (vs_should_log(k))
-        vs_log("d3d12_xs: mesh PSO #%ld deferred to the compile workers (MS %zu B, PS %zu B; %ld queued)", (long)k,
-               j->size[0], j->size[1], (long)n);
+        vs_log("d3d12_xs: mesh PSO #%ld deferred to the compile workers (native MS %zu B, PS %zu B; %ld queued)",
+               (long)k, (size_t)j->g.VS.BytecodeLength, (size_t)j->g.PS.BytecodeLength, (long)n);
 }
 /* The backend compiler's memory grows with the module: each giant (> 1 MiB of
  * translated stages) compile held hundreds of MiB of native heap. Eight in
@@ -573,10 +579,55 @@ static BOOL CALLBACK giant_init(INIT_ONCE *o, void *p, void **c) {
     giant_slots = CreateSemaphoreA(NULL, k, k, NULL);
     return TRUE;
 }
+/* Moves a still-queued job to the front of the queue: the title has bound
+ * its pending pipeline, so draws wait on it. ctx is compared, never read. */
+void pso_stream_prioritize(void *ctx) {
+    InitOnceExecuteOnce(&mesh_pool_once, mesh_pool_init, NULL, NULL);
+    BOOL moved = FALSE;
+    EnterCriticalSection(&mesh_q_lock);
+    for (mesh_job *prev = NULL, *j = mesh_q_head; j; prev = j, j = j->next) {
+        if (j->ctx != ctx) continue;
+        if (prev) {
+            prev->next = j->next;
+            if (mesh_q_tail == j) mesh_q_tail = prev;
+            j->next = mesh_q_head;
+            mesh_q_head = j;
+            moved = TRUE;
+        }
+        break;
+    }
+    LeaveCriticalSection(&mesh_q_lock);
+    static volatile LONG n;
+    if (moved) VS_LOG_ONCE_PER_POW2(n, "d3d12_xs: bound pending mesh PSO moved to the queue front #%ld", n);
+}
+
+static HRESULT translate_stages(ID3D12Device *device, D3D12_GRAPHICS_PIPELINE_STATE_DESC *g, BOOL native_ps,
+                                BOOL mesh, BOOL use_hybrid, uint32_t rt_uint, uint32_t rt_sint,
+                                void *bytecode[2], size_t size[2], gfx_hybrid *hybrid, const char **why);
+
 static void mesh_job_run(mesh_job *j) {
     ID3D12PipelineState *pso = NULL;
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     InitOnceExecuteOnce(&once, giant_init, NULL, NULL);
+    if (j->native) {
+        /* Translated stages are several times larger than the native
+         * programs and thousands of jobs queue during story loading, so
+         * translation happens here, right before the backend compile. */
+        const char *why = "translation";
+        HRESULT hr = translate_stages(j->device, &j->g, j->native_ps, TRUE, TRUE, j->rt_uint, j->rt_sint,
+                                      j->bytecode, j->size, &j->hybrid, &why);
+        HeapFree(GetProcessHeap(), 0, j->native);
+        j->native = NULL;
+        if (FAILED(hr)) {
+            static volatile LONG failed;
+            VS_LOG_ONCE_PER_POW2(failed, "d3d12_xs: async mesh PSO not translated #%ld: %s (%#lx)", failed,
+                                 why ? why : "?", (unsigned long)hr);
+            ID3D12Device_Release(j->device);
+            j->ready(j->ctx, NULL);
+            HeapFree(GetProcessHeap(), 0, j);
+            return;
+        }
+    }
     BOOL giant = j->size[0] + j->size[1] > (1u << 20) && giant_slots;
     if (giant) WaitForSingleObject(giant_slots, INFINITE);
     int slot = mesh_begin(&j->g.VS, &j->g.PS);
@@ -621,6 +672,81 @@ HRESULT pso_stream_create_graphics_async(ID3D12Device *device, const xbox_gfx_ps
                                         const char **why, pso_ready_fn ready, void *ctx) {
     return create_graphics(device, p, out, why, ready, ctx);
 }
+/* Translates the native VS/MS (and PS) of g in place: g->VS/g->PS then
+ * point at bytecode[] (free with free_vspv), and for the hybrid ABI
+ * g->pRootSignature is the synthesized root in hybrid->root. */
+static HRESULT translate_stages(ID3D12Device *device, D3D12_GRAPHICS_PIPELINE_STATE_DESC *g, BOOL native_ps,
+                                BOOL mesh, BOOL use_hybrid, uint32_t rt_uint, uint32_t rt_sint,
+                                void *bytecode[2], size_t size[2], gfx_hybrid *hybrid, const char **why) {
+    HRESULT hr;
+    const uint32_t flags = vkx_vspv_flags();
+    if (!(flags & 8)) {
+        *why = "backend root-data ABI unavailable";
+        return E_NOTIMPL;
+    }
+    InitOnceExecuteOnce(&vspv_once, load_vspv, NULL, NULL);
+    if (!translate_vspv || !free_vspv || !last_error) {
+        *why = "VSPV translator unavailable";
+        return E_NOTIMPL;
+    }
+    if (use_hybrid) {
+        if (!translate_hybrid || !hybrid_info || !hybrid_binding || !hybrid_sampler || !hybrid_free) {
+            *why = "hybrid translator unavailable";
+            return E_NOTIMPL;
+        }
+        vr2_module *modules[2] = {NULL, NULL};
+        bytecode[0] = translate_hybrid(g->VS.pShaderBytecode, g->VS.BytecodeLength, NULL, 0,
+            flags, rt_uint, rt_sint, &size[0], &modules[0]);
+        if (bytecode[0] && native_ps)
+            bytecode[1] = translate_hybrid(g->PS.pShaderBytecode, g->PS.BytecodeLength,
+                g->VS.pShaderBytecode, g->VS.BytecodeLength, flags, rt_uint, rt_sint, &size[1], &modules[1]);
+        if (!bytecode[0] || (native_ps && !bytecode[1])) {
+            *why = last_error();
+            hr = E_NOTIMPL;
+        } else {
+            *why = "hybrid root signature";
+            hr = make_hybrid_root(device, modules, hybrid, mesh);
+        }
+        for (UINT i = 0; i < 2; ++i) if (modules[i]) hybrid_free(modules[i]);
+        if (FAILED(hr)) {
+            free_vspv(bytecode[0], size[0]);
+            free_vspv(bytecode[1], size[1]);
+            return hr;
+        }
+        g->pRootSignature = hybrid->root;
+    } else {
+        UINT len = 0;
+        hr = ID3D12RootSignature_GetPrivateData(g->pRootSignature, &pso_root_blob_key, &len, NULL);
+        if (FAILED(hr) || !len) {
+            *why = "root signature layout unavailable";
+            return E_NOTIMPL;
+        }
+        void *root = HeapAlloc(GetProcessHeap(), 0, len);
+        if (!root) {
+            *why = "root signature allocation";
+            return E_OUTOFMEMORY;
+        }
+        hr = ID3D12RootSignature_GetPrivateData(g->pRootSignature, &pso_root_blob_key, &len, root);
+        if (SUCCEEDED(hr)) {
+            bytecode[0] = translate_vspv(g->VS.pShaderBytecode, g->VS.BytecodeLength, NULL, 0,
+                                         root, len, flags, rt_uint, rt_sint, &size[0]);
+            if (bytecode[0] && native_ps)
+                bytecode[1] = translate_vspv(g->PS.pShaderBytecode, g->PS.BytecodeLength,
+                                             g->VS.pShaderBytecode, g->VS.BytecodeLength,
+                                             root, len, flags, rt_uint, rt_sint, &size[1]);
+        }
+        HeapFree(GetProcessHeap(), 0, root);
+        if (FAILED(hr) || !bytecode[0] || (native_ps && !bytecode[1])) {
+            *why = FAILED(hr) ? "failed to read root signature layout" : last_error();
+            free_vspv(bytecode[0], size[0]);
+            return FAILED(hr) ? hr : E_NOTIMPL;
+        }
+    }
+    g->VS = (D3D12_SHADER_BYTECODE){bytecode[0], size[0]};
+    if (native_ps) g->PS = (D3D12_SHADER_BYTECODE){bytecode[1], size[1]};
+    return S_OK;
+}
+
 static HRESULT create_graphics(ID3D12Device *device, const xbox_gfx_pso *p, ID3D12PipelineState **out,
                                const char **why, pso_ready_fn ready, void *ctx) {
     char env[4];
@@ -705,92 +831,55 @@ static HRESULT create_graphics(ID3D12Device *device, const xbox_gfx_pso *p, ID3D
     HRESULT hr;
     gfx_hybrid hybrid = {0};
     BOOL use_hybrid = !(GetEnvironmentVariableA("VISPOT_GFX_BACKEND", env, sizeof env) == 1 && env[0] == '1');
-    if (native_vs) {
-        const uint32_t flags = vkx_vspv_flags();
-        if (!(flags & 8)) {
+    if (native_vs && p->mesh && ready && use_hybrid && mesh_async_bytes()) {
+        /* Minutes-long backend compiles of giant translated mesh programs
+         * must not hold the title's PSO workers (story loading waits on
+         * them): translate and compile on a worker; draws with it are
+         * skipped meanwhile. The job keeps only the native programs: story
+         * loading queues thousands of jobs, and holding their translated
+         * stages exhausted host memory. */
+        InitOnceExecuteOnce(&vspv_once, load_vspv, NULL, NULL);
+        if (!(vkx_vspv_flags() & 8)) {
             *why = "backend root-data ABI unavailable";
             return E_NOTIMPL;
         }
-        static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
-        InitOnceExecuteOnce(&once, load_vspv, NULL, NULL);
-        if (!translate_vspv || !free_vspv || !last_error) {
-            *why = "VSPV translator unavailable";
+        if (!translate_vspv || !free_vspv || !last_error || !translate_hybrid || !hybrid_info ||
+            !hybrid_binding || !hybrid_sampler || !hybrid_free) {
+            *why = "hybrid translator unavailable";
             return E_NOTIMPL;
         }
-        if (use_hybrid) {
-            if (!translate_hybrid || !hybrid_info || !hybrid_binding || !hybrid_sampler || !hybrid_free) {
-                *why = "hybrid translator unavailable";
-                return E_NOTIMPL;
-            }
-            vr2_module *modules[2] = {NULL, NULL};
-            bytecode[0] = translate_hybrid(g.VS.pShaderBytecode, g.VS.BytecodeLength, NULL, 0,
-                flags, rt_uint, rt_sint, &size[0], &modules[0]);
-            if (bytecode[0] && native_ps)
-                bytecode[1] = translate_hybrid(g.PS.pShaderBytecode, g.PS.BytecodeLength,
-                    g.VS.pShaderBytecode, g.VS.BytecodeLength, flags, rt_uint, rt_sint, &size[1], &modules[1]);
-            if (!bytecode[0] || (native_ps && !bytecode[1])) {
-                *why = last_error();
-                hr = E_NOTIMPL;
-            } else {
-                *why = "hybrid root signature";
-                hr = make_hybrid_root(device, modules, &hybrid, p->mesh);
-            }
-            for (UINT i = 0; i < 2; ++i) if (modules[i]) hybrid_free(modules[i]);
-            if (FAILED(hr)) {
-                free_vspv(bytecode[0], size[0]);
-                free_vspv(bytecode[1], size[1]);
-                return hr;
-            }
-            g.pRootSignature = hybrid.root;
-        } else {
-        UINT len = 0;
-        hr = ID3D12RootSignature_GetPrivateData(g.pRootSignature, &pso_root_blob_key, &len, NULL);
-        if (FAILED(hr) || !len) {
-            *why = "root signature layout unavailable";
-            return E_NOTIMPL;
-        }
-        void *root = HeapAlloc(GetProcessHeap(), 0, len);
-        if (!root) {
-            *why = "root signature allocation";
+        size_t vs_len = g.VS.BytecodeLength, ps_len = native_ps ? g.PS.BytecodeLength : 0;
+        mesh_job *j = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *j);
+        BYTE *native = j ? HeapAlloc(GetProcessHeap(), 0, vs_len + ps_len) : NULL;
+        if (!native) {
+            if (j) HeapFree(GetProcessHeap(), 0, j);
+            *why = "deferred mesh job allocation";
             return E_OUTOFMEMORY;
         }
-        hr = ID3D12RootSignature_GetPrivateData(g.pRootSignature, &pso_root_blob_key, &len, root);
-        if (SUCCEEDED(hr)) {
-            bytecode[0] = translate_vspv(g.VS.pShaderBytecode, g.VS.BytecodeLength, NULL, 0,
-                                         root, len, flags, rt_uint, rt_sint, &size[0]);
-            if (bytecode[0] && native_ps)
-                bytecode[1] = translate_vspv(g.PS.pShaderBytecode, g.PS.BytecodeLength,
-                                             g.VS.pShaderBytecode, g.VS.BytecodeLength,
-                                             root, len, flags, rt_uint, rt_sint, &size[1]);
-        }
-        HeapFree(GetProcessHeap(), 0, root);
-        if (FAILED(hr) || !bytecode[0] || (native_ps && !bytecode[1])) {
-            *why = FAILED(hr) ? "failed to read root signature layout" : last_error();
-            free_vspv(bytecode[0], size[0]);
-            return FAILED(hr) ? hr : E_NOTIMPL;
-        }
-        }
-        g.VS = (D3D12_SHADER_BYTECODE){bytecode[0], size[0]};
-        if (native_ps) g.PS = (D3D12_SHADER_BYTECODE){bytecode[1], size[1]};
+        memcpy(native, g.VS.pShaderBytecode, vs_len);
+        if (ps_len) memcpy(native + vs_len, g.PS.pShaderBytecode, ps_len);
+        j->device = device;
+        j->g = g;
+        j->g.pRootSignature = NULL; /* replaced by the synthesized hybrid root */
+        j->g.VS = (D3D12_SHADER_BYTECODE){native, vs_len};
+        j->g.PS = (D3D12_SHADER_BYTECODE){ps_len ? native + vs_len : NULL, ps_len};
+        j->g.InputLayout = (D3D12_INPUT_LAYOUT_DESC){0}; /* mesh: no vertex input */
+        j->native = native;
+        j->native_ps = native_ps;
+        j->rt_uint = rt_uint;
+        j->rt_sint = rt_sint;
+        j->ready = ready;
+        j->ctx = ctx;
+        ID3D12Device_AddRef(device);
+        mesh_job_queue(j);
+        *out = NULL;
+        *why = "deferred";
+        return S_FALSE; /* the job owns its programs and, later, the hybrid root */
     }
-
-    size_t limit = mesh_async_bytes();
-    if (p->mesh && ready && native_vs && limit && size[0] + size[1] > limit) {
-        /* Minutes-long backend compiles of giant translated mesh programs
-         * must not hold the title's PSO workers (story loading waits on
-         * them): compile on a worker; draws with it are skipped meanwhile. */
-        mesh_job *j = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *j);
-        if (j) {
-            *j = (mesh_job){NULL, device, g, {bytecode[0], bytecode[1]}, {size[0], size[1]}, hybrid, ready, ctx};
-            j->g.VS = (D3D12_SHADER_BYTECODE){bytecode[0], size[0]};
-            j->g.PS = (D3D12_SHADER_BYTECODE){bytecode[1], size[1]};
-            j->g.InputLayout = (D3D12_INPUT_LAYOUT_DESC){0}; /* mesh: no vertex input */
-            ID3D12Device_AddRef(device);
-            mesh_job_queue(j);
-            *out = NULL;
-            *why = "deferred";
-            return S_FALSE; /* the job owns bytecode and the hybrid root */
-        }
+    if (native_vs) {
+        hr = translate_stages(device, &g, native_ps, p->mesh, use_hybrid, rt_uint, rt_sint, bytecode, size,
+                              &hybrid, why);
+        if (FAILED(hr)) return hr;
     }
     if (p->mesh) {
         *why = "backend CreatePipelineState (mesh)";

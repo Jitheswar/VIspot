@@ -1182,6 +1182,7 @@ static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_ST
                 return E_OUTOFMEMORY;
             }
             vs_meta(wrapper)->flags = shaders;
+            vs_meta(wrapper)->aux = pending; /* identifies its job at first bind */
             ph_addref(wrapper); /* the job's reference */
             pending->wrapper = wrapper;
             if (InterlockedIncrement(&pending->arrivals) == 2) pending_attach(pending);
@@ -1417,7 +1418,10 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
         return;
     }
     if (is_graphics_pso(pso) && !vs_real(pso)) {
-        /* Backend compile still running on a worker: skip its work. */
+        /* Backend compile still running on a worker: skip its work, and
+         * compile it next if it is still queued (first bind only). */
+        void *job = InterlockedExchangePointer(&vs_meta(pso)->aux, NULL);
+        if (job) pso_stream_prioritize(job);
         m->flags |= LIST_FLAG_UNTRANSLATED_PSO;
         state->native_slot = PH_KIND_MESH;
         static volatile LONG pending_binds;

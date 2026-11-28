@@ -97,12 +97,16 @@ Story loading creates about 13,000 mesh-shader PSOs in 10 minutes.
 - The title's five PSO workers waited on them, so loading crawled.
 
 **Workaround.**
-- Mesh pipelines now compile on a fixed worker pool (half the logical CPUs,
-  `VISPOT_MESH_ASYNC_THREADS`). `VISPOT_MESH_ASYNC_BYTES` sets the size
-  above which a pipeline is deferred: by default every mesh pipeline; 0
+- Mesh pipelines now translate and compile on a fixed worker pool (half the
+  logical CPUs, `VISPOT_MESH_ASYNC_THREADS`); `VISPOT_MESH_ASYNC_BYTES=0`
   disables deferral.
+- Queued jobs keep only copies of the native programs (5–11 KB) and
+  translate right before their backend compile. Holding translated stages
+  (0.3–3 MB each) for the ~7,000 jobs queued during story loading put about
+  3 GB of translator output on the PE heap and exhausted the 15 GB host.
 - The title gets its PSO object at once. Binds of a PSO that is still
-  compiling skip their work.
+  compiling skip their work. The first such bind moves its job to the queue
+  front.
 - A watchdog logs any creation that runs for more than 30 s. It dumps the
   translated stages to `.cache/mesh-hang/` for offline reproduction.
 
