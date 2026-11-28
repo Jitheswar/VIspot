@@ -362,8 +362,23 @@ ID3D12PipelineState *ngfx_resolve(uint32_t serial, UINT nrt, const DXGI_FORMAT r
     }
     _Static_assert(sizeof ds == sizeof x.depth_stencil1, "DEPTH_STENCIL_DESC1");
     memcpy(x.depth_stencil1, &ds, sizeof ds);
+    int wm_all = GetEnvironmentVariableA("VISPOT_NATIVE_WM_ALL", NULL, 0) != 0; /* A/B (black UI) */
     for (int i = 0; i < 8; i++)
-        if (!GetEnvironmentVariableA("VISPOT_NATIVE_BLEND_DEBUG", NULL, 0)) x.blend.RenderTarget[i].RenderTargetWriteMask = wm[i];
+        if (!GetEnvironmentVariableA("VISPOT_NATIVE_BLEND_DEBUG", NULL, 0))
+            x.blend.RenderTarget[i].RenderTargetWriteMask = wm_all ? D3D12_COLOR_WRITE_ENABLE_ALL : wm[i];
+    if (GetEnvironmentVariableA("VISPOT_NATIVE_STATE_LOG", NULL, 0) && !g->nvar) {
+        /* Per-PSO decoded output state (compare across boots by VS digest). */
+        uint64_t h = 1469598103934665603ull;
+        for (uint32_t i = 0; i < g->state_len; i++) h = (h ^ g->state[i]) * 1099511628211ull;
+        const D3D12_RENDER_TARGET_BLEND_DESC *b0 = &x.blend.RenderTarget[0];
+        vs_log("d3d12_xs: nstate PSO #%u VS %02x%02x%02x%02x PS %02x%02x%02x%02x: block %#x hash %016llx "
+               "CB_TARGET_MASK %08x CB_BLEND0 %08x wm0 %x blend0 %d %d/%d/%d", serial, g->digest[0][0],
+               g->digest[0][1], g->digest[0][2], g->digest[0][3], g->digest[1][0], g->digest[1][1], g->digest[1][2],
+               g->digest[1][3], g->state_len, (unsigned long long)h,
+               g->state_len >= 0xd4 ? *(const uint32_t *)(g->state + 0xcc) : 0,
+               g->state_len >= 0xd4 ? *(const uint32_t *)(g->state + 0xd0) : 0, wm[0], b0->BlendEnable,
+               b0->SrcBlend, b0->DestBlend, b0->BlendOp);
+    }
     x.samples.Count = 1;
     x.input_layout = (D3D12_INPUT_LAYOUT_DESC){g->el, g->nel};
     x.topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;

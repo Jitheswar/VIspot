@@ -310,6 +310,18 @@ static BOOL record_tex_va(ID3D12Resource *res, uint64_t va, const D3D12_RESOURCE
     return SUCCEEDED(ID3D12Resource_SetPrivateData(res, &texture_placement_id, sizeof placement, &placement));
 }
 
+/* Texture already placed at `va` (caller holds `lock`). */
+static ID3D12Resource *texture_at_locked(uint64_t va) {
+    const range_ent *r = range_at_or_before(va);
+    while (r && r->va == va) {
+        if (!r->buffer) return r->res;
+        if (r == ranges) break;
+        --r;
+    }
+    return NULL;
+}
+static volatile LONG materialized_views; /* VA-only SRV textures created by mem_materialize_texture */
+
 /* Device +0x428 (slot 133). */
 HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_RESOURCE_DESC *desc,
                                             UINT state, const D3D12_CLEAR_VALUE *clear,
@@ -349,6 +361,23 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
             goto out;
         }
     } else {
+        ID3D12Resource *prev = texture_at_locked(va);
+        if (prev) {
+            /* Two backend images at one title VA do not alias: writes to one never
+             * reach the other (black-UI investigation). */
+            D3D12_RESOURCE_DESC pd;
+            void **pvt = *(void ***)prev;
+            void *fn = abi_original(pvt, 10);
+            ((D3D12_RESOURCE_DESC * (WINAPI *)(void *, D3D12_RESOURCE_DESC *))(fn ? fn : pvt[10]))(prev, &pd);
+            static volatile LONG dups;
+            LONG k = InterlockedIncrement(&dups);
+            if (vs_should_log(k))
+                vs_log("d3d12_xs: texture placed over an existing texture #%ld at va %#llx: new %llux%u fmt %d flags %#x, "
+                       "existing %p %llux%u fmt %d flags %#x (materialized views so far %ld)", k,
+                       (unsigned long long)va, (unsigned long long)desc->Width, desc->Height, desc->Format, desc->Flags,
+                       (void *)prev, (unsigned long long)pd.Width, pd.Height, pd.Format, pd.Flags,
+                       (long)materialized_views);
+        }
         D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_DEFAULT};
         d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         d.Alignment = 0;
@@ -436,8 +465,13 @@ ID3D12Resource *mem_materialize_texture(void *device, uint64_t va, const D3D12_R
          * creation reference because the title can copy its descriptor bytes. */
         void *resource = NULL;
         if (SUCCEEDED(dev_create_placed_resource_x(device, va, &d, D3D12_RESOURCE_STATE_COMMON,
-                                                  NULL, &IID_ID3D12Resource, &resource)))
+                                                  NULL, &IID_ID3D12Resource, &resource))) {
             res = resource;
+            LONG k = InterlockedIncrement(&materialized_views);
+            if (vs_should_log(k))
+                vs_log("d3d12_xs: VA-only view materialized texture #%ld at va %#llx: %llux%u fmt %d", k,
+                       (unsigned long long)va, (unsigned long long)d.Width, d.Height, d.Format);
+        }
     }
     ReleaseSRWLockExclusive(&view_lock);
     return res;

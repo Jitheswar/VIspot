@@ -390,6 +390,12 @@ HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
     D3D12_GRAPHICS_PIPELINE_STATE_DESC g;
     pso_stream_to_desktop(p, &g);
     g.PrimitiveTopologyType = (D3D12_PRIMITIVE_TOPOLOGY_TYPE)topology_type;
+    if (GetEnvironmentVariableA("VISPOT_GFX_NO_DEPTH", NULL, 0)) {
+        /* A/B debugging (black UI): no depth or stencil test in any translated PSO. */
+        g.DepthStencilState.DepthEnable = FALSE;
+        g.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        g.DepthStencilState.StencilEnable = FALSE;
+    }
     if (p->mesh) {
         /* Mesh programs fetch their own vertices; only the hybrid ABI lowers them. */
         g.InputLayout = (D3D12_INPUT_LAYOUT_DESC){0};

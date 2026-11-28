@@ -227,3 +227,56 @@ The remaining gaps, in order:
   dispatch executes (0 skipped, 0 placeholders). The present image is still
   0.000% after "Confirm" (see the tranche-9 report).
 
+
+## Intermittent black UI: findings (2026-11-28)
+
+Scored with the setup script (`A` every 8 s, screenshots at 70/100/130/165 s;
+a good boot shows the brightness/subtitles/legal screens, a bad one is all
+zero from about 130 s). Over 40 boots on HEAD-based builds, about half are
+good, with no setting at 6/6. Runs that add hitches around the logo-to-setup
+transition (draw fingerprints, GPU readback probes) skew bad.
+
+What a bad boot looks like:
+- The composite (slot-57 PSO, VS `04cf10b4`, blend ONE/INV_SRC_ALPHA) runs
+  every frame and samples the interface target (3840x2160 RGBA8, a
+  display-flag committed resource). That target stays entirely zero
+  (`composite-source probe`, RGB and alpha).
+- The interface draws (24-30 per frame: text `acf05b29`, fills `56e99966`,
+  glyph-cache quads `5e1fb701`, slot-86 panels) do run, and they render into
+  the same resource the composite samples (`VISPOT_DRAW_FP` rt0 vs the
+  composite's raw slot 1). It is not a split resource.
+- The frame differs from a good boot's at the same present: no full-screen
+  slot-86 draws into the present target before the composite, and extra
+  quads into a separate offscreen target. The title is at an earlier point
+  of its flow (logo stage), not drawing the setup screens invisibly.
+
+Ruled out, each with at least one bad boot under the condition:
+- Depth/stencil: `VISPOT_GFX_NO_DEPTH=1` (no depth or stencil test in any
+  translated PSO).
+- Slot-57 register-block decode races: `VISPOT_NATIVE_STATE_LOG=1` shows the
+  nine menu PSOs' blocks, write masks and blend states identical in good and
+  bad boots.
+- Two backend images at one title VA (VA-only view materialised before the
+  placement): the interface target is not placed. Duplicates do occur
+  (transient RG16 pools, about 200 per boot, now logged) but in good and bad
+  boots alike.
+- Composite vertex colour or fade: the composite's vertex colour is
+  `ffffffff` in both.
+- A blocked title thread: three `winedbg bt all` snapshots per boot show the
+  same thread set in good and bad boots. Bink workers are idle in both by
+  140 s.
+- Wine audio: `WINEDLLOVERRIDES=winepulse.drv,winealsa.drv=d` still gives 1
+  bad boot in 4.
+- Undispatchable exceptions (`Exception frame is not in stack limits`): 1-2
+  per boot regardless of outcome.
+
+Side finding (not the cause, but a real bug): raw-table slots whose second
+16 bytes hold float data (`1.0` = `0x3f800000`) are rewritten by
+`raw_vsharp(w + 4)` as if they were a V#: zeroed or relocated.
+
+Open: why the title's flow stalls after the logo in about half the boots,
+while every thread looks the same. The title then keeps drawing its
+logo-stage passes. Next candidates are a polled completion the title gates
+the next screen on (a GPU-written value or fence read by the CPU; a
+file-I/O completion outside DirectStorage), or a title timer with a timeout
+path that a hitch triggers.

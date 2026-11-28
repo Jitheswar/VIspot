@@ -121,6 +121,7 @@ typedef struct {
     uint32_t native_serial;
     ID3D12PipelineState *slot86;
     uint64_t slot86_id;  /* shader-bytes hash of the bound slot-86 PSO (run-stable) */
+    void *rt0, *ds;      /* bound RTV 0 / DSV resources (VISPOT_DRAW_FP) */
     UINT num_rtvs;
     DXGI_FORMAT rtv[8], dsv;
     ID3D12PipelineState *native_bound;
@@ -1363,6 +1364,12 @@ static void draw_fp_log(void *obj, const char *kind, UINT count, UINT inst, UINT
         memcpy(v + 3, b + (uint64_t)i1 * t->StrideInBytes, 12);
     }
     if (f & LIST_FLAG_NATIVE57) ngfx_log_layout(st->native_serial);
+    if ((vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT) && t->BufferLocation && t->StrideInBytes <= 64 &&
+        VirtualQuery((void *)(uintptr_t)t->BufferLocation, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT) {
+        /* Present-target draws: raw first vertex (colour/fade words included). */
+        const uint32_t *w = (const uint32_t *)(uintptr_t)(t->BufferLocation + (uint64_t)i0 * t->StrideInBytes);
+        vs_log("d3d12_xs: fp vertex0 %08x %08x %08x %08x %08x %08x", w[0], w[1], w[2], w[3], w[4], w[5]);
+    }
     if (strcmp(kind, "indexed") == 0) { /* index range vs the IA view sizes */
         const D3D12_INDEX_BUFFER_VIEW *ib = &st->ib;
         UINT isz = ib->Format == DXGI_FORMAT_R16_UINT ? 2 : 4;
@@ -1383,10 +1390,11 @@ static void draw_fp_log(void *obj, const char *kind, UINT count, UINT inst, UINT
                (unsigned long long)mem_translate_vertex_va(ib->BufferLocation, ib->SizeInBytes),
                (unsigned long long)st->vb_backend.BufferLocation);
     }
-    vs_log("d3d12_xs: fp p=%lld %s kind=%s id=%016llx n=%u i=%u f=%u b=%d rt=%d vb=%016llx tbl=%016llx rc=%016llx "
-           "vbva=%#llx stride=%u v0=(%g,%g,%g) v1=(%g,%g,%g)",
+    vs_log("d3d12_xs: fp p=%lld %s kind=%s id=%016llx n=%u i=%u f=%u b=%d rt=%d rt0=%p ds=%p present=%d vb=%016llx "
+           "tbl=%016llx rc=%016llx vbva=%#llx stride=%u v0=(%g,%g,%g) v1=(%g,%g,%g)",
            (long long)d3d12_present_count, kind, (f & LIST_FLAG_NATIVE57) ? "57" : (f & LIST_FLAG_GRAPHICS_PSO) ? "86" : "?",
-           (unsigned long long)id, count, inst, first, base, st->num_rtvs ? st->rtv[0] : 0, (unsigned long long)vb,
+           (unsigned long long)id, count, inst, first, base, st->num_rtvs ? st->rtv[0] : 0, st->rt0, st->ds,
+           !!(vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT), (unsigned long long)vb,
            (unsigned long long)fp_tables_h, (unsigned long long)fp_consts_h, (unsigned long long)t->BufferLocation,
            t->StrideInBytes, v[0], v[1], v[2], v[3], v[4], v[5]);
 }
@@ -1733,6 +1741,8 @@ static void WINAPI list_om_set_render_targets(void *obj, UINT n, const D3D12_CPU
     for (UINT i = 0; i < 8; i++)
         state->rtv[i] = i < state->num_rtvs ? (DXGI_FORMAT)desc_format_of_cpu(single ? rtv[0].ptr + (SIZE_T)i * 32 : rtv[i].ptr) : 0;
     state->dsv = dsv ? (DXGI_FORMAT)desc_format_of_cpu(dsv->ptr) : DXGI_FORMAT_UNKNOWN;
+    state->rt0 = n ? desc_resource_of_cpu(single ? rtv[0].ptr : rtv[0].ptr) : NULL;
+    state->ds = dsv ? desc_resource_of_cpu(dsv->ptr) : NULL;
     for (UINT i = 0; i < n && i < 8; i++) {
         void *res = desc_resource_of_cpu(single ? rtv[0].ptr + (SIZE_T)i * 32 : rtv[i].ptr);
         if (present_is_source(res)) {
