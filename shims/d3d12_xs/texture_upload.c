@@ -34,6 +34,7 @@ typedef struct placed_texture {
     UINT count, stage_refs;
     BOOL scan_unwatched, initial, inactive, uploaded, decays;
     BOOL gpu_target; /* RT or UAV at placement: the GPU renders it */
+    BOOL video_plane; /* CPU-written single-subresource R8 (Bink video planes) */
     texture_subresource sub[];
 } placed_texture;
 
@@ -183,6 +184,12 @@ void tex_register(ID3D12Device *dev, ID3D12Resource *res, uint64_t va, const D3D
     t->scan_unwatched = !(desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
     t->gpu_target = !t->scan_unwatched;
+    /* Bink decodes each video frame into single-mip R8 plane textures (a ring
+     * of 3); a plane picked up late shows an older frame or mixes Y/U/V from
+     * different frames (intro flashes and colour fringing). These are always
+     * rescanned at submission, outside the rescan rotation. */
+    t->video_plane = t->scan_unwatched && count == 1 && desc->MipLevels == 1 &&
+                     (desc->Format == DXGI_FORMAT_R8_UNORM || desc->Format == DXGI_FORMAT_R8_TYPELESS);
     hr = ID3D12Resource_SetPrivateData(res, &tracking_id, sizeof(t), &t);
     if (FAILED(hr)) goto fail;
     tex_lock();
@@ -419,6 +426,7 @@ static BOOL scan_all(void) {
  * still picked up within a few frames at about 1/8 of the cost. */
 static volatile LONG scan_round;
 static BOOL scan_due(const placed_texture *t) {
+    if (t->video_plane) return TRUE;
     static int period = -1;
     if (period < 0) {
         char v[8];
