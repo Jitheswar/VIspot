@@ -33,6 +33,7 @@ typedef struct placed_texture {
     uint64_t size;
     UINT count, stage_refs;
     BOOL scan_unwatched, initial, inactive, uploaded, decays;
+    BOOL gpu_target; /* RT or UAV at placement: the GPU renders it */
     texture_subresource sub[];
 } placed_texture;
 
@@ -181,6 +182,7 @@ void tex_register(ID3D12Device *dev, ID3D12Resource *res, uint64_t va, const D3D
     t->decays = !!(backend.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
     t->scan_unwatched = !(desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+    t->gpu_target = !t->scan_unwatched;
     hr = ID3D12Resource_SetPrivateData(res, &tracking_id, sizeof(t), &t);
     if (FAILED(hr)) goto fail;
     tex_lock();
@@ -410,10 +412,39 @@ static BOOL scan_all(void) {
     }
     return on;
 }
+/* The full rescan costs about 25 ms per submission once assets are loaded
+ * (about 218 MB copied and hashed), which alone held the title at about
+ * 20 fps. Each texture is therefore rescanned on one submission in every
+ * VISPOT_TEX_SCAN_PERIOD (default 8), staggered by texture, so a CPU write is
+ * still picked up within a few frames at about 1/8 of the cost. */
+static volatile LONG scan_round;
+static BOOL scan_due(const placed_texture *t) {
+    static int period = -1;
+    if (period < 0) {
+        char v[8];
+        DWORD n = GetEnvironmentVariableA("VISPOT_TEX_SCAN_PERIOD", v, sizeof v);
+        period = n && n < sizeof v ? atoi(v) : 8;
+        if (period < 1) period = 1;
+    }
+    uint64_t key = ((uint64_t)(uintptr_t)t >> 4) * UINT64_C(0x9E3779B97F4A7C15);
+    return (uint32_t)((key >> 32) + (uint64_t)scan_round) % (uint32_t)period == 0;
+}
+/* VISPOT_TEX_SCAN_EVERY=<max bytes, decimal> (diagnosis): every tracked texture
+ * up to that size, watched or not, is digest-checked on every submission. */
+static uint64_t scan_every_limit(void) {
+    static int64_t lim = -1;
+    if (lim < 0) {
+        char v[24];
+        DWORD n = GetEnvironmentVariableA("VISPOT_TEX_SCAN_EVERY", v, sizeof v);
+        lim = n && n < sizeof v ? (int64_t)_strtoui64(v, NULL, 10) : 0;
+    }
+    return (uint64_t)lim;
+}
 static BOOL inspect_subresource(const placed_texture *t, const texture_subresource *sub) {
-    if (scan_all() && t->scan_unwatched) return TRUE;
+    if (t->size <= scan_every_limit()) return TRUE;
+    if (scan_all() && t->scan_unwatched && scan_due(t)) return TRUE;
     return t->initial || sub->dirty || (t->watch && t->watch->valid ?
-           watch_hit(t->watch, t->va + sub->offset, sub->size) : t->scan_unwatched);
+           watch_hit(t->watch, t->va + sub->offset, sub->size) : (t->scan_unwatched && scan_due(t)));
 }
 
 static BOOL storage_overlaps(const placed_texture *t) {
@@ -682,6 +713,7 @@ void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT c
         upload_batch *wait = pending;
         while (wait && (wait->device != dev || !wait->signaled)) wait = wait->next;
         for (watch_region *w = watches; w; w = w->next) collect_watch(w);
+        InterlockedIncrement(&scan_round);
         for (placed_texture *t = textures; t; t = t->next) {
             if (t->inactive) continue;
             if (t->device != dev) {
@@ -693,6 +725,24 @@ void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT c
             }
             staging *stage = stage_texture(t);
             if (!stage) continue;
+            if (t->gpu_target) {
+                /* A CPU snapshot overwriting a GPU-rendered target (black-UI suspect). */
+                static volatile LONG rt_uploads;
+                D3D12_RESOURCE_DESC rd = ID3D12Resource_GetDesc(t->image);
+                LONG k = InterlockedIncrement(&rt_uploads);
+                static int skip = -1;
+                if (skip < 0) skip = GetEnvironmentVariableA("VISPOT_TEX_NO_RT_UPLOAD", NULL, 0) != 0;
+                if (vs_should_log(k) || (rd.Width >= 1920 && k < 4096))
+                    vs_log("d3d12_xs: CPU snapshot upload into GPU target #%ld %p va %#llx %llux%u fmt %d "
+                           "(initial %d, mapped %d)%s", k, (void *)t->image, (unsigned long long)t->va,
+                           (unsigned long long)rd.Width, rd.Height, rd.Format, t->initial, t->scan_unwatched,
+                           skip ? " SKIPPED" : "");
+                if (skip) {
+                    for (UINT i = 0; i < t->count; ++i) t->sub[i].dirty = FALSE;
+                    release_stages(stage);
+                    continue;
+                }
+            }
             stage->next = stages;
             stages = stage;
         }

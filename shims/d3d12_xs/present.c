@@ -31,6 +31,11 @@ typedef struct {
 
 static SRWLOCK frame_lock = SRWLOCK_INIT;
 
+/* Per-frame wait accounting (logged every 120 presents with the present
+ * rate): where the title's frame time goes inside this layer. QPC ticks. */
+static volatile LONG64 t_wait_frame, t_present, n_wait_frame;
+static UINT64 t_last_present, t_present_gap_sum, n_present_gap;
+
 /* Device wrappers already have zero-initialized space before the Xbox body. */
 static frame_clock *device_clock(void *device) {
     _Static_assert(sizeof(vs_xmeta) + sizeof(frame_clock) <= VS_XMETA_SIZE, "frame clock fits");
@@ -117,6 +122,7 @@ static HRESULT WINAPI wait_frame_event(void *device, UINT type, UINT timeout_ms,
     frame_clock *clock = get_clock(device);
     frame_event *event = &clock->events[type];
     const UINT64 start = ticks_now();
+    InterlockedIncrement64(&n_wait_frame);
     const UINT64 deadline = start + clock->frequency * timeout_ms / 1000;
     HRESULT hr = WAIT_TIMEOUT_HR;
     UINT64 signaled = 0;
@@ -154,6 +160,7 @@ static HRESULT WINAPI wait_frame_event(void *device, UINT type, UINT timeout_ms,
         }
     }
     ReleaseSRWLockExclusive(&frame_lock);
+    InterlockedAdd64(&t_wait_frame, (LONG64)(ticks_now() - start));
     if (vs_should_log(call))
         vs_log("d3d12_xs: WaitFrameEventX(type=%u, timeout=%u ms, origin=%p, flags=%#x) -> %#lx token=%llu",
                type, timeout_ms, (const void *)origin, flags, (unsigned long)hr, (unsigned long long)signaled);
@@ -634,8 +641,34 @@ static HRESULT present_plane(void *obj, ID3D12Resource *source, const RECT *rect
 
 static SRWLOCK present_lock = SRWLOCK_INIT;
 
+static HRESULT WINAPI queue_present_inner(void *obj, UINT count, const xs_present_plane *planes,
+                                          const void *params);
 static HRESULT WINAPI queue_present(void *obj, UINT count, const xs_present_plane *planes,
                                     const void *params) {
+    const UINT64 start = ticks_now();
+    HRESULT hr = queue_present_inner(obj, count, planes, params);
+    const UINT64 end = ticks_now();
+    InterlockedAdd64(&t_present, (LONG64)(end - start));
+    AcquireSRWLockExclusive(&frame_lock);
+    if (t_last_present) { t_present_gap_sum += start - t_last_present; n_present_gap++; }
+    t_last_present = start;
+    if (n_present_gap == 120) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        double ms = 1000.0 / (double)f.QuadPart, frames = 120.0;
+        LONG64 nw = InterlockedExchange64(&n_wait_frame, 0);
+        vs_log("d3d12_xs: frame timing (avg/frame over %u presents): present-to-present %.2f ms, in WaitFrameEventX %.2f ms (%lld calls), in PresentX %.2f ms",
+               (unsigned)frames, t_present_gap_sum * ms / frames, InterlockedExchange64(&t_wait_frame, 0) * ms / frames,
+               (long long)nw, InterlockedExchange64(&t_present, 0) * ms / frames);
+        t_present_gap_sum = 0;
+        n_present_gap = 0;
+    }
+    ReleaseSRWLockExclusive(&frame_lock);
+    return hr;
+}
+
+static HRESULT WINAPI queue_present_inner(void *obj, UINT count, const xs_present_plane *planes,
+                                          const void *params) {
     static volatile LONG calls, failures, unsupported;
     LONG call = InterlockedIncrement(&calls);
     xs_present_plane plane = {0};
