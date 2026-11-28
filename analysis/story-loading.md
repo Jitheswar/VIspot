@@ -172,3 +172,27 @@ That is the next suspect.
 - Device slot 81 is `GetFrameStatisticsX`, polled once a frame and still
   unimplemented. Slot 61 (`CreateSamplerX`) is called 3 times and also
   unimplemented.
+
+## Past story loading (2026-11-29)
+
+Once the mesh-job queue stopped holding translated stages (commit 2ce912c),
+story loading no longer exhausts host memory at ~410 s. The title then enters
+the world, at about 280-370 s with `scripts/inputs/auto.txt`. Two blockers
+follow:
+
+- **GPU hang on the first title mesh draws.** Within seconds of the first
+  two `DispatchMesh` calls, NVRM logs `Xid 109 CTX SWITCH TIMEOUT` and
+  vkd3d-proton reports `VK_ERROR_DEVICE_LOST`. The title's 30 s GPU watchdog
+  then writes NULL at `game+0x23cf683`. This is deterministic: 4 of 4 runs.
+  `VISPOT_MESH_DRAW=0` (diagnostics only) still compiles mesh pipelines but
+  skips the draws, and it removes the hang.
+- **Texture working set.** In the world the title keeps 22,000-27,000
+  textures live (5.5-6.1 GB in title layout, ~4 GB distinct memory) and
+  releases about 60. VRAM fills and 2-3 GB spill into pinned system memory.
+  NVRM system-memory allocations then fail at 330-430 s.
+  `VISPOT_MESH_GIANT_COMPILES=1` and `MALLOC_ARENA_MAX=2` do not change this.
+  Fitting the texture set losslessly needs the residency work in
+  production-optimization.md ("Unified console memory", technique 3), or
+  backend images created at first use.
+
+`VISPOT_ALLOC_TRACE=1` (xmem) attributes live virtual memory to call stacks.
