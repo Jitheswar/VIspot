@@ -56,6 +56,9 @@ void vkx_raw_trace_submit(void);
 void vkx_trace_tables(int on);
 void vkx_fp_begin(int on);
 void vkx_fp_end(uint64_t *tables, uint64_t *consts);
+/* Title VA and size of the first buffer V# the last fingerprinted draw's raw
+ * tables held (VISPOT_DRAW_FP; 0 when none). */
+uint64_t vkx_fp_first_vsharp(uint32_t *bytes);
 void vkx_probe_tables(int on);
 extern void *volatile vkx_probe_aux;
 #endif

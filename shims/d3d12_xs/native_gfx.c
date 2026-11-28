@@ -565,6 +565,19 @@ UINT ngfx_expand_rects_pso(ID3D12PipelineState *pso, const D3D12_VERTEX_BUFFER_V
     return ngfx_rect_expand(a, size / sizeof *a, vb, ib, count, first, base_vertex, out);
 }
 
+/* One line of a native PSO's state for draw comparisons (VISPOT_UI_PROBE). */
+void ngfx_describe(uint32_t serial, char *out, size_t n) {
+    ngfx *g = ng && serial < NGFX_MAX ? ng[serial] : NULL;
+    if (!g) { snprintf(out, n, "unknown native PSO #%u", serial); return; }
+    const D3D12_RENDER_TARGET_BLEND_DESC *b = &g->blend.RenderTarget[0];
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t i = 0; i < g->state_len && i < sizeof g->state; i++) h = (h ^ g->state[i]) * 1099511628211ull;
+    snprintf(out, n, "PSO #%u VS %02x%02x%02x%02x PS %02x%02x%02x%02x prepared %ld blend0 en %d %d/%d op %d a %d/%d op %d "
+             "mask %#x state %016llx (%u B)", serial, g->digest[0][0], g->digest[0][1], g->digest[0][2],
+             g->digest[0][3], g->digest[1][0], g->digest[1][1], g->digest[1][2], g->digest[1][3], (long)g->prepared,
+             b->BlendEnable, b->SrcBlend, b->DestBlend, b->BlendOp, b->SrcBlendAlpha, b->DestBlendAlpha, b->BlendOpAlpha,
+             b->RenderTargetWriteMask, (unsigned long long)h, g->state_len);
+}
 /* Diagnosis: the decoded input layout of a slot-57 PSO, once per PSO. */
 void ngfx_log_layout(uint32_t serial) {
     ngfx *g = ng && serial < NGFX_MAX ? ng[serial] : NULL;

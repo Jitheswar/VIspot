@@ -29,6 +29,7 @@ UINT ngfx_expand_rects_pso(ID3D12PipelineState *pso, const D3D12_VERTEX_BUFFER_V
                            D3D12_VERTEX_BUFFER_VIEW *out);
 extern const GUID ngfx_rect_layout_key;
 void ngfx_log_layout(uint32_t serial);
+void ngfx_describe(uint32_t serial, char *out, size_t n);
 /* Exposed for tests. */
 int ngfx_code_digest(uint64_t va, uint64_t len, uint8_t d[16]);
 void ngfx_decode_blend(uint32_t cb_blend_control, D3D12_RENDER_TARGET_BLEND_DESC *rt);

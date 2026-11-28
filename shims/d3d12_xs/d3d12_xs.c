@@ -125,6 +125,10 @@ typedef struct {
     UINT num_rtvs;
     DXGI_FORMAT rtv[8], dsv;
     ID3D12PipelineState *native_bound;
+    D3D12_VIEWPORT vp0;  /* first viewport / scissor (VISPOT_UI_PROBE) */
+    D3D12_RECT sc0;
+    UINT nvp, nsc;
+    D3D12_PRIMITIVE_TOPOLOGY topology;
 } list_draw_state;
 
 /* Keep shim state after the Xbox-visible command-list body. */
@@ -635,7 +639,20 @@ static void WINAPI list_ia_set_vertex_buffers(void *obj, UINT first, UINT n, con
     ID3D12GraphicsCommandList_IASetVertexBuffers((ID3D12GraphicsCommandList *)vs_real(obj), first, n, v);
 }
 
+static void WINAPI list_rs_set_viewports(void *obj, UINT n, const D3D12_VIEWPORT *v) {
+    list_draw_state *st = draw_state(obj);
+    st->nvp = n;
+    if (n && v) st->vp0 = v[0];
+    ID3D12GraphicsCommandList_RSSetViewports((ID3D12GraphicsCommandList *)vs_real(obj), n, v);
+}
+static void WINAPI list_rs_set_scissors(void *obj, UINT n, const D3D12_RECT *r) {
+    list_draw_state *st = draw_state(obj);
+    st->nsc = n;
+    if (n && r) st->sc0 = r[0];
+    ID3D12GraphicsCommandList_RSSetScissorRects((ID3D12GraphicsCommandList *)vs_real(obj), n, r);
+}
 static void WINAPI list_ia_set_topology(void *obj, D3D12_PRIMITIVE_TOPOLOGY topology) {
+    draw_state(obj)->topology = topology;
     draw_state(obj)->rectlist = topology == 0x11;
     if (topology == 0x11) {
         static volatile LONG calls;
@@ -721,6 +738,8 @@ static void *wrap_list(void *real, int type) {
         m->slots[16] = (void *)list_copy_texture_region;
         m->slots[17] = (void *)list_copy_resource;
         m->slots[20] = (void *)list_ia_set_topology;
+        m->slots[21] = (void *)list_rs_set_viewports;
+        m->slots[22] = (void *)list_rs_set_scissors;
         m->slots[25] = (void *)list_set_pso;
         /* Official D3D12GraphicsCommandList order (GDKX d3d12_xs.h): 26 ResourceBarrier,
          * 27 ExecuteBundle, 28-31 BeginQuery/EndQuery/ResolveQueryData/SetPredication
@@ -1382,15 +1401,33 @@ static int skip_draw_native(void *obj);
 /* VISPOT_DRAW_FP=<first present>: fingerprint every draw of 3 frames. */
 static _Thread_local int fp_draw;
 static _Thread_local uint64_t fp_tables_h, fp_consts_h;
-/* VISPOT_UI_PROBE=<present#>: copy the interface target (the last
- * 3840x2160 RGBA8 non-present render target) into a readback buffer inside
- * the title's list, right before the first present-target draw (the
- * composite) at that present, and report its non-zero texels later. */
+/* VISPOT_UI_PROBE=<present#>: bisect where the interface target (a
+ * 3840x2160 RGBA8 non-present render target, locked to the first one drawn
+ * from that present on) loses its content. Frame A is the first frame with a
+ * draw into it: probes after its ClearRenderTargetView, after UI draws 1 and
+ * 2 (RECTLIST-expanded draws count), the frame's UI draw count, and a state
+ * dump of UI draws 1-4 (frame B: 1-2). Frame B (the next present):
+ * after its last UI draw (frame A's count; the count is logged again) and
+ * before the composite (first present-target draw). Copies go into
+ * readbacks inside the title's lists; each reports its non-zero texels 30
+ * presents later. */
+enum { UIP_CLEAR, UIP_DRAW1, UIP_DRAW2, UIP_DRAWLAST, UIP_COMPOSITE, UIP_N };
+static const char *const uip_name[UIP_N] = {"after clear", "after UI draw 1", "after UI draw 2", "after last UI draw",
+                                            "before composite"};
+static volatile LONG64 uip_frame_a = -1; /* present count of frame A */
+static volatile LONG uip_count_a, uip_count_b;
 static void *volatile ui_rt;
-static ID3D12Resource *ui_readback;
-static D3D12_PLACED_SUBRESOURCE_FOOTPRINT ui_fp;
-static UINT ui_rows;
-static volatile LONG64 ui_probe_done_at;
+static void *volatile ui_locked; /* the interface target the armed probes follow */
+/* Host-visible memory is nearly exhausted by the title's own heaps (a second
+ * full 33 MB readback fails with E_OUTOFMEMORY), so each probe copies
+ * UIP_BANDS evenly spaced bands of UIP_BAND_ROWS full-width rows. */
+enum { UIP_BANDS = 8, UIP_BAND_ROWS = 16 };
+static struct {
+    ID3D12Resource *rb;
+    UINT pitch, width;
+    LONG64 at;
+} uip[UIP_N];
+static volatile LONG uip_taken[UIP_N];
 static LONG64 ui_probe_at(void) {
     static LONG64 at = -2;
     if (at == -2) {
@@ -1400,64 +1437,295 @@ static LONG64 ui_probe_at(void) {
     }
     return at;
 }
-static void ui_probe_note_rt(void *res) {
-    if (ui_probe_at() < 0 || !res || present_is_source(res)) return;
+static int ui_probe_frame(void) { /* armed from that present on; each point fires once */
+    LONG64 at = ui_probe_at();
+    return at >= 0 && d3d12_present_count >= at;
+}
+static int ui_is_interface(void *res) {
+    if (!res || present_is_source(res)) return 0;
     D3D12_RESOURCE_DESC d;
     ((ID3D12Resource *)res)->lpVtbl->GetDesc((ID3D12Resource *)res, &d);
-    if (d.Width == 3840 && d.Height == 2160 && d.Format == DXGI_FORMAT_R8G8B8A8_UNORM) ui_rt = res;
+    return d.Width == 3840 && d.Height == 2160 && d.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
+}
+static void ui_probe_note_rt(void *res) {
+    if (ui_probe_at() >= 0 && ui_is_interface(res)) ui_rt = res;
 }
 static void ui_probe_report(void) {
-    if (!ui_readback || !ui_probe_done_at || d3d12_present_count < ui_probe_done_at + 30) return;
-    BYTE *data = NULL;
-    D3D12_RANGE r = {0, (SIZE_T)ui_fp.Footprint.RowPitch * ui_rows};
-    if (SUCCEEDED(ID3D12Resource_Map(ui_readback, 0, &r, (void **)&data)) && data) {
-        uint64_t rgb = 0, alpha = 0, total = 0;
-        for (UINT y = 0; y < ui_rows; y += 4) {
-            const uint32_t *row = (const uint32_t *)(data + (SIZE_T)y * ui_fp.Footprint.RowPitch);
-            for (UINT x = 0; x < ui_fp.Footprint.Width; x += 4, total++) {
-                rgb += (row[x] & 0xffffffu) != 0;
-                alpha += (row[x] >> 24) != 0;
+    for (int k = 0; k < UIP_N; k++) {
+        if (!uip[k].rb || d3d12_present_count < uip[k].at + 30) continue;
+        BYTE *data = NULL;
+        D3D12_RANGE r = {0, (SIZE_T)uip[k].pitch * UIP_BAND_ROWS * UIP_BANDS};
+        if (SUCCEEDED(ID3D12Resource_Map(uip[k].rb, 0, &r, (void **)&data)) && data) {
+            uint64_t rgb = 0, alpha = 0, total = 0;
+            char bands[UIP_BANDS * 5 + 1], *bp = bands;
+            for (UINT band = 0; band < UIP_BANDS; band++) {
+                uint64_t brgb = 0, btotal = 0;
+                for (UINT y = band * UIP_BAND_ROWS; y < (band + 1) * UIP_BAND_ROWS; y++) {
+                    const uint32_t *row = (const uint32_t *)(data + (SIZE_T)y * uip[k].pitch);
+                    for (UINT x = 0; x < uip[k].width; x += 2, total++, btotal++) {
+                        brgb += (row[x] & 0xffffffu) != 0;
+                        alpha += (row[x] >> 24) != 0;
+                    }
+                }
+                rgb += brgb;
+                bp += sprintf(bp, " %3u", (unsigned)(100 * brgb / (btotal ? btotal : 1)));
             }
+            vs_log("d3d12_xs: UI probe %d (%s, present %lld): rgb-nonzero %.3f%% alpha-nonzero %.3f%% "
+                   "(rgb%% per band top..bottom:%s)",
+                   k, uip_name[k], (long long)uip[k].at, 100.0 * rgb / (total ? total : 1),
+                   100.0 * alpha / (total ? total : 1), bands);
+            ID3D12Resource_Unmap(uip[k].rb, 0, NULL);
         }
-        vs_log("d3d12_xs: UI probe (before composite, present %lld): rgb-nonzero %.3f%% alpha-nonzero %.3f%%",
-               (long long)ui_probe_done_at, 100.0 * rgb / (total ? total : 1), 100.0 * alpha / (total ? total : 1));
-        ID3D12Resource_Unmap(ui_readback, 0, NULL);
+        ID3D12Resource_Release(uip[k].rb);
+        uip[k].rb = NULL;
     }
-    ID3D12Resource_Release(ui_readback);
-    ui_readback = NULL;
 }
-static void ui_probe_before_composite(void *obj) {
-    ui_probe_report();
-    LONG64 at = ui_probe_at();
-    if (at < 0 || d3d12_present_count < at || ui_probe_done_at || !ui_rt) return;
-    ID3D12Resource *src = (ID3D12Resource *)ui_rt;
+static void ui_probe_capture(void *obj, int k, ID3D12Resource *src, D3D12_RESOURCE_STATES state) {
+    if (!src || InterlockedCompareExchange(&uip_taken[k], 1, 0)) return;
     ID3D12Device *dev = NULL;
-    if (FAILED(ID3D12Resource_GetDevice(src, &IID_ID3D12Device, (void **)&dev))) return;
+    if (FAILED(ID3D12Resource_GetDevice(src, &IID_ID3D12Device, (void **)&dev))) {
+        vs_log("d3d12_xs: UI probe %d (%s): GetDevice failed", k, uip_name[k]);
+        return;
+    }
     D3D12_RESOURCE_DESC d;
     src->lpVtbl->GetDesc(src, &d);
-    UINT64 bytes = 0;
-    ID3D12Device_GetCopyableFootprints(dev, &d, 0, 1, 0, &ui_fp, &ui_rows, NULL, &bytes);
+    uip[k].width = (UINT)d.Width;
+    uip[k].pitch = ((UINT)d.Width * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
+    UINT64 band_bytes = (UINT64)uip[k].pitch * UIP_BAND_ROWS, bytes = band_bytes * UIP_BANDS;
     D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_READBACK};
     D3D12_RESOURCE_DESC b = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes, .Height = 1,
                              .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
                              .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-    if (SUCCEEDED(ID3D12Device_CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                      NULL, &IID_ID3D12Resource, (void **)&ui_readback))) {
+    HRESULT hr = ID3D12Device_CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                      NULL, &IID_ID3D12Resource, (void **)&uip[k].rb);
+    if (FAILED(hr))
+        vs_log("d3d12_xs: UI probe %d (%s): readback of %llu bytes failed (hr %08lx)", k, uip_name[k],
+               (unsigned long long)bytes, (unsigned long)hr);
+    if (SUCCEEDED(hr)) {
         ID3D12GraphicsCommandList *l = (ID3D12GraphicsCommandList *)vs_real(obj);
         D3D12_RESOURCE_BARRIER bar = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-            .Transition = {src, 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE}};
+            .Transition = {src, 0, state, D3D12_RESOURCE_STATE_COPY_SOURCE}};
         ID3D12GraphicsCommandList_ResourceBarrier(l, 1, &bar);
-        D3D12_TEXTURE_COPY_LOCATION dst = {.pResource = ui_readback, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                           .PlacedFootprint = ui_fp};
         D3D12_TEXTURE_COPY_LOCATION from = {.pResource = src, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-        ID3D12GraphicsCommandList_CopyTextureRegion(l, &dst, 0, 0, 0, &from, NULL);
+        for (UINT band = 0; band < UIP_BANDS; band++) {
+            UINT y0 = (UINT)((d.Height * (2 * band + 1)) / (2 * UIP_BANDS)) - UIP_BAND_ROWS / 2;
+            D3D12_TEXTURE_COPY_LOCATION dst = {.pResource = uip[k].rb, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                .PlacedFootprint = {band * band_bytes, {d.Format, (UINT)d.Width, UIP_BAND_ROWS, 1, uip[k].pitch}}};
+            D3D12_BOX box = {0, y0, 0, (UINT)d.Width, y0 + UIP_BAND_ROWS, 1};
+            ID3D12GraphicsCommandList_CopyTextureRegion(l, &dst, 0, 0, 0, &from, &box);
+        }
         bar.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        bar.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        bar.Transition.StateAfter = state;
         ID3D12GraphicsCommandList_ResourceBarrier(l, 1, &bar);
-        ui_probe_done_at = d3d12_present_count;
-        vs_log("d3d12_xs: UI probe recorded at present %lld (interface target %p)", (long long)ui_probe_done_at, (void *)src);
+        uip[k].at = d3d12_present_count;
+        vs_log("d3d12_xs: UI probe %d (%s) recorded at present %lld (target %p, list %p)", k, uip_name[k],
+               (long long)uip[k].at, (void *)src, obj);
     }
     ID3D12Device_Release(dev);
+}
+/* VISPOT_UI_PROBE, frame A's UI draw 3 (the first content draw): copy the
+ * bytes it reads (index range, vertex range, first raw-table V#) on the GPU
+ * timeline right after the draw, and snapshot the same title bytes on the
+ * CPU at record time; the report compares the two. A difference means the
+ * GPU did not see what the title had written when it recorded the draw. */
+enum { UIB_IB, UIB_VB, UIB_CB, UIB_N, UIB_MAX = 4096 };
+/* Capture 0 at the draw; capture 1 ten presents later before a composite
+ * (same VAs): GPU zeros over unchanged CPU bytes there mean the backend heap
+ * is not the title's memory, not a race with the title rewriting it. */
+static struct {
+    ID3D12Resource *rb;
+    uint8_t cpu[UIB_N][UIB_MAX];
+    uint32_t len[UIB_N];
+    uint64_t va[UIB_N];
+    LONG64 at;
+} uib, uib2;
+static const char *const uib_name[UIB_N] = {"index", "vertex", "first V#"};
+static void ui_bytes_copy(ID3D12GraphicsCommandList *l, const uint64_t va[UIB_N], const uint32_t len[UIB_N],
+                          int which);
+static void ui_bytes_capture(void *obj, UINT count, UINT first, INT base) {
+    list_draw_state *st = draw_state(obj);
+    ID3D12GraphicsCommandList *l = (ID3D12GraphicsCommandList *)vs_real(obj);
+    uint64_t va[UIB_N] = {0};
+    uint32_t len[UIB_N] = {0};
+    MEMORY_BASIC_INFORMATION mbi;
+    const D3D12_INDEX_BUFFER_VIEW *ib = &st->ib;
+    UINT isz = ib->Format == DXGI_FORMAT_R16_UINT ? 2 : 4;
+    uint32_t lo = 0, hi = 0;
+    if (base != INT_MIN && ib->BufferLocation) {
+        va[UIB_IB] = ib->BufferLocation + (uint64_t)first * isz;
+        len[UIB_IB] = count * isz > UIB_MAX ? UIB_MAX : count * isz;
+        const uint8_t *ip = (const uint8_t *)(uintptr_t)va[UIB_IB];
+        if (VirtualQuery(ip, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT) {
+            lo = UINT32_MAX;
+            for (UINT k = 0; k < len[UIB_IB] / isz; k++) {
+                uint32_t x = (isz == 2 ? ((const uint16_t *)ip)[k] : ((const uint32_t *)ip)[k]) + base;
+                if (x < lo) lo = x;
+                if (x > hi) hi = x;
+            }
+        }
+    } else {
+        lo = first;
+        hi = first + count - 1;
+    }
+    const D3D12_VERTEX_BUFFER_VIEW *t = &st->vb_title;
+    if (t->BufferLocation && t->StrideInBytes && lo <= hi) {
+        va[UIB_VB] = t->BufferLocation + (uint64_t)lo * t->StrideInBytes;
+        uint64_t n = (uint64_t)(hi - lo + 1) * t->StrideInBytes;
+        len[UIB_VB] = n > UIB_MAX ? UIB_MAX : (uint32_t)n;
+    }
+    uint32_t cb_bytes = 0;
+    va[UIB_CB] = vkx_fp_first_vsharp(&cb_bytes);
+    len[UIB_CB] = cb_bytes > UIB_MAX ? UIB_MAX : cb_bytes;
+    ui_bytes_copy(l, va, len, 0);
+}
+static void ui_bytes_copy(ID3D12GraphicsCommandList *l, const uint64_t va[UIB_N], const uint32_t len[UIB_N],
+                          int which) {
+    MEMORY_BASIC_INFORMATION mbi;
+    __typeof__(uib) *u = which ? &uib2 : &uib;
+    ID3D12Device *dev = NULL;
+    if (FAILED(ID3D12GraphicsCommandList_GetDevice(l, &IID_ID3D12Device, (void **)&dev))) return;
+    D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC b = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = UIB_N * UIB_MAX, .Height = 1,
+                             .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+                             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    HRESULT hr = ID3D12Device_CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                      NULL, &IID_ID3D12Resource, (void **)&u->rb);
+    ID3D12Device_Release(dev);
+    if (FAILED(hr)) { vs_log("d3d12_xs: UI probe bytes: readback failed (hr %08lx)", (unsigned long)hr); return; }
+    for (int k = 0; k < UIB_N; k++) {
+        u->va[k] = va[k];
+        u->len[k] = 0;
+        if (!va[k] || !len[k]) continue;
+        uint64_t rbase = 0;
+        ID3D12Resource *src = mem_resource_at(va[k], &rbase);
+        if (!src || !VirtualQuery((void *)(uintptr_t)va[k], &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) {
+            vs_log("d3d12_xs: UI probe bytes: %s %#llx has no backend buffer", uib_name[k], (unsigned long long)va[k]);
+            continue;
+        }
+        uint64_t width = 0, delta = mem_buffer_delta(src, &width);
+        memcpy(u->cpu[k], (const void *)(uintptr_t)va[k], len[k]);
+        ID3D12GraphicsCommandList_CopyBufferRegion(l, u->rb, (UINT64)k * UIB_MAX, src, va[k] - rbase + delta, len[k]);
+        u->len[k] = len[k];
+        vs_log("d3d12_xs: UI probe bytes%s: %s %#llx (%u B) from buffer %p base %#llx delta %#llx", which ? " (later)" : "",
+               uib_name[k], (unsigned long long)va[k], len[k], (void *)src, (unsigned long long)rbase,
+               (unsigned long long)delta);
+    }
+    u->at = d3d12_present_count;
+}
+static void ui_bytes_report_one(int which) {
+    __typeof__(uib) *u = which ? &uib2 : &uib;
+    if (!u->rb || d3d12_present_count < u->at + 30) return;
+    uint8_t *data = NULL;
+    D3D12_RANGE r = {0, UIB_N * UIB_MAX};
+    if (SUCCEEDED(ID3D12Resource_Map(u->rb, 0, &r, (void **)&data)) && data) {
+        for (int k = 0; k < UIB_N; k++) {
+            if (!u->len[k]) continue;
+            const uint8_t *g = data + (size_t)k * UIB_MAX;
+            uint32_t diff = 0, first = UINT32_MAX;
+            for (uint32_t i = 0; i < u->len[k]; i++)
+                if (g[i] != u->cpu[k][i]) { diff++; if (first == UINT32_MAX) first = i; }
+            const uint32_t *gw = (const uint32_t *)g, *cw = (const uint32_t *)u->cpu[k];
+            uint32_t now_diff = 0; /* CPU bytes now vs at that capture */
+            MEMORY_BASIC_INFORMATION mbi;
+            if (VirtualQuery((void *)(uintptr_t)u->va[k], &mbi, sizeof mbi) && mbi.State == MEM_COMMIT)
+                for (uint32_t i = 0; i < u->len[k]; i++) now_diff += ((const uint8_t *)(uintptr_t)u->va[k])[i] != u->cpu[k][i];
+            vs_log("d3d12_xs: UI probe bytes%s %s %#llx (present %lld): %u of %u bytes differ GPU vs CPU at capture%s "
+                   "(CPU now differs in %u); GPU %08x %08x %08x %08x CPU %08x %08x %08x %08x", which ? " (later)" : "",
+                   uib_name[k], (unsigned long long)u->va[k], (long long)u->at, diff, u->len[k],
+                   diff ? "" : " (identical)", now_diff, gw[0], gw[1], gw[2], gw[3], cw[0], cw[1], cw[2], cw[3]);
+            if (diff) {
+                uint32_t o = first & ~15u;
+                vs_log("d3d12_xs:   first difference at +%#x: GPU %08x %08x %08x %08x CPU %08x %08x %08x %08x", first,
+                       gw[o / 4], gw[o / 4 + 1], gw[o / 4 + 2], gw[o / 4 + 3], cw[o / 4], cw[o / 4 + 1], cw[o / 4 + 2],
+                       cw[o / 4 + 3]);
+            }
+        }
+        ID3D12Resource_Unmap(u->rb, 0, NULL);
+    }
+    ID3D12Resource_Release(u->rb);
+    u->rb = NULL;
+}
+static void ui_bytes_report(void) {
+    ui_bytes_report_one(0);
+    ui_bytes_report_one(1);
+}
+/* Frame A's first UI draws, and the same draws of frame B: the state a good
+ * and a bad boot can be diffed on. */
+static void ui_probe_dump(void *obj, LONG n, int frame_b, UINT count, UINT first, INT base) {
+    list_draw_state *st = draw_state(obj);
+    uint64_t f = vs_meta(obj)->flags;
+    char pso[320] = "";
+    if (f & LIST_FLAG_NATIVE57) ngfx_describe(st->native_serial, pso, sizeof pso);
+    else snprintf(pso, sizeof pso, "slot-86 PSO %p id %016llx", (void *)st->slot86, (unsigned long long)st->slot86_id);
+    const D3D12_VIEWPORT *v = &st->vp0;
+    const D3D12_RECT *r = &st->sc0;
+    vs_log("d3d12_xs: UI probe draw %ld (frame %c): %s count %u first %u base %d topo %d%s; vp[%u] %g,%g %gx%g z %g..%g; "
+           "sc[%u] %ld,%ld..%ld,%ld; rtvs %u fmt0 %d ds %p dsv fmt %d; vb %#llx stride %u size %u; ib %#llx fmt %d",
+           (long)n, frame_b ? 'B' : 'A', pso, count, first, base, (int)st->topology, st->rectlist ? " (rectlist)" : "",
+           st->nvp, v->TopLeftX, v->TopLeftY, v->Width, v->Height, v->MinDepth, v->MaxDepth, st->nsc, r->left, r->top,
+           r->right, r->bottom, st->num_rtvs, st->num_rtvs ? st->rtv[0] : 0, st->ds, st->dsv,
+           (unsigned long long)st->vb_title.BufferLocation, st->vb_title.StrideInBytes, st->vb_title.SizeInBytes,
+           (unsigned long long)st->ib.BufferLocation, (int)st->ib.Format);
+    const D3D12_VERTEX_BUFFER_VIEW *t = &st->vb_title;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (t->BufferLocation && t->StrideInBytes && t->StrideInBytes <= 64 &&
+        VirtualQuery((void *)(uintptr_t)t->BufferLocation, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT) {
+        /* The first three vertices' raw words (positions are VS inputs; with a
+         * pass-through VS these are what the rasteriser sees). */
+        const D3D12_INDEX_BUFFER_VIEW *ib = &st->ib;
+        UINT isz = ib->Format == DXGI_FORMAT_R16_UINT ? 2 : 4;
+        const uint8_t *ip = ib->BufferLocation ? (const uint8_t *)(uintptr_t)ib->BufferLocation + (uint64_t)first * isz : NULL;
+        int indexed = base != INT_MIN && ip && VirtualQuery(ip, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT;
+        for (UINT k = 0; k < 3; k++) {
+            uint64_t vi = indexed ? (uint64_t)(isz == 2 ? ((const uint16_t *)ip)[k] : ((const uint32_t *)ip)[k]) + base
+                                  : (uint64_t)first + k;
+            uint64_t off = vi * t->StrideInBytes;
+            if (off + 16 > t->SizeInBytes) break;
+            const uint32_t *w = (const uint32_t *)(uintptr_t)(t->BufferLocation + off);
+            const float *fl = (const float *)w;
+            vs_log("d3d12_xs: UI probe draw %ld vertex %llu: %08x %08x %08x %08x (%g %g %g %g)", (long)n,
+                   (unsigned long long)vi, w[0], w[1], w[2], w[3], fl[0], fl[1], fl[2], fl[3]);
+        }
+    }
+}
+/* After a draw: probes 1/2 when it rendered into the interface target. */
+static void ui_probe_after_draw(void *obj, UINT count, UINT first, INT base) {
+    if (!ui_probe_frame()) return;
+    void *rt = draw_state(obj)->rt0;
+    if (!ui_is_interface(rt)) return;
+    InterlockedCompareExchangePointer((void *volatile *)&ui_locked, rt, NULL);
+    if (rt != ui_locked) return;
+    LONG64 now = d3d12_present_count;
+    InterlockedCompareExchange64(&uip_frame_a, now, -1);
+    if (now == uip_frame_a) {
+        LONG n = InterlockedIncrement(&uip_count_a);
+        if (n <= 4) ui_probe_dump(obj, n, 0, count, first, base);
+        if (n == 3) ui_bytes_capture(obj, count, first, base);
+        if (n == 1) ui_probe_capture(obj, UIP_DRAW1, rt, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        if (n == 2) ui_probe_capture(obj, UIP_DRAW2, rt, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    } else if (now == uip_frame_a + 1) {
+        LONG n = InterlockedIncrement(&uip_count_b);
+        if (n <= 2) ui_probe_dump(obj, n, 1, count, first, base);
+        if (n == uip_count_a) ui_probe_capture(obj, UIP_DRAWLAST, rt, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
+}
+static void ui_probe_before_composite(void *obj) {
+    ui_probe_report();
+    ui_bytes_report();
+    static volatile LONG later;
+    if (uib.at > 0 && d3d12_present_count >= uib.at + 10 && !InterlockedExchange(&later, 1)) {
+        uint32_t len[UIB_N];
+        for (int k = 0; k < UIB_N; k++) len[k] = uib.len[k];
+        ui_bytes_copy((ID3D12GraphicsCommandList *)vs_real(obj), uib.va, len, 1);
+    }
+    LONG64 a = uip_frame_a;
+    if (a < 0 || !ui_locked) return;
+    if (d3d12_present_count == a + 1 && uip_count_b >= uip_count_a)
+        ui_probe_capture(obj, UIP_COMPOSITE, (ID3D12Resource *)ui_locked, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    static volatile LONG logged;
+    if (d3d12_present_count >= a + 2 && !InterlockedExchange(&logged, 1))
+        vs_log("d3d12_xs: UI probe frames: A=present %lld with %ld UI draws, B with %ld", (long long)a,
+               (long)uip_count_a, (long)uip_count_b);
 }
 static int draw_fp_window(void) {
     static LONG64 from = -2;
@@ -1704,17 +1972,19 @@ static void WINAPI list_draw(void *obj, UINT a, UINT b, UINT c, UINT d) {
     if (skip_draw(obj)) return;
     if (vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT) ui_probe_before_composite(obj);
     draw_fp_log(obj, "draw", a, b, c, 0);
-    if (rectlist_draw(obj, NULL, a, c, 0, b, d)) return;
+    if (rectlist_draw(obj, NULL, a, c, 0, b, d)) { ui_probe_after_draw(obj, a, c, INT_MIN); return; }
     ID3D12GraphicsCommandList_DrawInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d);
     vkx_graphics_end(obj, vs_real(obj));
+    ui_probe_after_draw(obj, a, c, INT_MIN);
 }
 static void WINAPI list_draw_indexed(void *obj, UINT a, UINT b, UINT c, INT d, UINT e) {
     trace_present_draw(obj, "DrawIndexedInstanced", a, (UINT)d);
     if (skip_draw(obj)) return;
     draw_fp_log(obj, "indexed", a, b, c, d);
-    if (rectlist_draw(obj, &draw_state(obj)->ib, a, c, d, b, e)) return;
+    if (rectlist_draw(obj, &draw_state(obj)->ib, a, c, d, b, e)) { ui_probe_after_draw(obj, a, c, d); return; }
     ID3D12GraphicsCommandList_DrawIndexedInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d, e);
     vkx_graphics_end(obj, vs_real(obj));
+    ui_probe_after_draw(obj, a, c, d);
 }
 /* Slot 129 (+0x408, newer layout): DispatchMesh(x, y, z). The console
  * numbers mesh groups in x only (analysis/victory-reference.md section C). */
@@ -1930,8 +2200,12 @@ static void WINAPI list_clear_rtv(void *obj, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
         VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: present target cleared (%g %g %g %g)", color ? color[0] : 0.0,
                              color ? color[1] : 0.0, color ? color[2] : 0.0, color ? color[3] : 0.0);
     }
+    void *cleared = ui_probe_frame() ? desc_resource_of_cpu(h.ptr) : NULL;
     h.ptr = (SIZE_T)desc_resolve_cpu(h.ptr);
     ID3D12GraphicsCommandList_ClearRenderTargetView((ID3D12GraphicsCommandList *)vs_real(obj), h, color, nr, rects);
+    if (cleared && ui_is_interface(cleared) && (!ui_locked || cleared == ui_locked) &&
+        (uip_frame_a < 0 || d3d12_present_count == uip_frame_a))
+        ui_probe_capture(obj, UIP_CLEAR, (ID3D12Resource *)cleared, D3D12_RESOURCE_STATE_RENDER_TARGET);
 }
 static void WINAPI list_clear_uav_uint(void *obj, D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c,
                                        ID3D12Resource *res, const UINT *v, UINT nr, const D3D12_RECT *rects) {

@@ -891,7 +891,10 @@ static uint64_t fp_mix(uint64_t h, const void *p, size_t n) {
     for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
     return h;
 }
-void vkx_fp_begin(int on) { fp_on = on; fp_tables = fp_consts = 1469598103934665603ull; }
+static _Thread_local uint64_t fp_vsharp_va;
+static _Thread_local uint32_t fp_vsharp_bytes;
+void vkx_fp_begin(int on) { fp_on = on; fp_tables = fp_consts = 1469598103934665603ull; fp_vsharp_va = 0; }
+uint64_t vkx_fp_first_vsharp(uint32_t *bytes) { *bytes = fp_vsharp_bytes; return fp_vsharp_va; }
 void vkx_fp_end(uint64_t *tables, uint64_t *consts) { *tables = fp_tables; *consts = fp_consts; fp_on = 0; }
 /* VISPOT_PRESENT_PROBE: first image of the present-target draw's raw table
  * (the composite source), read back next to the present image (present.c). */
@@ -954,8 +957,13 @@ static uint64_t raw_table(vkx_heap *h, uint64_t va) {
                     if (bytes > 4096) bytes = 4096;
                     uint64_t cpu = base ? raw_cpu_of(base, (size_t)bytes) : 0;
                     uint32_t hdr[2] = {k, (uint32_t)bytes};
+                    if (!fp_vsharp_va && base && bytes) { fp_vsharp_va = base; fp_vsharp_bytes = (uint32_t)bytes; }
                     fp_tables = fp_mix(fp_tables, hdr, sizeof hdr);
                     if (cpu && bytes) fp_tables = fp_mix(fp_tables, (const void *)(uintptr_t)cpu, (size_t)bytes);
+                    if (fp_on == 2 && (!cpu || bytes < 64))
+                        vs_log("d3d12_xs:   raw slot %u V#%d %#llx (%llu B, %s): %08x %08x %08x %08x", k, q,
+                               (unsigned long long)base, (unsigned long long)bytes, cpu ? "small" : "unreadable", w[4 * q],
+                               w[4 * q + 1], w[4 * q + 2], w[4 * q + 3]);
                     if (fp_on == 2 && cpu && bytes >= 64) {
                         const uint32_t *c = (const uint32_t *)(uintptr_t)cpu;
                         vs_log("d3d12_xs:   raw slot %u V#%d %#llx -> bda %#llx (%llu B): %08x %08x %08x %08x %08x %08x "
@@ -981,6 +989,29 @@ static uint64_t raw_table(vkx_heap *h, uint64_t va) {
             uint64_t tva = ((uint64_t)(w[1] & 0xff) << 32 | w[0]) << 8;
             ID3D12Resource *res = mem_texture_at(tva);
             uint32_t index = res ? desc_raw_texture_index(h->gpu_start, res) : UINT32_MAX;
+            if (fp_on == 2 || trace_tables) { /* the T#, its texture and how much of its title memory is non-zero */
+                D3D12_RESOURCE_DESC d = {0};
+                if (res) {
+                    void **vt = *(void ***)res;
+                    void *fn = abi_original(vt, 10);
+                    ((D3D12_RESOURCE_DESC * (WINAPI *)(void *, D3D12_RESOURCE_DESC *))(fn ? fn : vt[10]))(res, &d);
+                }
+                uint64_t cpu = raw_cpu_of(tva, 65536), nz = 0, n = 0, h64 = 1469598103934665603ull;
+                MEMORY_BASIC_INFORMATION mbi;
+                if (cpu && VirtualQuery((void *)(uintptr_t)cpu, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT) {
+                    uint64_t avail = (uint64_t)(uintptr_t)mbi.BaseAddress + mbi.RegionSize - cpu;
+                    const uint32_t *t = (const uint32_t *)(uintptr_t)cpu;
+                    for (uint64_t i = 0; i < 16384 && i * 4 + 4 <= avail; i++, n++) {
+                        nz += t[i] != 0;
+                        h64 = (h64 ^ t[i]) * 1099511628211ull;
+                    }
+                }
+                vs_log("d3d12_xs:   raw slot %u T# %08x %08x %08x %08x %08x %08x %08x %08x base %#llx -> res %p dim %d fmt %d "
+                       "%llux%ux%u mips %u index %d; title bytes: %llu/%llu words non-zero, hash %016llx", k, w[0], w[1],
+                       w[2], w[3], w[4], w[5], w[6], w[7], (unsigned long long)tva, (void *)res, d.Dimension, d.Format,
+                       (unsigned long long)d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, (int)index,
+                       (unsigned long long)nz, (unsigned long long)n, (unsigned long long)h64);
+            }
             memset(w, 0, sizeof w);
             if (index != UINT32_MAX) {
                 w[0] = index; /* class 0: float */
@@ -1647,6 +1678,14 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
                     return gfx_skip("descriptor table outside shadow heap", param);
                 user[reg] = (uint32_t)byte | (sampler ? 0x80000000u : 0);
                 need_heap[sampler] = 1;
+                if (fp_on == 2 && !sampler) { /* heap table: its first views */
+                    vs_log("d3d12_xs:   heap table param %u stage %u at slot %llu", param, stage,
+                           (unsigned long long)(byte / SLOT));
+                    for (uint32_t k = 0; k < 8 && byte / SLOT + k < heap->n; k++) {
+                        uint32_t id = heap->slot_id[byte / SLOT + k];
+                        if (id) trace_view(k, id, view_get(id, 0));
+                    }
+                }
             }
         }
     }

@@ -329,3 +329,85 @@ atomic).
 - Early-boot crashes (`ucrtbase memset` from `game+0x3e1a999`) in one series
   came from a shared xg_xs.dll built from another delegate's uncommitted
   work, not from these changes.
+
+### Root cause: overlapping host-memory imports (2026-11-28, night)
+
+**Bisection.** `VISPOT_UI_PROBE=<present#>` copies the interface target into
+small readbacks inside the title's lists. Each probe copies 8 full-width bands
+of 16 rows, because a second full 33 MB readback fails with E_OUTOFMEMORY.
+The probes arm from that present and lock onto the first 3840x2160 RGBA8
+non-present target drawn. They capture:
+- after its clear;
+- after UI draws 1 and 2 of frame A;
+- after frame B's last UI draw;
+- before frame B's composite.
+
+Each probe reports the non-zero fraction 30 presents later. For the first
+draws it also logs the full state: PSO description (`ngfx_describe`), first
+viewport and scissor (slots 21/22 are now tracked), RTV/DSV, topology and
+vertices read through the index buffer.
+
+Series X profile, present 3200 (setup screens), 11 boots (5 good, 6 bad):
+
+| Point | Good | Bad |
+|---|---|---|
+| Draw 1: slot-86 full-screen triangle | black, alpha 1 | black, alpha 1 |
+| Draw 2: slot-86 RECTLIST quad `40a1c2b28b4bd1e8` | clears to 0,0,0,0 | clears to 0,0,0,0 |
+| Draw 3: native VS `2ef33934` / PS `e607033b` | 100% non-zero | 0% |
+| Last UI draw / before composite | 100% | 0% |
+
+Draw 3 is indexed, 30 indices, R16 index buffer, stride-16 vertices (two
+RGBA8 colours plus an R32G32 position), blend SRC_ALPHA/INV_SRC_ALPHA. The
+first divergence is draw 3. Its PSO state hash, blend, viewport, scissor,
+RT/DS formats, index range, vertex words and CB bytes are identical in good
+and bad boots. There are no root constants.
+
+**GPU vs CPU bytes.** At draw 3 the probe copies the index range, the vertex
+range and the first raw-table V# (the CB) on the GPU timeline through the
+backend buffers. It compares them with the title bytes snapshotted when the
+draw was recorded, then repeats the copy 10 presents later:
+
+| Boots | Index buffer | Vertex buffer | CB |
+|---|---|---|---|
+| Good | identical | identical | identical |
+| Bad | identical | 98 of 128 bytes differ: the GPU reads zeros; still zeros 10 presents later, CPU bytes unchanged | identical |
+
+So this is not a race with the title rewriting its ring. The backend heap
+behind the vertex buffer is **persistently not the title's memory**.
+
+**Mechanism.** The index and vertex rings sit in one 1.17 GB committed
+XMemVirtualAlloc block (0xDF0000..0x4A1F0000). `heap_for` imports ordinary
+committed memory starting at `VirtualQuery(va).BaseAddress`, which is va's
+page, not the allocation start. The index buffer was looked up first, which
+imported 0x5917000..end as heap A. The vertex buffer below it then imported
+0x57F7000..end as heap B: a second host-pointer import over the same pages
+as A, plus a prefix. In bad boots the GPU reads zeros through B's prefix,
+where the vertex ring lives; A reads correctly. Good boots show the same two
+imports but read correctly, so the failure is nondeterministic below us
+(winevulkan/driver host-pointer import of overlapping ranges).
+
+**What doesn't fix it.** Write-faulting every page before import does not
+help: the pages were already populated (1.1 GB in 7 ms).
+
+**Fix.** `heap_for` now imports the whole committed run of the allocation
+that holds va, from its start. Every later lookup in that allocation then
+falls inside the one heap, so there are no overlapping imports.
+`VISPOT_IMPORT_WHOLE_ALLOCATION=0` restores the old behaviour.
+
+| Build | Series X | Series S |
+|---|---|---|
+| Before the fix | about 55% bad over 23 boots; 7 good / 5 bad on HEAD DLLs | not measured |
+| With the fix | 11/11 good, every GPU vertex copy identical | 6/6 good, setup screens at 165 s |
+
+The S boots ran with no probes.
+
+xmem physical runs (`VispotXMemMappedRun`) can still be re-imported with the
+same base and a larger size as pages get mapped (e.g. 0x7FF401860000 +0x3200000,
+then +0x4b00000, then +0x66f0000). That is the same overlap class. No failure
+is attributed to it yet; it is the next candidate if any GPU-sees-zeros
+symptom remains.
+
+**GDKX docs on list state.** Xbox command lists don't inherit state across
+ExecuteCommandListsX submissions or bundles beyond desktop D3D12 rules. Only
+HiStencil (per resource) and shader limits (per PSO) persist. The title never
+calls ExecuteCommandListsX (list slot 89).

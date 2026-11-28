@@ -78,11 +78,42 @@ static heap_ent *heap_for(const uint8_t *va, uint64_t size) {
     void *base = NULL;
     uint64_t len = 0;
     if (!(mapped_run && mapped_run(va, &base, &len))) {
-        /* Ordinary committed memory (XMemVirtualAlloc MEM_COMMIT): one allocation. */
+        /* Ordinary committed memory (XMemVirtualAlloc MEM_COMMIT): import the
+         * whole committed run of the allocation that holds va, from its start.
+         * VirtualQuery(va) alone starts at va's page, so later lookups below va
+         * in the same allocation imported overlapping heaps over the same host
+         * pages; in bad boots the GPU then read zeros through the second heap's
+         * extra prefix (the interface vertex ring: intermittent black UI,
+         * analysis/native-pso.md). VISPOT_IMPORT_WHOLE_ALLOCATION=0 restores
+         * the per-query start. */
         MEMORY_BASIC_INFORMATION mbi;
         if (!VirtualQuery(va, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return NULL;
         base = mbi.BaseAddress;
         len = mbi.RegionSize;
+        static int whole = -1;
+        if (whole < 0) {
+            char v[8];
+            DWORD n = GetEnvironmentVariableA("VISPOT_IMPORT_WHOLE_ALLOCATION", v, sizeof v);
+            whole = !(n && n < sizeof v && v[0] == '0');
+        }
+        if (whole) { /* the allocation's committed run that holds va */
+            uint8_t *alloc = mbi.AllocationBase, *p = alloc, *run = NULL;
+            MEMORY_BASIC_INFORMATION q;
+            while (VirtualQuery(p, &q, sizeof q) && q.AllocationBase == alloc && q.RegionSize) {
+                uint8_t *start = q.BaseAddress, *end = start + q.RegionSize;
+                if (q.State != MEM_COMMIT) {
+                    if (run && (const uint8_t *)va < start) break; /* va's run has ended */
+                    run = NULL;
+                } else if (!run) {
+                    run = start;
+                }
+                if (run && (const uint8_t *)va < end) {
+                    base = run;
+                    len = (uint64_t)(end - run);
+                }
+                p = end;
+            }
+        }
     }
     if ((uint8_t *)va + size > (uint8_t *)base + len) {
         vs_log("d3d12_xs: resource %p+%#llx exceeds mapped run %p+%#llx", (void *)va,
