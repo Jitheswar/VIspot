@@ -106,6 +106,7 @@ typedef struct {
     ds_file *file;
     uint64_t inline_frame;
     uint64_t *frames;
+    BOOL pages_on_stack; /* the page list lived on the enqueuing thread's stack */
     union {
         ds_request read;
         struct { ds_status *array; UINT32 index; } status;
@@ -452,6 +453,9 @@ static HRESULT capture_destination_pages(ds_command *cmd) {
     }
     if (!ReadProcessMemory(GetCurrentProcess(), r->destination_pages, frames, count * sizeof(*frames), NULL))
         return E_INVALIDARG;
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    cmd->pages_on_stack = (ULONG_PTR)r->destination_pages >= low && (ULONG_PTR)r->destination_pages < high;
     return S_OK;
 }
 
@@ -632,7 +636,30 @@ static HRESULT execute_paged_read(const ds_command *cmd, unsigned bcpack, vs_tex
             .payload = payload, .count = destination_page_count(r), .size = r->destination_size,
             .first_offset = r->destination_page_offset, .notify = notify,
         };
-        hr = access_pages(cmd->frames ? cmd->frames : &cmd->inline_frame, write.count, scatter_pages, &write);
+        const uint64_t *frames = cmd->frames ? cmd->frames : &cmd->inline_frame;
+        /* The title fills its page-list slot after EnqueueRequest, so the list
+         * captured at enqueue can still name the previous request's pages
+         * (garbage object pointers early in world loading). Re-read the list
+         * now; use it when it differs and every page in it is accepted, else
+         * keep the snapshot. A list that lived on the enqueuing thread's
+         * stack may be gone, so it always keeps the snapshot.
+         * Source: analysis/xcl-reference.md (re-read page lists at execution). */
+        uint64_t local[8], *fresh = NULL;
+        BOOL refreshed = FALSE;
+        if (!cmd->pages_on_stack && r->destination_pages) {
+            fresh = write.count <= ARRAYSIZE(local) ? local : alloc(write.count * sizeof(*fresh));
+            if (fresh && ReadProcessMemory(GetCurrentProcess(), r->destination_pages, fresh,
+                                           write.count * sizeof(*fresh), NULL) &&
+                memcmp(fresh, frames, write.count * sizeof(*fresh)) != 0) {
+                hr = access_pages(fresh, write.count, scatter_pages, &write);
+                refreshed = SUCCEEDED(hr);
+                static volatile LONG changed;
+                VS_LOG_ONCE_PER_POW2(changed, DLL ": paged request list changed after enqueue #%ld (%s)", changed,
+                                     refreshed ? "re-read list used" : "re-read list rejected, snapshot used");
+            }
+        }
+        if (!refreshed) hr = access_pages(frames, write.count, scatter_pages, &write);
+        if (fresh && fresh != local) dealloc(fresh);
     }
     dealloc(payload);
     return hr;
