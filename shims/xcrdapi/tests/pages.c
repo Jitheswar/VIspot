@@ -118,6 +118,8 @@ int main(void) {
         .source_size = sizeof plain,
     };
     REQUIRE(SetEnvironmentVariableA("VISPOT_BCPACK_ZERO_OK", "0"));
+    /* Fallback path: no GDKX decoder (run.sh may export one when present). */
+    SetEnvironmentVariableA("VISPOT_BCPACK_DLL", NULL);
     for (UINT test = 0; test < 5; ++test) {
         memset(memory, 0x42, 3 * PAGE_BYTES);
         if (test > 0) {

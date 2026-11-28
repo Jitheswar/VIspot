@@ -548,7 +548,67 @@ static HRESULT WINAPI scatter_pages(void *context, void *const *pages,
     return S_OK;
 }
 
-static HRESULT execute_paged_read(const ds_command *cmd, BOOL zero_fill, vs_texture_io_fn notify) {
+/* ---- BCPack through the owner's GDKX decoder --------------------------------
+ * BCPack (Xbox BC-block texture compression, modes 1..7 = BC1..BC7) has no
+ * public specification. When VISPOT_BCPACK_DLL names the GDKX PC-tools
+ * BCPack.dll (the owner's licensed kit; never copied into git, see
+ * scripts/run.sh), its documented export
+ *   HRESULT __cdecl BCPackDecompress(size_t bcIndex, void *out, size_t outSize,
+ *                                    const void *packed, size_t packedSize)
+ * decodes requests. Pipeline order per the GDKX DirectStorage docs: DEFLATE
+ * first (to IntermediateSize), then BCPack. Without the DLL, behaviour is
+ * unchanged (zero fill + E_NOTIMPL, or VISPOT_BCPACK_ZERO_OK). */
+typedef HRESULT(__cdecl *bcpack_decompress_fn)(size_t, void *, size_t, const void *, size_t);
+static bcpack_decompress_fn bcpack_decoder(void) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    static bcpack_decompress_fn fn;
+    BOOL pending;
+    if (InitOnceBeginInitialize(&once, 0, &pending, NULL) && pending) {
+        WCHAR path[MAX_PATH];
+        DWORD n = GetEnvironmentVariableW(L"VISPOT_BCPACK_DLL", path, MAX_PATH);
+        if (n && n < MAX_PATH) {
+            HMODULE m = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+            fn = m ? (bcpack_decompress_fn)(void *)GetProcAddress(m, "BCPackDecompress") : NULL;
+            vs_log(DLL ": BCPack decoder %ls -> %s", path, fn ? "loaded" : "NOT loaded");
+        }
+        InitOnceComplete(&once, 0, NULL);
+    }
+    return fn;
+}
+
+/* Decodes a BCPack request (optionally zlib-wrapped) into `destination`
+ * (destination_size bytes). */
+static HRESULT bcpack_payload(const ds_command *cmd, unsigned mode, void *destination) {
+    const ds_request *r = &cmd->read;
+    bcpack_decompress_fn decode = bcpack_decoder();
+    if (!decode) return E_NOTIMPL;
+    const void *source = r->source;
+    void *raw = NULL, *inflated = NULL;
+    HRESULT hr = S_OK;
+    if (cmd->file) {
+        raw = alloc(r->source_size);
+        if (!raw) return E_OUTOFMEMORY;
+        hr = positional_read(cmd->file, r->offset, raw, r->source_size);
+        source = raw;
+    }
+    size_t packed_size = r->source_size;
+    if (SUCCEEDED(hr) && (r->options & OPT_ZLIB)) {
+        packed_size = r->intermediate_size;
+        if (!packed_size || !(inflated = alloc(packed_size))) hr = packed_size ? E_OUTOFMEMORY : E_INVALIDARG;
+        else if (!ds_inflate_zlib(source, r->source_size, inflated, packed_size)) hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        else source = inflated;
+    }
+    if (SUCCEEDED(hr)) hr = decode(mode, destination, r->destination_size, source, packed_size);
+    dealloc(inflated);
+    dealloc(raw);
+    static volatile LONG decoded, failed;
+    if (SUCCEEDED(hr)) VS_LOG_ONCE_PER_POW2(decoded, DLL ": BCPack BC%u decoded #%ld (%zu -> %u bytes)", mode, decoded,
+                                            packed_size, r->destination_size);
+    else VS_LOG_ONCE_PER_POW2(failed, DLL ": BCPack BC%u decode failed %#lx #%ld", mode, (unsigned long)hr, failed);
+    return hr;
+}
+
+static HRESULT execute_paged_read(const ds_command *cmd, unsigned bcpack, vs_texture_io_fn notify) {
     HMODULE xmem = GetModuleHandleA("xmem.dll");
     vispot_xmem_access_pages_fn access_pages = xmem
         ? (vispot_xmem_access_pages_fn)(void *)GetProcAddress(xmem, "VispotXMemAccessPages") : NULL;
@@ -561,10 +621,11 @@ static HRESULT execute_paged_read(const ds_command *cmd, BOOL zero_fill, vs_text
     const ds_request *r = &cmd->read;
     BYTE *payload = NULL;
     HRESULT hr = S_OK;
+    BOOL zero_fill = bcpack && !bcpack_decoder();
     if (!zero_fill) {
         payload = alloc(r->destination_size);
         if (!payload) return E_OUTOFMEMORY;
-        hr = read_payload(cmd, payload);
+        hr = bcpack ? bcpack_payload(cmd, bcpack, payload) : read_payload(cmd, payload);
     }
     if (SUCCEEDED(hr)) {
         page_write write = {
@@ -611,7 +672,7 @@ static HRESULT execute_read(const ds_command *cmd) {
         (!zlib && !bcpack && r->source_size != r->destination_size))
         return E_INVALIDARG;
 
-    if (bcpack) {
+    if (bcpack && !bcpack_decoder()) {
         VS_LOG_ONCE_PER_POW2(bcpack_calls,
             "UNIMPL " DLL "!EnqueueRequest BCPack=%u zlib=%d %ls+%#llx source=%u destination=%u",
             bcpack, zlib, cmd->file ? cmd->file->path : L"(memory)",
@@ -620,11 +681,17 @@ static HRESULT execute_read(const ds_command *cmd) {
 
     vs_texture_io_fn texture_io = vs_texture_io_callback();
     if (r->options & OPT_DEST_PAGES) {
-        HRESULT hr = execute_paged_read(cmd, bcpack != 0, texture_io);
-        return SUCCEEDED(hr) && bcpack ? bcpack_zero_result() : hr;
+        HRESULT hr = execute_paged_read(cmd, bcpack, texture_io);
+        return SUCCEEDED(hr) && bcpack && !bcpack_decoder() ? bcpack_zero_result() : hr;
     }
 
     vs_texture_io copy = {.address = r->destination, .size = r->destination_size};
+    if (bcpack && bcpack_decoder()) {
+        if (texture_io) texture_io(&copy, VS_TEXTURE_IO_BEGIN);
+        HRESULT hr = bcpack_payload(cmd, bcpack, r->destination);
+        if (texture_io) texture_io(&copy, SUCCEEDED(hr) ? VS_TEXTURE_IO_COMPLETE : VS_TEXTURE_IO_FAILED);
+        return hr;
+    }
     if (bcpack) {
         /* Publish the zero fill in both strict and diagnostic modes. */
         if (texture_io) texture_io(&copy, VS_TEXTURE_IO_BEGIN);

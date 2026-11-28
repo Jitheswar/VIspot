@@ -82,6 +82,12 @@ for d in "$vkd3d_dir/d3d12.dll" "$vkd3d_dir/d3d12core.dll" "$dxvk_dir/dxgi.dll";
   fi
 done
 # Shims must win over Wine builtins of the same name (e.g. gameinput).
+# BCPack decoding uses the owner's licensed GDKX PC-tools BCPack.dll when it has
+# been extracted to the gitignored target/gdkx/xbtc/ (never committed). Without
+# it XCRDAPI zero-fills BCPack requests.
+if [ -z "${VISPOT_BCPACK_DLL:-}" ] && [ -f "$root/target/gdkx/xbtc/BCPack.dll" ]; then
+  export VISPOT_BCPACK_DLL="Z:$(printf '%s' "$root/target/gdkx/xbtc/BCPack.dll" | tr '/' '\\')"
+fi
 export WINEDLLOVERRIDES="mscoree,mshtml=;${shim_overrides:+$shim_overrides=n;}${WINEDLLOVERRIDES:-}"
 export WINEDEBUG="${WINEDEBUG:-err+all,fixme-all}"
 export XDG_CACHE_HOME="$c/xdg"
