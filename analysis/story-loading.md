@@ -5,6 +5,16 @@ through the setup and legal screens and confirm the terms. Story loading
 starts at about 240 s. The notes below follow the blockers in the order they
 appeared.
 
+To reproduce:
+
+```
+VISPOT_INPUT_SCRIPT="$(cat scripts/inputs/legal-s.txt)" scripts/nav-run.sh NAME 900 300 600 900
+```
+
+The script alternates A and DDOWN through the setup screens. On the terms
+screen it ticks the Privacy Policy box (DUP, DUP, A) and confirms (DDOWN,
+DDOWN, A).
+
 ## 1. Host-memory imports fail silently (fixed)
 
 vkd3d-proton's `vkd3d_import_host_memory` falls back to a fresh host-visible
