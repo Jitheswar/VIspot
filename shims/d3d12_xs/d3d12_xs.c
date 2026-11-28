@@ -947,7 +947,7 @@ static int is_placeholder_pso(void *o) {
 }
 
 static void *placeholder_pso(const char *kind, const void *code, size_t len) {
-    /* VirtualAlloc and the metadata offset align the object. The title loads
+    /* vs_xobj_new and the metadata offset align the object. The title loads
      * 32 bytes at +0x10 before deciding to take the list's vtable fallback. */
     _Static_assert(VS_XMETA_SIZE % 16 == 0, "Xbox PSO alignment");
     void *p = vs_xobj_new("d3d12_xs.dll", "ID3D12PipelineStateX(untranslated)", NULL, 0, 0x30 - sizeof(void *));
@@ -1029,7 +1029,7 @@ static ULONG WINAPI gfx_pso_release(void *obj) {
     LONG refs = InterlockedDecrement(&m->refs);
     if (!refs) {
         if (m->real) ID3D12PipelineState_Release((ID3D12PipelineState *)m->real);
-        VirtualFree(m, 0, MEM_RELEASE);
+        vs_xobj_free(m);
     }
     return (ULONG)refs;
 }

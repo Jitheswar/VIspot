@@ -975,7 +975,7 @@ static ULONG WINAPI queue_release(void *obj) {
         if (meta->user) destroy_presenter(meta->user);
         ID3D12CommandQueue_Release((ID3D12CommandQueue *)meta->real);
         tex_collect();
-        VirtualFree(meta, 0, MEM_RELEASE);
+        vs_xobj_free(meta);
     }
     return refs;
 }

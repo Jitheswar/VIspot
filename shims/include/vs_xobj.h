@@ -35,6 +35,7 @@ typedef struct vs_xmeta {
     volatile LONG calls[VS_XSLOTS]; /* +0x40 */
     void *slots[VS_XSLOTS];
     char name[48];
+    void *block;           /* heap block holding this wrapper (vs_xobj_free) */
 } vs_xmeta;
 
 _Static_assert(offsetof(vs_xmeta, calls) == VS_XMETA_CALLS_OFF, "calls offset");
@@ -143,12 +144,19 @@ static void *const vs_fwd_table[VS_XSLOTS] = { VS_XALL(VS_FWD_PTR) };
 static void *const vs_xtr_table[VS_XSLOTS] = { VS_XALL(VS_XTR_PTR) };
 
 /* Creates a wrapper. Slots [0, nfwd) forward to `real` (if non-NULL); the rest trace. */
+/* Wrappers live on the process heap, zero-filled, with the object 64-byte
+ * aligned. Story loading keeps ~85,000 PSO wrappers alive: one VirtualAlloc
+ * each cost 8 KiB resident, a 64 KiB address-space granule and a kernel
+ * mapping per wrapper. */
+#define VS_XOBJ_ALIGN 64
 static inline void *vs_xobj_new(const char *dll, const char *name, void *real, unsigned nfwd,
                                 uint32_t body_size) {
-    char *base = (char *)VirtualAlloc(NULL, VS_XMETA_SIZE + 8 + body_size,
-                                      MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!base) return NULL;
+    char *block = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                    VS_XOBJ_ALIGN + VS_XMETA_SIZE + 8 + body_size);
+    if (!block) return NULL;
+    char *base = (char *)(((uintptr_t)block + VS_XOBJ_ALIGN - 1) & ~(uintptr_t)(VS_XOBJ_ALIGN - 1));
     vs_xmeta *m = (vs_xmeta *)base;
+    m->block = block;
     m->real = real;
     m->dll = dll;
     m->def_ret = VS_E_NOTIMPL;
@@ -160,6 +168,11 @@ static inline void *vs_xobj_new(const char *dll, const char *name, void *real, u
     void *obj = base + VS_XMETA_SIZE;
     *(void ***)obj = m->slots;
     return obj;
+}
+
+/* Frees a wrapper from vs_xobj_new, given its metadata. */
+static inline void vs_xobj_free(vs_xmeta *m) {
+    if (m) HeapFree(GetProcessHeap(), 0, m->block);
 }
 
 #endif

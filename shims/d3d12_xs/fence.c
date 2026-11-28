@@ -108,7 +108,7 @@ static ULONG WINAPI fence_release(void *obj) {
     SetEvent(wake);
     ID3D12Fence_Release(real);
     VirtualFree((void *)f->value, 0, MEM_RELEASE);
-    VirtualFree(m, 0, MEM_RELEASE);
+    vs_xobj_free(m);
     return 0;
 }
 
