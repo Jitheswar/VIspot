@@ -4,6 +4,7 @@
 #include "vispot_shim.h"
 #include <d3d12.h>
 #include <nmmintrin.h>
+#include <stdlib.h>
 #include "d3d12_xs_internal.h"
 #include "vs_texture_write.h"
 
@@ -210,6 +211,7 @@ fail:
                         desc->Format, desc->Layout, (unsigned long)hr);
 }
 
+static volatile LONG64 released_textures;
 BOOL tex_release_placement(ID3D12Resource *res, ULONG refs, BOOL staging) {
     placed_texture **link = &textures;
     while (*link && (*link)->image != res) link = &(*link)->next;
@@ -221,6 +223,7 @@ BOOL tex_release_placement(ID3D12Resource *res, ULONG refs, BOOL staging) {
         return t->inactive;
     }
     *link = t->next;
+    InterlockedIncrement64(&released_textures);
     watch_region *watch = t->watch;
     if (watch && !--watch->refs) {
         watch_region **wlink = &watches;
@@ -781,8 +784,49 @@ void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT c
     release_stages(stages);
 }
 
+typedef struct { uintptr_t va, end; size_t age; } span_ent;
+static int span_cmp(const void *a, const void *b) {
+    const span_ent *x = a, *y = b;
+    return x->va < y->va ? -1 : x->va > y->va;
+}
 void tex_report(void) {
     tex_collect();
+    /* Live tracked textures, their title-layout bytes, and how many sit under
+     * a newer live texture's memory (memory the title recycled without
+     * releasing the older resource). */
+    {
+        tex_lock();
+        size_t n = 0;
+        uint64_t live_bytes = 0;
+        for (placed_texture *t = textures; t; t = t->next) n++, live_bytes += t->size;
+        span_ent *v = n ? HeapAlloc(GetProcessHeap(), 0, n * sizeof *v) : NULL;
+        size_t k = 0;
+        if (v)
+            for (placed_texture *t = textures; t; t = t->next, k++) v[k] = (span_ent){t->va, t->va + t->size, k};
+        tex_unlock();
+        size_t shadowed = 0;
+        uint64_t shadowed_bytes = 0;
+        if (v) {
+            qsort(v, n, sizeof *v, span_cmp);
+            size_t reach = 0; /* index of the entry reaching furthest so far */
+            for (size_t i = 1; i < n; i++) {
+                if (v[i].va < v[reach].end) { /* overlap: the older one (larger age) is shadowed */
+                    span_ent *old = v[i].age > v[reach].age ? &v[i] : &v[reach];
+                    if (old->age != (size_t)-1) {
+                        shadowed++;
+                        shadowed_bytes += old->end - old->va;
+                        old->age = (size_t)-1;
+                    }
+                }
+                if (v[i].end > v[reach].end) reach = i;
+            }
+            HeapFree(GetProcessHeap(), 0, v);
+        }
+        vs_log("d3d12_xs: textures live=%zu (%.0f MiB title layout), released=%lld, shadowed by newer placements=%zu "
+               "(%.0f MiB)", n, live_bytes / 1048576.0, (long long)released_textures, shadowed,
+               shadowed_bytes / 1048576.0);
+        mem_log_budget();
+    }
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
     tex_lock();

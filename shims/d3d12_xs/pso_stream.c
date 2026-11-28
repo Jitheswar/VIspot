@@ -559,11 +559,30 @@ static void mesh_job_queue(mesh_job *j) {
         vs_log("d3d12_xs: mesh PSO #%ld deferred to the compile workers (MS %zu B, PS %zu B; %ld queued)", (long)k,
                j->size[0], j->size[1], (long)n);
 }
+/* The backend compiler's memory grows with the module: each giant (> 1 MiB of
+ * translated stages) compile held hundreds of MiB of native heap. Eight in
+ * parallel pushed the 15 GB host into NVRM out-of-memory during story
+ * loading, so at most VISPOT_MESH_GIANT_COMPILES (default 2) run at once;
+ * ordinary pipelines are not limited. */
+static HANDLE giant_slots;
+static BOOL CALLBACK giant_init(INIT_ONCE *o, void *p, void **c) {
+    char e[8];
+    DWORD n = GetEnvironmentVariableA("VISPOT_MESH_GIANT_COMPILES", e, sizeof e);
+    LONG k = n && n < sizeof e ? atol(e) : 2;
+    if (k < 1) k = 1;
+    giant_slots = CreateSemaphoreA(NULL, k, k, NULL);
+    return TRUE;
+}
 static void mesh_job_run(mesh_job *j) {
     ID3D12PipelineState *pso = NULL;
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, giant_init, NULL, NULL);
+    BOOL giant = j->size[0] + j->size[1] > (1u << 20) && giant_slots;
+    if (giant) WaitForSingleObject(giant_slots, INFINITE);
     int slot = mesh_begin(&j->g.VS, &j->g.PS);
     HRESULT hr = create_cached(j->device, &j->g, TRUE, &pso);
     mesh_end(slot);
+    if (giant) ReleaseSemaphore(giant_slots, 1, NULL);
     if (SUCCEEDED(hr) && j->hybrid.root) {
         hr = ID3D12PipelineState_SetPrivateDataInterface(pso, &hybrid_root_key, (IUnknown *)j->hybrid.root);
         if (SUCCEEDED(hr)) hr = ID3D12PipelineState_SetPrivateData(pso, &hybrid_data_key, sizeof j->hybrid, &j->hybrid);

@@ -17,6 +17,7 @@
 #define COBJMACROS
 #include "vispot_shim.h"
 #include <d3d12.h>
+#include <dxgi1_4.h>
 #include "d3d12_xs_internal.h"
 
 #define PG ((uint64_t)64 * 1024)
@@ -64,6 +65,8 @@ static unsigned nranges;
 static void *dev13;
 static PFN_MappedRun mapped_run;
 static PFN_ContigRun contig_run;
+typedef BOOL(WINAPI *PFN_ClassOf)(const void *, uint32_t *, uint64_t *);
+static PFN_ClassOf class_of;
 static ID3D12Device *mem_device;
 
 void mem_init(void *real_device) {
@@ -73,6 +76,7 @@ void mem_init(void *real_device) {
     HMODULE x = GetModuleHandleA("xmem.dll");
     mapped_run = x ? (PFN_MappedRun)(void *)GetProcAddress(x, "VispotXMemMappedRun") : NULL;
     contig_run = x ? (PFN_ContigRun)(void *)GetProcAddress(x, "VispotXMemContigRun") : NULL;
+    class_of = x ? (PFN_ClassOf)(void *)GetProcAddress(x, "VispotXMemClassOf") : NULL;
     ranges = VirtualAlloc(NULL, MAX_RANGES * sizeof(range_ent), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 }
 
@@ -162,6 +166,19 @@ static void verify_alias(ID3D12Resource *buf, uint64_t buf_off, const uint8_t *c
 /* Physical memory backed by consecutive pages of one xmem chunk: the chunk's
  * permanent whole view is imported once (never re-imported as the title maps
  * more pages, so no overlapping or growing imports). Caller holds lock. */
+/* VISPOT_IMPORT_GRANULE: alignment of imported spans (default 2 MiB; 0 =
+ * whole runs/chunks). A host import pins every page it covers. */
+static uint64_t import_granule(void) {
+    static int64_t granule = -1;
+    if (granule < 0) {
+        char v[24];
+        DWORD n = GetEnvironmentVariableA("VISPOT_IMPORT_GRANULE", v, sizeof v);
+        int64_t g = n && n < sizeof v ? _atoi64(v) : 2 << 20;
+        granule = g > 0 && (g & (g - 1)) ? 2 << 20 : g; /* a power of two, or 0 */
+    }
+    return (uint64_t)granule;
+}
+
 static int chunk_heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
     void *view = NULL, *run_va = NULL;
     uint64_t bytes = 0, run_len = 0, run_off = 0;
@@ -174,37 +191,94 @@ static int chunk_heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
                    (void *)va, (unsigned long long)size, run_va, (unsigned long long)run_len, (long)n);
         return 0;
     }
+    /* Chunk offset of va; import only the granule-aligned span around the
+     * request (pages the title never touched stay unpinned). */
+    uint64_t off = run_off + (uint64_t)(va - (const uint8_t *)run_va), g = import_granule();
+    uint64_t lo = g ? off & ~(g - 1) : 0, hi = g ? (off + size + g - 1) & ~(g - 1) : bytes;
+    if (hi > bytes) hi = bytes;
+    uint8_t *need = (uint8_t *)view + off;
     heap_ent *h = NULL;
     for (unsigned i = 0; i < nheaps && !h; i++)
-        if (heaps[i].chunk && heaps[i].base == view) h = &heaps[i];
+        if (heaps[i].chunk && need >= heaps[i].base && need + size <= heaps[i].base + heaps[i].size) h = &heaps[i];
     if (!h) {
         if (nheaps >= MAX_HEAPS) return 0;
-        ID3D12Heap *heap = open_heap(view, bytes);
+        ID3D12Heap *heap = open_heap((uint8_t *)view + lo, hi - lo);
         if (!heap) return 0;
-        heaps[nheaps] = (heap_ent){.base = view, .size = bytes, .heap = heap, .chunk = 1};
+        heaps[nheaps] = (heap_ent){.base = (uint8_t *)view + lo, .size = hi - lo, .heap = heap, .chunk = 1};
         h = &heaps[nheaps++];
-        vs_log("d3d12_xs: imported physical chunk view %p+%#llx as heap %p", view, (unsigned long long)bytes,
-               (void *)heap);
+        static volatile LONG imports;
+        LONG k = InterlockedIncrement(&imports);
+        if (vs_should_log(k))
+            vs_log("d3d12_xs: imported physical chunk span %p+%#llx (chunk %p) as heap %p #%ld", h->base,
+                   (unsigned long long)h->size, view, (void *)heap, (long)k);
     }
-    *loc = (heap_loc){h, (uint64_t)(uintptr_t)run_va - run_off, (uint64_t)(uintptr_t)run_va, run_len};
+    /* Heap offset 0 = chunk offset h0; the VA run part the heap covers. */
+    uint64_t h0 = (uint64_t)(h->base - (uint8_t *)view), h1 = h0 + h->size;
+    uint64_t c0 = run_off > h0 ? run_off : h0, c1 = run_off + run_len < h1 ? run_off + run_len : h1;
+    *loc = (heap_loc){h, (uint64_t)(uintptr_t)va - (off - h0), (uint64_t)(uintptr_t)run_va + (c0 - run_off), c1 - c0};
     return 1;
 }
 
 /* Heap covering [va, va+size) of title memory; caller holds lock. */
 static heap_ent *heap_for_va(const uint8_t *va, uint64_t size);
+static _Thread_local const char *heap_why; /* why heap_for failed (logged by callers) */
 static int heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
+    heap_why = "no ID3D12Device13";
     if (!dev13) return 0;
-    /* Pages mapped by the queue page-mapping update alias the streaming pool;
-     * importing them as backend host memory makes the NVIDIA driver fault
-     * (integer divide by zero). Keep the pre-mapping behaviour there. */
-    if ((uint64_t)(uintptr_t)va >= page_view_lo && (uint64_t)(uintptr_t)va < page_view_hi) return 0;
     static int chunks = -1;
     if (chunks < 0) {
         char v[8];
         DWORD n = GetEnvironmentVariableA("VISPOT_IMPORT_PHYS_CHUNKS", v, sizeof v);
         chunks = !(n && n < sizeof v && v[0] == '0');
     }
+    /* Physical memory places through the backing chunk view, where each
+     * physical page appears once, so pages aliased by the queue page-mapping
+     * update need no special case there. */
     if (chunks && chunk_heap_for(va, size, loc)) return 1;
+    /* Importing aliased VA ranges (the same physical page at several VAs in
+     * one import) made the NVIDIA driver fault (integer divide by zero): VA
+     * imports keep away from the alias range. Refusing ordinary buffers in
+     * that whole reservation range had made the title's buffer creation fail
+     * and crash in its error path (game+0x6eb3f2) during story loading. */
+    heap_why = "inside the queue page-mapping alias range";
+    if ((uint64_t)(uintptr_t)va >= page_view_lo && (uint64_t)(uintptr_t)va < page_view_hi) {
+        static volatile LONG why_logged;
+        if (InterlockedIncrement(&why_logged) <= 16) {
+            void *rb = NULL, *cv = NULL, *rv = NULL;
+            uint64_t rl = 0, cb = 0, rlen = 0, roff = 0;
+            BOOL mr = mapped_run && mapped_run(va, &rb, &rl);
+            BOOL cr = contig_run && contig_run(va, &cv, &cb, &rv, &rlen, &roff);
+            MEMORY_BASIC_INFORMATION mbi = {0};
+            VirtualQuery(va, &mbi, sizeof mbi);
+            vs_log("d3d12_xs: %p+%#llx in the alias range: mapped run %d (%p+%#llx), contig run %d (%p+%#llx), "
+                   "state %#lx type %#lx prot %#lx alloc base %p", (void *)va, (unsigned long long)size, mr, rb,
+                   (unsigned long long)rl, cr, rv, (unsigned long long)rlen, (unsigned long)mbi.State,
+                   (unsigned long)mbi.Type, (unsigned long)mbi.Protect, mbi.AllocationBase);
+        }
+        return 0;
+    }
+    /* Memory classes (xmem) of ordinary committed allocations: GPU imports
+     * only of graphics memory. CPU-only ranges (no PAGE_GRAPHICS_READONLY..
+     * EXECUTE_READWRITE access bits) are never read by the console GPU; a
+     * lookup there is a misread descriptor, so nothing is pinned for it.
+     * MEM_PHYSICAL reservations carry plain PAGE_READWRITE and get GPU pages
+     * mapped later, so mapped physical runs are exempt. */
+    void *run_base = NULL;
+    uint64_t run_len = 0;
+    if (class_of && !(mapped_run && mapped_run(va, &run_base, &run_len))) {
+        uint32_t prot = 0;
+        uint64_t attrs = 0;
+        if (class_of(va, &prot, &attrs) && !(prot & 0x1f000)) {
+            heap_why = "CPU-only memory (no PAGE_GRAPHICS access)";
+            static volatile LONG cpu_only;
+            LONG k = InterlockedIncrement(&cpu_only);
+            if (vs_should_log(k))
+                vs_log("d3d12_xs: no GPU import of CPU-only memory %p+%#llx (prot %#x) #%ld", (void *)va,
+                       (unsigned long long)size, prot, (long)k);
+            return 0;
+        }
+    }
+    heap_why = "VA import failed (see earlier lines)";
     heap_ent *h = heap_for_va(va, size);
     if (!h) return 0;
     *loc = (heap_loc){h, (uint64_t)(uintptr_t)h->base, (uint64_t)(uintptr_t)h->base, h->size};
@@ -215,7 +289,10 @@ static int heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
 static heap_ent *heap_for_va(const uint8_t *va, uint64_t size) {
     for (unsigned i = 0; i < nheaps; i++)
         if (!heaps[i].chunk && va >= heaps[i].base && va + size <= heaps[i].base + heaps[i].size) return &heaps[i];
-    if (nheaps >= MAX_HEAPS) return NULL;
+    if (nheaps >= MAX_HEAPS) {
+        heap_why = "heap table full";
+        return NULL;
+    }
     void *base = NULL;
     uint64_t len = 0;
     if (!(mapped_run && mapped_run(va, &base, &len))) {
@@ -228,7 +305,10 @@ static heap_ent *heap_for_va(const uint8_t *va, uint64_t size) {
          * analysis/native-pso.md). VISPOT_IMPORT_WHOLE_ALLOCATION=0 restores
          * the per-query start. */
         MEMORY_BASIC_INFORMATION mbi;
-        if (!VirtualQuery(va, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return NULL;
+        if (!VirtualQuery(va, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) {
+            heap_why = "memory neither a mapped physical run nor committed";
+            return NULL;
+        }
         base = mbi.BaseAddress;
         len = mbi.RegionSize;
         static int whole = -1;
@@ -260,6 +340,21 @@ static heap_ent *heap_for_va(const uint8_t *va, uint64_t size) {
         vs_log("d3d12_xs: resource %p+%#llx exceeds mapped run %p+%#llx", (void *)va,
                (unsigned long long)size, base, (unsigned long long)len);
         return NULL;
+    }
+    /* Import only the VISPOT_IMPORT_GRANULE-aligned span (default 2 MiB; 0 =
+     * the whole run) around the request. A host import pins every page it
+     * covers: whole 1-2 GB allocations, which mostly hold texture source data
+     * that the GPU never reads from title memory, pinned about 4 GB and drove
+     * the 15 GB machine into NVRM out-of-memory during story loading. */
+    uint64_t granule = import_granule();
+    if (granule > 0) {
+        uintptr_t g = (uintptr_t)granule;
+        uint8_t *lo = (uint8_t *)((uintptr_t)va & ~(g - 1));
+        uint8_t *hi = (uint8_t *)(((uintptr_t)va + size + g - 1) & ~(g - 1));
+        if (lo < (uint8_t *)base) lo = base;
+        if (hi > (uint8_t *)base + len) hi = (uint8_t *)base + len;
+        base = lo;
+        len = (uint64_t)(hi - lo);
     }
     ID3D12Heap *h = open_heap(base, len);
     if (!h) {
@@ -542,7 +637,16 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
     AcquireSRWLockExclusive(&lock);
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         heap_loc loc;
-        if (!heap_for((const uint8_t *)va, d.Width, &loc)) { hr = E_OUTOFMEMORY; goto out; }
+        if (!heap_for((const uint8_t *)va, d.Width, &loc)) {
+            hr = E_OUTOFMEMORY;
+            static volatile LONG fails;
+            LONG k = InterlockedIncrement(&fails);
+            if (k <= 32 || vs_should_log(k))
+                vs_log("d3d12_xs: CreatePlacedResourceX buffer va=%#llx size=%#llx FAILED #%ld: %s (alias range %#llx..%#llx)",
+                       (unsigned long long)va, (unsigned long long)d.Width, (long)k, heap_why,
+                       (unsigned long long)page_view_lo, (unsigned long long)page_view_hi);
+            goto out;
+        }
         heap_ent *h = loc.h;
         d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
         d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -877,6 +981,43 @@ D3D12_RESOURCE_ALLOCATION_INFO *WINAPI dev_get_alloc_info1(D3D12_RESOURCE_ALLOCA
     ret->SizeInBytes = offset;
     ret->Alignment = align;
     return ret;
+}
+
+/* Video/system memory use against the driver budget (DXVK dxgi reports
+ * VK_EXT_memory_budget), plus pinned host imports, for the periodic stats. */
+void mem_log_budget(void) {
+    static IDXGIAdapter3 *adapter;
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        HMODULE dxgi = LoadLibraryA("dxgi.dll");
+        HRESULT(WINAPI *create)(REFIID, void **) =
+            dxgi ? (void *)GetProcAddress(dxgi, "CreateDXGIFactory1") : NULL;
+        IDXGIFactory4 *f = NULL;
+        if (create && SUCCEEDED(create(&IID_IDXGIFactory4, (void **)&f)) && mem_device) {
+            LUID luid;
+            mem_device->lpVtbl->GetAdapterLuid(mem_device, &luid);
+            IDXGIFactory4_EnumAdapterByLuid(f, luid, &IID_IDXGIAdapter3, (void **)&adapter);
+            IDXGIFactory4_Release(f);
+        }
+    }
+    uint64_t pinned = 0;
+    AcquireSRWLockShared(&lock);
+    for (unsigned i = 0; i < nheaps; i++) pinned += heaps[i].size;
+    unsigned n = nheaps;
+    ReleaseSRWLockShared(&lock);
+    DXGI_QUERY_VIDEO_MEMORY_INFO local = {0}, nonlocal = {0};
+    if (adapter) {
+        IDXGIAdapter3_QueryVideoMemoryInfo(adapter, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local);
+        IDXGIAdapter3_QueryVideoMemoryInfo(adapter, 0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal);
+    }
+    static uint64_t peak_local, peak_nonlocal;
+    if (local.CurrentUsage > peak_local) peak_local = local.CurrentUsage;
+    if (nonlocal.CurrentUsage > peak_nonlocal) peak_nonlocal = nonlocal.CurrentUsage;
+    vs_log("d3d12_xs: memory: VRAM %.0f/%.0f MiB (peak %.0f), system %.0f/%.0f MiB (peak %.0f), host imports %u = %.0f MiB",
+           local.CurrentUsage / 1048576.0, local.Budget / 1048576.0, peak_local / 1048576.0,
+           nonlocal.CurrentUsage / 1048576.0, nonlocal.Budget / 1048576.0, peak_nonlocal / 1048576.0, n,
+           pinned / 1048576.0);
 }
 
 /* Byte shift of a placed buffer's backend start (0 for all other resources). */

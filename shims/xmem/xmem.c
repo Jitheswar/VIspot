@@ -129,6 +129,40 @@ static uint32_t sanitize_protect(uint32_t protect) {
  * 0x22004 = PAGE_READWRITE | GRAPHICS_READWRITE(0x2000) | GRAPHICS_COHERENT(0x20000). */
 static void watch_alloc(void *p);
 
+/* Memory class of every XMemVirtualAlloc range (protection incl.
+ * PAGE_GRAPHICS_* bits, attributes), for d3d12_xs's import policy: GPU
+ * imports only of graphics memory (analysis/production-optimization.md).
+ * Newest record wins for reused addresses. */
+#define MAX_CLASSES 8192
+static struct { uintptr_t base, end; uint32_t prot; uint64_t attrs; } classes[MAX_CLASSES];
+static LONG nclasses;
+static SRWLOCK class_lock = SRWLOCK_INIT;
+static void record_class(void *p, uint64_t size, uint32_t prot, uint64_t attrs) {
+    if (!p || !size) return;
+    AcquireSRWLockExclusive(&class_lock);
+    if (nclasses < MAX_CLASSES) {
+        classes[nclasses] = (typeof(classes[0])){(uintptr_t)p, (uintptr_t)p + (uintptr_t)size, prot, attrs};
+        nclasses++;
+    }
+    ReleaseSRWLockExclusive(&class_lock);
+}
+
+/* VIspot-internal export for d3d12_xs: protection and attributes of the
+ * XMemVirtualAlloc range holding va (FALSE when va is not in one). */
+__declspec(dllexport) BOOL VispotXMemClassOf(const void *va, uint32_t *prot, uint64_t *attrs) {
+    BOOL found = FALSE;
+    AcquireSRWLockShared(&class_lock);
+    for (LONG i = nclasses - 1; i >= 0; i--)
+        if ((uintptr_t)va >= classes[i].base && (uintptr_t)va < classes[i].end) {
+            if (prot) *prot = classes[i].prot;
+            if (attrs) *attrs = classes[i].attrs;
+            found = TRUE;
+            break;
+        }
+    ReleaseSRWLockShared(&class_lock);
+    return found;
+}
+
 __declspec(dllexport) void *XMemVirtualAlloc(void *addr, uint64_t size, uint32_t type,
                                              uint64_t attrs, uint32_t protect) {
     static volatile LONG calls;
@@ -154,6 +188,7 @@ __declspec(dllexport) void *XMemVirtualAlloc(void *addr, uint64_t size, uint32_t
                 "(placeholder)", addr, (unsigned long long)size, type,
                 (unsigned long long)attrs, protect, p);
         watch_alloc(p);
+        record_class(p, size, protect, attrs);
         return p;
     }
     uint32_t t = type & (MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN);
@@ -167,6 +202,7 @@ __declspec(dllexport) void *XMemVirtualAlloc(void *addr, uint64_t size, uint32_t
     (void)calls; VS_INFO("xmem: XMemVirtualAlloc(%p, %#llx, type=%#x, attrs=%#llx, prot=%#x) -> %p (err=%lu)",
                          addr, (unsigned long long)size, type, (unsigned long long)attrs, protect, p, p ? 0ul : GetLastError());
     watch_alloc(p);
+    record_class(p, size, protect, attrs);
     return p;
 }
 
