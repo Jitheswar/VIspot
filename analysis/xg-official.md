@@ -104,3 +104,26 @@ runs of the same configuration. It is the title's UI flow, not a layout
 difference. The Series X fringing appeared only in the clean-room run of this one
 pair. 1768ea6, landed afterwards, attributes intro fringing to Bink video-plane
 rescans, so this pair does not prove a layout cause.
+
+## Detile fast path (performance)
+
+Official CopyFromSubresource works per texel. With it on every streamed
+upload, Series S fell from 33 ms to 235-350 ms per frame after about 2,600
+submissions (parent runs sdef1-4). Layout decisions still come from the official
+library. On its first detile, each official computer builds a clean-room
+(AddrLib) twin with the official swizzle mode. The twin is used only if it
+reproduces the official layout: a single data plane at offset 0, no depth/MSAA/3D,
+an AddrLib block-copy mode (no VAR, valid equation), equal slice stride, equal
+mip offsets and extents, and equal sampled texel addresses (5x4 points, first
+and last array slice, every mip). The detile then uses AddrLib's block copy;
+anything else stays on the official CopyFromSubresource. The
+`d3d12_xs: texture images=...` line now ends with
+`detile-ms=<interval> (interval) <total> (total)`.
+
+Series S, default, 320 s with 19 scripted A presses:
+- 529 images, 2045 uploads, 3163 subresources.
+- Detile: 625 ms in total, at most 149 ms per 240-submission interval during
+  the streaming burst.
+- Frames: 33.3 ms, apart from a single 211 ms interval during the burst; no
+  fault.
+- Only 3D volumes took the official path.

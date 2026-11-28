@@ -77,6 +77,7 @@ static vs_texture_io *storage_writes;
 static BYTE *snapshot;
 static SIZE_T snapshot_size;
 static uint64_t images, uploads, subresources, bytes, submissions, read_bytes, upload_ticks, max_ticks;
+static uint64_t detile_ticks, detile_reported; /* time inside xg_xs detile (all, last report) */
 static const GUID tracking_id = {0x84996913, 0x12ab, 0x4eb9, {0x83, 0x30, 0x60, 0x1d, 0xf4, 0xa9, 0x83, 0x96}};
 
 typedef HRESULT (WINAPI *create_computer_fn)(const D3D12_RESOURCE_DESC *, VispotXGComputer **);
@@ -531,8 +532,12 @@ static staging *stage_texture(placed_texture *t) {
             texture_subresource *sub = &t->sub[job->index];
             UINT64 offset = job->footprint.Offset;
             SIZE_T pitch = job->footprint.Footprint.RowPitch;
+            LARGE_INTEGER detile_start, detile_end;
+            QueryPerformanceCounter(&detile_start);
             hr = detile(t->computer, 0, job->index, snapshot, t->size, map + offset, total - offset,
                         pitch, pitch * job->rows);
+            QueryPerformanceCounter(&detile_end);
+            detile_ticks += detile_end.QuadPart - detile_start.QuadPart;
             if (SUCCEEDED(hr)) {
                 /* A write to one mip tail member can also dirty every
                  * sibling's tiled span. Preserve GPU writes to siblings
@@ -783,10 +788,13 @@ void tex_report(void) {
     tex_lock();
     if (submissions)
         vs_log("d3d12_xs: texture images=%llu uploads=%llu subresources=%llu bytes=%llu submissions=%llu "
-               "snapshot-bytes=%llu prep-mean=%.3fms prep-max=%.3fms",
+               "snapshot-bytes=%llu prep-mean=%.3fms prep-max=%.3fms detile-ms=%.1f (interval) %.1f (total)",
                (unsigned long long)images, (unsigned long long)uploads,
                (unsigned long long)subresources, (unsigned long long)bytes,
                (unsigned long long)submissions, (unsigned long long)read_bytes,
-               1000.0 * upload_ticks / frequency.QuadPart / submissions, 1000.0 * max_ticks / frequency.QuadPart);
+               1000.0 * upload_ticks / frequency.QuadPart / submissions, 1000.0 * max_ticks / frequency.QuadPart,
+               1000.0 * (detile_ticks - detile_reported) / frequency.QuadPart,
+               1000.0 * detile_ticks / frequency.QuadPart);
+    detile_reported = detile_ticks;
     tex_unlock();
 }

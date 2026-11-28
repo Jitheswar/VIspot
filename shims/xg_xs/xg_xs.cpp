@@ -683,6 +683,12 @@ struct OfficialComputer : VispotXGComputer {
     UINT data_plane[XG_MAX_PLANES], data_planes;
     uint64_t block_bytes[XG_MAX_PLANES]; // swizzle block per official plane (0: linear/unknown)
     bool metadata, depth_stencil;
+    // Detile fast path: a clean-room (AddrLib) twin with the official
+    // swizzle mode, used only after its layout is verified against this
+    // computer (first detile). Official CopyFromSubresource is per texel.
+    INIT_ONCE fast_once;
+    CleanComputer *shadow;
+    D3D12_RESOURCE_DESC desc;
     XgResourceLayout layout;
 };
 
@@ -692,6 +698,7 @@ ULONG o_release(OfficialComputer *c) {
     const LONG refs = InterlockedDecrement(&c->refs);
     if (!refs) {
         c->xg->Release();
+        if (c->shadow) release(c->shadow);
         HeapFree(GetProcessHeap(), 0, c);
     }
     return refs;
@@ -781,6 +788,8 @@ HRESULT official_computer(const D3D12_RESOURCE_DESC &desc, OfficialComputer **ou
     c->vtbl = official_vtable;
     c->refs = 1;
     c->xg = xg;
+    c->desc = desc;
+    InitOnceInitialize(&c->fast_once);
     hr = xg->GetResourceLayout(&c->layout);
     if (FAILED(hr) || c->layout.planes > XG_MAX_PLANES || !c->layout.mips || c->layout.mips > XG_MAX_MIPS) {
         o_release(c);
@@ -858,9 +867,72 @@ BOOL o_touches(const OfficialComputer *c, UINT subresource, uint64_t begin, uint
     return FALSE;
 }
 
+bool block_copy_mode(const CleanComputer *c) {
+    const UINT mode = c->input.swizzleMode;
+    const bool linear = mode == ADDR_SW_LINEAR || mode == ADDR_SW_LINEAR_GENERAL;
+    const bool var = (mode >= 12 && mode <= 15) || (mode >= 28 && mode <= 31);
+    return !is_volume(c) && c->input.numSamples == 1 &&
+           (linear || (!var && c->surface.equationIndex != ADDR_INVALID_EQUATION_INDEX));
+}
+
+// Builds and verifies the clean-room twin; leaves c->shadow null when the
+// official layout cannot be reproduced exactly.
+BOOL CALLBACK build_shadow(PINIT_ONCE, PVOID param, PVOID *) {
+    auto *c = static_cast<OfficialComputer *>(param);
+    static volatile LONG fast, slow;
+    const auto give_up = [&](const char *why, CleanComputer *twin) {
+        if (twin) release(twin);
+        VS_LOG_ONCE_PER_POW2(slow, "xg_xs: detile via official CopyFromSubresource (%s) fmt=%u %llux%u "
+                             "layout=%#x [%ld slow, %ld fast]", why, c->desc.Format,
+                             static_cast<unsigned long long>(c->desc.Width), c->desc.Height, c->desc.Layout,
+                             static_cast<long>(slow), static_cast<long>(fast));
+        return TRUE;
+    };
+    if (c->data_planes != 1 || c->depth_stencil) return give_up("planes", nullptr);
+    const UINT index = c->data_plane[0];
+    const XgPlaneLayout &plane = c->layout.plane[index];
+    if (plane.offset_bytes || plane.mip[0].samples > 1 || o_volume(c)) return give_up("plane shape", nullptr);
+    D3D12_RESOURCE_DESC desc = c->desc;
+    desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(XG_LAYOUT_SWIZZLED | plane.mip[0].swizzle_mode);
+    desc.MipLevels = static_cast<UINT16>(c->layout.mips);
+    CleanComputer *twin = nullptr;
+    if (FAILED(clean_create(desc, &twin))) return give_up("no clean layout", nullptr);
+    if (!block_copy_mode(twin)) return give_up("no block copy", twin);
+    if (twin->input.numMipLevels != c->layout.mips || twin->format.bytes != plane.bytes_per_element ||
+        twin->surface.sliceSize != plane.slice_bytes || twin->surface.surfSize > c->layout.size_bytes)
+        return give_up("surface mismatch", twin);
+    const UINT items = plane.mip[0].depth;
+    for (UINT m = 0; m < c->layout.mips; ++m) {
+        const XgMipLayout &level = plane.mip[m];
+        if (twin->mip[m].offset != level.offset_bytes || width_at(twin, m) != level.width ||
+            height_at(twin, m) != level.height)
+            return give_up("mip mismatch", twin);
+        const UINT w = level.width, h = level.height;
+        const UINT xs[] = {0, 1 % w, w / 3, w / 2, w - 1}, ys[] = {0, 1 % h, h / 2, h - 1};
+        const UINT zs[] = {0, items - 1};
+        for (UINT z : zs)
+            for (UINT y : ys)
+                for (UINT x : xs) {
+                    const uint64_t official = c->xg->GetTexelElementOffsetBytes(index, m, x, y, z, 0, nullptr);
+                    if (official != texel_offset(twin, 0, m, x, y, z, 0, nullptr))
+                        return give_up("texel mismatch", twin);
+                }
+    }
+    c->shadow = twin;
+    InterlockedIncrement(&fast);
+    return TRUE;
+}
+
 HRESULT o_detile(const OfficialComputer *c, UINT plane, UINT subresource, const void *src, size_t src_size,
                  void *dst, size_t dst_size, size_t row_pitch, size_t slice_pitch) {
     if (!src || !dst) return E_POINTER;
+    if (!plane && src_size >= c->layout.size_bytes) {
+        auto *mutable_c = const_cast<OfficialComputer *>(c);
+        InitOnceExecuteOnce(&mutable_c->fast_once, build_shadow, mutable_c, nullptr);
+        if (c->shadow)
+            return copy_subresource(c->shadow, 0, subresource, const_cast<void *>(src), src_size, dst, dst_size,
+                                    row_pitch, slice_pitch, true);
+    }
     if (plane >= c->data_planes) return E_INVALIDARG;
     const UINT index = c->data_plane[plane];
     const XgPlaneLayout &layout = c->layout.plane[index];
