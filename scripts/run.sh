@@ -51,9 +51,9 @@ if [ "$(cat "$WINEPREFIX/.vispot-init" 2>/dev/null)" != "$prefix_version" ]; the
   echo "$prefix_version" > "$WINEPREFIX/.vispot-init"
 fi
 # Console profile: the title's device-type probe (and our XSystemGetDeviceType)
-# reads OEM\ConsoleMode. VISPOT_CONSOLE=s (default): Xbox Series S (Lockhart,
+# reads OEM\ConsoleMode. VISPOT_CONSOLE=s: Xbox Series S (Lockhart,
 # 0x60), which presents a 1920x1080 game plane plus an interface plane.
-# VISPOT_CONSOLE=x: Series X (Anaconda, 0x64), one 3840x2160 plane. The value
+# VISPOT_CONSOLE=x (default for now): Series X (Anaconda, 0x64), one 3840x2160 plane. The value
 # is read from system.reg (no Wine start) and rewritten only when it differs.
 case "${VISPOT_CONSOLE:-x}" in
   s|S) console_mode=00000060 ;;
