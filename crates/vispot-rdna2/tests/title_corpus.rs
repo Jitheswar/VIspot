@@ -249,7 +249,7 @@ fn title_vs_ps_translate_and_validate() {
         &a.invalid[..a.invalid.len().min(5)]
     );
     // Coverage floors (raise as coverage grows; regressions fail).
-    assert!(pct(0) >= 88.0 && pct(1) >= 80.0, "coverage regression");
+    assert!(pct(0) >= 96.0 && pct(1) >= 80.0, "coverage regression");
 }
 
 /// Title compute shaders (DXIL kind 5, FSSM CS record): the same programs the
@@ -449,11 +449,15 @@ fn title_ms_translate_and_validate() {
         fail: BTreeMap<String, usize>,
     }
     let acc = Mutex::new(Acc::default());
+    // SPIR-V size: backend compile time grows with it (story loading had
+    // ~3 MB mesh modules that took the driver a minute each).
+    let words_total = std::sync::atomic::AtomicUsize::new(0);
+    let words_max = std::sync::atomic::AtomicUsize::new(0);
     let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     std::thread::scope(|sc| {
         for (t, chunk) in work.chunks(work.len().div_ceil(threads).max(1)).enumerate() {
-            let (acc, tmp) = (&acc, &tmp);
+            let (acc, tmp, words_total, words_max) = (&acc, &tmp, &words_total, &words_max);
             sc.spawn(move || {
                 for (j, dxbc) in chunk.iter().enumerate() {
                     let c = Container::parse(dxbc).unwrap();
@@ -473,6 +477,8 @@ fn title_ms_translate_and_validate() {
                         });
                     let r = r.map(|m| {
                         assert_eq!(m.stage, vispot_rdna2::spirv::ModuleStage::Mesh);
+                        words_total.fetch_add(m.words.len(), std::sync::atomic::Ordering::Relaxed);
+                        words_max.fetch_max(m.words.len(), std::sync::atomic::Ordering::Relaxed);
                         if !have_val {
                             return None;
                         }
@@ -530,11 +536,13 @@ fn title_ms_translate_and_validate() {
     let a = acc.into_inner().unwrap();
     let pct = 100.0 * a.ok as f64 / a.total.max(1) as f64;
     println!(
-        "MS {}/{} ({pct:.1}%) translated; spirv-val ok {} invalid {}",
+        "MS {}/{} ({pct:.1}%) translated; spirv-val ok {} invalid {}; SPIR-V {} words total, {} max",
         a.ok,
         a.total,
         a.valid,
-        a.invalid.len()
+        a.invalid.len(),
+        words_total.into_inner(),
+        words_max.into_inner()
     );
     let mut f: Vec<_> = a.fail.iter().collect();
     f.sort_by_key(|x| std::cmp::Reverse(*x.1));

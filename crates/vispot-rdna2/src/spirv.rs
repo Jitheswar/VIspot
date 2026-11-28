@@ -162,6 +162,14 @@ struct E<'a> {
     samplers: Vec<SamplerDesc>,
     cur: u32,
     cur_label: Word,
+    /// `active()` per half, for (block label, EXEC write generation): EXEC
+    /// only changes through `wr_s`, so within one block each half's lane bit
+    /// is computed once instead of per predicated write (wave64 alternates
+    /// halves per instruction).
+    active_cache: [Option<(Word, u32, Word)>; 2],
+    exec_gen: u32,
+    /// `sid + 32` (the high half's lane index), computed in the entry block.
+    lane_hi: Word,
     /// Register-file halves materialised per invocation (wave64 compute: 2).
     halves: usize,
     /// wave64 code run one lane per invocation (graphics): the high half of
@@ -415,6 +423,9 @@ impl<'a> E<'a> {
         if idx == sreg::NULL || self.narrow && (idx == sreg::EXEC_HI || idx == sreg::VCC_HI) {
             return Ok(());
         }
+        if idx == sreg::EXEC_LO || idx == sreg::EXEC_HI {
+            self.exec_gen = self.exec_gen.wrapping_add(1);
+        }
         self.st(self.s[idx as usize], val)
     }
 
@@ -428,8 +439,16 @@ impl<'a> E<'a> {
 
     /// Lane's EXEC bit for the current half.
     fn active(&mut self) -> R<Word> {
+        let key = (self.cur_label, self.exec_gen);
+        if let Some((l, g, w)) = self.active_cache[self.h & 1]
+            && (l, g) == key
+        {
+            return Ok(w);
+        }
         let e = self.rd_s(sreg::EXEC_LO + self.h as u8)?;
-        self.lane_bit(e)
+        let w = self.lane_bit(e)?;
+        self.active_cache[self.h & 1] = Some((key.0, key.1, w));
+        Ok(w)
     }
 
     /// Bit `sid` of `mask` (the lane's bit within the current 32-lane half).
@@ -1028,6 +1047,8 @@ impl<'a> E<'a> {
         self.h = h;
         self.lane = if h == 0 {
             self.sid
+        } else if self.lane_hi != 0 {
+            self.lane_hi
         } else {
             let c = self.u(32);
             self.bin(Op::IAdd, self.sid, c)?
@@ -1229,8 +1250,12 @@ impl<'a> E<'a> {
             // (around f16 conversions; SPIR-V rounding stays round-to-nearest)
             // and the scratch-setup registers 20/21. Neither changes translated
             // semantics; anything else is rejected.
+            // POPS_PACKER (25) selects the primitive-ordered pixel shading
+            // packer; Vulkan has no such ordering control without
+            // fragment-shader interlock, so the write is dropped (ordering of
+            // overlapping fragments' memory writes is then not guaranteed).
             return match simm & 0x3f {
-                1 | 20 | 21 => Ok(()),
+                1 | 20 | 21 | 25 => Ok(()),
                 _ => unsup(i, "s_setreg hardware register"),
             };
         }
@@ -3556,6 +3581,41 @@ impl<'a> E<'a> {
                 let r = self.bin(Op::BitwiseAnd, h, m)?;
                 wr!(r)
             }
+            "v_rsq_f16" | "v_sqrt_f16" => {
+                let a = s(self, 0)?;
+                let x = self.h2f(a, false)?;
+                let x = self.fmods(x, i.mods[0])?;
+                let r = if n == "v_rsq_f16" {
+                    self.ext(self.t.f32, GLOp::InverseSqrt, &[x])?
+                } else {
+                    self.ext(self.t.f32, GLOp::Sqrt, &[x])?
+                };
+                let h = self.f2h(r)?;
+                let m = self.u(0xffff);
+                let r = self.bin(Op::BitwiseAnd, h, m)?;
+                wr!(r)
+            }
+            // 16-bit shifts: D.u16 = S1.u16 shifted by S0[3:0]; the high half
+            // of the result is cleared (as for the other 16-bit results here).
+            "v_lshrrev_b16" | "v_lshlrev_b16" | "v_ashrrev_i16" => {
+                let sh = s(self, 0)?;
+                let x = s(self, 1)?;
+                let (m4, m16, z, c16) = (self.u(15), self.u(0xffff), self.u(0), self.u(16));
+                let sh = self.bin(Op::BitwiseAnd, sh, m4)?;
+                let r = match n {
+                    "v_lshrrev_b16" => {
+                        let lo = self.bin(Op::BitwiseAnd, x, m16)?;
+                        self.bin(Op::ShiftRightLogical, lo, sh)?
+                    }
+                    "v_lshlrev_b16" => self.bin(Op::ShiftLeftLogical, x, sh)?,
+                    _ => {
+                        let se = self.op(Op::BitFieldSExtract, self.t.u32, &[x, z, c16])?;
+                        self.op(Op::ShiftRightArithmetic, self.t.u32, &[se, sh])?
+                    }
+                };
+                let r = self.bin(Op::BitwiseAnd, r, m16)?;
+                wr!(r)
+            }
             "v_rcp_f16" => {
                 let a = s(self, 0)?;
                 let x = self.h2f(a, false)?;
@@ -3592,6 +3652,27 @@ impl<'a> E<'a> {
                 } else {
                     h
                 };
+                wr!(r)
+            }
+            // D.f16 = S0.f16 * S1.f16 + D.f16 (low halves; the result's high
+            // half is cleared, as for the other 16-bit VOP2 results here).
+            #[allow(clippy::needless_range_loop)]
+            "v_fmac_f16" => {
+                let Operand::Vreg { idx, .. } = i.dst[0] else {
+                    return unsup(i, "fmac_f16 dst");
+                };
+                let mut fs = vec![];
+                for k in 0..2 {
+                    let x = s(self, k)?;
+                    let v = self.h2f(x, false)?;
+                    fs.push(self.fmods(v, i.mods[k])?);
+                }
+                let d = self.rd_v(idx as u32)?;
+                let dv = self.h2f(d, false)?;
+                let r = self.ext(self.t.f32, GLOp::Fma, &[fs[0], fs[1], dv])?;
+                let h = self.f2h(r)?;
+                let m = self.u(0xffff);
+                let r = self.bin(Op::BitwiseAnd, h, m)?;
                 wr!(r)
             }
             "v_pack_b32_f16" => {
@@ -4567,6 +4648,9 @@ fn emit_impl<'a>(
         samplers: vec![],
         cur: 0,
         cur_label: 0,
+        active_cache: [None, None],
+        exec_gen: 0,
+        lane_hi: 0,
         halves,
         narrow: wave64 && graphics && !mesh,
         opts,
@@ -4599,6 +4683,10 @@ fn emit_impl<'a>(
     };
     e.sid = sid;
     e.lane = sid;
+    if e.wave64 {
+        let c = e.u(32);
+        e.lane_hi = e.bin(Op::IAdd, sid, c)?;
+    }
     let zero = e.u(0);
     for k in 0..128 {
         e.st(e.s[k], zero)?;

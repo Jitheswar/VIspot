@@ -2107,6 +2107,33 @@ impl Ctx<'_> {
                     let x = fmod(f16_to_f32(s(0) as u16), i.mods[0]);
                     vec![f32_to_f16(1.0 / x) as u32]
                 }
+                "v_rsq_f16" | "v_sqrt_f16" => {
+                    let x = fmod(f16_to_f32(s(0) as u16), i.mods[0]);
+                    let r = if n == "v_rsq_f16" {
+                        1.0 / x.sqrt()
+                    } else {
+                        x.sqrt()
+                    };
+                    vec![f32_to_f16(r) as u32]
+                }
+                "v_lshrrev_b16" | "v_lshlrev_b16" | "v_ashrrev_i16" => {
+                    let sh = s(0) & 15;
+                    let x = s(1);
+                    let r = match n {
+                        "v_lshrrev_b16" => (x & 0xffff) >> sh,
+                        "v_lshlrev_b16" => x << sh,
+                        _ => ((x as u16 as i16 as i32) >> sh) as u32,
+                    };
+                    vec![r & 0xffff]
+                }
+                "v_fmac_f16" => {
+                    let Operand::Vreg { idx, .. } = i.dst[0] else {
+                        return unsup(i, "fmac_f16");
+                    };
+                    let h = |k: usize| fmod(f16_to_f32(s(k) as u16), i.mods[k]);
+                    let d = f16_to_f32(w.v[idx as usize][l] as u16);
+                    vec![f32_to_f16(h(0).mul_add(h(1), d)) as u32]
+                }
                 "v_fma_f16" => {
                     let Extra::Valu { op_sel, .. } = i.extra else {
                         return unsup(i, "fma_f16");
