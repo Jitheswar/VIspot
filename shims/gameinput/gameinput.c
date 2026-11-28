@@ -178,32 +178,64 @@ static int reading_same(const gi_reading *a, const gi_reading *b) {
 /* Caller holds g_lock. Returns the device's newest reading after sampling
  * (no reference added), or NULL when the device is disconnected. */
 /* ---- scripted presses (automated runs) ----------------------------------
- * VISPOT_INPUT_SCRIPT="SECS:BUTTON[:MS],..." holds BUTTON on the virtual
- * keyboard-gamepad for MS milliseconds (default 200) starting SECS seconds
- * after gameinput.dll loads, e.g. "60:A,75:A,90:DDOWN:150". Lets test runs
- * drive menus without sending host input or touching window focus. */
-#define SCRIPT_MAX 64
+ * VISPOT_INPUT_SCRIPT is a comma-separated list of entries, relative to when
+ * gameinput.dll loads:
+ *   SECS:BUTTON[:MS]                       hold BUTTON for MS ms (default 200)
+ *   every:PERIOD:B1/B2/...:START:END[:MS]  press B1, B2, ... in turn every
+ *                                          PERIOD s from START to END s
+ * e.g. "60:A,75:A" or "every:4:A/DDOWN:55:1200:300". The repeating form drives
+ * menus whose timing varies between boots (loading speed differs), without
+ * host input or window-focus changes. Up to SCRIPT_MAX presses. */
+#define SCRIPT_MAX 4096
 static struct { uint64_t start_us, end_us; uint32_t button; } g_script[SCRIPT_MAX];
 static int g_script_n;
 static uint64_t g_load_us;
 
+static void script_add(double secs, unsigned ms, uint32_t bit) {
+    if (g_script_n >= SCRIPT_MAX || secs < 0) return;
+    uint64_t st = g_load_us + (uint64_t)(secs * 1e6);
+    g_script[g_script_n++] = (typeof(g_script[0])){st, st + (uint64_t)ms * 1000, bit};
+}
+
 static void script_load(void) {
-    char b[1024];
     g_load_us = now_us();
-    DWORD n = GetEnvironmentVariableA("VISPOT_INPUT_SCRIPT", b, sizeof b);
-    if (!n || n >= sizeof b) return;
-    for (char *e = strtok(b, ","); e && g_script_n < SCRIPT_MAX; e = strtok(NULL, ",")) {
+    DWORD n = GetEnvironmentVariableA("VISPOT_INPUT_SCRIPT", NULL, 0);
+    if (!n) return;
+    char *b = HeapAlloc(GetProcessHeap(), 0, n);
+    if (!b) return;
+    if (GetEnvironmentVariableA("VISPOT_INPUT_SCRIPT", b, n) != n - 1) { HeapFree(GetProcessHeap(), 0, b); return; }
+    char *save = NULL;
+    for (char *e = strtok_s(b, ",", &save); e; e = strtok_s(NULL, ",", &save)) {
+        if (!strncmp(e, "every:", 6)) {
+            double period = 0, from = 0, to = 0;
+            unsigned ms = 200;
+            char buttons[64] = {0};
+            int got = sscanf(e + 6, "%lf:%63[^:]:%lf:%lf:%u", &period, buttons, &from, &to, &ms);
+            uint32_t bits[16];
+            int nb = 0;
+            char *bsave = NULL;
+            for (char *t = strtok_s(buttons, "/", &bsave); t && nb < 16; t = strtok_s(NULL, "/", &bsave)) {
+                uint32_t bit = vs_keymap_button(t, strlen(t));
+                if (bit) bits[nb++] = bit;
+            }
+            if (got < 4 || period <= 0 || !nb || to < from) {
+                vs_log("gameinput: bad VISPOT_INPUT_SCRIPT entry '%s'", e);
+                continue;
+            }
+            int k = 0;
+            for (double t = from; t <= to && g_script_n < SCRIPT_MAX; t += period) script_add(t, ms, bits[k++ % nb]);
+            continue;
+        }
         char *c1 = strchr(e, ':');
         if (!c1) continue;
         char *c2 = strchr(c1 + 1, ':');
         size_t len = c2 ? (size_t)(c2 - c1 - 1) : strlen(c1 + 1);
         uint32_t bit = vs_keymap_button(c1 + 1, len);
         double secs = atof(e);
-        unsigned ms = c2 ? (unsigned)atoi(c2 + 1) : 200;
         if (!bit || secs < 0) { vs_log("gameinput: bad VISPOT_INPUT_SCRIPT entry '%s'", e); continue; }
-        uint64_t st = g_load_us + (uint64_t)(secs * 1e6);
-        g_script[g_script_n++] = (typeof(g_script[0])){st, st + (uint64_t)ms * 1000, bit};
+        script_add(secs, c2 ? (unsigned)atoi(c2 + 1) : 200, bit);
     }
+    HeapFree(GetProcessHeap(), 0, b);
     vs_log("gameinput: %d scripted presses loaded", g_script_n);
 }
 
