@@ -805,8 +805,11 @@ static void watch_alloc(void *p) {
     if (changed) arm_watch_all();
 }
 
+void vs_alloc_trace_init(void);
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
+        vs_alloc_trace_init();
         char v[4];
         DWORD n = GetEnvironmentVariableA("VISPOT_SKIP_INT3", v, sizeof v);
         if (!(n == 1 && v[0] == '0')) AddVectoredExceptionHandler(1, skip_int3);
