@@ -396,10 +396,20 @@ static int emulate_sse4a(CONTEXT *c, const uint8_t *ip) {
     return 1;
 }
 
+int amd_fast_enabled(void);
+int amd_fast_clzero(CONTEXT *c);
+int amd_fast_monitor(CONTEXT *c, int arm);
+
 static LONG CALLBACK emulate_amd(EXCEPTION_POINTERS *ep) {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT *c = ep->ContextRecord;
     const uint8_t *ip = (const uint8_t *)c->Rip;
+    if (ip[0] == 0x0f && ip[1] == 0x01 && ip[2] == 0xfc && amd_fast_enabled() && amd_fast_clzero(c)) { /* whole CLZERO loop (amd_fast.c) */
+        static volatile LONG loops;
+        LONG n = InterlockedIncrement(&loops);
+        if ((n & (n - 1)) == 0) vs_log("xmem: CLZERO loop fast path x%ld (last at %p)", n, (const void *)ip);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (ip[0] == 0x0f && ip[1] == 0x01 && ip[2] == 0xfc) { /* CLZERO */
         uint64_t *line = (uint64_t *)(uintptr_t)(c->Rax & ~(uint64_t)63);
         for (int i = 0; i < 8; i++) line[i] = 0;
@@ -410,10 +420,14 @@ static LONG CALLBACK emulate_amd(EXCEPTION_POINTERS *ep) {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (ip[0] == 0x0f && ip[1] == 0x01 && (ip[2] == 0xfa || ip[2] == 0xfb)) {
-        /* MONITORX (FA): arm nothing. MWAITX (FB): the title re-reads the monitored
-         * value right after, so yielding the CPU is a faithful wait. */
-        if (ip[2] == 0xfb) SwitchToThread();
-        c->Rip += 3;
+        /* Fast path (amd_fast.c): MONITORX (FA) arms the line at rax and MWAITX
+         * (FB) waits for it to change, bounded. Otherwise MONITORX arms nothing
+         * and MWAITX yields: the title re-reads the monitored value right after. */
+        if (amd_fast_enabled()) amd_fast_monitor(c, ip[2] == 0xfa);
+        else {
+            if (ip[2] == 0xfb) SwitchToThread();
+            c->Rip += 3;
+        }
         static volatile LONG mw;
         LONG n = InterlockedIncrement(&mw);
         if ((n & (n - 1)) == 0 && n >= 1024)

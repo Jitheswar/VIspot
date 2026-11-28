@@ -10,6 +10,7 @@
 #                slow pipeline compiles (stutter source)
 #   textures   - texture upload stats, detile time, BCPack decode failures
 #   memory     - VRAM and game RAM peaks (sampled), NVRM OOM events
+#   CPU        - CPU cores the game process keeps busy (user + system time)
 #   leaks      - VRAM/RAM growth rate over the 2nd half (must stay flat)
 #   smoothness - frame-time intervals (median / worst), presents per second
 #   picture    - screenshots every SHOT_EVERY s; fully black frames are flagged
@@ -28,11 +29,17 @@ start_iso=$(date '+%Y-%m-%d %H:%M:%S')
 # Resource sampler (bounded by the run's duration).
 (
   end=$((SECONDS + secs + 120))
-  echo "t,vram_mib,game_rss_mib" > "$out/mem.csv"
+  echo "t,vram_mib,game_rss_mib,game_cpu_s" > "$out/mem.csv"
+  tck=$(getconf CLK_TCK)
   while [ $SECONDS -lt $end ]; do
     v=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1)
     r=$(ps -eo rss,comm | awk '$2 ~ /^game_scarlett_m/ {s+=$1} END {print int(s/1024)}')
-    echo "$(( $(date +%s) - start_epoch )),${v:-0},${r:-0}" >> "$out/mem.csv"
+    # Cumulative CPU seconds (user + system) of the game process.
+    cpu=0
+    for p in $(pgrep '^game_scarlett_m'); do
+      cpu=$((cpu + $(awk '{print $14 + $15}' "/proc/$p/stat" 2>/dev/null || echo 0)))
+    done
+    echo "$(( $(date +%s) - start_epoch )),${v:-0},${r:-0},$((cpu / tck))" >> "$out/mem.csv"
     sleep 5
   done
 ) &

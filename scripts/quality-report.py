@@ -79,8 +79,8 @@ def grade(name, secs):
     if os.path.exists(f'{out}/mem.csv'):
         for line in open(f'{out}/mem.csv').readlines()[1:]:
             f = line.strip().split(',')
-            if len(f) == 3 and all(x.isdigit() for x in f):
-                mem.append(tuple(int(x) for x in f))
+            if len(f) >= 3 and all(x.isdigit() for x in f):
+                mem.append(tuple(int(x) for x in f) + (0,) * (4 - len(f)))
     vram = max((m[1] for m in mem), default=0)
     rss = max((m[2] for m in mem), default=0)
 
@@ -96,6 +96,18 @@ def grade(name, secs):
         return float(np.polyfit(x, y, 1)[0] * 60)
 
     vs, rs = slope(1), slope(2)
+    # Average CPU cores busy while the game ran (cumulative user+system time).
+    # The last stretch where the counter keeps rising (it resets when a
+    # process exits or starts).
+    cpu_pts = []
+    for m in mem:
+        if m[3] <= 0 or m[0] > secs - 15:
+            continue
+        if cpu_pts and m[3] < cpu_pts[-1][1]:
+            cpu_pts = []  # a previous run's process was still exiting
+        cpu_pts.append((m[0], m[3]))
+    cores = ((cpu_pts[-1][1] - cpu_pts[0][1]) / (cpu_pts[-1][0] - cpu_pts[0][0])
+             if len(cpu_pts) >= 2 and cpu_pts[-1][0] > cpu_pts[0][0] else None)
     fmt = lambda v: 'n/a' if v is None else f'{v:+.1f} MiB/min'
     leak_judged = vs is not None and rs is not None
     leak_ok = leak_judged and vs < 5.0 and rs < 5.0
@@ -134,6 +146,7 @@ def grade(name, secs):
         f'| Stability | access violations {faults}, other exceptions {excs}, killed {killed} | {v(faults == 0 and not killed)} |',
         f'| GPU memory | NVRM out-of-memory events {oom}; VRAM peak {vram} MiB of 6144 | {v(oom == 0)} |',
         f'| RAM | game RSS peak {rss} MiB | {v(0 < rss < 12000)} |',
+        f'| CPU | game process keeps {"n/a" if cores is None else f"{cores:.2f}"} cores busy on average (lower is better) | info |',
         f'| Leaks | growth over the 2nd half: VRAM {fmt(vs)}, RAM {fmt(rs)} (must stay < 5 MiB/min) | '
         f'{v(leak_ok) if leak_judged else "n/a (run too short)"} |',
         f'| Shaders | untranslated events {untrans}; pipeline compiles > 30 s {slow_pso} | {v(untrans == 0)} |',

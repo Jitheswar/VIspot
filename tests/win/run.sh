@@ -19,10 +19,13 @@ R="$root/scripts/run.sh --headless --timeout 90 --"
 run placeholder_probe 'PASS placeholder probe' $R "$t/placeholder_probe.exe"
 run xmem_phys 'PASS xmem physical pages' $R "$t/xmem_phys.exe"
 run xmem_sse4a 'PASS xmem sse4a' $R "$t/xmem_sse4a.exe"
+run xmem_amd 'PASS xmem amd' $R "$t/xmem_amd.exe"
+run xmem_amd_fast 'PASS xmem amd' env VISPOT_AMD_FAST=1 $R "$t/xmem_amd.exe"
 run d3d12_smoke 'PASS d3d12 smoke' $R "$t/d3d12_smoke.exe"
 run d3d12_smoke_xbox 'PASS title-ABI' $R "$t/d3d12_smoke.exe" --xbox
 # Next-submission upload semantics; the default rescan rotation (8) would defer it.
 run d3d12_texture_upload 'PASS D3D12.X tiled BC3 upload' env VISPOT_TEX_SCAN_PERIOD=1 $R "$t/d3d12_texture_upload.exe"
+run d3d12_import_placement 'PASS d3d12 import placement' $R "$t/d3d12_import_placement.exe"
 run xcrdapi_pages 'PASS XCRDAPI destination pages' $R "$t/xcrdapi_pages.exe"
 run xapu_opus 'PASS xapu opus' $R "$t/xapu_opus.exe"
 run d3d12_frame_events 'PASS D3D12.X frame events' $R "$t/d3d12_present.exe" --timing-only
