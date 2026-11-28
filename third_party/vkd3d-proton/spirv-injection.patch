@@ -267,3 +267,24 @@ index dcd283f..64d5eaa 100644
  bool shader_is_dxil(const void *dxbc, size_t dxbc_length);
  
  int shader_parse_input_signature(const void *dxbc, size_t dxbc_length,
+diff --git i/libs/vkd3d/memory.c w/libs/vkd3d/memory.c
+index 883e01c..4618d25 100644
+--- i/libs/vkd3d/memory.c
++++ w/libs/vkd3d/memory.c
+@@ -1242,8 +1242,14 @@ static HRESULT vkd3d_import_host_memory(struct d3d12_device *device, void *host_
+         FAILED(hr = vkd3d_try_allocate_device_memory(device, size,
+             type_flags, type_mask, &import_info, true, allocation)))
+     {
+-        if (FAILED(hr))
+-            WARN("Failed to import host memory, hr %#x.\n", (int)hr);
++        /* VIspot: the caller aliases title memory and cannot work with a
++         * fresh allocation that only pretends to be the host pointer (the GPU
++         * would read zeros). Report the failure so the caller can retry. */
++        if (FAILED(hr) && !VKD3D_CONFIG_FLAG_IS_SET(USE_HOST_IMPORT_FALLBACK))
++        {
++            ERR("Failed to import host memory %p (size %"PRIu64"), hr %#x.\n", host_address, size, (int)hr);
++            return hr;
++        }
+         /* If we failed, fall back to a host-visible allocation. Generally
+          * the app will access the memory thorugh the main host pointer,
+          * so it's fine. */

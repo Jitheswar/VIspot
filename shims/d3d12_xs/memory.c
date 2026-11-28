@@ -25,6 +25,7 @@
 
 typedef HRESULT(STDMETHODCALLTYPE *PFN_Open1)(void *, const void *, SIZE_T, REFIID, void **);
 typedef BOOL(WINAPI *PFN_MappedRun)(const void *, void **, uint64_t *);
+typedef BOOL(WINAPI *PFN_ContigRun)(const void *, void **, uint64_t *, void **, uint64_t *, uint64_t *);
 
 static const GUID IID_Device13_ = {0x14eecffc, 0x4df8, 0x40f7, {0xa1, 0x18, 0x5c, 0x81, 0x6f, 0x45, 0x69, 0x5e}};
 #define DEVICE13_OPEN_HEAP_FROM_ADDRESS1 81 /* ID3D12Device..Device13 vtable slot */
@@ -34,7 +35,14 @@ typedef struct {
     uint64_t size;
     ID3D12Heap *heap;
     ID3D12Resource *implicit;
+    int chunk; /* an xmem physical chunk's whole view (base is not a title VA) */
 } heap_ent;
+/* Where a title VA range lives in a heap: heap offset = va - va_base; the
+ * title VA run [run_va, run_va + run_len) maps contiguously from there. */
+typedef struct {
+    heap_ent *h;
+    uint64_t va_base, run_va, run_len;
+} heap_loc;
 typedef struct {
     uint64_t va, size, gpu;
     ID3D12Resource *res;
@@ -55,6 +63,7 @@ static range_ent *ranges; /* sorted by va */
 static unsigned nranges;
 static void *dev13;
 static PFN_MappedRun mapped_run;
+static PFN_ContigRun contig_run;
 static ID3D12Device *mem_device;
 
 void mem_init(void *real_device) {
@@ -63,18 +72,150 @@ void mem_init(void *real_device) {
         vs_log("d3d12_xs: backend lacks ID3D12Device13 (host-memory heaps unavailable)");
     HMODULE x = GetModuleHandleA("xmem.dll");
     mapped_run = x ? (PFN_MappedRun)(void *)GetProcAddress(x, "VispotXMemMappedRun") : NULL;
+    contig_run = x ? (PFN_ContigRun)(void *)GetProcAddress(x, "VispotXMemContigRun") : NULL;
     ranges = VirtualAlloc(NULL, MAX_RANGES * sizeof(range_ent), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 }
 
-/* Heap covering [va, va+size) imported from title memory; caller holds lock. */
-static heap_ent *heap_for(const uint8_t *va, uint64_t size) {
-    for (unsigned i = 0; i < nheaps; i++)
-        if (va >= heaps[i].base && va + size <= heaps[i].base + heaps[i].size) return &heaps[i];
-    if (!dev13 || nheaps >= MAX_HEAPS) return NULL;
+static ID3D12Heap *open_heap(void *base, uint64_t len) {
+    ID3D12Heap *h = NULL;
+    HRESULT hr = ((PFN_Open1)(*(void ***)dev13)[DEVICE13_OPEN_HEAP_FROM_ADDRESS1])(
+        dev13, base, (SIZE_T)len, &IID_ID3D12Heap, (void **)&h);
+    if (FAILED(hr)) {
+        /* The patched backend reports a failed host-pointer import instead of
+         * silently substituting fresh memory (which the GPU would read as
+         * zeros: the black-UI vertex ring). */
+        static volatile LONG fails;
+        LONG n = InterlockedIncrement(&fails);
+        if (n <= 16 || vs_should_log(n))
+            vs_log("d3d12_xs: OpenExistingHeapFromAddress1(%p, %#llx) failed %#lx #%ld", base, (unsigned long long)len,
+                   (unsigned long)hr, (long)n);
+        return NULL;
+    }
+    return h;
+}
+
+/* VISPOT_IMPORT_VERIFY=N: for the first N buffers placed in chunk heaps, copy
+ * up to 4 KiB through the new buffer on a private copy queue, wait, and
+ * compare with the CPU bytes at the same title VA. A mismatch means the GPU
+ * does not see the title's memory through the heap. Caller holds lock. */
+static void verify_alias(ID3D12Resource *buf, uint64_t buf_off, const uint8_t *cpu, uint64_t len, const char *what) {
+    static LONG budget = -1;
+    if (budget < 0) {
+        char v[16];
+        DWORD n = GetEnvironmentVariableA("VISPOT_IMPORT_VERIFY", v, sizeof v);
+        budget = n && n < sizeof v ? atoi(v) : 0;
+    }
+    if (budget <= 0 || !mem_device) return;
+    budget--;
+    static ID3D12CommandQueue *q;
+    static ID3D12CommandAllocator *a;
+    static ID3D12GraphicsCommandList *l;
+    static ID3D12Fence *f;
+    static ID3D12Resource *rb;
+    static uint64_t fv;
+    ID3D12Device *d = mem_device;
+    if (!q) {
+        D3D12_COMMAND_QUEUE_DESC qd = {.Type = D3D12_COMMAND_LIST_TYPE_COPY};
+        D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 4096, .Height = 1,
+                                  .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+                                  .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        if (FAILED(ID3D12Device_CreateCommandQueue(d, &qd, &IID_ID3D12CommandQueue, (void **)&q)) ||
+            FAILED(ID3D12Device_CreateCommandAllocator(d, D3D12_COMMAND_LIST_TYPE_COPY, &IID_ID3D12CommandAllocator,
+                                                       (void **)&a)) ||
+            FAILED(ID3D12Device_CreateCommandList(d, 0, D3D12_COMMAND_LIST_TYPE_COPY, a, NULL,
+                                                  &IID_ID3D12GraphicsCommandList, (void **)&l)) ||
+            FAILED(ID3D12Device_CreateFence(d, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&f)) ||
+            FAILED(ID3D12Device_CreateCommittedResource(d, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                        NULL, &IID_ID3D12Resource, (void **)&rb))) {
+            vs_log("d3d12_xs: import verify: copy queue setup failed");
+            budget = 0;
+            return;
+        }
+        ID3D12GraphicsCommandList_Close(l);
+    }
+    if (len > 4096) len = 4096;
+    ID3D12CommandAllocator_Reset(a);
+    ID3D12GraphicsCommandList_Reset(l, a, NULL);
+    ID3D12GraphicsCommandList_CopyBufferRegion(l, rb, 0, buf, buf_off, len);
+    ID3D12GraphicsCommandList_Close(l);
+    ID3D12CommandQueue_ExecuteCommandLists(q, 1, (ID3D12CommandList **)&l);
+    ID3D12CommandQueue_Signal(q, f, ++fv);
+    for (int i = 0; i < 5000 && ID3D12Fence_GetCompletedValue(f) < fv; i++) Sleep(1);
+    uint8_t *g = NULL;
+    D3D12_RANGE r = {0, (SIZE_T)len};
+    uint64_t diff = 0, nz = 0;
+    if (ID3D12Fence_GetCompletedValue(f) >= fv && SUCCEEDED(ID3D12Resource_Map(rb, 0, &r, (void **)&g)) && g) {
+        for (uint64_t i = 0; i < len; i++) {
+            diff += g[i] != cpu[i];
+            nz += cpu[i] != 0;
+        }
+        ID3D12Resource_Unmap(rb, 0, NULL);
+        vs_log("d3d12_xs: import verify %s %p (%llu B, %llu non-zero on the CPU): %llu bytes differ GPU vs CPU%s", what,
+               (const void *)cpu, (unsigned long long)len, (unsigned long long)nz, (unsigned long long)diff,
+               diff ? " -- NOT ALIASED" : "");
+    } else {
+        vs_log("d3d12_xs: import verify %s %p: copy did not complete", what, (const void *)cpu);
+    }
+}
+
+/* Physical memory backed by consecutive pages of one xmem chunk: the chunk's
+ * permanent whole view is imported once (never re-imported as the title maps
+ * more pages, so no overlapping or growing imports). Caller holds lock. */
+static int chunk_heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
+    void *view = NULL, *run_va = NULL;
+    uint64_t bytes = 0, run_len = 0, run_off = 0;
+    if (!contig_run || !contig_run(va, &view, &bytes, &run_va, &run_len, &run_off)) return 0;
+    if ((const uint8_t *)va + size > (uint8_t *)run_va + run_len) {
+        static volatile LONG split;
+        LONG n = InterlockedIncrement(&split);
+        if (vs_should_log(n))
+            vs_log("d3d12_xs: %p+%#llx spans non-consecutive physical pages (run %p+%#llx) #%ld: imported by VA",
+                   (void *)va, (unsigned long long)size, run_va, (unsigned long long)run_len, (long)n);
+        return 0;
+    }
+    heap_ent *h = NULL;
+    for (unsigned i = 0; i < nheaps && !h; i++)
+        if (heaps[i].chunk && heaps[i].base == view) h = &heaps[i];
+    if (!h) {
+        if (nheaps >= MAX_HEAPS) return 0;
+        ID3D12Heap *heap = open_heap(view, bytes);
+        if (!heap) return 0;
+        heaps[nheaps] = (heap_ent){.base = view, .size = bytes, .heap = heap, .chunk = 1};
+        h = &heaps[nheaps++];
+        vs_log("d3d12_xs: imported physical chunk view %p+%#llx as heap %p", view, (unsigned long long)bytes,
+               (void *)heap);
+    }
+    *loc = (heap_loc){h, (uint64_t)(uintptr_t)run_va - run_off, (uint64_t)(uintptr_t)run_va, run_len};
+    return 1;
+}
+
+/* Heap covering [va, va+size) of title memory; caller holds lock. */
+static heap_ent *heap_for_va(const uint8_t *va, uint64_t size);
+static int heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
+    if (!dev13) return 0;
     /* Pages mapped by the queue page-mapping update alias the streaming pool;
      * importing them as backend host memory makes the NVIDIA driver fault
      * (integer divide by zero). Keep the pre-mapping behaviour there. */
-    if ((uint64_t)(uintptr_t)va >= page_view_lo && (uint64_t)(uintptr_t)va < page_view_hi) return NULL;
+    if ((uint64_t)(uintptr_t)va >= page_view_lo && (uint64_t)(uintptr_t)va < page_view_hi) return 0;
+    static int chunks = -1;
+    if (chunks < 0) {
+        char v[8];
+        DWORD n = GetEnvironmentVariableA("VISPOT_IMPORT_PHYS_CHUNKS", v, sizeof v);
+        chunks = !(n && n < sizeof v && v[0] == '0');
+    }
+    if (chunks && chunk_heap_for(va, size, loc)) return 1;
+    heap_ent *h = heap_for_va(va, size);
+    if (!h) return 0;
+    *loc = (heap_loc){h, (uint64_t)(uintptr_t)h->base, (uint64_t)(uintptr_t)h->base, h->size};
+    return 1;
+}
+
+/* Title memory imported by VA (committed memory, scattered physical runs). */
+static heap_ent *heap_for_va(const uint8_t *va, uint64_t size) {
+    for (unsigned i = 0; i < nheaps; i++)
+        if (!heaps[i].chunk && va >= heaps[i].base && va + size <= heaps[i].base + heaps[i].size) return &heaps[i];
+    if (nheaps >= MAX_HEAPS) return NULL;
     void *base = NULL;
     uint64_t len = 0;
     if (!(mapped_run && mapped_run(va, &base, &len))) {
@@ -120,13 +261,19 @@ static heap_ent *heap_for(const uint8_t *va, uint64_t size) {
                (unsigned long long)size, base, (unsigned long long)len);
         return NULL;
     }
-    ID3D12Heap *h = NULL;
-    HRESULT hr = ((PFN_Open1)(*(void ***)dev13)[DEVICE13_OPEN_HEAP_FROM_ADDRESS1])(
-        dev13, base, (SIZE_T)len, &IID_ID3D12Heap, (void **)&h);
-    if (FAILED(hr)) {
-        vs_log("d3d12_xs: OpenExistingHeapFromAddress1(%p, %#llx) failed %#lx", base,
-               (unsigned long long)len, (unsigned long)hr);
-        return NULL;
+    ID3D12Heap *h = open_heap(base, len);
+    if (!h) {
+        /* Retry with just the pages the request needs (smaller pin, and no
+         * overlap with a neighbouring import's range). */
+        uint8_t *lo = (uint8_t *)((uintptr_t)va & ~(uintptr_t)0xffff);
+        uint8_t *hi = (uint8_t *)(((uintptr_t)va + size + 0xffff) & ~(uintptr_t)0xffff);
+        if (lo < (uint8_t *)base) lo = base;
+        if (hi > (uint8_t *)base + len) hi = (uint8_t *)base + len;
+        if (lo == base && hi == (uint8_t *)base + len) return NULL;
+        base = lo;
+        len = (uint64_t)(hi - lo);
+        if (!(h = open_heap(base, len))) return NULL;
+        vs_log("d3d12_xs: imported the tight range %p+%#llx instead", base, (unsigned long long)len);
     }
     heaps[nheaps] = (heap_ent){.base = base, .size = len, .heap = h};
     VS_INFO("d3d12_xs: imported title memory %p+%#llx as heap %p", base, (unsigned long long)len, (void *)h);
@@ -241,9 +388,23 @@ static uint64_t WINAPI res_gpu_va(void *res) {
     return va;
 }
 
+/* Xbox Map(0) of a placed texture returns its base VA whatever the layout:
+ * the title computes subresource and tile offsets itself (XG layouts; story
+ * loading writes a tiled lookup texture this way), and texture_upload.c
+ * detiles title-memory writes into the backend image. VISPOT_TEX_MAP_TILED=0
+ * limits this to linear single-subresource placements. */
+static int map_any_placed(void) {
+    static int v = -1;
+    if (v < 0) {
+        char e[4];
+        DWORD n = GetEnvironmentVariableA("VISPOT_TEX_MAP_TILED", e, sizeof e);
+        v = !(n == 1 && e[0] == '0');
+    }
+    return v;
+}
 static HRESULT WINAPI res_map(void *res, UINT subresource, const D3D12_RANGE *read, void **data) {
     texture_placement placement = get_texture_placement(res);
-    if (placement.cpu_map && subresource == 0) {
+    if (subresource == 0 && (placement.cpu_map || (placement.va && map_any_placed()))) {
         void *ptr = (void *)(uintptr_t)placement.va;
         MEMORY_BASIC_INFORMATION mbi;
         if (!VirtualQuery(ptr, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
@@ -266,6 +427,13 @@ static HRESULT WINAPI res_map(void *res, UINT subresource, const D3D12_RANGE *re
     if (FAILED(hr) || (data && !*data)) {
         static volatile LONG n;
         LONG k = InterlockedIncrement(&n);
+        if (vs_should_log(k)) {
+            D3D12_RESOURCE_DESC d;
+            ((ID3D12Resource *)res)->lpVtbl->GetDesc((ID3D12Resource *)res, &d);
+            vs_log("d3d12_xs: unmappable texture %p: dim %d %llux%ux%u mips %u fmt %d layout %#x flags %#x, title VA %#llx",
+                   res, d.Dimension, (unsigned long long)d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format,
+                   (unsigned)d.Layout, (unsigned)d.Flags, (unsigned long long)placement.va);
+        }
         if (vs_should_log(k))
             vs_log("d3d12_xs: Map of texture %p sub %u failed %#lx #%ld caller=%p", res, subresource,
                    (unsigned long)hr, k, __builtin_return_address(0));
@@ -276,7 +444,8 @@ static HRESULT WINAPI res_map(void *res, UINT subresource, const D3D12_RANGE *re
 static void WINAPI res_unmap(void *res, UINT subresource, const D3D12_RANGE *written) {
     /* Title memory persists across Map/Unmap. Upload to the backend image is a
      * separate operation from CPU mapping. */
-    if (subresource == 0 && get_texture_placement(res).cpu_map) return;
+    texture_placement placement = get_texture_placement(res);
+    if (subresource == 0 && (placement.cpu_map || (placement.va && map_any_placed()))) return;
     LONG i = texture_hook_index(res);
     if (i >= 0) texture_hooks[i].unmap(res, subresource, written);
 }
@@ -372,11 +541,12 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
     HRESULT hr;
     AcquireSRWLockExclusive(&lock);
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        heap_ent *h = heap_for((const uint8_t *)va, d.Width);
-        if (!h) { hr = E_OUTOFMEMORY; goto out; }
+        heap_loc loc;
+        if (!heap_for((const uint8_t *)va, d.Width, &loc)) { hr = E_OUTOFMEMORY; goto out; }
+        heap_ent *h = loc.h;
         d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
         d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        uint64_t off = va - (uint64_t)h->base, delta = off & 0xffff, width = d.Width;
+        uint64_t off = va - loc.va_base, delta = off & 0xffff, width = d.Width;
         d.Width += delta;
         hr = ID3D12Device_CreatePlacedResource(real, h->heap, off - delta, &d,
                                                D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource,
@@ -385,6 +555,7 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
         if (SUCCEEDED(hr)) {
             uint64_t gpu = ID3D12Resource_GetGPUVirtualAddress(res) + delta;
             add_range(va, width, gpu, res, 1);
+            if (h->chunk) verify_alias(res, delta, (const uint8_t *)(uintptr_t)va, width, "chunk placed buffer");
             if (delta) {
                 LONG i = InterlockedIncrement(&ndeltas) - 1;
                 if (i < MAX_DELTAS) deltas[i] = (delta_ent){res, delta, width};
@@ -524,10 +695,19 @@ ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base) {
 static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t size, uint64_t *base) {
     AcquireSRWLockExclusive(&lock);
     ID3D12Resource *res = NULL;
-    heap_ent *h = heap_for((const uint8_t *)va, size);
+    heap_loc loc;
+    heap_ent *h = heap_for((const uint8_t *)va, size, &loc) ? loc.h : NULL;
     if (h) {
-        *base = (uint64_t)h->base;
+        *base = loc.va_base;
         res = h->implicit;
+        /* A chunk heap serves many VA runs: map this one (each lookup only
+         * comes here when no range covers va yet). */
+        if (res && h->chunk) {
+            add_range(loc.run_va, loc.run_len, ID3D12Resource_GetGPUVirtualAddress(res) + (loc.run_va - loc.va_base),
+                      res, 1);
+            uint64_t n = loc.run_va + loc.run_len - va;
+            verify_alias(res, va - loc.va_base, (const uint8_t *)(uintptr_t)va, n, "chunk VA lookup");
+        }
     }
     if (h && !res) {
         D3D12_RESOURCE_DESC d = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = h->size, .Height = 1,
@@ -538,7 +718,11 @@ static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t
                                                        &IID_ID3D12Resource, (void **)&res);
         if (SUCCEEDED(hr)) {
             h->implicit = res;
-            add_range((uint64_t)h->base, h->size, ID3D12Resource_GetGPUVirtualAddress(res), res, 1);
+            add_range(loc.run_va, loc.run_len,
+                      ID3D12Resource_GetGPUVirtualAddress(res) + (loc.run_va - loc.va_base), res, 1);
+            if (h->chunk)
+                verify_alias(res, va - loc.va_base, (const uint8_t *)(uintptr_t)va, loc.run_va + loc.run_len - va,
+                             "chunk VA lookup");
             VS_INFO("d3d12_xs: implicit buffer over title memory %p+%#llx for va %#llx", (void *)h->base,
                     (unsigned long long)h->size, (unsigned long long)va);
         } else {

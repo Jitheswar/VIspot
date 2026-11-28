@@ -299,6 +299,13 @@ __declspec(dllexport) BOOL VispotXMemMappedRun(const void *va, void **base, uint
     return phys_mapped_run(va, base, size);
 }
 
+/* VIspot-internal export for d3d12_xs: backing chunk view of va and the run of
+ * VA pages around it mapped to consecutive pages of that chunk. */
+__declspec(dllexport) BOOL VispotXMemContigRun(const void *va, void **chunk_view, uint64_t *chunk_bytes, void **run_va,
+                                               uint64_t *run_len, uint64_t *run_chunk_off) {
+    return phys_contig_run(va, chunk_view, chunk_bytes, run_va, run_len, run_chunk_off);
+}
+
 /* VIspot-internal export for physical DirectStorage destinations. */
 __declspec(dllexport) HRESULT WINAPI VispotXMemAccessPages(const uint64_t *frames, size_t count,
                                                          vispot_xmem_page_callback callback, void *context) {

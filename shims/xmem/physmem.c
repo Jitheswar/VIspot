@@ -494,6 +494,36 @@ int phys_mapped_run(const void *va, void **base, uint64_t *size) {
     return ok;
 }
 
+/* VIspot-internal: the physical chunk backing `va` and the maximal run of
+ * mapped VA pages around it that are consecutive pages of that chunk. The
+ * D3D12 layer imports each chunk's permanent whole-chunk view once as a GPU
+ * heap and places buffers at the run's chunk offset, instead of importing
+ * growing VA runs (overlapping host-pointer imports fail intermittently). */
+int phys_contig_run(const void *va, void **chunk_view, uint64_t *chunk_bytes, void **run_va, uint64_t *run_len,
+                    uint64_t *run_chunk_off) {
+    AcquireSRWLockShared(&lock);
+    uint64_t idx;
+    region_t *r = find_region(va, &idx);
+    int ok = r && r->slot[idx] != SLOT_UNSPLIT && r->slot[idx] / CHUNK_PAGES < nchunks;
+    if (ok) {
+        uint32_t pfn = r->slot[idx];
+        uint64_t lo = idx, hi = idx;
+        while (lo > 0 && r->slot[lo - 1] != SLOT_UNSPLIT && r->slot[lo] % CHUNK_PAGES &&
+               r->slot[lo - 1] == r->slot[lo] - 1)
+            lo--;
+        while (hi + 1 < r->pages && r->slot[hi + 1] != SLOT_UNSPLIT && (r->slot[hi] + 1) % CHUNK_PAGES &&
+               r->slot[hi + 1] == r->slot[hi] + 1)
+            hi++;
+        *chunk_view = chunks[pfn / CHUNK_PAGES]->view;
+        *chunk_bytes = (uint64_t)CHUNK_PAGES * PG;
+        *run_va = r->base + lo * PG;
+        *run_len = (hi - lo + 1) * PG;
+        *run_chunk_off = (uint64_t)(r->slot[lo] % CHUNK_PAGES) * PG;
+    }
+    ReleaseSRWLockShared(&lock);
+    return ok;
+}
+
 /* VIspot-internal: maps `count` 64 KiB pages at dst onto the physical pages
  * currently mapped at src (unmapping dst pages whose source page is not
  * mapped). Used for the D3D12.X queue page-mapping update, which points GPU
