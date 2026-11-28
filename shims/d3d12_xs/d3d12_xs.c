@@ -2046,9 +2046,27 @@ static void WINAPI list_draw_indexed(void *obj, UINT a, UINT b, UINT c, INT d, U
 }
 /* Slot 129 (+0x408, newer layout): DispatchMesh(x, y, z). The console
  * numbers mesh groups in x only (analysis/victory-reference.md section C). */
+/* VISPOT_MESH_DRAW=0 (diagnostics only, off by default): mesh pipelines are
+ * still created and compiled, but mesh draws are not executed. Title mesh
+ * programs hang the GPU on their first draws (Xid 109, device lost); this
+ * isolates that from everything else in long runs. */
+static int mesh_draws_disabled(void) {
+    static volatile LONG cached = -1;
+    if (cached < 0) {
+        char v[4];
+        InterlockedExchange(&cached, GetEnvironmentVariableA("VISPOT_MESH_DRAW", v, sizeof v) == 1 && v[0] == '0');
+    }
+    return cached;
+}
+static void count_disabled_mesh_draw(void) {
+    static volatile LONG n;
+    VS_LOG_ONCE_PER_POW2(n, "d3d12_xs: mesh draw not executed (VISPOT_MESH_DRAW=0) #%ld", n);
+}
 static void WINAPI list_dispatch_mesh(void *obj, UINT x, UINT y, UINT z) {
     static volatile LONG calls;
-    VS_LOG_ONCE_PER_POW2(calls, "d3d12_xs: DispatchMesh(%u, %u, %u) #%ld", x, y, z, calls);
+    VS_LOG_ONCE_PER_POW2(calls, "d3d12_xs: DispatchMesh(%u, %u, %u) #%ld (slot-86 PSO id %016llx)", x, y, z, calls,
+                         (unsigned long long)draw_state(obj)->slot86_id);
+    if (mesh_draws_disabled()) { count_disabled_mesh_draw(); return; }
     if (skip_draw(obj)) return;
     ID3D12GraphicsCommandList6_DispatchMesh((ID3D12GraphicsCommandList6 *)vs_real(obj), x, y, z);
     vkx_graphics_end(obj, vs_real(obj));
@@ -2114,6 +2132,11 @@ static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *arg
                    args, (unsigned long long)off, (unsigned long long)va);
         }
         InterlockedIncrement(&st[ST_IND_MESH]);
+        if (mesh_draws_disabled()) {
+            count_disabled_mesh_draw();
+            vkx_graphics_end(obj, vs_real(obj));
+            return;
+        }
     }
     InterlockedIncrement(&st[ST_IND]);
     LONG k = InterlockedIncrement(&submitted);
