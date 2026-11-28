@@ -34,6 +34,13 @@ for n in "${dlls[@]}"; do
     continue
   fi
   extra=()
+  libs=()
+  if [ "$n" = xapu ]; then
+    # Opus decoding for the XAPU command channel: pinned static libopus.
+    "$root/third_party/opus/build-opus.sh" >/dev/null
+    extra=(-I"$root/target/opus-mingw/include")
+    libs=("$root/target/opus-mingw/lib/libopus.a")
+  fi
   if [ "$n" = d3d12_xs ]; then
     # vkexec.c needs the Vulkan headers only (no Linux libs): expose the system
     # copies to mingw through a private include dir.
@@ -48,7 +55,7 @@ for n in "${dlls[@]}"; do
   [ -e "${defs[0]}" ] || defs=()
   "$cc" -shared -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -std=gnu11 -fno-strict-aliasing -I"$root/shims/include" "${extra[@]}" \
-    -o "$out/$name" "${srcs[@]}" "${defs[@]}" \
+    -o "$out/$name" "${srcs[@]}" "${defs[@]}" "${libs[@]}" \
     -static-libgcc -Wl,--enable-stdcall-fixup -Wl,--kill-at -ldxguid
   echo "built $name"
 done
