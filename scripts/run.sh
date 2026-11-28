@@ -132,6 +132,15 @@ if [ "$headless" = 1 ]; then unset WAYLAND_DISPLAY; fi
 
 # Windowed runs: move the game silently to Hyprland workspace 5 (VISPOT_HYPR_WS overrides).
 export VISPOT_RUN_ID="vispot-$$-$RANDOM"
+# Unattended runs (no terminal: agents, scripts, CI) drive the menus with the
+# repeating input script so they never stall waiting for a button press. A run
+# started from a terminal (the owner playing) gets no injected input.
+# VISPOT_INPUT_SCRIPT=none disables it; any other value is used as given.
+if [ -z "${VISPOT_INPUT_SCRIPT:-}" ] && [ "$headless" = 0 ] && [ ! -t 0 ] && [ ! -t 1 ] && [ -f "$root/scripts/inputs/auto.txt" ]; then
+  export VISPOT_INPUT_SCRIPT="$(tr -d '\n ' < "$root/scripts/inputs/auto.txt")"
+elif [ "${VISPOT_INPUT_SCRIPT:-}" = none ]; then
+  unset VISPOT_INPUT_SCRIPT
+fi
 if [ "$headless" = 0 ]; then
   ws=$("$root/scripts/hypr-place.sh" pick || true)
   if [ -n "$ws" ]; then
