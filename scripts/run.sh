@@ -51,11 +51,11 @@ if [ "$(cat "$WINEPREFIX/.vispot-init" 2>/dev/null)" != "$prefix_version" ]; the
   echo "$prefix_version" > "$WINEPREFIX/.vispot-init"
 fi
 # Console profile: the title's device-type probe (and our XSystemGetDeviceType)
-# reads OEM\ConsoleMode. VISPOT_CONSOLE=s: Xbox Series S (Lockhart,
+# reads OEM\ConsoleMode. VISPOT_CONSOLE=s (default): Xbox Series S (Lockhart,
 # 0x60), which presents a 1920x1080 game plane plus an interface plane.
-# VISPOT_CONSOLE=x (default for now): Series X (Anaconda, 0x64), one 3840x2160 plane. The value
+# VISPOT_CONSOLE=x: Series X (Anaconda, 0x64), one 3840x2160 plane. The value
 # is read from system.reg (no Wine start) and rewritten only when it differs.
-case "${VISPOT_CONSOLE:-x}" in
+case "${VISPOT_CONSOLE:-s}" in
   s|S) console_mode=00000060 ;;
   x|X) console_mode=00000064 ;;
   *) echo "run.sh: VISPOT_CONSOLE must be s or x" >&2; exit 2 ;;
@@ -68,7 +68,7 @@ if [ "$current_mode" != "$console_mode" ]; then
   # Flush the registry to system.reg now, so the next run's check sees it.
   timeout 30 wineserver -k 9>&- >/dev/null 2>&1 || true
   timeout 30 wineserver -w 9>&- >/dev/null 2>&1 || true
-  echo "run.sh: console profile ${VISPOT_CONSOLE:-x} (ConsoleMode 0x$console_mode)" >&2
+  echo "run.sh: console profile ${VISPOT_CONSOLE:-s} (ConsoleMode 0x$console_mode)" >&2
 fi
 ln -sfn "$game" "$WINEPREFIX/dosdevices/g:"
 shim_overrides=""
