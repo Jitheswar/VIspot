@@ -47,3 +47,86 @@ Slots are zero-based and addresses are preferred-image VAs in `game_scarlett_mas
 - Slot 71 needs a GPU-ordered marker write. For a mapped GPU destination, translate the title address and record a one-element desktop `WriteBufferImmediate` with `MARKER_OUT` for the observed zero flags, subject to verification of ordering. If the marker lives in CPU-only memory, preserve completion ordering before publishing it there. The previous desktop slot 71 forward reached `ExecuteMetaCommand` and asserted. [Desktop marker modes](https://raw.githubusercontent.com/microsoft/DirectX-Headers/main/include/directx/d3d12.idl#L3873) · [Independent retail layout observations](https://github.com/xcl-dev/xcl/blob/main/HANDOFF.md#retail-game-bring-up-2026-11-23)
 - Slots 131 and 132 need separate Xbox handlers that log the full observed argument tuple. A no-op can cover the startup calls for a boot probe because the title ignores their returns and tests only `Close`. Slot 131 also occurs on an active list and likely needs a backend memory barrier there. Its startup control words match GFX10 `GCR_CNTL` bits for GL2 writeback/invalidate and GL1, GLV and GLK invalidation, with an extra GLK writeback bit for direct lists. Slot 132 control words resemble GFX10 release cache bits. The exact ordering and scope of both calls remain open. [Mesa GFX10 packet fields](https://chromium.googlesource.com/chromiumos/third_party/mesa/+/refs/heads/stabilize-13982.70.B-chromeos-amd/src/amd/registers/pkt3.json#376) · [Linux GFX10 acquire sequence](https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c#L9026)
 - For the observed slot 139 call, unwrap the supplied allocator and run the existing backend list reset path with a null initial PSO. Return the backend HRESULT and reset wrapper recording state upon success. The value seen in the boot log is the allocator object pointer.
+
+## Official slot map (GDKX audit, 2026-11-28)
+
+Source: the owner's licensed GDKX (`target/gdkx/include/d3d12_xs.h`, gitignored,
+reference only). Each Xbox object starts with a pointer to a
+`*_Function_Table`; versioned tables nest their predecessor first. A graphics
+list is `D3D12GraphicsCommandList8_Function_Table` (150 slots). The device is
+`D3D12Device11` (139 slots) and the queue `D3D12CommandQueue` (38 slots).
+Slot numbers below are table indices (byte offset = 8 x index). Only slots that
+VIspot wires, or that the title was seen calling, are listed.
+
+**Command list**
+
+| Slot | Official method | VIspot before the audit | Now |
+|---:|---|---|---|
+| 0-25 | IUnknown/Object, Close, Reset, ClearState, Draw*, Dispatch, copies, IASetPrimitiveTopology, RS*, OMSetBlendFactor/StencilRef, SetPipelineState | same as desktop | unchanged |
+| 26 | ResourceBarrier | trace (never called) | `list_barrier` |
+| 27 | ExecuteBundle | trace | desktop 27 |
+| 28-31 | BeginQuery, EndQuery, ResolveQueryData, SetPredication | 28/29 trace; **30 = ResourceBarrier, 31 = ExecuteBundle (wrong)** | trace (never called by the title; VIspot's own tests record desktop 28/29 through this wrapper) |
+| 32-54 | SetDescriptorHeaps .. ClearUnorderedAccessViewFloat | desktop index - 4 | unchanged (51/52 clears confirmed) |
+| 55 | DiscardResource | trace | desktop 51 |
+| 56-58 | SetMarker, BeginEvent, EndEvent | trace | desktop 56-58 |
+| 61 | ExecuteIndirect | yes | unchanged |
+| 62 | CopyMemoryToMemoryX | trace | trace |
+| 69 | FlushPipelineX | trace | trace |
+| 70 | OMSetDepthBoundsX | desktop OMSetDepthBounds | unchanged |
+| 71 | Write32BitValueBottomOfPipeX(dst, value, flush, flags) | yes | unchanged |
+| 72 | Write64BitValueBottomOfPipeX(dst, value, flush, flags) | **always wrote a CPU timestamp** | flags 0 = value, 1 = GPU timestamp, 2 = system timestamp (QPC). The title only uses flags 1. |
+| 73/74 | Wait32/64BitValueX(addr, comparison, ref, flags) | WaitOnMemory (parent, 9beb3d1) | unchanged |
+| 75 | SetPixelShaderDepthForceZOrderX | trace (called) | trace |
+| 80 | DispatchX | trace | trace |
+| 100 | DispatchMeshX | trace | trace |
+| 126 | RSSetShadingRate | desktop | unchanged |
+| 129 | DispatchMesh | yes (1097cd2) | unchanged |
+| 131 | SyncTopOfPipeX(D3D12XBOX_SYNC_FLAGS, control, base, size) | "cache op", UAV barrier | unchanged by default; `VISPOT_SYNC_X=1` = full global barrier |
+| 132 | SyncBottomOfPipeX(same) | "cache op", no-op | unchanged by default; `VISPOT_SYNC_X=1` = full global barrier |
+| 137/138 | Write32/64BitValueBottomOfPipe2X | trace | trace |
+| 139 | ResetX | yes | unchanged |
+| 140 | ResourceBarrierX | trace | trace |
+| 142 | OMSetSampleMaskX | trace (called with mask ~0) | trace |
+| 146 | Barrier (enhanced) | yes (cb141a1) | unchanged |
+| 148 | AllocateFromCommandAllocatorX | trace | trace |
+
+The title calls 131 with `0xc3c0` (K/GL0/GL1/GL2 invalidate, GL2 writeback)
+and control `0x80020000`, and 132 with `0x700000` or `0x100000` (VS/PS/CS
+partial flushes). Making both full global barriers did not cure the black UI:
+in 9 boots only 2 were good, against 2 of 2 without them. That suggests
+timing-sensitive ordering elsewhere, so the barrier stays opt-in.
+
+The enhanced-barrier records match desktop (struct layouts, sync and access
+bits). One difference: the Xbox `D3D12_BARRIER_LAYOUT` has `PRESENT = 31` and
+`DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE = 32`, where desktop has
+`PRESENT = COMMON = 0` and the latter at 31. vkd3d-proton maps unknown layouts
+to the resource's common layout, so this does not discard contents.
+
+**Device** (`D3D12Device11`): 8 CreateCommandQueue, 9 CreateCommandAllocator,
+10/11 Create{Graphics,Compute}PipelineState, 12 CreateCommandList, 14-24 heaps
+and views, 25 GetResourceAllocationInfo, 27 CreateCommittedResource, 36
+CreateFence, 38 GetCopyableFootprints, 41 CreateCommandSignature, 43
+GetAdapterLuid, 44 CreatePlacedResourceX, 48 CreateCommandQueueX, **55
+CreateDerivedGraphicsPipelineStateX**, **57 DeserializeGraphicsPipelineStateX**
+(our "slot-57 native PSO"), 60 CreateGraphicsPipelineStateX, 61 CreateSamplerX
+(our `dev_probe_61`), 62 CreateComputePipelineStateX, 64
+RegisterCustomFenceLocationX, **67 DeserializeComputePipelineStateX** (our
+"slot-67 native PSO"), **70 CreatePlacedRawShaderResourceViewX** (our "SRV by
+VA"), 73 CreateCommandListX, 74 RegisterPagePoolX, 79/80
+Schedule/WaitFrameEventX, 86 CreatePipelineState (our "slot-86 stream"), 108
+GetResourceAllocationInfo2, 127 CreateCommittedResource3, 133
+CreatePlacedResourceX1. Every slot VIspot wires matches the semantics it
+implements.
+
+**Queue**: 10 ExecuteCommandLists, 11 SetMarker, 12 BeginEvent, 13 EndEvent,
+16 Signal, 17 Wait, 18 GetTimestampFrequency, 23/24 SuspendX/ResumeX, 25
+SignalX, 31 CopyPageMappingsBatchX, 32 PresentX, 34 Signal2X, 35
+ExecuteCommandLists2X, 37 WaitX. Slots 11/12 are SetMarker/BeginEvent, not
+"Xbox-only methods" as the queue code comment says.
+
+**Fence**: 8 GetCompletedValue, 9 SetEventOnCompletion, 10 Signal, 11
+GetCreationFlags, **12 GetGpuAddressX** (our
+`fence_completed_value_address`). **Allocator**: 9 SetAllocatorCallbackX.
+**Descriptor heap**: 8 GetDesc, 9/10 CPU/GPU start, 11
+GetSamplerBorderColorTableX. **PSO**: 11 GetInformationX, 12 SetOptionX, 13
+PatchShadersX.

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Test helper: call d3d12_xs Xbox command-list wrappers at their Xbox vtable
- * slots (analysis/d3d12x-command-list.md: Xbox 30..54 = desktop 26..50).
+ * slots (official GDKX order, analysis/d3d12x-command-list.md: desktop 0..27 keep
+ * their slots, Xbox 32..54 = desktop 28..50).
  * Include after <d3d12.h>; set vs_xbox_list = 1 when the list is an Xbox wrapper.
  * Only methods the tests use are remapped; same-slot methods keep the macros. */
 #ifndef VS_XBOX_LIST_H
@@ -9,7 +10,7 @@
 
 static int vs_xbox_list;
 static inline void *vs_xl_fn(void *o, unsigned d) {
-    return (*(void ***)o)[vs_xbox_list && d >= 26 && d <= 50 ? d + 4 : d];
+    return (*(void ***)o)[vs_xbox_list && d >= 28 && d <= 50 ? d + 4 : d];
 }
 static inline void vs_xl_barrier(ID3D12GraphicsCommandList *l, UINT n, const D3D12_RESOURCE_BARRIER *b) {
     ((void(WINAPI *)(void *, UINT, const D3D12_RESOURCE_BARRIER *))vs_xl_fn(l, 26))(l, n, b);
@@ -32,7 +33,8 @@ static inline void vs_xl_clear_uav_uint(ID3D12GraphicsCommandList *l, D3D12_GPU_
     ((void(WINAPI *)(void *, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource *, const UINT *,
                      UINT, const D3D12_RECT *))vs_xl_fn(l, 49))(l, g, c, r, v, n, rc);
 }
-/* Xbox ID3D12CommandQueue: desktop 11..18 sit at 13..20 (Signal 16, Wait 17). */
+/* Xbox ID3D12CommandQueue: Xbox adds InsertGpuMarker/InsertTimingMarker at 14/15,
+ * so desktop Signal 14 / Wait 15 sit at 16/17 (only those two are remapped). */
 static inline void *vs_xq_fn(void *o, unsigned d) {
     return (*(void ***)o)[vs_xbox_list && d >= 11 && d <= 18 ? d + 2 : d];
 }

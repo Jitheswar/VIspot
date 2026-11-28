@@ -201,7 +201,7 @@ int main(int argc, char **argv) {
         {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
          .Transition = {hud, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT}},
     };
-    ((barrier_fn)(*(void ***)list)[30])(list, 2, barriers);
+    ((barrier_fn)(*(void ***)list)[26])(list, 2, barriers); /* ResourceBarrier (official slot 26) */
     CHECK(ID3D12GraphicsCommandList_Close(list));
     void *lists[] = {list};
     typedef void (WINAPI *execute_fn)(void *, UINT, void *const *, UINT64, UINT);

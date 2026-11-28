@@ -280,3 +280,52 @@ logo-stage passes. Next candidates are a polled completion the title gates
 the next screen on (a GPU-written value or fence read by the CPU; a
 file-I/O completion outside DirectStorage), or a title timer with a timeout
 path that a hitch triggers.
+
+### Update: the boot flow is not stalled (2026-11-28, later)
+
+`VISPOT_DRAW_FP` now logs each draw's title call chain (`fp bt`, module
+offsets) and the device address each raw V# translates to. At the same
+present (#1700), a bad boot (`bt1`) and a good boot (`bt2`) issue **identical
+command streams**: the same draws, PSOs, render targets and call chains, the
+same vertices (at a ring offset 0x4000 apart), the same descriptor-table
+contents (view formats and sizes, the first 4 KiB behind every raw V#) and
+the same root constants. The title draws the setup UI in bad boots too, and
+the result is black. A title state-machine stall is therefore not the
+cause; the fault is nondeterminism below the title.
+
+Ruled out since, each with bad boots under the condition (setup script,
+175 s):
+- Raw V# translation of the constant ring (below 4 GiB): every base
+  translates to a non-zero device address in good and bad boots.
+- Stale small textures: `VISPOT_TEX_SCAN_EVERY=262144` rescans every texture
+  up to 256 KiB on every submission (2 bad of 6).
+- CPU snapshots overwriting the interface target: none ever hit it. Two
+  GPU-rendered 2x2 RGBA32F targets *are* overwritten on same-page write-watch
+  hits; that is a real bug, unrelated here (no UI draw samples them).
+- Uninitialised GPU memory: a vkd3d-proton experiment that zero-cleared every
+  RT/DS/UAV image on its initial transition (reverted) still gave 2 bad of 4.
+- Round-robin rescans (`scan_round`): 2 good of 6; no change in the black
+  rate.
+
+Remaining suspects: GPU-side ordering between queues or lists (the
+interface target cleared or overwritten after the UI pass), and concurrency
+in the recording layer outside the per-draw table ring (whose reservation is
+atomic).
+
+### Update: GDKX-backed checks (2026-11-28, evening)
+
+- `VISPOT_UI_PROBE=<present#>` copies the interface target into a readback
+  inside the title's list, right before the composite. In 6 boots all read 0%
+  at present 1700. Caveat: those boots also ran the global-barrier
+  experiment, and none was clearly good, so a good-boot reference is still
+  missing. The probe's barrier assumes PIXEL_SHADER_RESOURCE.
+- SyncTop/BottomOfPipeX (list slots 131/132, now identified from the official
+  header) as full global barriers made black boots more frequent (2 good of
+  9). It is opt-in (`VISPOT_SYNC_X=1`).
+- Every boot meets every WaitOnMemory at submit (no waits, no timeouts), so
+  the memwait path is not what races.
+- Slot 72 now follows the official Write64BitValueBottomOfPipeX flags, but
+  the title only ever requests GPU timestamps there, so nothing changes.
+- Early-boot crashes (`ucrtbase memset` from `game+0x3e1a999`) in one series
+  came from a shared xg_xs.dll built from another delegate's uncommitted
+  work, not from these changes.

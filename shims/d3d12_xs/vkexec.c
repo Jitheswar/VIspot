@@ -958,10 +958,10 @@ static uint64_t raw_table(vkx_heap *h, uint64_t va) {
                     if (cpu && bytes) fp_tables = fp_mix(fp_tables, (const void *)(uintptr_t)cpu, (size_t)bytes);
                     if (fp_on == 2 && cpu && bytes >= 64) {
                         const uint32_t *c = (const uint32_t *)(uintptr_t)cpu;
-                        vs_log("d3d12_xs:   raw slot %u V#%d %#llx (%llu B): %08x %08x %08x %08x %08x %08x %08x %08x "
-                               "%08x %08x %08x %08x %08x %08x %08x %08x", k, q, (unsigned long long)base,
-                               (unsigned long long)bytes, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9],
-                               c[10], c[11], c[12], c[13], c[14], c[15]);
+                        vs_log("d3d12_xs:   raw slot %u V#%d %#llx -> bda %#llx (%llu B): %08x %08x %08x %08x %08x %08x "
+                               "%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", k, q, (unsigned long long)base,
+                               (unsigned long long)translate_any_alias(base), (unsigned long long)bytes, c[0], c[1],
+                               c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]);
                     }
                 }
             }

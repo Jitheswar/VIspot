@@ -471,7 +471,7 @@ static HRESULT WINAPI list_reset(void *obj, void *alloc, void *pso) {
  * 30..54 = desktop 26..50; ExecuteIndirect is 61 (desktop 59); 70 OMSetDepthBounds
  * (62), 126 RSSetShadingRate (77). Everything else is a logged stub until its
  * call site is identified. */
-#define XL_SHIFT_FIRST 30
+#define XL_SHIFT_FIRST 32
 #define XL_SHIFT_LAST 54
 #define XL_SHIFT 4
 
@@ -497,21 +497,37 @@ static void WINAPI list_write32_bop(void *obj, uint64_t va, UINT value, UINT flu
     XL_ONCE("Write32BitValueBottomOfPipeX[71] (CPU memory, applied on completion)", va, value, flush, flags);
     cpuw_record(obj, va, value, 4);
 }
-/* Slot 72: (va, 0, 0, 1) followed by query bookkeeping: 64-bit GPU timestamp at
- * bottom of pipe. Ticks of the queue timestamp frequency (1 GHz in the backend). */
-static void WINAPI list_write_timestamp_bop(void *obj, uint64_t va, uint64_t a, uint64_t b, UINT flags) {
-    XL_ONCE("WriteTimestampBottomOfPipeX?[72]", va, a, b, flags);
-    LARGE_INTEGER c, f;
-    QueryPerformanceCounter(&c);
-    QueryPerformanceFrequency(&f);
-    uint64_t ns = (uint64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
+/* Slot 72: Write64BitValueBottomOfPipeX(Destination, Value, D3D12XBOX_FLUSH,
+ * D3D12XBOX_WRITE_VALUE_BOP_FLAGS) (official d3d12_xs.h order). Flags NONE (0)
+ * writes Value; GPU_TIMESTAMP (1) writes the GPU clock and SYSTEM_TIMESTAMP
+ * (2) the system clock. Until 2026-11-28 every call wrote a CPU timestamp,
+ * which turned the title's 64-bit progress values into huge numbers that
+ * satisfy any later WaitOnMemory (>=) at once. Timestamps are ticks of the
+ * queue timestamp frequency (1 GHz in the backend); the system clock is QPC. */
+static void WINAPI list_write64_bop(void *obj, uint64_t va, uint64_t value, UINT flush, UINT flags) {
+    static volatile LONG kinds[4];
+    LONG n = InterlockedIncrement(&kinds[flags & 3]);
+    if (vs_should_log(n) && n <= 4)
+        vs_log("d3d12_xs: list Write64BitValueBottomOfPipeX[72] #%ld flags %u (va %#llx, value %#llx, flush %#x)", n,
+               flags, (unsigned long long)va, (unsigned long long)value, flush);
+    uint64_t v = value;
+    if (flags & 3) {
+        LARGE_INTEGER c, f;
+        QueryPerformanceCounter(&c);
+        if (flags & 1) {
+            QueryPerformanceFrequency(&f);
+            v = (uint64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
+        } else {
+            v = (uint64_t)c.QuadPart;
+        }
+    }
     uint64_t gva = mem_translate_va(va);
     if (gva != va) {
-        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p[2] = {{gva, (UINT)ns}, {gva + 4, (UINT)(ns >> 32)}};
+        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p[2] = {{gva, (UINT)v}, {gva + 4, (UINT)(v >> 32)}};
         D3D12_WRITEBUFFERIMMEDIATE_MODE m[2] = {D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT};
         ID3D12GraphicsCommandList2_WriteBufferImmediate((ID3D12GraphicsCommandList2 *)vs_real(obj), 2, p, m);
     } else {
-        cpuw_record(obj, va, ns, 8);
+        cpuw_record(obj, va, v, 8);
     }
 }
 /* Slots 73/74: WaitOnMemory32/64(va, comparison, reference, flags), observed
@@ -531,13 +547,56 @@ static void WINAPI list_wait32(void *obj, uint64_t va, UINT cmp, uint64_t ref, U
 /* Slots 131/132: GFX10 cache control (GCR_CNTL-like words, base, range). The
  * backend tracks hazards through barriers; 131 also appears mid-list, so it
  * becomes a global UAV barrier there. */
-static void WINAPI list_cache_131(void *obj, UINT ctl, UINT flags, uint64_t base, uint64_t range) {
-    XL_ONCE("cache op[131]", ctl, flags, base, range);
-    D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV};
-    ID3D12GraphicsCommandList_ResourceBarrier((ID3D12GraphicsCommandList *)vs_real(obj), 1, &b);
+/* Slots 131/132: SyncTopOfPipeX / SyncBottomOfPipeX(D3D12XBOX_SYNC_FLAGS,
+ * D3D12XBOX_SYNC_CONTROL_FLAGS, base, size) (official d3d12_xs.h order). The
+ * title uses them as its in-order execution/memory barriers: 132 with
+ * VS/PS/CS partial flushes (0x200000/0x400000/0x100000), 131 with K/GL0/GL1/GL2
+ * invalidations and GL2 writeback. Desktop D3D12 has no implicit ordering
+ * between dispatches/draws, so each becomes a full global barrier: every
+ * earlier write is complete and visible to every later access. Flags that do
+ * no flush or invalidate are ignored. Opt-in with VISPOT_SYNC_X=1: in
+ * 2026-11-28 boots it made the intermittent black UI more frequent (about 2
+ * good of 9 against 2 of 2 without), so the default stays 131: UAV barrier,
+ * 132: no-op until the ordering it exposes is understood. */
+#define XSYNC_FLUSH_OR_INVALIDATE 0x7ffffffeu /* everything but ICACHE-only bit 0 */
+static int sync_x_enabled(void) {
+    static int on = -1;
+    if (on < 0) {
+        char v[4];
+        DWORD n = GetEnvironmentVariableA("VISPOT_SYNC_X", v, sizeof v);
+        on = n == 1 && v[0] == '1';
+    }
+    return on;
 }
-static void WINAPI list_cache_132(void *obj, UINT ctl, UINT a, uint64_t base, uint64_t range) {
-    XL_ONCE("cache op[132] (no-op)", ctl, a, base, range);
+static void full_global_barrier(void *obj) {
+    static const D3D12_GLOBAL_BARRIER g = {
+        .SyncBefore = D3D12_BARRIER_SYNC_ALL, .SyncAfter = D3D12_BARRIER_SYNC_ALL,
+        .AccessBefore = D3D12_BARRIER_ACCESS_RENDER_TARGET | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS |
+                        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE | D3D12_BARRIER_ACCESS_COPY_DEST |
+                        D3D12_BARRIER_ACCESS_RESOLVE_DEST | D3D12_BARRIER_ACCESS_STREAM_OUTPUT,
+        .AccessAfter = D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER |
+                       D3D12_BARRIER_ACCESS_INDEX_BUFFER | D3D12_BARRIER_ACCESS_RENDER_TARGET |
+                       D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE |
+                       D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ | D3D12_BARRIER_ACCESS_SHADER_RESOURCE |
+                       D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT | D3D12_BARRIER_ACCESS_COPY_DEST |
+                       D3D12_BARRIER_ACCESS_COPY_SOURCE,
+    };
+    const D3D12_BARRIER_GROUP group = {.Type = D3D12_BARRIER_TYPE_GLOBAL, .NumBarriers = 1, .pGlobalBarriers = &g};
+    /* The backend list implements the latest interface in one vtable. */
+    ID3D12GraphicsCommandList7_Barrier((ID3D12GraphicsCommandList7 *)vs_real(obj), 1, &group);
+}
+static void WINAPI list_cache_131(void *obj, UINT flags, UINT ctl, uint64_t base, uint64_t range) {
+    XL_ONCE("SyncTopOfPipeX[131]", flags, ctl, base, range);
+    if (!sync_x_enabled()) {
+        D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV};
+        ID3D12GraphicsCommandList_ResourceBarrier((ID3D12GraphicsCommandList *)vs_real(obj), 1, &b);
+        return;
+    }
+    if (flags & XSYNC_FLUSH_OR_INVALIDATE) full_global_barrier(obj);
+}
+static void WINAPI list_cache_132(void *obj, UINT flags, UINT ctl, uint64_t base, uint64_t range) {
+    XL_ONCE("SyncBottomOfPipeX[132]", flags, ctl, base, range);
+    if (sync_x_enabled() && (flags & XSYNC_FLUSH_OR_INVALIDATE)) full_global_barrier(obj);
 }
 /* Slot 139: ResetX(allocator, 0, 0) for lists popped from the title's pool. */
 static HRESULT WINAPI list_reset_x(void *obj, void *alloc, uint64_t a2, uint64_t a3) {
@@ -663,13 +722,24 @@ static void *wrap_list(void *real, int type) {
         m->slots[17] = (void *)list_copy_resource;
         m->slots[20] = (void *)list_ia_set_topology;
         m->slots[25] = (void *)list_set_pso;
-        m->slots[26 + XL_SHIFT] = (void *)list_barrier;
+        /* Official D3D12GraphicsCommandList order (GDKX d3d12_xs.h): 26 ResourceBarrier,
+         * 27 ExecuteBundle, 28-31 BeginQuery/EndQuery/ResolveQueryData/SetPredication
+         * (desktop 52-55), 32-54 = desktop 28-50, 55 DiscardResource (desktop 51),
+         * 56-58 SetMarker/BeginEvent/EndEvent (same as desktop). See
+         * analysis/d3d12x-command-list.md "Official slot map". */
+        m->slots[26] = (void *)list_barrier;
+        m->slots[27] = vs_fwd_table[27];
+        /* 28-31 (queries, predication) stay traced: the title never calls them,
+         * and VIspot's own tests record through desktop macros (desktop 28/29 =
+         * SetDescriptorHeaps/SetComputeRootSignature) on this wrapper. */
+        m->slots[55] = vs_fwd_table[51];
+        for (unsigned x = 56; x <= 58; x++) m->slots[x] = vs_fwd_table[x];
         m->slots[28 + XL_SHIFT] = (void *)list_set_descriptor_heaps;
         m->slots[46 + XL_SHIFT] = (void *)list_om_set_render_targets;
-        m->slots[47 + XL_SHIFT] = (void *)list_clear_dsv;       /* provisional */
-        m->slots[48 + XL_SHIFT] = (void *)list_clear_rtv;       /* provisional */
-        m->slots[49 + XL_SHIFT] = (void *)list_clear_uav_uint;  /* provisional */
-        m->slots[50 + XL_SHIFT] = (void *)list_clear_uav_float; /* provisional */
+        m->slots[47 + XL_SHIFT] = (void *)list_clear_dsv;       /* official 51 ClearDepthStencilView */
+        m->slots[48 + XL_SHIFT] = (void *)list_clear_rtv;       /* official 52 ClearRenderTargetView */
+        m->slots[49 + XL_SHIFT] = (void *)list_clear_uav_uint;  /* official 53 */
+        m->slots[50 + XL_SHIFT] = (void *)list_clear_uav_float; /* official 54 */
         m->slots[39 + XL_SHIFT] = (void *)list_root_cs_srv;
         m->slots[41 + XL_SHIFT] = (void *)list_root_cs_uav;
         m->slots[43 + XL_SHIFT] = (void *)list_ia_set_index_buffer;
@@ -677,7 +747,7 @@ static void *wrap_list(void *real, int type) {
         m->slots[61] = (void *)list_execute_indirect;
         m->slots[70] = vs_fwd_table[62];  /* OMSetDepthBounds */
         m->slots[71] = (void *)list_write32_bop;
-        m->slots[72] = (void *)list_write_timestamp_bop;
+        m->slots[72] = (void *)list_write64_bop;
         m->slots[73] = (void *)list_wait32;
         m->slots[74] = (void *)list_wait64;
         m->slots[126] = vs_fwd_table[77]; /* RSSetShadingRate */
@@ -1312,6 +1382,83 @@ static int skip_draw_native(void *obj);
 /* VISPOT_DRAW_FP=<first present>: fingerprint every draw of 3 frames. */
 static _Thread_local int fp_draw;
 static _Thread_local uint64_t fp_tables_h, fp_consts_h;
+/* VISPOT_UI_PROBE=<present#>: copy the interface target (the last
+ * 3840x2160 RGBA8 non-present render target) into a readback buffer inside
+ * the title's list, right before the first present-target draw (the
+ * composite) at that present, and report its non-zero texels later. */
+static void *volatile ui_rt;
+static ID3D12Resource *ui_readback;
+static D3D12_PLACED_SUBRESOURCE_FOOTPRINT ui_fp;
+static UINT ui_rows;
+static volatile LONG64 ui_probe_done_at;
+static LONG64 ui_probe_at(void) {
+    static LONG64 at = -2;
+    if (at == -2) {
+        char v[24];
+        DWORD n = GetEnvironmentVariableA("VISPOT_UI_PROBE", v, sizeof v);
+        at = n && n < sizeof v ? _atoi64(v) : -1;
+    }
+    return at;
+}
+static void ui_probe_note_rt(void *res) {
+    if (ui_probe_at() < 0 || !res || present_is_source(res)) return;
+    D3D12_RESOURCE_DESC d;
+    ((ID3D12Resource *)res)->lpVtbl->GetDesc((ID3D12Resource *)res, &d);
+    if (d.Width == 3840 && d.Height == 2160 && d.Format == DXGI_FORMAT_R8G8B8A8_UNORM) ui_rt = res;
+}
+static void ui_probe_report(void) {
+    if (!ui_readback || !ui_probe_done_at || d3d12_present_count < ui_probe_done_at + 30) return;
+    BYTE *data = NULL;
+    D3D12_RANGE r = {0, (SIZE_T)ui_fp.Footprint.RowPitch * ui_rows};
+    if (SUCCEEDED(ID3D12Resource_Map(ui_readback, 0, &r, (void **)&data)) && data) {
+        uint64_t rgb = 0, alpha = 0, total = 0;
+        for (UINT y = 0; y < ui_rows; y += 4) {
+            const uint32_t *row = (const uint32_t *)(data + (SIZE_T)y * ui_fp.Footprint.RowPitch);
+            for (UINT x = 0; x < ui_fp.Footprint.Width; x += 4, total++) {
+                rgb += (row[x] & 0xffffffu) != 0;
+                alpha += (row[x] >> 24) != 0;
+            }
+        }
+        vs_log("d3d12_xs: UI probe (before composite, present %lld): rgb-nonzero %.3f%% alpha-nonzero %.3f%%",
+               (long long)ui_probe_done_at, 100.0 * rgb / (total ? total : 1), 100.0 * alpha / (total ? total : 1));
+        ID3D12Resource_Unmap(ui_readback, 0, NULL);
+    }
+    ID3D12Resource_Release(ui_readback);
+    ui_readback = NULL;
+}
+static void ui_probe_before_composite(void *obj) {
+    ui_probe_report();
+    LONG64 at = ui_probe_at();
+    if (at < 0 || d3d12_present_count < at || ui_probe_done_at || !ui_rt) return;
+    ID3D12Resource *src = (ID3D12Resource *)ui_rt;
+    ID3D12Device *dev = NULL;
+    if (FAILED(ID3D12Resource_GetDevice(src, &IID_ID3D12Device, (void **)&dev))) return;
+    D3D12_RESOURCE_DESC d;
+    src->lpVtbl->GetDesc(src, &d);
+    UINT64 bytes = 0;
+    ID3D12Device_GetCopyableFootprints(dev, &d, 0, 1, 0, &ui_fp, &ui_rows, NULL, &bytes);
+    D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC b = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes, .Height = 1,
+                             .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+                             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    if (SUCCEEDED(ID3D12Device_CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                      NULL, &IID_ID3D12Resource, (void **)&ui_readback))) {
+        ID3D12GraphicsCommandList *l = (ID3D12GraphicsCommandList *)vs_real(obj);
+        D3D12_RESOURCE_BARRIER bar = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            .Transition = {src, 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE}};
+        ID3D12GraphicsCommandList_ResourceBarrier(l, 1, &bar);
+        D3D12_TEXTURE_COPY_LOCATION dst = {.pResource = ui_readback, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                           .PlacedFootprint = ui_fp};
+        D3D12_TEXTURE_COPY_LOCATION from = {.pResource = src, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        ID3D12GraphicsCommandList_CopyTextureRegion(l, &dst, 0, 0, 0, &from, NULL);
+        bar.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        bar.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        ID3D12GraphicsCommandList_ResourceBarrier(l, 1, &bar);
+        ui_probe_done_at = d3d12_present_count;
+        vs_log("d3d12_xs: UI probe recorded at present %lld (interface target %p)", (long long)ui_probe_done_at, (void *)src);
+    }
+    ID3D12Device_Release(dev);
+}
 static int draw_fp_window(void) {
     static LONG64 from = -2;
     if (from == -2) {
@@ -1364,6 +1511,20 @@ static void draw_fp_log(void *obj, const char *kind, UINT count, UINT inst, UINT
         memcpy(v + 3, b + (uint64_t)i1 * t->StrideInBytes, 12);
     }
     if (f & LIST_FLAG_NATIVE57) ngfx_log_layout(st->native_serial);
+    {
+        /* Title call chain of the draw (module offsets of the main image). */
+        void *frames[24];
+        USHORT nf = RtlCaptureStackBackTrace(1, 24, frames, NULL);
+        HMODULE exe = GetModuleHandleA(NULL);
+        char line[400];
+        int o = 0;
+        for (USHORT k = 0; k < nf && o < (int)sizeof line - 24; k++) {
+            uintptr_t a = (uintptr_t)frames[k];
+            if (a >= (uintptr_t)exe && a < (uintptr_t)exe + 0x8000000)
+                o += snprintf(line + o, sizeof line - o, " g+%llx", (unsigned long long)(a - (uintptr_t)exe));
+        }
+        vs_log("d3d12_xs: fp bt%s", o ? line : " (no title frames)");
+    }
     if ((vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT) && t->BufferLocation && t->StrideInBytes <= 64 &&
         VirtualQuery((void *)(uintptr_t)t->BufferLocation, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT) {
         /* Present-target draws: raw first vertex (colour/fade words included). */
@@ -1541,6 +1702,7 @@ static int rectlist_draw(void *obj, const D3D12_INDEX_BUFFER_VIEW *ib, UINT coun
 static void WINAPI list_draw(void *obj, UINT a, UINT b, UINT c, UINT d) {
     trace_present_draw(obj, "DrawInstanced", a, c);
     if (skip_draw(obj)) return;
+    if (vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT) ui_probe_before_composite(obj);
     draw_fp_log(obj, "draw", a, b, c, 0);
     if (rectlist_draw(obj, NULL, a, c, 0, b, d)) return;
     ID3D12GraphicsCommandList_DrawInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d);
@@ -1742,6 +1904,7 @@ static void WINAPI list_om_set_render_targets(void *obj, UINT n, const D3D12_CPU
         state->rtv[i] = i < state->num_rtvs ? (DXGI_FORMAT)desc_format_of_cpu(single ? rtv[0].ptr + (SIZE_T)i * 32 : rtv[i].ptr) : 0;
     state->dsv = dsv ? (DXGI_FORMAT)desc_format_of_cpu(dsv->ptr) : DXGI_FORMAT_UNKNOWN;
     state->rt0 = n ? desc_resource_of_cpu(single ? rtv[0].ptr : rtv[0].ptr) : NULL;
+    ui_probe_note_rt(state->rt0);
     state->ds = dsv ? desc_resource_of_cpu(dsv->ptr) : NULL;
     for (UINT i = 0; i < n && i < 8; i++) {
         void *res = desc_resource_of_cpu(single ? rtv[0].ptr + (SIZE_T)i * 32 : rtv[i].ptr);
