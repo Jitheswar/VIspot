@@ -33,6 +33,16 @@ int pso_dxbc_kind(const D3D12_SHADER_BYTECODE *b);
 void pso_stream_to_desktop(const xbox_gfx_pso *p, D3D12_GRAPHICS_PIPELINE_STATE_DESC *d);
 HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
                                   ID3D12PipelineState **out, const char **why);
+/* As above; a mesh pipeline whose translated stages exceed
+ * VISPOT_MESH_ASYNC_BYTES (default 1 byte: every mesh pipeline; 0 disables)
+ * compiles on a worker thread instead: returns S_FALSE with *out NULL, and
+ * later calls ready(ctx, pso) from the worker (pso NULL on failure; the
+ * callee owns the reference). Story loading creates ~9,000 mesh PSOs, some
+ * with ~3 MB translated stages that the backend compiles for about a
+ * minute; the title's PSO workers must not wait for those. */
+typedef void (*pso_ready_fn)(void *ctx, ID3D12PipelineState *pso);
+HRESULT pso_stream_create_graphics_async(ID3D12Device *device, const xbox_gfx_pso *p, ID3D12PipelineState **out,
+                                        const char **why, pso_ready_fn ready, void *ctx);
 /* ABI v1 graphics data plus two mirror lengths: resource BDA, sampler BDA,
  * VS user[24], PS user[24], resource bytes, sampler bytes. Slots in the
  * synthetic root are constants, the resource heap, and the sampler heap. */

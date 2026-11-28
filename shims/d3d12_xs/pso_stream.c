@@ -326,6 +326,93 @@ static HRESULT create_mesh_pipeline(ID3D12Device *device, const D3D12_GRAPHICS_P
     return hr;
 }
 
+/* Mesh pipeline creations in flight. A watchdog logs any that run for more
+ * than 30 s (title loading waits on its PSO workers) and dumps their
+ * translated MS/PS blobs to .cache/mesh-hang/ for offline reproduction. */
+#define MESH_INFLIGHT 64
+static struct {
+    volatile LONG used;
+    ULONGLONG start;
+    const D3D12_SHADER_BYTECODE *ms, *ps;
+    uint64_t hash;
+    int reported;
+} mesh_inflight[MESH_INFLIGHT];
+static uint64_t blob_hash(const D3D12_SHADER_BYTECODE *b) {
+    uint64_t h = 1469598103934665603ull;
+    const uint8_t *p = b->pShaderBytecode;
+    for (size_t i = 0; p && i < b->BytecodeLength; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+static void dump_blob(uint64_t hash, const char *kind, const D3D12_SHADER_BYTECODE *b) {
+    /* run.sh points VKD3D_SHADER_CACHE_PATH at .cache/pipelines (a host path). */
+    char dir[MAX_PATH], path[MAX_PATH + 64];
+    DWORD n = GetEnvironmentVariableA("VKD3D_SHADER_CACHE_PATH", dir, sizeof dir);
+    if (!n || n >= sizeof dir - 64 || dir[0] != '/') return;
+    snprintf(path, sizeof path, "Z:%s/../mesh-hang", dir);
+    CreateDirectoryA(path, NULL);
+    snprintf(path, sizeof path, "Z:%s/../mesh-hang/%016llx-%s.bin", dir, (unsigned long long)hash, kind);
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD w;
+    WriteFile(f, b->pShaderBytecode, (DWORD)b->BytecodeLength, &w, NULL);
+    CloseHandle(f);
+}
+static DWORD WINAPI mesh_watchdog(void *arg) {
+    for (;;) {
+        Sleep(10000);
+        ULONGLONG now = GetTickCount64();
+        for (int i = 0; i < MESH_INFLIGHT; i++) {
+            if (!mesh_inflight[i].used || mesh_inflight[i].reported || now - mesh_inflight[i].start < 30000) continue;
+            mesh_inflight[i].reported = 1;
+            vs_log("d3d12_xs: mesh PSO creation running for %llu s (MS %016llx, %zu B; PS %zu B): backend compile "
+                   "hang?", (now - mesh_inflight[i].start) / 1000, (unsigned long long)mesh_inflight[i].hash,
+                   (size_t)mesh_inflight[i].ms->BytecodeLength, (size_t)mesh_inflight[i].ps->BytecodeLength);
+            dump_blob(mesh_inflight[i].hash, "ms", mesh_inflight[i].ms);
+            if (mesh_inflight[i].ps->BytecodeLength) dump_blob(mesh_inflight[i].hash, "ps", mesh_inflight[i].ps);
+        }
+    }
+    return 0;
+}
+static int mesh_begin(const D3D12_SHADER_BYTECODE *ms, const D3D12_SHADER_BYTECODE *ps) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    BOOL pending;
+    if (InitOnceBeginInitialize(&once, 0, &pending, NULL) && pending) {
+        HANDLE t = CreateThread(NULL, 0, mesh_watchdog, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+        InitOnceComplete(&once, 0, NULL);
+    }
+    for (int i = 0; i < MESH_INFLIGHT; i++)
+        if (!InterlockedCompareExchange(&mesh_inflight[i].used, 1, 0)) {
+            mesh_inflight[i].start = GetTickCount64();
+            mesh_inflight[i].ms = ms;
+            mesh_inflight[i].ps = ps;
+            mesh_inflight[i].hash = blob_hash(ms);
+            mesh_inflight[i].reported = 0;
+            return i;
+        }
+    return -1;
+}
+static void mesh_end(int i) {
+    if (i < 0) return;
+    /* Creation-time stats every 512 mesh PSOs (loading is compile-bound). */
+    static volatile LONG64 total_ms, window_ms, max_ms;
+    static volatile LONG n;
+    LONG64 ms = (LONG64)(GetTickCount64() - mesh_inflight[i].start);
+    InterlockedAdd64(&total_ms, ms);
+    InterlockedAdd64(&window_ms, ms);
+    if (ms > max_ms) InterlockedExchange64(&max_ms, ms);
+    LONG k = InterlockedIncrement(&n);
+    if (k % 512 == 0) {
+        LONG64 w = InterlockedExchange64(&window_ms, 0);
+        vs_log("d3d12_xs: mesh PSOs: %ld created, %.1f ms mean (last 512: %.1f ms), %lld ms max", (long)k,
+               (double)total_ms / k, (double)w / 512, (long long)max_ms);
+    }
+    if (mesh_inflight[i].reported)
+        vs_log("d3d12_xs: mesh PSO creation (MS %016llx) finished after %llu s", (unsigned long long)mesh_inflight[i].hash,
+               (GetTickCount64() - mesh_inflight[i].start) / 1000);
+    InterlockedExchange(&mesh_inflight[i].used, 0);
+}
+
 static int format_int_class(DXGI_FORMAT f) {
     switch (f) {
     case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32_UINT:
@@ -345,8 +432,116 @@ static int format_int_class(DXGI_FORMAT f) {
     }
 }
 
+/* Deferred backend compile of a giant mesh pipeline. The job owns the
+ * translated bytecode, the hybrid root reference and a device reference. */
+typedef struct mesh_job {
+    struct mesh_job *next;
+    ID3D12Device *device;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC g;
+    void *bytecode[2];
+    size_t size[2];
+    gfx_hybrid hybrid;
+    pso_ready_fn ready;
+    void *ctx;
+} mesh_job;
+/* FIFO of deferred compiles served by a fixed pool of workers (half the
+ * logical processors, VISPOT_MESH_ASYNC_THREADS to override). */
+static CRITICAL_SECTION mesh_q_lock;
+static CONDITION_VARIABLE mesh_q_cv = CONDITION_VARIABLE_INIT;
+static mesh_job *mesh_q_head, *mesh_q_tail;
+static volatile LONG mesh_q_len;
+static void mesh_job_run(mesh_job *j);
+static DWORD WINAPI mesh_worker(void *arg) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;) {
+        EnterCriticalSection(&mesh_q_lock);
+        while (!mesh_q_head) SleepConditionVariableCS(&mesh_q_cv, &mesh_q_lock, INFINITE);
+        mesh_job *j = mesh_q_head;
+        mesh_q_head = j->next;
+        if (!mesh_q_head) mesh_q_tail = NULL;
+        LeaveCriticalSection(&mesh_q_lock);
+        InterlockedDecrement(&mesh_q_len);
+        mesh_job_run(j);
+    }
+    return 0;
+}
+static BOOL CALLBACK mesh_pool_init(INIT_ONCE *o, void *p, void **c) {
+    InitializeCriticalSection(&mesh_q_lock);
+    char e[8];
+    DWORD n = GetEnvironmentVariableA("VISPOT_MESH_ASYNC_THREADS", e, sizeof e);
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int threads = n && n < sizeof e ? atoi(e) : (int)si.dwNumberOfProcessors / 2;
+    if (threads < 1) threads = 1;
+    for (int i = 0; i < threads; i++) {
+        HANDLE t = CreateThread(NULL, 0, mesh_worker, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+    }
+    vs_log("d3d12_xs: %d mesh PSO compile workers", threads);
+    return TRUE;
+}
+static void mesh_job_queue(mesh_job *j) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, mesh_pool_init, NULL, NULL);
+    j->next = NULL;
+    EnterCriticalSection(&mesh_q_lock);
+    if (mesh_q_tail) mesh_q_tail->next = j;
+    else mesh_q_head = j;
+    mesh_q_tail = j;
+    LeaveCriticalSection(&mesh_q_lock);
+    LONG n = InterlockedIncrement(&mesh_q_len);
+    WakeConditionVariable(&mesh_q_cv);
+    static volatile LONG queued;
+    LONG k = InterlockedIncrement(&queued);
+    if (vs_should_log(k))
+        vs_log("d3d12_xs: mesh PSO #%ld deferred to the compile workers (MS %zu B, PS %zu B; %ld queued)", (long)k,
+               j->size[0], j->size[1], (long)n);
+}
+static void mesh_job_run(mesh_job *j) {
+    ID3D12PipelineState *pso = NULL;
+    int slot = mesh_begin(&j->g.VS, &j->g.PS);
+    HRESULT hr = create_mesh_pipeline(j->device, &j->g, &pso);
+    mesh_end(slot);
+    if (SUCCEEDED(hr) && j->hybrid.root) {
+        hr = ID3D12PipelineState_SetPrivateDataInterface(pso, &hybrid_root_key, (IUnknown *)j->hybrid.root);
+        if (SUCCEEDED(hr)) hr = ID3D12PipelineState_SetPrivateData(pso, &hybrid_data_key, sizeof j->hybrid, &j->hybrid);
+    }
+    if (FAILED(hr) && pso) {
+        ID3D12PipelineState_Release(pso);
+        pso = NULL;
+    }
+    static volatile LONG done, failed;
+    if (pso) VS_LOG_ONCE_PER_POW2(done, "d3d12_xs: async mesh PSO #%ld ready (MS %zu B, PS %zu B)", done, j->size[0], j->size[1]);
+    else VS_LOG_ONCE_PER_POW2(failed, "d3d12_xs: async mesh PSO failed #%ld: %#lx", failed, (unsigned long)hr);
+    if (j->hybrid.root) ID3D12RootSignature_Release(j->hybrid.root);
+    free_vspv(j->bytecode[0], j->size[0]);
+    free_vspv(j->bytecode[1], j->size[1]);
+    ID3D12Device_Release(j->device);
+    j->ready(j->ctx, pso);
+    HeapFree(GetProcessHeap(), 0, j);
+}
+static size_t mesh_async_bytes(void) {
+    static LONG64 v = -1;
+    if (v < 0) {
+        char e[24];
+        DWORD n = GetEnvironmentVariableA("VISPOT_MESH_ASYNC_BYTES", e, sizeof e);
+        v = n && n < sizeof e ? _atoi64(e) : 1; /* every mesh pipeline; 0 disables */
+    }
+    return (size_t)v;
+}
+
+static HRESULT create_graphics(ID3D12Device *device, const xbox_gfx_pso *p, ID3D12PipelineState **out,
+                               const char **why, pso_ready_fn ready, void *ctx);
 HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
                                   ID3D12PipelineState **out, const char **why) {
+    return create_graphics(device, p, out, why, NULL, NULL);
+}
+HRESULT pso_stream_create_graphics_async(ID3D12Device *device, const xbox_gfx_pso *p, ID3D12PipelineState **out,
+                                        const char **why, pso_ready_fn ready, void *ctx) {
+    return create_graphics(device, p, out, why, ready, ctx);
+}
+static HRESULT create_graphics(ID3D12Device *device, const xbox_gfx_pso *p, ID3D12PipelineState **out,
+                               const char **why, pso_ready_fn ready, void *ctx) {
     char env[4];
     if (GetEnvironmentVariableA("VISPOT_GFX_BACKEND", env, sizeof env) == 1 && env[0] == '0') {
         *why = "graphics backend disabled";
@@ -498,9 +693,29 @@ HRESULT pso_stream_create_graphics(ID3D12Device *device, const xbox_gfx_pso *p,
         if (native_ps) g.PS = (D3D12_SHADER_BYTECODE){bytecode[1], size[1]};
     }
 
+    size_t limit = mesh_async_bytes();
+    if (p->mesh && ready && native_vs && limit && size[0] + size[1] > limit) {
+        /* Minutes-long backend compiles of giant translated mesh programs
+         * must not hold the title's PSO workers (story loading waits on
+         * them): compile on a worker; draws with it are skipped meanwhile. */
+        mesh_job *j = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *j);
+        if (j) {
+            *j = (mesh_job){NULL, device, g, {bytecode[0], bytecode[1]}, {size[0], size[1]}, hybrid, ready, ctx};
+            j->g.VS = (D3D12_SHADER_BYTECODE){bytecode[0], size[0]};
+            j->g.PS = (D3D12_SHADER_BYTECODE){bytecode[1], size[1]};
+            j->g.InputLayout = (D3D12_INPUT_LAYOUT_DESC){0}; /* mesh: no vertex input */
+            ID3D12Device_AddRef(device);
+            mesh_job_queue(j);
+            *out = NULL;
+            *why = "deferred";
+            return S_FALSE; /* the job owns bytecode and the hybrid root */
+        }
+    }
     if (p->mesh) {
         *why = "backend CreatePipelineState (mesh)";
+        int slot = mesh_begin(&g.VS, &g.PS);
         hr = create_mesh_pipeline(device, &g, out);
+        mesh_end(slot);
         static volatile LONG ok, failed;
         if (SUCCEEDED(hr))
             VS_LOG_ONCE_PER_POW2(ok, "d3d12_xs: mesh PSO #%ld created (MS %zu B, PS %zu B, %u RTs)", ok,

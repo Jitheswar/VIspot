@@ -1027,21 +1027,44 @@ static ULONG WINAPI gfx_pso_release(void *obj) {
     vs_xmeta *m = vs_meta(obj);
     LONG refs = InterlockedDecrement(&m->refs);
     if (!refs) {
-        ID3D12PipelineState_Release((ID3D12PipelineState *)m->real);
+        if (m->real) ID3D12PipelineState_Release((ID3D12PipelineState *)m->real);
         VirtualFree(m, 0, MEM_RELEASE);
     }
     return (ULONG)refs;
 }
 
 static void *wrap_graphics_pso(ID3D12PipelineState *pso) {
-    void *obj = vs_xobj_new("d3d12_xs.dll", "ID3D12PipelineStateX(graphics)", pso, 9, 0x30 - sizeof(void *));
+    /* A pending wrapper (pso NULL, backend compile deferred) forwards nothing:
+     * ID3D12Object calls such as SetName return S_OK until it is ready. */
+    void *obj = vs_xobj_new("d3d12_xs.dll", pso ? "ID3D12PipelineStateX(graphics)" : "ID3D12PipelineStateX(compiling)",
+                            pso, pso ? 9 : 0, 0x30 - sizeof(void *));
     if (!obj) return NULL;
     vs_xmeta *m = vs_meta(obj);
     m->user = (void *)graphics_pso_tag;
+    if (!pso) m->def_ret = S_OK;
     m->slots[0] = (void *)gfx_pso_qi;
     m->slots[1] = (void *)ph_addref;
     m->slots[2] = (void *)gfx_pso_release;
     return obj;
+}
+
+/* Rendezvous of a deferred backend compile (pso_stream.c) with the pending
+ * wrapper handed to the title: whichever arrives second attaches the
+ * backend PSO and drops the job's wrapper reference. */
+typedef struct {
+    void *wrapper;
+    ID3D12PipelineState *pso;
+    volatile LONG arrivals;
+} pending_pso;
+static void pending_attach(pending_pso *p) {
+    if (p->pso) InterlockedExchangePointer(&vs_meta(p->wrapper)->real, p->pso);
+    gfx_pso_release(p->wrapper);
+    HeapFree(GetProcessHeap(), 0, p);
+}
+static void pending_ready(void *ctx, ID3D12PipelineState *pso) {
+    pending_pso *p = ctx;
+    p->pso = pso;
+    if (InterlockedIncrement(&p->arrivals) == 2) pending_attach(p);
 }
 
 /* Hash the shader bytes and decoded state, excluding call-scoped pointers.
@@ -1085,8 +1108,8 @@ static SRWLOCK gfx_cache_lock = SRWLOCK_INIT;
 
 static HRESULT cached_graphics(ID3D12Device *dev, const xbox_gfx_pso *x, uint64_t key,
                                ID3D12PipelineState **out, const char **reason,
-                               char failure[384], BOOL *hit) {
-    if (!key) return pso_stream_create_graphics(dev, x, out, reason);
+                               char failure[384], BOOL *hit, pending_pso *pending) {
+    if (!key) return pso_stream_create_graphics_async(dev, x, out, reason, pending_ready, pending);
     gfx_cache_entry *entry = &gfx_cache[key % (sizeof gfx_cache / sizeof *gfx_cache)];
     AcquireSRWLockShared(&gfx_cache_lock);
     if (entry->key == key) {
@@ -1102,7 +1125,8 @@ static HRESULT cached_graphics(ID3D12Device *dev, const xbox_gfx_pso *x, uint64_
     }
     ReleaseSRWLockShared(&gfx_cache_lock);
 
-    HRESULT hr = pso_stream_create_graphics(dev, x, out, reason);
+    HRESULT hr = pso_stream_create_graphics_async(dev, x, out, reason, pending_ready, pending);
+    if (hr == S_FALSE) return hr; /* compiling on a worker: not cached */
     /* Backend failures and process configuration errors may be transient. */
     if (FAILED(hr) && (hr != E_NOTIMPL || strncmp(*reason, "emit: ", 6))) return hr;
     AcquireSRWLockExclusive(&gfx_cache_lock);
@@ -1144,8 +1168,28 @@ static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_ST
                                                &gfx_root_generation_key, &gen_size, &generation);
         if (trace || generation) stream = stream_hash(vs_real(obj), &x, generation, &shaders);
         ID3D12PipelineState *pso = NULL;
-        hr = cached_graphics(vs_real(obj), &x, generation ? stream : 0, &pso, &reason, failure, &cache_hit);
+        pending_pso *pending = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *pending);
+        if (!pending) return E_OUTOFMEMORY;
+        hr = cached_graphics(vs_real(obj), &x, generation ? stream : 0, &pso, &reason, failure, &cache_hit, pending);
         if (trace && cache_hit) vs_log("d3d12_xs: slot 86 stream cache hit %016llx", (unsigned long long)stream);
+        if (hr == S_FALSE) {
+            /* Deferred backend compile: a pending wrapper now, attached later. */
+            void *wrapper = wrap_graphics_pso(NULL);
+            if (!wrapper) { /* the job still arrives: give it a wrapper of its own to drop */
+                pending->wrapper = wrap_graphics_pso(NULL);
+                if (InterlockedIncrement(&pending->arrivals) == 2) pending_attach(pending);
+                return E_OUTOFMEMORY;
+            }
+            vs_meta(wrapper)->flags = shaders;
+            ph_addref(wrapper); /* the job's reference */
+            pending->wrapper = wrapper;
+            if (InterlockedIncrement(&pending->arrivals) == 2) pending_attach(pending);
+            hr = gfx_pso_qi(wrapper, iid ? iid : &IID_ID3D12PipelineState, out);
+            gfx_pso_release(wrapper);
+            trace_variant_fallback = 0;
+            return hr;
+        }
+        HeapFree(GetProcessHeap(), 0, pending);
         if (SUCCEEDED(hr)) {
             void *wrapper = wrap_graphics_pso(pso);
             if (!wrapper) {
@@ -1369,6 +1413,15 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
             if (!(InterlockedOr(&seen86[serial / 32], 1L << (serial % 32)) & (1L << (serial % 32))))
                 vs_log("d3d12_xs: slot 86 placeholder #%u bound: %s", serial, stream_why[serial]);
         }
+        return;
+    }
+    if (is_graphics_pso(pso) && !vs_real(pso)) {
+        /* Backend compile still running on a worker: skip its work. */
+        m->flags |= LIST_FLAG_UNTRANSLATED_PSO;
+        state->native_slot = PH_KIND_MESH;
+        static volatile LONG pending_binds;
+        VS_LOG_ONCE_PER_POW2(pending_binds, "d3d12_xs: graphics PSO still compiling at bind #%ld: work skipped",
+                             pending_binds);
         return;
     }
     m->flags &= ~LIST_FLAG_UNTRANSLATED_PSO;
