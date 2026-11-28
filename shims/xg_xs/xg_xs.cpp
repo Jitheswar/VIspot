@@ -24,8 +24,15 @@ ADDR_E_RETURNCODE ADDR_API addr_free(const ADDR_FREESYSMEM_INPUT *input) {
 
 BOOL CALLBACK init_addr(PINIT_ONCE, PVOID, PVOID *) {
     GB_ADDR_CONFIG_GFX10 config = {};
-    config.bits.NUM_PIPES = 5;  // Series X: 32 pipes
-    config.bits.NUM_PKRS = 3;   // Series X: 8 packers
+    // VISPOT_XG_HARDWARE (XG_HARDWARE_VERSION, run.sh derives it from
+    // VISPOT_CONSOLE): 4 = Lockhart (Series S), otherwise Anaconda (Series X).
+    // Both match the official XG_XS texel addressing exactly (2D, all
+    // swizzle modes, 8-128 bpp).
+    char hardware[16] = {};
+    const bool lockhart = GetEnvironmentVariableA("VISPOT_XG_HARDWARE", hardware, sizeof hardware) &&
+                          strtoul(hardware, nullptr, 0) == 4;
+    config.bits.NUM_PIPES = lockhart ? 3 : 5; // log2: Series S 8 pipes, Series X 32
+    config.bits.NUM_PKRS = lockhart ? 2 : 3;  // log2: Series S 4 packers, Series X 8
     config.bits.MAX_COMPRESSED_FRAGS = 3;
     ADDR_CREATE_INPUT input = {};
     input.size = sizeof input;
@@ -169,24 +176,22 @@ HRESULT select_swizzle(const D3D12_RESOURCE_DESC &desc, const ADDR2_COMPUTE_SURF
         return S_OK;
     }
     if (layout > D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE) return E_NOTIMPL;
-    ADDR2_GET_PREFERRED_SURF_SETTING_INPUT input = {};
-    input.size = sizeof input;
-    input.flags = in.flags;
-    input.resourceType = in.resourceType;
-    input.format = in.format;
-    input.width = in.width;
-    input.height = in.height;
-    input.numSlices = in.numSlices;
-    input.numMipLevels = in.numMipLevels;
-    input.numSamples = in.numSamples;
-    input.numFrags = in.numFrags;
-    if (desc.Alignment <= UINT32_MAX) input.maxAlign = static_cast<UINT>(desc.Alignment);
-    input.forbiddenBlock.linear = 1;
-    if (!flags && !in.flags.prt) input.flags.opt4space = 1;
-    ADDR2_GET_PREFERRED_SURF_SETTING_OUTPUT output = {};
-    output.size = sizeof output;
-    if (Addr2GetPreferredSurfaceSetting(addr, &input, &output) != ADDR_OK) return E_INVALIDARG;
-    mode = output.swizzleMode;
+    (void)flags; // XG_SUGGEST_SWIZZLE_MODE_FLAGS hints are not modelled
+    // XG_XS's choice (differential test and title descs against the official
+    // library, Anaconda): tiled 64 KiB layouts -> 64KB_D (depth 64KB_Z_X);
+    // 2D depth -> 64KB_Z_X; render targets -> 64KB_R_X; 2D UAVs -> 64KB_R_X
+    // above 64 KiB per slice, else 4KB_S_X; everything else -> 4KB_S.
+    const bool tiled = layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE ||
+                       layout == D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE;
+    const bool volume = in.resourceType == ADDR_RSRC_TEX_3D;
+    const Format format = get_format(desc.Format);
+    const uint64_t slice_bytes = static_cast<uint64_t>(div_round_up(in.width, format.block_width)) *
+                                 div_round_up(in.height, format.block_height) * format.bytes;
+    if (in.flags.depth && !volume) mode = ADDR_SW_64KB_Z_X;
+    else if (tiled) mode = ADDR_SW_64KB_D;
+    else if (in.flags.color) mode = ADDR_SW_64KB_R_X;
+    else if (in.flags.unordered && !volume) mode = slice_bytes > 0x10000 ? ADDR_SW_64KB_R_X : ADDR_SW_4KB_S_X;
+    else mode = ADDR_SW_4KB_S;
     return S_OK;
 }
 
@@ -195,6 +200,44 @@ HRESULT select_swizzle(const D3D12_RESOURCE_DESC &desc, const ADDR2_COMPUTE_SURF
 struct VispotXGComputer {
     const void *const *vtbl;
     volatile LONG refs;
+};
+
+struct XgSwizzleInfo {
+    UINT32 equation, block_width, block_height, block_slices; // XG_SWIZZLE_PATTERN_INFO
+};
+
+// Implemented only inside the official DLL. Kept outside the anonymous
+// namespace: there GCC proves no implementation exists and devirtualizes the
+// calls to unreachable code.
+// Mirrors the official XGTextureAddressComputer interface (xg_xs.h); x64 calls
+// pass `this` first, as for our flat vtables.
+struct XGOfficial {
+    virtual ULONG AddRef() = 0;
+    virtual ULONG Release() = 0;
+    virtual HRESULT GetResourceLayout(XgResourceLayout *layout) = 0;
+    virtual UINT64 GetResourceSizeBytes() = 0;
+    virtual UINT64 GetResourceBaseAlignmentBytes() = 0;
+    virtual UINT64 GetMipLevelOffsetBytes(UINT32 plane, UINT32 mip) = 0;
+    virtual UINT64 GetTexelElementOffsetBytes(UINT32 plane, UINT32 mip, UINT64 x, UINT32 y, UINT32 z,
+                                              UINT32 sample, UINT32 *bit) = 0;
+    virtual HRESULT GetTexelCoordinate(UINT64 offset, UINT32 *plane, UINT32 *mip, UINT64 *x, UINT32 *y,
+                                       UINT32 *z, UINT32 *sample) = 0;
+    virtual HRESULT CopyIntoSubresource(void *tiled, UINT32 plane, UINT32 subresource, const void *linear,
+                                        UINT32 row_pitch, UINT32 slice_pitch) = 0;
+    virtual HRESULT CopyFromSubresource(void *linear, UINT32 plane, UINT32 subresource, UINT32 sample,
+                                        const void *tiled, UINT32 row_pitch, UINT32 slice_pitch) = 0;
+    virtual HRESULT GetResourceTiling(UINT32 *tiles, D3D12_PACKED_MIP_INFO *packed, D3D12_TILE_SHAPE *shape,
+                                      UINT32 *count, UINT32 first, D3D12_SUBRESOURCE_TILING *out) = 0;
+    virtual HRESULT GetTextureViewDescriptor(UINT32 plane, void *descriptor) = 0;
+    virtual bool IsTiledResource() const = 0;
+    virtual HRESULT GetSwizzlePatternInfo(UINT32 plane, XgSwizzleInfo *info) const = 0;
+};
+
+
+namespace {
+
+// Clean-room computer: Gfx10.3 layouts through the pinned Mesa AddrLib.
+struct CleanComputer : VispotXGComputer {
     uint64_t stencil_offset, stencil_size; // separate stencil plane (0 if none)
     ADDR2_COMPUTE_SURFACE_INFO_INPUT input;
     ADDR2_COMPUTE_SURFACE_INFO_OUTPUT surface;
@@ -203,35 +246,33 @@ struct VispotXGComputer {
     UINT dimension;
 };
 
-namespace {
-
-bool is_volume(const VispotXGComputer *c) {
+bool is_volume(const CleanComputer *c) {
     return c->input.resourceType == ADDR_RSRC_TEX_3D;
 }
 
-UINT width_at(const VispotXGComputer *c, UINT mip) {
+UINT width_at(const CleanComputer *c, UINT mip) {
     return div_round_up(mip_dim(c->input.width, mip), c->format.block_width);
 }
 
-UINT height_at(const VispotXGComputer *c, UINT mip) {
+UINT height_at(const CleanComputer *c, UINT mip) {
     return div_round_up(mip_dim(c->input.height, mip), c->format.block_height);
 }
 
-UINT slices_at(const VispotXGComputer *c, UINT mip) {
+UINT slices_at(const CleanComputer *c, UINT mip) {
     return is_volume(c) ? mip_dim(c->input.numSlices, mip) : c->input.numSlices;
 }
 
-ULONG add_ref(VispotXGComputer *c) {
+ULONG add_ref(CleanComputer *c) {
     return InterlockedIncrement(&c->refs);
 }
 
-ULONG release(VispotXGComputer *c) {
+ULONG release(CleanComputer *c) {
     const LONG refs = InterlockedDecrement(&c->refs);
     if (!refs) HeapFree(GetProcessHeap(), 0, c);
     return refs;
 }
 
-HRESULT get_layout(const VispotXGComputer *c, XgResourceLayout *out) {
+HRESULT get_layout(const CleanComputer *c, XgResourceLayout *out) {
     if (!out) return E_POINTER;
     *out = {};
     out->size_bytes = c->surface.surfSize;
@@ -258,7 +299,7 @@ HRESULT get_layout(const VispotXGComputer *c, XgResourceLayout *out) {
         XgMipLayout &layout = plane.mip[level];
         layout.offset_bytes = mip.offset;
         layout.in_tail = level >= plane.first_tail_mip;
-        layout.element_planes = 1;
+        layout.slice_depth_elements = is_volume(c) ? c->surface.blockSlices : 1;
         layout.alignment = layout.in_tail ? 256 : c->surface.baseAlign;
         layout.width_pixels = mip_dim(c->input.width, level);
         layout.height_pixels = mip_dim(c->input.height, level);
@@ -278,17 +319,17 @@ HRESULT get_layout(const VispotXGComputer *c, XgResourceLayout *out) {
     return S_OK;
 }
 
-uint64_t resource_size(const VispotXGComputer *c) {
+uint64_t resource_size(const CleanComputer *c) {
     return c->stencil_size ? c->stencil_offset + c->stencil_size : c->surface.surfSize;
 }
 
-uint64_t resource_alignment(const VispotXGComputer *c) { return c->surface.baseAlign; }
+uint64_t resource_alignment(const CleanComputer *c) { return c->surface.baseAlign; }
 
-uint64_t mip_offset(const VispotXGComputer *c, UINT plane, UINT mip) {
+uint64_t mip_offset(const CleanComputer *c, UINT plane, UINT mip) {
     return plane || mip >= c->input.numMipLevels ? UINT64_MAX : c->mip[mip].offset;
 }
 
-uint64_t texel_offset(const VispotXGComputer *c, UINT plane, UINT mip, uint64_t x, UINT y,
+uint64_t texel_offset(const CleanComputer *c, UINT plane, UINT mip, uint64_t x, UINT y,
                       UINT slice, UINT sample, UINT *bit_position) {
     if (bit_position) *bit_position = 0;
     if (plane || mip >= c->input.numMipLevels || x >= width_at(c, mip) ||
@@ -323,7 +364,7 @@ uint64_t texel_offset(const VispotXGComputer *c, UINT plane, UINT mip, uint64_t 
     return out.addr;
 }
 
-HRESULT copy_subresource(const VispotXGComputer *c, UINT plane, UINT subresource,
+HRESULT copy_subresource(const CleanComputer *c, UINT plane, UINT subresource,
                          void *tiled, size_t tiled_size, void *linear, size_t linear_size,
                          size_t row_pitch, size_t slice_pitch, bool detile) {
     if (!c || !tiled || !linear) return E_POINTER;
@@ -348,7 +389,12 @@ HRESULT copy_subresource(const VispotXGComputer *c, UINT plane, UINT subresource
                              c->input.swizzleMode == ADDR_SW_LINEAR_GENERAL;
     // AddrLib's block copy avoids recomputing the surface for every texel.
     // Keep the coordinate path for volumes (including interleaved mip tails).
-    if (detile && !linear_mode && !volume) {
+    // VAR swizzles have no Gfx10.3 pattern: AddrLib's LUT copy then reads
+    // garbage (title fault in HwlCopySurfaceToMem on Lockhart boots).
+    const AddrSwizzleMode sw = c->input.swizzleMode;
+    const UINT sw_index = static_cast<UINT>(sw); // XG_SWIZZLE_MODE numbering: VAR_* = 12-15, VAR_*_X = 28-31
+    const bool var_mode = (sw_index >= 12 && sw_index <= 15) || (sw_index >= 28 && sw_index <= 31);
+    if (detile && !linear_mode && !volume && !var_mode && c->surface.equationIndex != ADDR_INVALID_EQUATION_INDEX) {
         ADDR2_COPY_MEMSURFACE_INPUT input = {};
         input.size = sizeof input;
         input.swizzleMode = c->input.swizzleMode;
@@ -387,7 +433,7 @@ HRESULT copy_subresource(const VispotXGComputer *c, UINT plane, UINT subresource
     return S_OK;
 }
 
-HRESULT copy_into(const VispotXGComputer *c, void *dst, UINT plane, UINT subresource,
+HRESULT copy_into(const CleanComputer *c, void *dst, UINT plane, UINT subresource,
                   const void *src, UINT row_pitch, UINT slice_pitch) {
     HRESULT hr = copy_subresource(c, plane, subresource, dst, c->surface.surfSize,
                                   const_cast<void *>(src), SIZE_MAX, row_pitch, slice_pitch, false);
@@ -407,19 +453,21 @@ HRESULT copy_into(const VispotXGComputer *c, void *dst, UINT plane, UINT subreso
     return hr;
 }
 
-HRESULT copy_from(const VispotXGComputer *c, void *dst, UINT plane, UINT subresource,
+// Official slot 9 takes a sample index ahead of the tiled base address.
+HRESULT copy_from(const CleanComputer *c, void *dst, UINT plane, UINT subresource, UINT sample,
                   const void *src, UINT row_pitch, UINT slice_pitch) {
-    HRESULT hr = copy_subresource(c, plane, subresource, const_cast<void *>(src), c->surface.surfSize,
-                                  dst, SIZE_MAX, row_pitch, slice_pitch, true);
+    HRESULT hr = sample ? E_NOTIMPL :
+        copy_subresource(c, plane, subresource, const_cast<void *>(src), c->surface.surfSize,
+                         dst, SIZE_MAX, row_pitch, slice_pitch, true);
     if (hr == E_NOTIMPL) {
         static volatile LONG calls;
         VS_LOG_ONCE_PER_POW2(calls, "UNIMPL xg_xs.dll!XGTextureAddressComputer::CopyFromSubresource "
-                            "plane=%u samples=%u", plane, c->input.numSamples);
+                            "plane=%u sample=%u samples=%u", plane, sample, c->input.numSamples);
     }
     return hr;
 }
 
-HRESULT get_tiling(const VispotXGComputer *c, UINT *tiles, D3D12_PACKED_MIP_INFO *packed,
+HRESULT get_tiling(const CleanComputer *c, UINT *tiles, D3D12_PACKED_MIP_INFO *packed,
                    D3D12_TILE_SHAPE *shape, UINT *count, UINT first, D3D12_SUBRESOURCE_TILING *out) {
     constexpr UINT tile_size = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
     const uint64_t block_size = static_cast<uint64_t>(c->surface.blockWidth) * c->surface.blockHeight *
@@ -469,6 +517,7 @@ HRESULT get_tiling(const VispotXGComputer *c, UINT *tiles, D3D12_PACKED_MIP_INFO
     return S_OK;
 }
 
+
 template <UINT Slot>
 uint64_t unimplemented() {
     static volatile LONG calls;
@@ -477,13 +526,24 @@ uint64_t unimplemented() {
     return VS_E_NOTIMPL;
 }
 
+bool is_tiled(const CleanComputer *c) { return c->input.flags.prt; }
+
+HRESULT swizzle_info(const CleanComputer *c, UINT plane, XgSwizzleInfo *out) {
+    if (!out) return E_POINTER;
+    if (plane) return E_INVALIDARG;
+    *out = {c->surface.equationIndex, c->surface.blockWidth, c->surface.blockHeight, c->surface.blockSlices};
+    return S_OK;
+}
+
+// Slot order follows the official XGTextureAddressComputer (xg_xs.h).
 const void *const vtable[] = {
     reinterpret_cast<const void *>(add_ref), reinterpret_cast<const void *>(release),
     reinterpret_cast<const void *>(get_layout), reinterpret_cast<const void *>(resource_size),
     reinterpret_cast<const void *>(resource_alignment), reinterpret_cast<const void *>(mip_offset),
     reinterpret_cast<const void *>(texel_offset), reinterpret_cast<const void *>(unimplemented<7>),
     reinterpret_cast<const void *>(copy_into), reinterpret_cast<const void *>(copy_from),
-    reinterpret_cast<const void *>(get_tiling),
+    reinterpret_cast<const void *>(get_tiling), reinterpret_cast<const void *>(unimplemented<11>),
+    reinterpret_cast<const void *>(is_tiled), reinterpret_cast<const void *>(swizzle_info),
 };
 
 HRESULT report_failure(volatile LONG &calls, const char *api, HRESULT hr,
@@ -494,50 +554,39 @@ HRESULT report_failure(volatile LONG &calls, const char *api, HRESULT hr,
     return hr;
 }
 
-} // namespace
-
-extern "C" __declspec(dllexport) HRESULT XGSuggestSwizzleMode(const D3D12_RESOURCE_DESC *desc,
-                                                            UINT flags, UINT *layout) {
-    if (!desc || !layout) return E_POINTER;
+HRESULT clean_suggest(const D3D12_RESOURCE_DESC &in, UINT flags, UINT *layout) {
+    // As XG_XS: an extension (swizzle-mode) layout in the desc is ignored.
+    D3D12_RESOURCE_DESC desc = in;
+    if (static_cast<UINT>(desc.Layout) >= XG_LAYOUT_SWIZZLED || desc.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR)
+        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN; // also ROW_MAJOR
     ADDR2_COMPUTE_SURFACE_INFO_INPUT input = {};
     AddrSwizzleMode mode;
-    HRESULT hr = surface_input(*desc, get_format(desc->Format), input);
-    if (SUCCEEDED(hr)) hr = select_swizzle(*desc, input, flags, mode);
-    static volatile LONG failures;
-    if (FAILED(hr))
-        return report_failure(failures, "XGSuggestSwizzleMode", hr, *desc, __builtin_return_address(0));
-    *layout = XG_LAYOUT_SWIZZLED | mode;
-    log_layout(*desc, *layout);
-    return S_OK;
+    HRESULT hr = surface_input(desc, get_format(desc.Format), input);
+    if (SUCCEEDED(hr)) hr = select_swizzle(desc, input, flags, mode);
+    if (SUCCEEDED(hr)) *layout = XG_LAYOUT_SWIZZLED | mode;
+    return hr;
 }
 
-extern "C" __declspec(dllexport) HRESULT XGCreateTextureComputer(const D3D12_RESOURCE_DESC *desc,
-                                                               VispotXGComputer **out) {
-    if (!out) return E_POINTER;
+HRESULT clean_create(const D3D12_RESOURCE_DESC &desc, CleanComputer **out) {
     *out = nullptr;
-    if (!desc) return E_POINTER;
-    const Format format = get_format(desc->Format);
+    const Format format = get_format(desc.Format);
     ADDR2_COMPUTE_SURFACE_INFO_INPUT input = {};
-    HRESULT hr = surface_input(*desc, format, input);
-    if (SUCCEEDED(hr)) hr = select_swizzle(*desc, input, 0, input.swizzleMode);
-    static volatile LONG failures;
-    if (FAILED(hr))
-        return report_failure(failures, "XGCreateTextureComputer", hr, *desc, __builtin_return_address(0));
-
-    auto *computer = static_cast<VispotXGComputer *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
-                                                              sizeof(VispotXGComputer)));
+    HRESULT hr = surface_input(desc, format, input);
+    if (SUCCEEDED(hr)) hr = select_swizzle(desc, input, 0, input.swizzleMode);
+    if (FAILED(hr)) return hr;
+    auto *computer = static_cast<CleanComputer *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                                            sizeof(CleanComputer)));
     if (!computer) return E_OUTOFMEMORY;
     computer->vtbl = vtable;
     computer->refs = 1;
     computer->input = input;
     computer->format = format;
-    computer->dimension = desc->Dimension;
+    computer->dimension = desc.Dimension;
     computer->surface.size = sizeof computer->surface;
     computer->surface.pMipInfo = computer->mip;
     if (Addr2ComputeSurfaceInfo(addr, &input, &computer->surface) != ADDR_OK) {
         release(computer);
-        return report_failure(failures, "XGCreateTextureComputer", E_INVALIDARG, *desc,
-                              __builtin_return_address(0));
+        return E_INVALIDARG;
     }
     if (format.stencil) {
         ADDR2_COMPUTE_SURFACE_INFO_INPUT st = input;
@@ -552,21 +601,555 @@ extern "C" __declspec(dllexport) HRESULT XGCreateTextureComputer(const D3D12_RES
             computer->stencil_size = so.surfSize;
         }
     }
-    log_layout(*desc, XG_LAYOUT_SWIZZLED | input.swizzleMode);
     *out = computer;
     return S_OK;
 }
 
+// ---------------------------------------------------------------------------
+// Official GDKX XG library (owner-licensed PC devtools xg_xs.dll, never
+// redistributed). VISPOT_XG_DLL names it; it must not resolve to this shim
+// (same base name), so scripts/run.sh passes a renamed copy. Without it the
+// clean-room AddrLib path above serves every call.
+
+enum : UINT {
+    XG_USAGE_DEFAULT = 1, XG_USAGE_LUMA = 5, XG_USAGE_CHROMA = 6, XG_USAGE_DEPTH = 7, XG_USAGE_STENCIL = 8,
+    XG_HARDWARE_ANACONDA = 5,
+};
+
+bool data_usage(UINT usage) {
+    return usage == XG_USAGE_DEFAULT || (usage >= XG_USAGE_LUMA && usage <= XG_USAGE_STENCIL);
+}
+
+INIT_ONCE official_once = INIT_ONCE_STATIC_INIT;
+HRESULT (*official_create)(const D3D12_RESOURCE_DESC *, XGOfficial **);
+HRESULT (*official_suggest)(const D3D12_RESOURCE_DESC *, UINT, UINT *);
+bool diff_enabled;
+// VISPOT_XG_OFFICIAL=suggest|computer limits forwarding to one API (diagnostics).
+bool official_suggest_on = true, official_computer_on = true;
+
+UINT env_uint(const char *name, UINT fallback) {
+    char buf[32];
+    DWORD n = GetEnvironmentVariableA(name, buf, sizeof buf);
+    return n && n < sizeof buf ? static_cast<UINT>(strtoul(buf, nullptr, 0)) : fallback;
+}
+
+BOOL CALLBACK load_official(PINIT_ONCE, PVOID, PVOID *) {
+    char path[MAX_PATH * 2];
+    DWORD n = GetEnvironmentVariableA("VISPOT_XG_DLL", path, sizeof path);
+    if (!n || n >= sizeof path) return TRUE;
+    HMODULE self = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCSTR>(&load_official), &self);
+    HMODULE module = LoadLibraryExA(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!module || module == self) {
+        vs_log("xg_xs: official XG library %s unavailable (%s, error %lu); using clean-room layouts", path,
+               module ? "resolved to this shim" : "load failed", GetLastError());
+        return TRUE;
+    }
+    auto init = reinterpret_cast<HRESULT (*)()>(GetProcAddress(module, "XGInitializeLibrary"));
+    auto hardware = reinterpret_cast<void (*)(UINT)>(GetProcAddress(module, "XGSetHardwareVersion"));
+    auto create = reinterpret_cast<decltype(official_create)>(GetProcAddress(module, "XGCreateTextureComputer"));
+    auto suggest = reinterpret_cast<decltype(official_suggest)>(GetProcAddress(module, "XGSuggestSwizzleMode"));
+    if (!init || !hardware || !create || !suggest || FAILED(init())) {
+        vs_log("xg_xs: official XG library %s lacks the expected exports; using clean-room layouts", path);
+        FreeLibrary(module);
+        return TRUE;
+    }
+    // XG_XS selects Anaconda (Series X) for unknown versions as well.
+    const UINT version = env_uint("VISPOT_XG_HARDWARE", XG_HARDWARE_ANACONDA);
+    hardware(version);
+    official_create = create;
+    official_suggest = suggest;
+    diff_enabled = env_uint("VISPOT_XG_DIFF", 0) != 0;
+    char only[16] = {};
+    if (GetEnvironmentVariableA("VISPOT_XG_OFFICIAL", only, sizeof only)) {
+        official_suggest_on = !strcmp(only, "suggest");
+        official_computer_on = !strcmp(only, "computer");
+    }
+    vs_log("xg_xs: layouts from official XG library %s (hardware version %u%s)", path, version,
+           diff_enabled ? ", clean-room differential logging" : "");
+    return TRUE;
+}
+
+bool official_available() {
+    InitOnceExecuteOnce(&official_once, load_official, nullptr, nullptr);
+    return official_create != nullptr;
+}
+
+// Wrapper around an official computer: the title sees the official methods;
+// CopyIntoSubresource also reports the write to d3d12_xs.
+struct OfficialComputer : VispotXGComputer {
+    XGOfficial *xg;
+    UINT data_plane[XG_MAX_PLANES], data_planes;
+    uint64_t block_bytes[XG_MAX_PLANES]; // swizzle block per official plane (0: linear/unknown)
+    bool metadata, depth_stencil;
+    XgResourceLayout layout;
+};
+
+ULONG o_add_ref(OfficialComputer *c) { return InterlockedIncrement(&c->refs); }
+
+ULONG o_release(OfficialComputer *c) {
+    const LONG refs = InterlockedDecrement(&c->refs);
+    if (!refs) {
+        c->xg->Release();
+        HeapFree(GetProcessHeap(), 0, c);
+    }
+    return refs;
+}
+
+HRESULT o_layout(OfficialComputer *c, XgResourceLayout *out) { return c->xg->GetResourceLayout(out); }
+uint64_t o_size(OfficialComputer *c) { return c->xg->GetResourceSizeBytes(); }
+uint64_t o_alignment(OfficialComputer *c) { return c->xg->GetResourceBaseAlignmentBytes(); }
+uint64_t o_mip_offset(OfficialComputer *c, UINT plane, UINT mip) { return c->xg->GetMipLevelOffsetBytes(plane, mip); }
+
+uint64_t o_texel_offset(OfficialComputer *c, UINT plane, UINT mip, uint64_t x, UINT y, UINT z, UINT sample,
+                        UINT *bit) {
+    return c->xg->GetTexelElementOffsetBytes(plane, mip, x, y, z, sample, bit);
+}
+
+HRESULT o_coordinate(OfficialComputer *c, uint64_t offset, UINT *plane, UINT *mip, uint64_t *x, UINT *y,
+                     UINT *z, UINT *sample) {
+    return c->xg->GetTexelCoordinate(offset, plane, mip, x, y, z, sample);
+}
+
+HRESULT o_copy_into(OfficialComputer *c, void *dst, UINT plane, UINT subresource, const void *src,
+                    UINT row_pitch, UINT slice_pitch) {
+    HRESULT hr = c->xg->CopyIntoSubresource(dst, plane, subresource, src, row_pitch, slice_pitch);
+    static volatile LONG successes, failures;
+    if (SUCCEEDED(hr)) {
+        vs_notify_texture_subresource(dst, c, subresource);
+        if (InterlockedIncrement(&successes) == 1)
+            VS_INFO("xg_xs: official CopyIntoSubresource succeeded plane=%u row=%u slice=%u caller=%p",
+                    plane, row_pitch, slice_pitch, __builtin_return_address(0));
+    } else {
+        VS_LOG_ONCE_PER_POW2(failures, "error xg_xs.dll!XGTextureAddressComputer::CopyIntoSubresource "
+                             "(official) plane=%u subresource=%u row=%u slice=%u -> %#lx", plane, subresource,
+                             row_pitch, slice_pitch, static_cast<unsigned long>(hr));
+    }
+    return hr;
+}
+
+HRESULT o_copy_from(OfficialComputer *c, void *dst, UINT plane, UINT subresource, UINT sample, const void *src,
+                    UINT row_pitch, UINT slice_pitch) {
+    return c->xg->CopyFromSubresource(dst, plane, subresource, sample, src, row_pitch, slice_pitch);
+}
+
+HRESULT o_tiling(OfficialComputer *c, UINT *tiles, D3D12_PACKED_MIP_INFO *packed, D3D12_TILE_SHAPE *shape,
+                 UINT *count, UINT first, D3D12_SUBRESOURCE_TILING *out) {
+    return c->xg->GetResourceTiling(tiles, packed, shape, count, first, out);
+}
+
+HRESULT o_view(OfficialComputer *c, UINT plane, void *descriptor) {
+    return c->xg->GetTextureViewDescriptor(plane, descriptor);
+}
+
+bool o_is_tiled(const OfficialComputer *c) { return c->xg->IsTiledResource(); }
+
+HRESULT o_swizzle(const OfficialComputer *c, UINT plane, XgSwizzleInfo *info) {
+    return c->xg->GetSwizzlePatternInfo(plane, info);
+}
+
+const void *const official_vtable[] = {
+    reinterpret_cast<const void *>(o_add_ref), reinterpret_cast<const void *>(o_release),
+    reinterpret_cast<const void *>(o_layout), reinterpret_cast<const void *>(o_size),
+    reinterpret_cast<const void *>(o_alignment), reinterpret_cast<const void *>(o_mip_offset),
+    reinterpret_cast<const void *>(o_texel_offset), reinterpret_cast<const void *>(o_coordinate),
+    reinterpret_cast<const void *>(o_copy_into), reinterpret_cast<const void *>(o_copy_from),
+    reinterpret_cast<const void *>(o_tiling), reinterpret_cast<const void *>(o_view),
+    reinterpret_cast<const void *>(o_is_tiled), reinterpret_cast<const void *>(o_swizzle),
+};
+
+OfficialComputer *as_official(const VispotXGComputer *c) {
+    return c && c->vtbl == official_vtable ? const_cast<OfficialComputer *>(static_cast<const OfficialComputer *>(c))
+                                           : nullptr;
+}
+
+CleanComputer *as_clean(const VispotXGComputer *c) {
+    return c && c->vtbl == vtable ? const_cast<CleanComputer *>(static_cast<const CleanComputer *>(c)) : nullptr;
+}
+
+HRESULT official_computer(const D3D12_RESOURCE_DESC &desc, OfficialComputer **out) {
+    *out = nullptr;
+    XGOfficial *xg = nullptr;
+    HRESULT hr = official_create(&desc, &xg);
+    if (FAILED(hr) || !xg) return FAILED(hr) ? hr : E_FAIL;
+    auto *c = static_cast<OfficialComputer *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(OfficialComputer)));
+    if (!c) {
+        xg->Release();
+        return E_OUTOFMEMORY;
+    }
+    c->vtbl = official_vtable;
+    c->refs = 1;
+    c->xg = xg;
+    hr = xg->GetResourceLayout(&c->layout);
+    if (FAILED(hr) || c->layout.planes > XG_MAX_PLANES || !c->layout.mips || c->layout.mips > XG_MAX_MIPS) {
+        o_release(c);
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    for (UINT p = 0; p < c->layout.planes; ++p) {
+        const XgPlaneLayout &plane = c->layout.plane[p];
+        if (!data_usage(plane.usage)) {
+            c->metadata = true;
+            continue;
+        }
+        if (plane.usage == XG_USAGE_DEPTH || plane.usage == XG_USAGE_STENCIL) c->depth_stencil = true;
+        c->data_plane[c->data_planes++] = p;
+        XgSwizzleInfo info = {};
+        if (plane.mip[0].swizzle_mode && SUCCEEDED(xg->GetSwizzlePatternInfo(p, &info)))
+            c->block_bytes[p] = static_cast<uint64_t>(info.block_width) * info.block_height * info.block_slices *
+                                plane.bytes_per_element * std::max(1u, plane.mip[0].samples);
+    }
+    *out = c;
+    return S_OK;
+}
+
+// ---- Vispot-only helpers on official computers -------------------------------
+
+bool o_volume(const OfficialComputer *c) { return c->layout.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D; }
+
+HRESULT o_span(const OfficialComputer *c, UINT subresource, uint64_t *offset, uint64_t *size) {
+    // Colour metadata (CMASK/FMASK/DCC) is ignored, as on the clean-room path;
+    // CPU writes through XG are uncompressed texels.
+    if (c->depth_stencil || c->data_planes != 1) return E_NOTIMPL;
+    const UINT index = c->data_plane[0];
+    const XgPlaneLayout &plane = c->layout.plane[index];
+    if (plane.mip[0].samples > 1) return E_NOTIMPL;
+    const UINT mips = c->layout.mips, mip = subresource % mips, item = subresource / mips;
+    const bool volume = o_volume(c);
+    if (item >= (volume ? 1 : plane.mip[0].depth)) return E_INVALIDARG;
+    if (volume) {
+        *offset = plane.offset_bytes;
+        *size = plane.size_bytes;
+        return S_OK;
+    }
+    const uint64_t block = c->block_bytes[index];
+    // Tail members align down to their shared swizzle block.
+    const auto start = [&](UINT i) {
+        const uint64_t at = plane.mip[i].offset_bytes;
+        return block ? at / block * block : at;
+    };
+    const uint64_t begin = start(mip);
+    uint64_t end = plane.slice_bytes;
+    for (UINT i = 0; i < mips; ++i)
+        if (start(i) > begin && start(i) < end) end = start(i);
+    if (end <= begin) return E_FAIL;
+    *offset = plane.offset_bytes + item * plane.slice_bytes + begin;
+    *size = end - begin;
+    return S_OK;
+}
+
+BOOL o_touches(const OfficialComputer *c, UINT subresource, uint64_t begin, uint64_t end) {
+    uint64_t offset, size;
+    if (begin >= end || FAILED(o_span(c, subresource, &offset, &size)) || begin >= offset + size || end <= offset)
+        return FALSE;
+    if (begin <= offset && end >= offset + size) return TRUE;
+    const UINT index = c->data_plane[0];
+    const XgPlaneLayout &plane = c->layout.plane[index];
+    const UINT mip = subresource % c->layout.mips, item = subresource / c->layout.mips;
+    const XgMipLayout &level = plane.mip[mip];
+    const bool volume = o_volume(c);
+    for (UINT z = 0; z < (volume ? level.depth : 1); ++z)
+        for (UINT y = 0; y < level.height; ++y)
+            for (UINT x = 0; x < level.width; ++x) {
+                const uint64_t byte = c->xg->GetTexelElementOffsetBytes(index, mip, x, y, volume ? z : item, 0,
+                                                                        nullptr);
+                if (byte < end && begin < byte + plane.bytes_per_element) return TRUE;
+            }
+    return FALSE;
+}
+
+HRESULT o_detile(const OfficialComputer *c, UINT plane, UINT subresource, const void *src, size_t src_size,
+                 void *dst, size_t dst_size, size_t row_pitch, size_t slice_pitch) {
+    if (!src || !dst) return E_POINTER;
+    if (plane >= c->data_planes) return E_INVALIDARG;
+    const UINT index = c->data_plane[plane];
+    const XgPlaneLayout &layout = c->layout.plane[index];
+    if (layout.mip[0].samples > 1) return E_NOTIMPL;
+    if (src_size < c->layout.size_bytes) return E_INVALIDARG;
+    const UINT mips = c->layout.mips, mip = subresource % mips, item = subresource / mips;
+    const bool volume = o_volume(c);
+    const XgMipLayout &level = layout.mip[mip];
+    if (item >= (volume ? 1 : level.depth)) return E_INVALIDARG;
+    const UINT rows = level.height, slices = volume ? level.depth : 1;
+    const size_t row_bytes = static_cast<size_t>(level.width) * layout.bytes_per_element;
+    if (row_pitch < row_bytes || row_pitch > UINT32_MAX || slice_pitch > UINT32_MAX ||
+        (rows > 1 && row_pitch > (SIZE_MAX - row_bytes) / (rows - 1)))
+        return E_INVALIDARG;
+    const size_t slice_bytes = row_pitch * (rows - 1) + row_bytes;
+    if (slice_bytes > dst_size || (slices > 1 &&
+        (slice_pitch < slice_bytes || slice_pitch > (dst_size - slice_bytes) / (slices - 1))))
+        return E_INVALIDARG;
+    return c->xg->CopyFromSubresource(dst, index, subresource, 0, src, static_cast<UINT>(row_pitch),
+                                      static_cast<UINT>(slice_pitch));
+}
+
+// ---- Differential check: official vs clean-room ------------------------------
+
+struct Text {
+    char *buf;
+    size_t size, used;
+    void put(const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
+        if (!buf || used + 1 >= size) return;
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(buf + used, size - used, fmt, ap);
+        va_end(ap);
+        if (n > 0) used = std::min(size - 1, used + static_cast<size_t>(n));
+    }
+};
+
+using u64 = unsigned long long;
+
+int compare_layouts(const D3D12_RESOURCE_DESC &d, Text &t) {
+    t.put("fmt=%u dim=%u %llux%ux%u mips=%u layout=%#x flags=%#x:", d.Format, d.Dimension,
+          static_cast<u64>(d.Width), d.Height, d.DepthOrArraySize, d.MipLevels, d.Layout, d.Flags);
+    int diffs = 0;
+    UINT os = 0, cs = 0;
+    const HRESULT osh = official_suggest(&d, 0, &os), csh = clean_suggest(d, 0, &cs);
+    if (FAILED(osh) != FAILED(csh) || (SUCCEEDED(osh) && os != cs)) {
+        t.put(" suggest(official %#x/%#lx clean %#x/%#lx)", os, static_cast<unsigned long>(osh), cs,
+              static_cast<unsigned long>(csh));
+        ++diffs;
+    }
+    OfficialComputer *o = nullptr;
+    CleanComputer *c = nullptr;
+    const HRESULT ohr = official_computer(d, &o), chr = clean_create(d, &c);
+    if (FAILED(ohr) || FAILED(chr)) {
+        if (FAILED(ohr) != FAILED(chr)) {
+            t.put(" create(official %#lx clean %#lx)", static_cast<unsigned long>(ohr), static_cast<unsigned long>(chr));
+            ++diffs;
+        } else {
+            t.put(" both rejected (%#lx/%#lx)", static_cast<unsigned long>(ohr), static_cast<unsigned long>(chr));
+        }
+        if (o) o_release(o);
+        if (c) release(c);
+        return diffs;
+    }
+    static XgResourceLayout cl; // guarded by the caller's lock
+    get_layout(c, &cl);
+    const XgResourceLayout &ol = o->layout;
+    const auto field = [&](const char *name, u64 official, u64 clean) {
+        if (official == clean) return;
+        t.put(" %s(%#llx/%#llx)", name, official, clean);
+        ++diffs;
+    };
+    field("size", ol.size_bytes, resource_size(c));
+    field("align", ol.alignment, c->surface.baseAlign);
+    for (UINT p = 0; p < ol.planes; ++p)
+        if (!data_usage(ol.plane[p].usage)) {
+            t.put(" metadata-plane(usage=%u size=%#llx at %#llx)", ol.plane[p].usage,
+                  static_cast<u64>(ol.plane[p].size_bytes), static_cast<u64>(ol.plane[p].offset_bytes));
+            ++diffs;
+        }
+    if (!o->data_planes) {
+        t.put(" no data plane");
+        o_release(o);
+        release(c);
+        return diffs + 1;
+    }
+    const XgPlaneLayout &op = ol.plane[o->data_plane[0]], &cp = cl.plane[0];
+    field("base", op.offset_bytes, 0);
+    field("swizzle", op.mip[0].swizzle_mode, c->input.swizzleMode);
+    field("mips", ol.mips, cl.mips);
+    field("plane-size", op.size_bytes, c->surface.surfSize);
+    field("slice", op.slice_bytes, cp.slice_bytes);
+    field("bpe", op.bytes_per_element, cp.bytes_per_element);
+    field("standard-mips", op.first_tail_mip, cp.first_tail_mip);
+    UINT bad = 0;
+    for (UINT m = 0; m < std::min(ol.mips, cl.mips); ++m) {
+        const XgMipLayout &a = op.mip[m], &b = cp.mip[m];
+        if (a.offset_bytes == b.offset_bytes && a.padded_width == b.padded_width &&
+            a.padded_height == b.padded_height && a.pitch_bytes == b.pitch_bytes && a.width == b.width &&
+            a.height == b.height && a.depth == b.depth)
+            continue;
+        if (!bad++)
+            t.put(" mip%u(off %#llx/%#llx pad %ux%u/%ux%u pitch %u/%u el %ux%ux%u/%ux%ux%u)", m,
+                  static_cast<u64>(a.offset_bytes), static_cast<u64>(b.offset_bytes), a.padded_width,
+                  a.padded_height, b.padded_width, b.padded_height, a.pitch_bytes, b.pitch_bytes, a.width,
+                  a.height, a.depth, b.width, b.height, b.depth);
+    }
+    if (bad) {
+        t.put(" mips-differing=%u", bad);
+        ++diffs;
+    }
+    // Sampled texel addresses decide whether differing metadata moves bytes.
+    UINT texels = 0, wrong = 0;
+    const bool volume = is_volume(c);
+    for (UINT m = 0; m < std::min(ol.mips, cl.mips); ++m) {
+        const XgMipLayout &a = op.mip[m];
+        if (a.width != width_at(c, m) || a.height != height_at(c, m)) continue;
+        const UINT depth = volume ? std::min(a.depth, slices_at(c, m)) : std::min(a.depth, c->input.numSlices);
+        const UINT xs[] = {0, a.width / 3, a.width / 2, a.width - 1}, ys[] = {0, a.height / 2, a.height - 1};
+        const UINT zs[] = {0, depth / 2, depth ? depth - 1 : 0};
+        for (UINT z : zs)
+            for (UINT y : ys)
+                for (UINT x : xs) {
+                    const uint64_t oa = o->xg->GetTexelElementOffsetBytes(o->data_plane[0], m, x, y, z, 0, nullptr);
+                    const uint64_t ca = texel_offset(c, 0, m, x, y, z, 0, nullptr);
+                    ++texels;
+                    if (oa != ca && !wrong++)
+                        t.put(" texel(mip%u %u,%u,%u %#llx/%#llx)", m, x, y, z, static_cast<u64>(oa),
+                              static_cast<u64>(ca));
+                }
+    }
+    if (wrong) {
+        t.put(" texels-differing=%u/%u", wrong, texels);
+        ++diffs;
+    }
+    bool stencil = false;
+    for (UINT i = 0; i < o->data_planes; ++i) {
+        const XgPlaneLayout &sp = ol.plane[o->data_plane[i]];
+        if (sp.usage != XG_USAGE_STENCIL) continue;
+        stencil = true;
+        field("stencil-base", sp.offset_bytes, c->stencil_offset);
+        field("stencil-size", sp.size_bytes, c->stencil_size);
+    }
+    if (!stencil && c->stencil_size) {
+        t.put(" clean-only-stencil(%#llx)", static_cast<u64>(c->stencil_size));
+        ++diffs;
+    }
+    o_release(o);
+    release(c);
+    return diffs;
+}
+
+struct SeenDesc {
+    SeenDesc *next;
+    D3D12_RESOURCE_DESC desc;
+};
+
+// VISPOT_XG_DIFF=1: compare every distinct title desc once and log mismatches.
+void record_difference(const D3D12_RESOURCE_DESC &desc) {
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static SeenDesc *seen;
+    static UINT unique, differing;
+    AcquireSRWLockExclusive(&lock);
+    for (SeenDesc *entry = seen; entry; entry = entry->next) {
+        if (!memcmp(&entry->desc, &desc, sizeof desc)) {
+            ReleaseSRWLockExclusive(&lock);
+            return;
+        }
+    }
+    if (unique < 4096) {
+        auto *entry = static_cast<SeenDesc *>(HeapAlloc(GetProcessHeap(), 0, sizeof(SeenDesc)));
+        if (entry) {
+            entry->next = seen;
+            entry->desc = desc;
+            seen = entry;
+        }
+    }
+    char line[900];
+    Text text{line, sizeof line, 0};
+    const int diffs = compare_layouts(desc, text);
+    ++unique;
+    if (diffs) {
+        ++differing;
+        vs_log("xg_xs: DIFF %s", line);
+    }
+    if (vs_should_log(static_cast<LONG>(unique)))
+        vs_log("xg_xs: differential %u distinct descs, %u differ from clean-room", unique, differing);
+    ReleaseSRWLockExclusive(&lock);
+}
+
+} // namespace
+
+extern "C" __declspec(dllexport) HRESULT XGSuggestSwizzleMode(const D3D12_RESOURCE_DESC *desc,
+                                                            UINT flags, UINT *layout) {
+    if (!desc || !layout) return E_POINTER;
+    const bool official = official_available() && official_suggest_on;
+    HRESULT hr = official ? official_suggest(desc, flags, layout) : clean_suggest(*desc, flags, layout);
+    static volatile LONG failures;
+    if (FAILED(hr))
+        return report_failure(failures, official ? "XGSuggestSwizzleMode(official)" : "XGSuggestSwizzleMode", hr,
+                              *desc, __builtin_return_address(0));
+    if (official && diff_enabled) {
+        UINT clean = 0;
+        const HRESULT chr = clean_suggest(*desc, flags, &clean);
+        static volatile LONG mismatches;
+        if (FAILED(chr) || clean != *layout)
+            VS_LOG_ONCE_PER_POW2(mismatches, "xg_xs: DIFF suggest fmt=%u dim=%u %llux%ux%u mips=%u layout=%#x "
+                                 "flags=%#x hint=%#x: official %#x clean %#x/%#lx", desc->Format, desc->Dimension,
+                                 static_cast<unsigned long long>(desc->Width), desc->Height, desc->DepthOrArraySize,
+                                 desc->MipLevels, desc->Layout, desc->Flags, flags, *layout, clean,
+                                 static_cast<unsigned long>(chr));
+    }
+    log_layout(*desc, *layout);
+    return S_OK;
+}
+
+extern "C" __declspec(dllexport) HRESULT XGCreateTextureComputer(const D3D12_RESOURCE_DESC *desc,
+                                                               VispotXGComputer **out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!desc) return E_POINTER;
+    static volatile LONG failures;
+    HRESULT hr;
+    if (official_available() && official_computer_on) {
+        if (diff_enabled) record_difference(*desc);
+        OfficialComputer *computer;
+        hr = official_computer(*desc, &computer);
+        if (FAILED(hr))
+            return report_failure(failures, "XGCreateTextureComputer(official)", hr, *desc,
+                                  __builtin_return_address(0));
+        log_layout(*desc, XG_LAYOUT_SWIZZLED | computer->layout.plane[computer->data_planes ?
+                                                   computer->data_plane[0] : 0].mip[0].swizzle_mode);
+        *out = computer;
+        return S_OK;
+    }
+    CleanComputer *computer;
+    hr = clean_create(*desc, &computer);
+    if (FAILED(hr))
+        return report_failure(failures, "XGCreateTextureComputer", hr, *desc, __builtin_return_address(0));
+    log_layout(*desc, XG_LAYOUT_SWIZZLED | computer->input.swizzleMode);
+    *out = computer;
+    return S_OK;
+}
+
+// Always the clean-room computer (tests and differential checks).
+extern "C" __declspec(dllexport) HRESULT VispotXGCreateCleanRoomComputer(const D3D12_RESOURCE_DESC *desc,
+                                                                       VispotXGComputer **out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!desc) return E_POINTER;
+    CleanComputer *computer;
+    HRESULT hr = clean_create(*desc, &computer);
+    if (SUCCEEDED(hr)) *out = computer;
+    return hr;
+}
+
+// -1 without the official library; otherwise the number of differing fields,
+// described in `text`.
+extern "C" __declspec(dllexport) int VispotXGCompareLayouts(const D3D12_RESOURCE_DESC *desc, char *text,
+                                                            size_t size) {
+    if (text && size) *text = 0;
+    if (!desc || !official_available()) return -1;
+    static SRWLOCK lock = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&lock);
+    Text out{text, size, 0};
+    const int diffs = compare_layouts(*desc, out);
+    ReleaseSRWLockExclusive(&lock);
+    return diffs;
+}
+
+extern "C" __declspec(dllexport) BOOL VispotXGOfficialLayouts(void) { return official_available(); }
+
 extern "C" __declspec(dllexport) HRESULT VispotXGDetileSubresource(
     const VispotXGComputer *computer, UINT plane, UINT subresource, const void *src, size_t src_size,
     void *dst, size_t dst_size, size_t row_pitch, size_t slice_pitch) {
-    return copy_subresource(computer, plane, subresource, const_cast<void *>(src), src_size,
+    if (OfficialComputer *o = as_official(computer))
+        return o_detile(o, plane, subresource, src, src_size, dst, dst_size, row_pitch, slice_pitch);
+    CleanComputer *c = as_clean(computer);
+    if (!c) return E_POINTER;
+    return copy_subresource(c, plane, subresource, const_cast<void *>(src), src_size,
                             dst, dst_size, row_pitch, slice_pitch, true);
 }
 
 extern "C" __declspec(dllexport) HRESULT VispotXGSubresourceSpan(
-    const VispotXGComputer *c, UINT subresource, uint64_t *offset, uint64_t *size) {
-    if (!c || !offset || !size) return E_POINTER;
+    const VispotXGComputer *computer, UINT subresource, uint64_t *offset, uint64_t *size) {
+    if (!computer || !offset || !size) return E_POINTER;
+    if (OfficialComputer *o = as_official(computer)) return o_span(o, subresource, offset, size);
+    CleanComputer *c = as_clean(computer);
+    if (!c) return E_POINTER;
     if (c->format.stencil || c->input.flags.depth || c->input.numSamples != 1) return E_NOTIMPL;
     const UINT mips = c->input.numMipLevels, mip = subresource % mips, item = subresource / mips;
     const bool volume = is_volume(c);
@@ -594,9 +1177,11 @@ extern "C" __declspec(dllexport) HRESULT VispotXGSubresourceSpan(
 }
 
 extern "C" __declspec(dllexport) BOOL VispotXGSubresourceTouches(
-    const VispotXGComputer *c, UINT subresource, uint64_t begin, uint64_t end) {
+    const VispotXGComputer *computer, UINT subresource, uint64_t begin, uint64_t end) {
+    if (OfficialComputer *o = as_official(computer)) return o_touches(o, subresource, begin, end);
+    CleanComputer *c = as_clean(computer);
     uint64_t offset, size;
-    if (begin >= end || FAILED(VispotXGSubresourceSpan(c, subresource, &offset, &size)) ||
+    if (!c || begin >= end || FAILED(VispotXGSubresourceSpan(c, subresource, &offset, &size)) ||
         begin >= offset + size || end <= offset) return FALSE;
     if (begin <= offset && end >= offset + size) return TRUE;
     const UINT mip = subresource % c->input.numMipLevels;
@@ -613,7 +1198,10 @@ extern "C" __declspec(dllexport) BOOL VispotXGSubresourceTouches(
     return FALSE;
 }
 
-extern "C" __declspec(dllexport) BOOL VispotXGSameLayout(const VispotXGComputer *a, const VispotXGComputer *b) {
+extern "C" __declspec(dllexport) BOOL VispotXGSameLayout(const VispotXGComputer *x, const VispotXGComputer *y) {
+    const OfficialComputer *oa = as_official(x), *ob = as_official(y);
+    if (oa || ob) return oa && ob && !memcmp(&oa->layout, &ob->layout, sizeof oa->layout);
+    const CleanComputer *a = as_clean(x), *b = as_clean(y);
     return a && b && a->input.swizzleMode == b->input.swizzleMode &&
            a->input.resourceType == b->input.resourceType && a->input.width == b->input.width &&
            a->input.height == b->input.height && a->input.numSlices == b->input.numSlices &&

@@ -12,7 +12,7 @@ struct XgMipLayout {
     UINT width, height, width_pixels, height_pixels, depth;
     UINT samples, swizzle_mode;
     BYTE reserved[0x14];
-    UINT element_planes, in_tail;
+    UINT slice_depth_elements, in_tail; // official SliceDepthElements, IsMipTail
     BYTE padding[8];
 };
 

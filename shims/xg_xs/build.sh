@@ -5,7 +5,7 @@ dir="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$dir/../.." && pwd)"
 addr="$root/third_party/addrlib"
 cxx="${VISPOT_MINGW_CXX:-x86_64-w64-mingw32-g++}"
-out="$root/target/win64-dlls"
+out="${VISPOT_XG_OUT:-$root/target/win64-dlls}" # VISPOT_XG_OUT: private DLL dir
 mkdir -p "$out" "$root/target/xg/tmp"
 export TMPDIR="$root/target/xg/tmp"
 common=(-std=gnu++17 -mbmi -mbmi2 -O2 -g -DDEBUG=0 -DLITTLEENDIAN_CPU -DADDR_FASTCALL=
