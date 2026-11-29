@@ -450,6 +450,42 @@ static const range_ent *buffer_range_for(uint64_t va, uint64_t size) {
     return NULL;
 }
 
+/* CPU-committed title memory that has no backend range (its import failed):
+ * the GPU would get the CPU address itself. Logged with the call stack
+ * (module+offset), rate-limited per 64 KiB region. */
+static void note_untranslated(uint64_t va, const char *what) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!va || !VirtualQuery((const void *)(uintptr_t)va, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return;
+    static volatile LONG64 seen[64];
+    static volatile LONG n;
+    uint64_t key = va >> 16;
+    for (int i = 0; i < 64; i++)
+        if ((uint64_t)seen[i] == key) return;
+    LONG k = InterlockedIncrement(&n);
+    seen[(k - 1) & 63] = (LONG64)key;
+    if (k > 256) return;
+    void *fr[8];
+    USHORT nf = RtlCaptureStackBackTrace(1, 8, fr, NULL);
+    char line[1200];
+    int o = snprintf(line, sizeof line, "d3d12_xs: untranslated %s va %#llx (region %p+%#llx) #%ld:", what,
+                     (unsigned long long)va, mbi.AllocationBase, (unsigned long long)mbi.RegionSize, k);
+    for (USHORT i = 0; i < nf && o < (int)sizeof line - 64; i++) {
+        HMODULE m = NULL;
+        char name[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)fr[i], &m) && m) {
+            char path[MAX_PATH];
+            if (GetModuleFileNameA(m, path, sizeof path)) {
+                const char *b = strrchr(path, '\\');
+                lstrcpynA(name, b ? b + 1 : path, sizeof name);
+            }
+        }
+        o += snprintf(line + o, sizeof line - o, " %s+%#llx", name,
+                      (unsigned long long)((uintptr_t)fr[i] - (uintptr_t)m));
+    }
+    vs_log("%s", line);
+}
+
 static uint64_t translate_buffer_range(uint64_t va, uint64_t size) {
     AcquireSRWLockShared(&lock);
     const range_ent *r = buffer_range_for(va, size);
@@ -459,7 +495,9 @@ static uint64_t translate_buffer_range(uint64_t va, uint64_t size) {
 }
 
 uint64_t mem_translate_va(uint64_t va) {
-    return translate_buffer_range(va, 1);
+    uint64_t gpu = translate_buffer_range(va, 1);
+    if (gpu == va) note_untranslated(va, "root/view");
+    return gpu;
 }
 
 /* ---- Xbox placed textures --------------------------------------------------
@@ -864,7 +902,9 @@ ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base) {
     }
     ReleaseSRWLockShared(&lock);
     if (r0) return r0;
-    return mem_device ? implicit_buffer(mem_device, va, 1, base) : NULL;
+    ID3D12Resource *res = mem_device ? implicit_buffer(mem_device, va, 1, base) : NULL;
+    if (!res) note_untranslated(va, "resource lookup");
+    return res;
 }
 
 static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t size, uint64_t *base) {
@@ -923,6 +963,7 @@ uint64_t mem_translate_vertex_va(uint64_t va, UINT size) {
         return va;
     uint64_t base;
     ID3D12Resource *res = implicit_buffer(mem_device, va, size, &base);
+    if (!res) note_untranslated(va, "vertex/index");
     return res ? ID3D12Resource_GetGPUVirtualAddress(res) + (va - base) : gpu;
 }
 

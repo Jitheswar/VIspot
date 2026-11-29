@@ -2068,13 +2068,29 @@ static int rectlist_draw(void *obj, const D3D12_INDEX_BUFFER_VIEW *ib, UINT coun
         vs_log("d3d12_xs: RECTLIST %s draw expanded #%ld (%u -> %u vertices)", ib ? "indexed" : "", k, count, n);
     return 1;
 }
+/* GPU breadcrumbs (VISPOT_GPU_CRUMBS=1, vkexec.c): one bracket per draw. */
+static uint32_t draw_crumb(void *obj, uint32_t kind, UINT x, UINT y, UINT z) {
+    if (!vkx_crumbs_on()) return 0;
+    const list_draw_state *st = draw_state(obj);
+    uint64_t f = vs_meta(obj)->flags;
+    if (kind == 5) kind = (f & LIST_FLAG_NATIVE57) ? 1 : (f & LIST_FLAG_GRAPHICS_PSO) ? 2 : 5;
+    uint64_t id = (f & LIST_FLAG_GRAPHICS_PSO) ? st->slot86_id : 0;
+    uint32_t serial = (f & LIST_FLAG_NATIVE57) ? st->native_serial : 0;
+    return vkx_crumb_begin(obj, vs_real(obj), kind, id, serial, x, y, z);
+}
 static void WINAPI list_draw(void *obj, UINT a, UINT b, UINT c, UINT d) {
     trace_present_draw(obj, "DrawInstanced", a, c);
     if (skip_draw(obj)) return;
     if (vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT) ui_probe_before_composite(obj);
     draw_fp_log(obj, "draw", a, b, c, 0);
-    if (rectlist_draw(obj, NULL, a, c, 0, b, d)) { ui_probe_after_draw(obj, a, c, INT_MIN); return; }
+    uint32_t crumb = draw_crumb(obj, 5, a, b, 0);
+    if (rectlist_draw(obj, NULL, a, c, 0, b, d)) {
+        vkx_crumb_end(vs_real(obj), crumb);
+        ui_probe_after_draw(obj, a, c, INT_MIN);
+        return;
+    }
     ID3D12GraphicsCommandList_DrawInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d);
+    vkx_crumb_end(vs_real(obj), crumb);
     vkx_graphics_end(obj, vs_real(obj));
     ui_probe_after_draw(obj, a, c, INT_MIN);
 }
@@ -2082,8 +2098,14 @@ static void WINAPI list_draw_indexed(void *obj, UINT a, UINT b, UINT c, INT d, U
     trace_present_draw(obj, "DrawIndexedInstanced", a, (UINT)d);
     if (skip_draw(obj)) return;
     draw_fp_log(obj, "indexed", a, b, c, d);
-    if (rectlist_draw(obj, &draw_state(obj)->ib, a, c, d, b, e)) { ui_probe_after_draw(obj, a, c, d); return; }
+    uint32_t crumb = draw_crumb(obj, 5, a, b, 1);
+    if (rectlist_draw(obj, &draw_state(obj)->ib, a, c, d, b, e)) {
+        vkx_crumb_end(vs_real(obj), crumb);
+        ui_probe_after_draw(obj, a, c, d);
+        return;
+    }
     ID3D12GraphicsCommandList_DrawIndexedInstanced((ID3D12GraphicsCommandList *)vs_real(obj), a, b, c, d, e);
+    vkx_crumb_end(vs_real(obj), crumb);
     vkx_graphics_end(obj, vs_real(obj));
     ui_probe_after_draw(obj, a, c, d);
 }
@@ -2126,7 +2148,9 @@ static void WINAPI list_dispatch_mesh(void *obj, UINT x, UINT y, UINT z) {
     int skipped = skip_draw(obj);
     fp_draw = 0;
     if (skipped) return;
+    uint32_t crumb = draw_crumb(obj, 3, x, y, z);
     ID3D12GraphicsCommandList6_DispatchMesh((ID3D12GraphicsCommandList6 *)vs_real(obj), x, y, z);
+    vkx_crumb_end(vs_real(obj), crumb);
     vkx_graphics_end(obj, vs_real(obj));
 }
 static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
@@ -2201,7 +2225,9 @@ static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *arg
     if (vs_should_log(k) || trace)
         vs_log("d3d12_xs: indirect submissions #%ld (max commands %u, slot86=%d)", k, n,
                !!(vs_meta(obj)->flags & LIST_FLAG_GRAPHICS_PSO));
+    uint32_t crumb = draw_crumb(obj, 4, n, kind, 0);
     ID3D12GraphicsCommandList_ExecuteIndirect((ID3D12GraphicsCommandList *)vs_real(obj), sig, n, args, off, cnt, coff);
+    vkx_crumb_end(vs_real(obj), crumb);
     vkx_graphics_end(obj, vs_real(obj));
 }
 

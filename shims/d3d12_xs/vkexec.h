@@ -60,5 +60,12 @@ void vkx_fp_end(uint64_t *tables, uint64_t *consts);
  * tables held (VISPOT_DRAW_FP; 0 when none). */
 uint64_t vkx_fp_first_vsharp(uint32_t *bytes);
 void vkx_probe_tables(int on);
+/* GPU breadcrumbs (VISPOT_GPU_CRUMBS=1, diagnostics): brackets one dispatch or
+ * draw on backend list `real` (kind: 0 compute, 1 slot-57 draw, 2 slot-86
+ * draw, 3 mesh, 4 indirect, 5 other draw). begin returns 0 when off. */
+int vkx_crumbs_on(void);
+uint32_t vkx_crumb_begin(void *list, void *real, uint32_t kind, uint64_t id, uint32_t serial, uint32_t x, uint32_t y,
+                         uint32_t z);
+void vkx_crumb_end(void *real, uint32_t crumb);
 extern void *volatile vkx_probe_aux;
 #endif

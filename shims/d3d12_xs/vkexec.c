@@ -26,6 +26,7 @@
 #include "d3d12_xs_internal.h"
 #include "vkexec.h"
 #include "pso_stream.h"
+#include "native_gfx.h"
 
 #define SLOT 32u
 #define MAX_ROOT 64u
@@ -375,6 +376,7 @@ uint32_t vkx_vspv_flags(void) {
 
 static uint32_t umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
 
+static void crumbs_init(void);
 void vkx_init(void *real_device) {
     char v[8];
     if (GetEnvironmentVariableA("VISPOT_RDNA2", v, sizeof v) == 1 && v[0] == '0') {
@@ -478,6 +480,7 @@ void vkx_init(void *real_device) {
     if (r != VK_SUCCESS) { vs_log("d3d12_xs: RDNA2 executor: layout creation failed (%d)", r); return; }
     g.ok = 1;
     g.null_heap = vkx_heap_create(0, 1, 0);
+    crumbs_init();
     vs_log("d3d12_xs: RDNA2 executor ready (translator ABI %u, SPIR-V cache %s)", VR2_ABI,
            g.cache_dir[0] ? g.cache_dir : "(none)");
 }
@@ -1276,6 +1279,7 @@ typedef struct {
     VkDescriptorSet sampler_set;
     vr2_info info;
     uint32_t nb, serial;
+    uint64_t code_id; /* FNV-1a 64 of the native ISA bytes (run-stable) */
     vr2_binding b[MAX_BINDINGS];
 } vpso;
 
@@ -1392,8 +1396,41 @@ static const char *make_sampler_set(vr2_module *m, uint32_t count, vpso *p) {
     return NULL;
 }
 
+static uint64_t code_fnv(const void *code, size_t len) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < len; i++) h = (h ^ ((const uint8_t *)code)[i]) * 0x100000001b3ull;
+    return h;
+}
+/* VISPOT_PSO_DUMP=<id>[,...] (diagnostics) also covers compute PSOs by code id
+ * (the id the creation log and GPU crumbs print): writes the native parts to
+ * .cache/pso-dump/<id>-cs-<part>.bin for offline translation. Small samples only. */
+static void pso_dump_cs(uint64_t id, const char *part, const void *data, size_t len) {
+    char list[512], dir[MAX_PATH], path[MAX_PATH + 96];
+    DWORD n = GetEnvironmentVariableA("VISPOT_PSO_DUMP", list, sizeof list);
+    if (!n || n >= sizeof list || !data || !len) return;
+    int hit = 0;
+    for (char *q = list; *q && !hit;) {
+        char *end;
+        unsigned long long v = strtoull(q, &end, 16);
+        if (end == q) break;
+        hit = v == id;
+        q = *end ? end + 1 : end;
+    }
+    n = GetEnvironmentVariableA("VKD3D_SHADER_CACHE_PATH", dir, sizeof dir);
+    if (!hit || !n || n >= sizeof dir - 64 || dir[0] != '/') return;
+    snprintf(path, sizeof path, "Z:%s/../pso-dump", dir);
+    CreateDirectoryA(path, NULL);
+    snprintf(path, sizeof path, "Z:%s/../pso-dump/%016llx-cs-%s.bin", dir, (unsigned long long)id, part);
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD w;
+    WriteFile(f, data, (DWORD)len, &w, NULL);
+    CloseHandle(f);
+    vs_log("d3d12_xs: dumped native compute part %s of PSO id %016llx (%zu B)", part, (unsigned long long)id, len);
+}
+
 /* Vulkan pipeline + PSO object for a translated module (consumes `m`). */
-static void *make_pso(vr2_module *m, size_t len, const char *origin) {
+static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t code_id) {
     vr2_info info;
     vr2.info(m, &info);
     vpso *p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *p);
@@ -1502,9 +1539,10 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin) {
     xm->def_ret = S_OK;
     xm->refs = 1;
     p->serial = (uint32_t)InterlockedIncrement(&n_translated);
-    vs_log("d3d12_xs: RDNA2 compute PSO #%u translated (%s %zu B, %s, local %ux%ux%u, wave%u, %u bindings, "
+    p->code_id = code_id;
+    vs_log("d3d12_xs: RDNA2 compute PSO #%u id %016llx translated (%s %zu B, %s, local %ux%ux%u, wave%u, %u bindings, "
            "%u static samplers, %zu SPIR-V words) [placeholders %ld]",
-           p->serial, origin, len, info.from_cache ? "cache hit" : "translated", info.local_size[0], info.local_size[1],
+           p->serial, (unsigned long long)code_id, origin, len, info.from_cache ? "cache hit" : "translated", info.local_size[0], info.local_size[1],
            info.local_size[2], info.wave_size, info.nbindings, info.nsamplers, nw, (long)n_placeholder);
     return o;
 }
@@ -1521,7 +1559,9 @@ void *vkx_create_compute_pso(const void *code, size_t len) {
                  vr2.last_error());
         return reject(why, len, NULL, rc == VR2_NOT_ACCC);
     }
-    return make_pso(m, len, "cs");
+    uint64_t id = code_fnv(code, len);
+    pso_dump_cs(id, "cs", code, len);
+    return make_pso(m, len, "cs", id);
 }
 
 void *vkx_create_compute_pso_parts(const void *hw, size_t hw_len, const void *id, size_t id_len, const void *code,
@@ -1536,7 +1576,12 @@ void *vkx_create_compute_pso_parts(const void *hw, size_t hw_len, const void *id
                  vr2.last_error());
         return reject(why, code_len, NULL, 0);
     }
-    return make_pso(m, code_len, "native cs");
+    uint64_t cid = code_fnv(code, code_len);
+    pso_dump_cs(cid, "hw", hw, hw_len);
+    pso_dump_cs(cid, "id", id, id_len);
+    pso_dump_cs(cid, "code", code, code_len);
+    pso_dump_cs(cid, "bind", bind, bind_len);
+    return make_pso(m, code_len, "native cs", cid);
 }
 
 /* Readable committed memory of n bytes at p (title CPU/GPU-shared memory). */
@@ -1939,9 +1984,12 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     if (!heap || !materialize(heap)) return skip("descriptor mirror unavailable", p, 0);
     pc[16] = (uint32_t)heap->mirror_va; /* abi.rs PC_TABLE_WINDOW */
     pc[17] = (uint32_t)(heap->mirror_va >> 32);
+    uint32_t crumb = vkx_crumb_begin(list, real, 0, p->code_id, p->serial, x, y, z);
     VkCommandBuffer cb = VK_NULL_HANDLE;
-    if (FAILED(IOP(PFN_IopBegin, IOP_BEGIN_CB)(g.interop, (ID3D12CommandList *)real, &cb)) || !cb)
+    if (FAILED(IOP(PFN_IopBegin, IOP_BEGIN_CB)(g.interop, (ID3D12CommandList *)real, &cb)) || !cb) {
+        vkx_crumb_end(real, crumb);
         return skip("BeginVkCommandBufferInterop failed", p, 0);
+    }
     /* D3D12 orders dispatches only through the title's barriers, which vkd3d
      * has already translated; a full memory dependency around the foreign
      * dispatch keeps it ordered against vkd3d work it cannot see. */
@@ -1960,9 +2008,152 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     g.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
                            NULL, 0, NULL);
     IOP(PFN_IopEnd, IOP_END_CB)(g.interop, (ID3D12CommandList *)real);
+    vkx_crumb_end(real, crumb);
     LONG k = InterlockedIncrement(&n_dispatched);
     if (vs_should_log(k))
         vs_log("d3d12_xs: RDNA2 dispatch #%ld executed (PSO #%u, %ux%ux%u groups) [skipped %ld]", k, p->serial, x, y, z,
                (long)n_skipped);
     return 1;
+}
+
+/* ---- GPU breadcrumbs (VISPOT_GPU_CRUMBS=1; diagnostics only, off by default) ----
+ * Every translated dispatch and draw is bracketed by two WriteBufferImmediate
+ * markers into a readback ring: MARKER_IN (the command processor reached the
+ * work) and MARKER_OUT (the work and everything before it completed).
+ * vkd3d-proton records them as vkCmdWriteBufferMarkerAMD, inside or outside a
+ * render pass, so nothing else in the list changes. A watcher thread logs the
+ * work that has started and not completed for VISPOT_GPU_CRUMBS_S (default 3)
+ * seconds: what the GPU runs when it hangs (Xid 109), per command list. */
+#define CRUMB_N (1u << 18)
+typedef struct {
+    uint64_t id;
+    void *list;
+    uint32_t kind, serial, x, y, z, tid;
+    LONG64 frame;
+} crumb_meta;
+static struct {
+    int on;
+    ID3D12Resource *res;
+    uint64_t va;
+    volatile uint32_t *map; /* [2 * slot] = start, [2 * slot + 1] = done (seq) */
+    crumb_meta *meta;
+    volatile LONG next;
+} cr;
+static const char *const crumb_kind[] = {"compute", "draw57", "draw86", "mesh", "indirect", "draw"};
+
+static DWORD WINAPI crumb_watch(void *arg) {
+    (void)arg;
+    char v[8];
+    DWORD n = GetEnvironmentVariableA("VISPOT_GPU_CRUMBS_S", v, sizeof v);
+    int secs = n && n < sizeof v ? atoi(v) : 3;
+    if (secs <= 0) secs = 3;
+    uint32_t oldest_seen = 0, reported = 0, reports = 0;
+    ULONGLONG since = 0;
+    for (;;) {
+        Sleep(500);
+        uint32_t head = (uint32_t)cr.next;
+        uint32_t lo = head > CRUMB_N - 1024 ? head - (CRUMB_N - 1024) : 1;
+        uint32_t oldest = 0;
+        for (uint32_t s = lo; s < head; s++) {
+            uint32_t k = s & (CRUMB_N - 1);
+            if (cr.map[2 * k] == s && cr.map[2 * k + 1] != s) { oldest = s; break; }
+        }
+        ULONGLONG now = GetTickCount64();
+        if (!oldest || oldest != oldest_seen) { oldest_seen = oldest; since = now; continue; }
+        if (now - since < (ULONGLONG)secs * 1000 || oldest == reported || reports >= 8) continue;
+        reported = oldest;
+        reports++;
+        uint32_t inflight = 0;
+        for (uint32_t s = lo; s < head; s++) {
+            uint32_t k = s & (CRUMB_N - 1);
+            inflight += cr.map[2 * k] == s && cr.map[2 * k + 1] != s;
+        }
+        vs_log("gpu crumbs: work started and not completed for %.1f s (%u in flight, %u recorded, frame %lld)",
+               (now - since) / 1000.0, inflight, head - 1, (long long)d3d12_present_count);
+        /* Per command list: the first in-flight work (its MARKER_OUT orders
+         * everything after it) and the completed work just before it. */
+        void *lists[16];
+        uint32_t nl = 0, logged = 0;
+        for (uint32_t s = lo; s < head && logged < 48; s++) {
+            uint32_t k = s & (CRUMB_N - 1);
+            if (cr.map[2 * k] != s || cr.map[2 * k + 1] == s) continue;
+            const crumb_meta *m = &cr.meta[k];
+            uint32_t j = 0;
+            while (j < nl && lists[j] != m->list) j++;
+            int first = j == nl;
+            if (first && nl < 16) lists[nl++] = m->list;
+            if (first) {
+                uint32_t back = 0;
+                for (uint32_t t = s - 1; t >= lo && t > 0 && back < 3; t--) {
+                    uint32_t q = t & (CRUMB_N - 1);
+                    if (cr.meta[q].list != m->list) continue;
+                    back++;
+                    vs_log("gpu crumbs:   list %p before: #%u %s id %016llx serial %u (%u, %u, %u) start %d done %d",
+                           m->list, t, crumb_kind[cr.meta[q].kind % 6], (unsigned long long)cr.meta[q].id,
+                           cr.meta[q].serial, cr.meta[q].x, cr.meta[q].y, cr.meta[q].z, cr.map[2 * q] == t,
+                           cr.map[2 * q + 1] == t);
+                }
+            }
+            uint64_t id = m->id;
+            if (m->kind == 1) { /* slot-57: code digest of the native PSO */
+                const uint64_t *q = ngfx_desc(m->serial);
+                uint8_t d[16] = {0};
+                if (q && ngfx_code_digest(q[9], q[10], d)) memcpy(&id, d, 8);
+            }
+            vs_log("gpu crumbs:   list %p %s #%u %s id %016llx serial %u (%u, %u, %u) thread %04x frame %lld",
+                   m->list, first ? "FIRST IN FLIGHT" : "in flight", s, crumb_kind[m->kind % 6],
+                   (unsigned long long)id, m->serial, m->x, m->y, m->z, m->tid, (long long)m->frame);
+            logged++;
+        }
+    }
+    return 0;
+}
+
+static void crumbs_init(void) {
+    char v[4];
+    if (GetEnvironmentVariableA("VISPOT_GPU_CRUMBS", v, sizeof v) != 1 || v[0] != '1') return;
+    D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = CRUMB_N * 8ull, .Height = 1,
+                              .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
+                              .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    void *map = NULL;
+    cr.meta = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CRUMB_N * sizeof *cr.meta);
+    HRESULT hr = cr.meta ? ID3D12Device_CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                                D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+                                                                &IID_ID3D12Resource, (void **)&cr.res)
+                         : E_OUTOFMEMORY;
+    if (SUCCEEDED(hr)) hr = ID3D12Resource_Map(cr.res, 0, NULL, &map);
+    if (FAILED(hr)) { vs_log("d3d12_xs: GPU crumbs unavailable (hr %#lx)", (unsigned long)hr); return; }
+    cr.map = map;
+    memset(map, 0, CRUMB_N * 8ull);
+    cr.va = ID3D12Resource_GetGPUVirtualAddress(cr.res);
+    cr.next = 1;
+    cr.on = 1;
+    HANDLE t = CreateThread(NULL, 0, crumb_watch, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+    vs_log("d3d12_xs: GPU crumbs on (%u-entry ring at %#llx)", CRUMB_N, (unsigned long long)cr.va);
+}
+
+int vkx_crumbs_on(void) { return cr.on; }
+
+uint32_t vkx_crumb_begin(void *list, void *real, uint32_t kind, uint64_t id, uint32_t serial, uint32_t x, uint32_t y,
+                         uint32_t z) {
+    if (!cr.on || !real) return 0;
+    uint32_t s = (uint32_t)InterlockedIncrement(&cr.next) - 1;
+    if (!s) s = (uint32_t)InterlockedIncrement(&cr.next) - 1; /* 0 means none */
+    uint32_t k = s & (CRUMB_N - 1);
+    cr.map[2 * k] = cr.map[2 * k + 1] = 0;
+    cr.meta[k] = (crumb_meta){id, list, kind, serial, x, y, z, GetCurrentThreadId(), d3d12_present_count};
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p = {cr.va + 8ull * k, s};
+    D3D12_WRITEBUFFERIMMEDIATE_MODE m = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN;
+    ID3D12GraphicsCommandList2_WriteBufferImmediate((ID3D12GraphicsCommandList2 *)real, 1, &p, &m);
+    return s;
+}
+
+void vkx_crumb_end(void *real, uint32_t s) {
+    if (!s || !cr.on || !real) return;
+    uint32_t k = s & (CRUMB_N - 1);
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p = {cr.va + 8ull * k + 4, s};
+    D3D12_WRITEBUFFERIMMEDIATE_MODE m = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+    ID3D12GraphicsCommandList2_WriteBufferImmediate((ID3D12GraphicsCommandList2 *)real, 1, &p, &m);
 }
