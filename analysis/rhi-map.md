@@ -169,3 +169,23 @@ page-based.
 **Verdict:** a full RHI replacement is not needed, and an RHI-level removal of UMA is impractical, because
 the writers are thousands of inlined stores. The creation layer, however, is cleanly hookable: about 5
 functions in total, 1–2 worth doing now (#1, then #4 if measurements justify it).
+
+## Probe result: allocator 0x142474690 (VISPOT_ALLOC_PROBE=1, run probe1, 2026-11-29)
+
+Record-only hook on the three call sites (shims/d3d12_xs/alloc_probe.c),
+committed build, 420 s boot into story loading. It installed cleanly, with no
+faults and no allocation failures. Totals (calls / MiB):
+
+| Caller | kind 0 | kind 1 | kind 2 | kind 3 |
+|---|---|---|---|---|
+| buffer `+0x6dce2` | 51 / 3 | 2048 / 182 | 21 / 0 | 10 / 2 |
+| texture `+0x193df37` | 26 / 0 | 26 / 0 | 0 | 0 |
+| texture `+0x193e243` | 0 | 153 / 312 | 0 | 0 |
+
+The title's own GPU allocator handles only ~0.5 GB in this window: static
+buffers (mostly kind 1, garlic) and ~180 self-allocated textures. As §2
+predicts, the multi-GB working set is streamed textures placed over pool
+pages, which never pass through this allocator. So informed placement must
+target the streamed-texture path (CreatePlacedResourceX over the page pool,
+and remaps at XMemMapPhysicalPagesScatter), not this allocator. The probe
+stays opt-in for classifying static buffers.
