@@ -378,3 +378,91 @@ running for minutes before it, and world passes are not drawn: thousands of
 indirect draws skipped with untranslated (still compiling) mesh PSOs and
 slot-67 compute placeholders (`s_bfm_b64` 704 binds, `s_getpc_b64` 126,
 non-immediate samplers 461, non-2D image ops 92 in h3).
+
+## 10. Who writes 57a131's constants (2026-11-30, static analysis)
+
+**Answer: FidelityFX writes them, correctly, into its own upload buffer.
+Our root-CBV translation then sends the GPU to the wrong memory.** The
+address the dispatch receives is a vkd3d-proton GPU VA. Numerically it falls
+inside committed title memory, so `mem_translate_va` treats it as a title VA
+and redirects the CBV to title pages that nobody writes.
+
+Evidence (REA/Ghidra on `amd_fidelityfx_upscaler_xbox.dll`, the title exe, and
+logs h10-h14; the game was not run):
+
+- **The program is FSR.** The 16,832-byte ISA of `57a131cef0ee524b`
+  (`.cache/pso-dump/57a131cef0ee524b-cs-code.bin`) is byte-identical to the
+  blob at file offset `0xa67f8` of `amd_fidelityfx_upscaler_xbox.dll`
+  (internal name `..._fsr4_full_720p1080p_input_sanitize_scarlett_opt2.dll`).
+  Its predecessor in the hung list, `f85cd3a737249606` (47x1x1), is at
+  `0x9be54`. PSOs #897-#903 (`0db36416...` 15x540, `e67577dd...` 15x270,
+  `f85cd3a7...`, `57a131...`) are created lazily on the first `ffxDispatch`
+  (stall stacks: upscaler `+0x56df` ← `+0xe93e` ← `+0xf52d` ← exe
+  `0x1428f03e0`). The DLL is loaded at `0x6ffff8450000` here, so the
+  `ID3D12PipelineStateX[6]/[11]` callers `0x6ffff845583f/870` are `+0x583f/+0x5870`.
+- **The title side.** Exe `0x1428ef1d0` (the "FSRCreateMasks" setup) calls
+  `ffxCreateContext` (import thunk `0x145f3ff90`, call `0x1428ef2cc`) with an
+  upscale desc (type `0x10000`) and a DX12 backend desc (type `0x1000002`,
+  device `[0x148759d00]`). It does not chain a type `0x1000003` desc, the only
+  place that sets the DLL's external constant-allocator callback (stored at
+  `0x1800beb38` by `0x18000cdae`). `ffxDispatch` is called from exe
+  `0x1428f03db` in `0x1428ef700`. The title writes no FSR constants itself.
+- **Who writes the constants.** The upscaler's compute-job recorder
+  `0x1800059a0` (part `0x180006635`) sets each root CBV
+  (`SetComputeRootConstantBufferView`, list `+0x148`; it uses the inline
+  fast path only when the list's write pointer `[+0x18]` < end `[+0x30]`). The
+  address comes from the external callback when one is set, else from
+  `0x180001d10`. That function creates `FFX_DX12_DynamicRingBuffer` once:
+  device slot 27 `CreateCommittedResource`, heap type 2 (UPLOAD), buffer of
+  `frames x 0xc8000` bytes, state `0x8c3`. It `Map`s it (resource `+0x40`).
+  Per CB it **memcpys the constants into the mapped pointer** at a 256-byte
+  aligned ring offset and returns `GetGPUVirtualAddress()` (`+0x58`) plus that
+  offset. So the CPU writes the constants at record time, through `Map`.
+- **What our shim does with it.** Slot 27 (`dev_create_committed_resource`,
+  memory.c) creates a plain vkd3d-proton upload buffer. Its `Map` pointer and
+  `GetGPUVirtualAddress` are vkd3d's own (the shared-vtable hooks
+  `res_map`/`res_gpu_va` pass buffers through). `rs_cbv` (vkexec.c) and the
+  `ROOT_VA` wrappers then call `mem_translate_va`. That function first looks
+  the value up in the title range map, then (since 8b7de9d) imports the title
+  memory around any value that `VirtualQuery` reports as committed. NVIDIA
+  device addresses here lie in the same low numeric range as title memory
+  (e.g. backend VA `0xc250000` for an args buffer in h14, imports at
+  `0x1329xxxxx`). The title's committed XMem regions cover `0x00cf0000`-`0x65af0000` (heaps 0, 4, 5)
+  and `0x7fff0000`-`0xcfcf0000`. So the FSR ring's device address lands in
+  title memory: `0x49750800` in heap 4 (`0x496f0000`, 194 MiB, attrs `0x183`)
+  in h14, `0x484d0800` in heap 0 in h13. The low bits match (`...0800`, then
+  `...2d00` the next frame) while the region differs. That fits a backend
+  address that happens to fall in whatever title region sits there, not a
+  title allocation. h14 logs the miss import (`imported title memory
+  0x496f0000+0x110000 ... for va 0x49750000`) right before the CB peek, and
+  the GPU then reads those never-written title pages: zero stride, endless
+  loop, Xid 109. Before 8b7de9d the value could still be captured by an
+  earlier title import covering the same numbers, which explains why h5 and
+  h11 hung on the same dispatch.
+- **Ruled out:** (b) GPU producers: the predecessors `0db36416`, `e67577dd`
+  and `f85cd3a7` are all translated (cache hit, no placeholder), and FSR CBs
+  are never GPU-written. (c) DirectStorage/page remaps: the ring is a
+  committed upload buffer, not pool pages. (d) ExecuteIndirect: the dispatch
+  is direct (15x270x1). The recorder takes the list `+0x1e8` path only for
+  jobs with a command signature.
+
+**Fix this implies.** Root CBV/SRV/UAV values and views can be *either* title
+VAs *or* backend VAs, from any title or middleware resource made through
+slots 27/127/CreateCommittedResourceX. Telling them apart by
+`VirtualQuery(va)` is unsound. Two options:
+
+1. Record the backend VA range `[GetGPUVirtualAddress, +Width)` of every
+   committed (and reserved) buffer at creation (`mem_ledger_committed`). Make
+   `translate_buffer_range`/`mem_translate_va` pass those through unchanged
+   *before* any title lookup or import.
+2. Better and closer to Xbox (GPU VA == CPU VA): back committed UPLOAD/READBACK
+   buffers with title-style host memory and return that VA from both `Map`
+   and `GetGPUVirtualAddress`, so FFX's VA is a genuine title VA.
+
+Option 1 is the minimal change. Either fixes all four FSR passes (they all
+read this ring; only `57a131` hangs on zeros). The same collision can hit any
+backend-VA consumer, for example the `FFX_XBox_ComputeScratch` committed
+buffer handed to list `+0x468`. Verification: `VISPOT_CB_PEEK=57a131cef0ee524b`
+should log non-zero `cb[0x50]`/`cb[0x54]` (about 480/270, 32-aligned
+derivation) at the *backend* address. The peek must read the vkd3d mapping,
+not `cbv_title`.
