@@ -494,9 +494,24 @@ static uint64_t translate_buffer_range(uint64_t va, uint64_t size) {
     return out;
 }
 
+static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t size, uint64_t *base);
+/* Root descriptors and views name title memory directly. A VA in committed
+ * title memory that no earlier call imported has no backend range yet:
+ * import it here (as IA views do), never hand the CPU address itself to the
+ * GPU. On NVIDIA a shader access to an unmapped device address does not
+ * fault cleanly: the context stalls until NVRM reports Xid 109 (CTX SWITCH
+ * TIMEOUT) and the device is lost (analysis/story-loading.md section 9). */
 uint64_t mem_translate_va(uint64_t va) {
     uint64_t gpu = translate_buffer_range(va, 1);
-    if (gpu == va) note_untranslated(va, "root/view");
+    if (gpu != va || !va || !mem_device) return gpu;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((const void *)(uintptr_t)va, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+        return gpu; /* not CPU memory: a backend GPU VA */
+    uint64_t base;
+    ID3D12Resource *res = implicit_buffer(mem_device, va, 1, &base);
+    if (res) return ID3D12Resource_GetGPUVirtualAddress(res) + (va - base);
+    note_untranslated(va, "root/view");
     return gpu;
 }
 

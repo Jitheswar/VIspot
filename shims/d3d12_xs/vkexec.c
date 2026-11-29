@@ -164,7 +164,7 @@ static vkx_heap *heap_for(uint64_t gpu) {
 typedef struct {
     void *list;
     void *pso;
-    uint64_t table[MAX_ROOT], cbv[MAX_ROOT];
+    uint64_t table[MAX_ROOT], cbv[MAX_ROOT], cbv_title[MAX_ROOT];
     ID3D12RootSignature *gfx_root;
     gfx_hybrid gfx;
     vkx_heap *gfx_heaps[2];
@@ -1632,21 +1632,24 @@ static void WINAPI rs_table(void *obj, UINT p, D3D12_GPU_DESCRIPTOR_HANDLE h) {
 /* Root CBV: the title VA is translated to a backend VA (memory.c) for both
  * the backend and the executor. */
 static void WINAPI rs_cbv(void *obj, UINT p, D3D12_GPU_VIRTUAL_ADDRESS va) {
+    uint64_t title = va;
     va = mem_translate_va(va);
     lstate *s = list_state(obj, 1);
-    if (s && p < MAX_ROOT) s->cbv[p] = va;
+    if (s && p < MAX_ROOT) s->cbv[p] = va, s->cbv_title[p] = title;
     ID3D12GraphicsCommandList_SetComputeRootConstantBufferView((ID3D12GraphicsCommandList *)vs_real(obj), p, va);
 }
 static void WINAPI rs_srv(void *obj, UINT p, D3D12_GPU_VIRTUAL_ADDRESS va) {
+    uint64_t title = va;
     va = mem_translate_va(va);
     lstate *s = list_state(obj, 1);
-    if (s && p < MAX_ROOT) s->cbv[p] = va;
+    if (s && p < MAX_ROOT) s->cbv[p] = va, s->cbv_title[p] = title;
     ID3D12GraphicsCommandList_SetComputeRootShaderResourceView((ID3D12GraphicsCommandList *)vs_real(obj), p, va);
 }
 static void WINAPI rs_uav(void *obj, UINT p, D3D12_GPU_VIRTUAL_ADDRESS va) {
+    uint64_t title = va;
     va = mem_translate_va(va);
     lstate *s = list_state(obj, 1);
-    if (s && p < MAX_ROOT) s->cbv[p] = va;
+    if (s && p < MAX_ROOT) s->cbv[p] = va, s->cbv_title[p] = title;
     ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView((ID3D12GraphicsCommandList *)vs_real(obj), p, va);
 }
 enum { GFX_ARG_TABLE = 1, GFX_ARG_CBV, GFX_ARG_SRV, GFX_ARG_UAV, GFX_ARG_CONSTANTS };
@@ -1920,6 +1923,17 @@ static int skip(const char *why, const vpso *p, UINT param) {
     return 0;
 }
 
+static DWORD WINAPI cb_peek_later(void *arg) {
+    const volatile uint32_t *c = (const volatile uint32_t *)arg;
+    static const DWORD at[] = {50, 200, 750, 2000};
+    for (int i = 0; i < 4; i++) {
+        Sleep(at[i]);
+        vs_log("d3d12_xs: CB peek %p after +%lu ms: +0x40 %08x %08x %08x %08x %08x %08x %08x %08x", (void *)c,
+               (unsigned long)at[i], c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]);
+    }
+    return 0;
+}
+
 int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     lstate *s = list_state(list, 0);
     if (!s || !vkx_is_pso(s->pso)) return skip("no translated PSO state", NULL, 0);
@@ -1984,6 +1998,28 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     if (!heap || !materialize(heap)) return skip("descriptor mirror unavailable", p, 0);
     pc[16] = (uint32_t)heap->mirror_va; /* abi.rs PC_TABLE_WINDOW */
     pc[17] = (uint32_t)(heap->mirror_va >> 32);
+    { /* VISPOT_CB_PEEK=<code id> (diagnostics): root descriptor bytes at record time */
+        char v[24];
+        DWORD n = GetEnvironmentVariableA("VISPOT_CB_PEEK", v, sizeof v);
+        static volatile LONG peeks;
+        if (n && n < sizeof v && strtoull(v, NULL, 16) == p->code_id && InterlockedIncrement(&peeks) <= 16)
+            for (uint32_t i = 0; i < p->nb; i++) {
+                const vr2_binding *b = &p->b[i];
+                if (b->kind != VR2_BIND_ROOT_CBV && b->kind != VR2_BIND_ROOT_VSHARP) continue;
+                uint64_t t = s->cbv_title[b->root_param];
+                const uint32_t *c = raw_readable((const void *)(uintptr_t)t, 128) ? (const uint32_t *)(uintptr_t)t : NULL;
+                vs_log("d3d12_xs: CB peek PSO %016llx (%ux%ux%u) root %u title %#llx -> %#llx: %s", (unsigned long long)p->code_id,
+                       x, y, z, b->root_param, (unsigned long long)t, (unsigned long long)s->cbv[b->root_param],
+                       c ? "" : "unreadable");
+                if (c) {
+                    HANDLE th = CreateThread(NULL, 0, cb_peek_later, (void *)(uintptr_t)t, 0, NULL);
+                    if (th) CloseHandle(th);
+                }
+                for (int r = 0; c && r < 32; r += 8)
+                    vs_log("d3d12_xs:   +%#04x %08x %08x %08x %08x %08x %08x %08x %08x", r * 4, c[r], c[r + 1], c[r + 2],
+                           c[r + 3], c[r + 4], c[r + 5], c[r + 6], c[r + 7]);
+            }
+    }
     uint32_t crumb = vkx_crumb_begin(list, real, 0, p->code_id, p->serial, x, y, z);
     VkCommandBuffer cb = VK_NULL_HANDLE;
     if (FAILED(IOP(PFN_IopBegin, IOP_BEGIN_CB)(g.interop, (ID3D12CommandList *)real, &cb)) || !cb) {

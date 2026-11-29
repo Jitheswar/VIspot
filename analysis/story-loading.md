@@ -320,3 +320,61 @@ files of both planes to `.cache/plane-dump/` and logs non-zero fractions; it
 reads back without waiting, at most once per interval. `VISPOT_DRAW_FP=<present>`
 needs a present number inside the window (loading starts between presents
 ~4,500 and ~4,950 with auto.txt).
+
+## 9. Xid 109 after the story card (2026-11-29, open)
+
+**Symptom.** Runs g4, g6, n1 (mesh draws off) and h1-h14 lose the device
+3-6 min into story loading: the picture freezes (the green frame is the
+post-device-loss present), NVRM logs `Xid 109 CTX SWITCH TIMEOUT` on the
+graphics channel, the title's 30 s watchdog follows.
+
+**Mechanism (proven offline).** On this RTX 3050 / driver 615.78 a shader
+load from an *unmapped device address* does not give an MMU-fault Xid 31:
+the context stalls and NVRM reports exactly `Xid 109 CTX SWITCH TIMEOUT`,
+device lost after ~8 s (one-dispatch probe reading `0x21000`). A shader that
+never ends looks the same. So Xid 109 here means "GPU work that never
+completes", either kind.
+
+**Finding the work.** `VISPOT_GPU_CRUMBS=1` (0a0cd44) brackets each translated
+dispatch/draw with MARKER_IN/OUT writes and logs work started and not
+finished. vkd3d-proton breadcrumbs (trace build, `VKD3D_CONFIG=breadcrumbs`)
+agree: one pending direct-queue list, no other queue busy.
+
+| Runs | First work in flight | Note |
+|---|---|---|
+| h1, h3 | slot-86 VS/PS draw `36478b7daa2b89c1` (144 idx x 17 inst) | PS has two waterfall loops |
+| h2 | compute `4690a632f47c5160` (44 groups) | loop-free ISA |
+| h6, h7, h8 | compute `aa20b54d7712cd51`, mesh `aa2a2ee0d26579bf`, compute `8e2a7a0fbf1bae99` | differing builds/timing |
+| h5, h11 | compute `57a131cef0ee524b` (15x270), first dispatch of a new PSO | same predecessor sequence: deterministic |
+
+**Rejected (in-game, each still hung; reverted):** wave-uniform scalar
+loads (`OpGroupNonUniformBroadcastFirst`), a 2^30 bound on every dispatch
+loop, `MaximallyReconvergesKHR` on every module. Helper invocations do take
+part in ballots/shuffles on this GPU (probe), so waterfall loops are sound.
+
+**Fixed: raw CPU addresses reaching the GPU.** `mem_translate_va` (root
+CBV/SRV/UAV, views) only looked up existing ranges; a title VA in committed
+memory no earlier call had imported went to the backend as the CPU address
+itself (unmapped on the GPU). The untranslated-VA log showed 185 such root
+UAVs from `XboxBvhBuilder.dll` per run and the root CBV of `57a131...`. It
+now imports the surrounding title memory on a miss, as IA views already did,
+and logs (with call stack) when the import fails.
+
+**Still open: `57a131cef0ee524b`.** Wave32 compute, 16.8 KB ISA. Block 2 is a
+grid-stride clear loop (`v0 += s9`, `v_cmpx_le_u32 0x1400, v0`,
+`s_andn2_wrexec_b32`, `s_cbranch_scc1`); SCC is lowered correctly. The
+stride `s9 = align32(cb[0x50]) * cb[0x54]` comes from its root CBV (expected
+480 x 270: the program compares against 0x1df/0x10d). That CB lives at
+`0x4975xxxx` in a 194 MB `XMemVirtualAlloc` graphics region (attrs 0x183) that
+no placed resource covers, and it reads **all zero at record time and for
+2 s after** (`VISPOT_CB_PEEK=<id>`), every frame. Zero stride = endless loop =
+Xid 109. Next: find who should write that CB (a skipped slot-67 placeholder
+compute, a copy/DMA/DirectStorage write landing in a backend-only copy, or an
+alias of the same physical pages written through another VA; `VISPOT_WATCH`
+on the CB address and the physical-alias tables are the tools).
+
+**Black cutscene (owner observation).** Separate from the hang: presents keep
+running for minutes before it, and world passes are not drawn: thousands of
+indirect draws skipped with untranslated (still compiling) mesh PSOs and
+slot-67 compute placeholders (`s_bfm_b64` 704 binds, `s_getpc_b64` 126,
+non-immediate samplers 461, non-2D image ops 92 in h3).
