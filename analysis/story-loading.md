@@ -269,3 +269,54 @@ in-world picture and frame rate are not verified yet.
   loop, after `spirv-opt -O`, and with zero-initialised registers, while the
   per-block code is identical. Compute keeps the single loop (59/59 on the
   GPU).
+
+## 9. The spinner-only loading screen is the title's own frame (2026-11-29)
+
+**Question.** During story loading the screen is a flat #20202c background
+with a small spinner in the bottom-right corner, for minutes. Is loading art
+missing (zero or stale textures, failed draws), or is that the real screen?
+
+**Verdict: it is the title's frame; nothing is dropped or blanked by us.**
+Evidence (Series S, `scripts/inputs/auto.txt`, run `pd4` built from committed
+HEAD 210af09 via `VISPOT_DLL_DIR`, so no uncommitted work was involved):
+
+- `VISPOT_PLANE_DUMP=20` (both PresentX planes every 20 s). From the end of the
+  legal screens (~170 s) on, plane 0 (game, 1920x1080) is 0 % non-zero and
+  plane 1 (interface, 3840x2160) is 100 % opaque #20202c plus the spinner
+  (3-5 colours). Earlier screens (boot art at 60 s, legal screens) are in
+  plane 1 with thousands of colours, so the plane path itself works.
+- `VISPOT_DRAW_FP=5700` (~205 s, inside the spinner window): the title records
+  exactly **three draws per frame** into plane 1, identical in all three traced
+  frames:
+  1. a full-screen triangle (PSO id `40a1c2b28b4bd1e8`, also the first draw of
+     every menu frame);
+  2. the fill: 30 indices, untextured, vertex colour `ff2c2020` (RGBA
+     0x20,0x20,0x2c,0xff = the background);
+  3. the spinner: 30 indices sampling one 32x32 BC3 texture (4 mips), colour
+     `ffe6e6ff`.
+  No other render target is drawn, and no draw references a large texture.
+- Work counters (`stats draws`, every 600 presents) from present 4800 to 6000:
+  slot-86 draws +1,800 = 3 per frame, slot-57 +0, **0 skipped** draws and
+  dispatches. Draws that our layer skipped would not appear in the
+  fingerprints, but they would appear here.
+
+So no art draw is ever issued that could sample a zero texture (the earlier
+hypothesis "an art quad sampling zeros is invisible under premultiplied
+blend" is ruled out), and no draw is skipped. The boot "loading art" at
+~60-70 s (eagle, coins) is a different screen and renders. Run g6 (VRAM
+fixes, 8313caf) left this screen for the "Vice City, two years ago" cutscene
+card by 360 s, so the remaining problem here is the loading time, not the
+picture. Whether the console shows art on this screen we cannot check; if it
+does, the title decides that itself before recording (it never asks for it
+here). The quarantined golden `target/quality/golden-suspect/s_loading_spinner.png`
+therefore matches what the title draws.
+
+Ruled out on the way: per-unit residency (q-amd0, built before bf4d078/
+fa075ef, already shows only the spinner at 180 s), BCPack (the GDKX decoder
+loads and decodes in these runs).
+
+Tools: `VISPOT_PLANE_DUMP=<seconds>` (present.c) writes downscaled PPM/PGM
+files of both planes to `.cache/plane-dump/` and logs non-zero fractions; it
+reads back without waiting, at most once per interval. `VISPOT_DRAW_FP=<present>`
+needs a present number inside the window (loading starts between presents
+~4,500 and ~4,950 with auto.txt).
