@@ -1145,6 +1145,41 @@ static HRESULT cached_graphics(ID3D12Device *dev, const xbox_gfx_pso *x, uint64_
     return hr;
 }
 
+/* VISPOT_PSO_DUMP=<id>[,<id>...] (diagnostics): writes the native stages of
+ * slot-86 PSOs with those run-stable shader ids (the id DispatchMesh logs) to
+ * .cache/pso-dump/<id>-<stage>.bin for offline translation. Small samples only. */
+static int id_listed(const char *var, uint64_t id) {
+    char list[512];
+    DWORD n = GetEnvironmentVariableA(var, list, sizeof list);
+    if (!n || n >= sizeof list) return 0;
+    for (char *p = list; *p;) {
+        char *end;
+        unsigned long long v = strtoull(p, &end, 16);
+        if (end == p) break;
+        if (v == id) return 1;
+        p = *end ? end + 1 : end;
+    }
+    return 0;
+}
+static void pso_dump_stages(const xbox_gfx_pso *x, uint64_t id) {
+    static const char *const kind[XPSO_STAGES] = {"vs", "ps", "ds", "hs", "gs"};
+    char dir[MAX_PATH], path[MAX_PATH + 64];
+    DWORD n = GetEnvironmentVariableA("VKD3D_SHADER_CACHE_PATH", dir, sizeof dir);
+    if (!n || n >= sizeof dir - 64 || dir[0] != '/') return;
+    snprintf(path, sizeof path, "Z:%s/../pso-dump", dir);
+    CreateDirectoryA(path, NULL);
+    for (unsigned i = 0; i < XPSO_STAGES; ++i) {
+        if (!x->stage[i].pShaderBytecode || !x->stage[i].BytecodeLength) continue;
+        snprintf(path, sizeof path, "Z:%s/../pso-dump/%016llx-%s.bin", dir, (unsigned long long)id, kind[i]);
+        HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f == INVALID_HANDLE_VALUE) continue;
+        DWORD w;
+        WriteFile(f, x->stage[i].pShaderBytecode, (DWORD)x->stage[i].BytecodeLength, &w, NULL);
+        CloseHandle(f);
+    }
+    vs_log("d3d12_xs: dumped native stages of PSO id %016llx (mesh %d)", (unsigned long long)id, x->mesh);
+}
+
 /* Device +0x2b0 (slot 86): Scarlett graphics stream with native VS/PS. */
 static _Thread_local int trace_variant_fallback;
 static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_STATE_STREAM_DESC *d, const GUID *iid,
@@ -1171,7 +1206,9 @@ static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_ST
         if (x.root_signature)
             ID3D12RootSignature_GetPrivateData((ID3D12RootSignature *)x.root_signature,
                                                &gfx_root_generation_key, &gen_size, &generation);
-        if (trace || generation) stream = stream_hash(vs_real(obj), &x, generation, &shaders);
+        BOOL dump = GetEnvironmentVariableA("VISPOT_PSO_DUMP", NULL, 0) != 0;
+        if (trace || generation || dump) stream = stream_hash(vs_real(obj), &x, generation, &shaders);
+        if (dump && id_listed("VISPOT_PSO_DUMP", shaders)) pso_dump_stages(&x, shaders);
         ID3D12PipelineState *pso = NULL;
         pending_pso *pending = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *pending);
         if (!pending) return E_OUTOFMEMORY;
@@ -1462,6 +1499,7 @@ static int skip_draw_inner(void *obj);
 static int skip_draw_native(void *obj);
 /* VISPOT_DRAW_FP=<first present>: fingerprint every draw of 3 frames. */
 static _Thread_local int fp_draw;
+static _Thread_local int fp_force; /* VISPOT_MESH_TRACE: table dump of this draw */
 static _Thread_local uint64_t fp_tables_h, fp_consts_h;
 /* VISPOT_UI_PROBE=<present#>: bisect where the interface target (a
  * 3840x2160 RGBA8 non-present render target, locked to the first one drawn
@@ -1964,7 +2002,8 @@ static int skip_draw_inner(void *obj) {
     }
     vkx_trace_tables(trace_t);
     vkx_probe_tables(!!(vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT));
-    fp_draw = draw_fp_window();
+    fp_draw = fp_force ? 2 : draw_fp_window();
+    fp_force = 0;
     vkx_fp_begin(fp_draw);
     int began = !skip_work(obj) && vkx_graphics_begin(obj, vs_real(obj));
     vkx_fp_end(&fp_tables_h, &fp_consts_h);
@@ -2064,14 +2103,29 @@ static int mesh_draws_disabled(void) {
 }
 static void count_disabled_mesh_draw(void) {
     static volatile LONG n;
-    VS_LOG_ONCE_PER_POW2(n, "d3d12_xs: mesh draw not executed (VISPOT_MESH_DRAW=0) #%ld", n);
+    VS_LOG_ONCE_PER_POW2(n, "d3d12_xs: mesh draw not executed (VISPOT_MESH_DRAW=0 or VISPOT_MESH_SKIP) #%ld", n);
 }
 static void WINAPI list_dispatch_mesh(void *obj, UINT x, UINT y, UINT z) {
     static volatile LONG calls;
-    VS_LOG_ONCE_PER_POW2(calls, "d3d12_xs: DispatchMesh(%u, %u, %u) #%ld (slot-86 PSO id %016llx)", x, y, z, calls,
+    LONG nmesh = InterlockedIncrement(&calls);
+    if (nmesh <= 16 || vs_should_log(nmesh))
+        vs_log("d3d12_xs: DispatchMesh(%u, %u, %u) #%ld (slot-86 PSO id %016llx)", x, y, z, nmesh,
                          (unsigned long long)draw_state(obj)->slot86_id);
-    if (mesh_draws_disabled()) { count_disabled_mesh_draw(); return; }
-    if (skip_draw(obj)) return;
+    if (mesh_draws_disabled() || id_listed("VISPOT_MESH_SKIP", draw_state(obj)->slot86_id)) {
+        count_disabled_mesh_draw();
+        return;
+    }
+    if (id_listed("VISPOT_MESH_TRACE", draw_state(obj)->slot86_id)) {
+        static volatile LONG traced;
+        if (InterlockedIncrement(&traced) <= 4) {
+            fp_force = 1;
+            vs_log("d3d12_xs: mesh trace: DispatchMesh(%u, %u, %u) PSO id %016llx tables:", x, y, z,
+                   (unsigned long long)draw_state(obj)->slot86_id);
+        }
+    }
+    int skipped = skip_draw(obj);
+    fp_draw = 0;
+    if (skipped) return;
     ID3D12GraphicsCommandList6_DispatchMesh((ID3D12GraphicsCommandList6 *)vs_real(obj), x, y, z);
     vkx_graphics_end(obj, vs_real(obj));
 }
