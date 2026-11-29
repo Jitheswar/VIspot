@@ -611,6 +611,63 @@ static void log_backtrace(const char *tag, CONTEXT c, int depth) {
     }
 }
 
+/* ---- Stall monitor ---------------------------------------------------------
+ * d3d12_xs calls VispotXMemHeartbeat at every present. When none arrives for
+ * VISPOT_STALL_DUMP_S (default 8) seconds, every other thread's stack is
+ * logged once ("stall:" lines), and again at 20 s, before the title's own
+ * 30 s watchdog stops the process: what the render/main threads are blocked
+ * on. Each thread is suspended only to read its context and resumed before
+ * unwinding, so no lock is held while this thread logs. 0 disables. */
+static volatile LONG64 heartbeat_ms;
+static DWORD WINAPI stall_monitor(void *arg) {
+    (void)arg;
+    char e[8];
+    DWORD n = GetEnvironmentVariableA("VISPOT_STALL_DUMP_S", e, sizeof e);
+    int first = n && n < sizeof e ? atoi(e) : 8;
+    if (first <= 0) return 0;
+    int dumped = 0;
+    for (;;) {
+        Sleep(500);
+        uint64_t now = GetTickCount64(), last = (uint64_t)heartbeat_ms;
+        uint64_t quiet = now > last ? now - last : 0;
+        if (quiet < (uint64_t)first * 1000) { dumped = 0; continue; }
+        if (dumped >= 2 || (dumped == 1 && quiet < 20000)) continue;
+        dumped++;
+        vs_log("stall: no present for %.1f s: thread stacks (dump %d)", quiet / 1000.0, dumped);
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap == INVALID_HANDLE_VALUE) continue;
+        THREADENTRY32 te = {.dwSize = sizeof te};
+        DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
+        for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+            if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
+            HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE,
+                                  te.th32ThreadID);
+            if (!h) continue;
+            CONTEXT c = {.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER};
+            BOOL got = SuspendThread(h) != (DWORD)-1 && GetThreadContext(h, &c);
+            ResumeThread(h);
+            CloseHandle(h);
+            if (!got) continue;
+            char name[160];
+            frame_name(c.Rip, name, sizeof name);
+            char tag[32];
+            snprintf(tag, sizeof tag, "stall %04lx", (unsigned long)te.th32ThreadID);
+            vs_log("%s: rip %p %s", tag, (void *)(uintptr_t)c.Rip, name);
+            log_backtrace(tag, c, 16);
+        }
+        CloseHandle(snap);
+    }
+    return 0;
+}
+__declspec(dllexport) void WINAPI VispotXMemHeartbeat(void) {
+    static volatile LONG started;
+    heartbeat_ms = (LONG64)GetTickCount64();
+    if (!started && !InterlockedExchange(&started, 1)) {
+        HANDLE t = CreateThread(NULL, 0, stall_monitor, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+    }
+}
+
 /* Opt-in per-thread x64 hardware breakpoints. VISPOT_WATCH accepts up to four
  * comma-separated hex addresses. The suffix is a write width (1, 2, 4, 8,
  * default 8), r for an 8-byte read/write watch, or x for execution. An address

@@ -234,3 +234,107 @@ it can free at most ~1.6 GB (realistically a few hundred MiB) against a
    large, extend reclaim to multi-texture records (shared 64 KiB pages) and to
    the mapped subset of sparse textures, and move the verify work off the
    submission thread.
+
+## Late-loading VRAM spill: measured and fixed (bf4d078, fa075ef, d0f25ac, 94984a4)
+
+Series S, scripts/inputs/auto.txt, `scripts/quality-run.sh`. Before: every
+run died ~290-340 s into story loading (VRAM 5,576/5,576 MiB, ~3.6 GB of
+device allocations in pinned system memory, NVRM out-of-memory,
+`vkAllocateMemory` fault).
+
+### What the device memory was (ledger, `device memory by kind`)
+
+memory.c tags every backend resource and heap with a token
+(SetPrivateDataInterface; vkd3d releases it with the object), so live bytes
+per kind are exact. Bytes are GetResourceAllocationInfo sizes (64 KiB-aligned:
+this overstates small committed images, which vkd3d suballocates; the
+"unattributed" remainder goes negative by ~0.3-0.6 GB because of it).
+
+| Kind (late loading, m1/p1) | MiB |
+|---|---|
+| render targets (434) | 1,267-1,283 |
+| depth (352) | 472 |
+| UAV-only (382) | 343 |
+| committed CPU-sourced textures (< 256 KiB, 17-30k) | 1,150-2,380 (overstated) |
+| reserved texture pools (before) | up to 5,500 (rc5) / 3,264 (p1) |
+| title committed resources | 152 |
+| staging | transient, peak 518 |
+| unattributed (vkd3d heaps, pipelines, swapchain) | ~350-500 |
+
+The reserved pool was the variable part. Of its resident tiles at the end of
+m1 (727 MiB, 1,872 MiB if every reachable texture were bound): 723 textures
+were only *partly* mapped (title pages of their large mips not mapped yet), and
+a per-mip rule would back 314 MiB of them. In rc5/p1, 1.6-1.8 GB of the resident
+pool belonged to textures a newer placement had overlapped.
+
+Other measurements:
+- GPU targets: 817 textures over 1,590 MiB of title VA, but only **272 MiB of
+  distinct physical pages** (xmem): on the console render targets alias
+  physical memory. We hold 2.1 GB of RT/DS/UAV images for them. Aliasing them
+  by physical page is the largest remaining lossless VRAM lever (~1.8 GB).
+- CPU-sourced textures: 3.5 GB distinct VA but 584 MiB of mapped physical
+  pages at ~300 s.
+- Committed CPU-sourced images by title size (p3): < 16 KiB 20,798 (1,305 MiB
+  at 64 KiB each, overstated), 16-64 KiB 2,665, 64-128 KiB 1,167, >= 128 KiB
+  2,239; 7,875 of them overlapped by newer placements.
+
+### Fixes
+
+1. **Per-unit residency** (texture_upload.c "Residency units"). A reserved
+   texture is backed per unit (each standard mip, plus the packed tail), only
+   for units whose title span has committed pages. Unbound tiles read zero
+   (`residencyNonResidentStrict`). Units bind before the next submission once
+   xmem maps their pages (`VispotXMemMapChanges`, a ring of changed ranges) or
+   a staggered re-check finds them (private memory), and are released once the
+   title unmaps them and every earlier submission has completed. GPU-written
+   textures stay fully backed. Partly mapped textures now upload their mapped
+   bytes (before: a single unmapped page meant no upload at all).
+2. **Superseded units**: units over committed pages that a newer placement
+   occupies are released and not rebound; those bytes are the newer
+   texture's on the console. `VISPOT_TEX_SUPERSEDE=0` keeps them.
+3. **Zero content** (exact): units whose title bytes are all zero get no tiles;
+   bound units found all-zero at upload are released. Re-checked on map
+   changes, DirectStorage and CPU write notifications (XCRDAPI reports paged
+   writes at every title alias of the page), and the stagger.
+4. **Admission gate**: no pool heap is created while device demand (VRAM in
+   use plus device allocations already spilled; real allocations, never free
+   tiles) plus the heap would pass `VISPOT_TEX_VRAM_GATE_PCT` (90) % of the
+   budget. Refused binds are deferred (counted; the next pass evicts
+   unreachable textures). The NVIDIA Linux driver does not page overflow out
+   gracefully, so spill is never the fallback.
+5. **Compile admission** (pso_stream.c): a backend compile starts only while
+   host available memory stays above `VISPOT_COMPILE_RESERVE_PCT` (20) % of
+   RAM, unless none runs. In g2, compiles on ncpu/2 workers took the game's
+   anonymous RSS 5.3 -> 7.3 GB in 30 s.
+6. d0f25ac fixes a lock-order inversion introduced by the gate (g1 deadlock).
+
+Tests: `d3d12_partial_residency` (bind on map, exact upload, release on unmap,
+supersede, zero content), `d3d12_residency_gate`.
+
+### Results
+
+| Run | Code | NVRM OOM | VRAM peak | Spill at end | Reserved resident | RSS peak | End |
+|---|---|---|---|---|---|---|---|
+| m1 | before (telemetry only) | 12 | 5,848 | ~3.6 GB (rc5) | 5,461 (rc5) | 9.2 GB | ~290 s, `vkAllocateMemory` fault |
+| p1 | per-unit | 0 | 5,851 | 1.66 GB | 3,207 | 10.9 GB | ~380 s, title GPU watchdog |
+| p3 | per-unit, supersede off | 10 | 5,849 | 1.36 GB | 2,681 | 10.2 GB | ~357 s, `vkAllocateMemory` fault |
+| p4 | + supersede | 0 | 4,780 | 0 | 891 | 9.6 GB | ~384 s, title GPU watchdog |
+| g2 | + gate, zero content | 0 | 4,728 | 0 | 632 | 10.6 GB | ~735 s, title GPU watchdog |
+| n1 | + compile admission, `VISPOT_MESH_DRAW=0` | 0 | 4,752 | 0 | 875 | 11.3 GB | ~388 s, Xid 109 + watchdog |
+
+VRAM no longer overflows and NVRM out-of-memory is gone. The gate never had
+to defer a bind (0 deferrals in every run).
+
+### What stops the runs now
+
+- **The title's 30 s stall watchdog** (`game+0x23cf683`, called from
+  `game+0x2215c35`) fires once the world renders: presents stop. In p2 and n1
+  the kernel logged Xid 109 (CTX SWITCH TIMEOUT), a GPU hang; n1 had mesh
+  draws off, so it is not only the mesh-draw path. Other runs stop without an
+  Xid. The stall monitor (xmem `stall:` lines, d3d12_xs heartbeat at every
+  present) logs every thread's stack after 8 s and 20 s without a present, to
+  show what the main thread waits on.
+- **Host RAM**: in the world the game holds ~6.2 GB of title physical pages
+  (RssShmem) plus 3.3-4.7 GB anonymous; MemAvailable drops to ~1.4 GB on this
+  15.6 GB machine. Title-memory reclaim (opt-in) and physical-page RT
+  aliasing are the next levers.

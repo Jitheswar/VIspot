@@ -744,6 +744,16 @@ static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12R
     }
     hr = IDXGISwapChain3_Present(p->swapchain, 0, 0);
     InterlockedIncrement64(&d3d12_present_count);
+    { /* stall monitor (xmem): thread stacks when presents stop */
+        static void (WINAPI *beat)(void);
+        static int looked;
+        if (!looked) {
+            HMODULE xm = GetModuleHandleA("xmem.dll");
+            beat = xm ? (void *)GetProcAddress(xm, "VispotXMemHeartbeat") : NULL;
+            looked = 1;
+        }
+        if (beat) beat();
+    }
     if (hr == S_OK && ++p->presents == 1) {
         p->first_present_ms = GetTickCount64();
         vs_log("d3d12_xs: PresentX submitted first DXGI present");

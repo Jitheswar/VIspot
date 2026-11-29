@@ -363,7 +363,22 @@ static heap_ent *heap_for_va(const uint8_t *va, uint64_t size) {
         base = lo;
         len = (uint64_t)(hi - lo);
     }
+    /* A range whose import failed (e.g. VA 0x10000: a low host page, not
+     * title memory, reached through a stray vertex/buffer address) is not
+     * re-imported on every lookup: each attempt is a failing driver call plus
+     * logging. It is retried after 1024 skipped lookups, in case the title
+     * commits memory there later. */
+    static struct { uint8_t *lo, *hi; unsigned skip; } failed[64];
+    for (unsigned i = 0; i < 64; i++)
+        if (failed[i].hi && (const uint8_t *)va >= failed[i].lo && (const uint8_t *)va < failed[i].hi) {
+            if (failed[i].skip++ < 1024) {
+                heap_why = "host import failed before (cached)";
+                return NULL;
+            }
+            failed[i].hi = NULL; /* retry once */
+        }
     ID3D12Heap *h = open_heap(base, len);
+    uint8_t *run_lo = base, *run_hi = (uint8_t *)base + len;
     if (!h) {
         /* Retry with just the pages the request needs (smaller pin, and no
          * overlap with a neighbouring import's range). */
@@ -371,10 +386,18 @@ static heap_ent *heap_for_va(const uint8_t *va, uint64_t size) {
         uint8_t *hi = (uint8_t *)(((uintptr_t)va + size + 0xffff) & ~(uintptr_t)0xffff);
         if (lo < (uint8_t *)base) lo = base;
         if (hi > (uint8_t *)base + len) hi = (uint8_t *)base + len;
-        if (lo == base && hi == (uint8_t *)base + len) return NULL;
+        if (lo == base && hi == (uint8_t *)base + len) h = NULL;
+        else h = open_heap(lo, (uint64_t)(hi - lo));
+        if (!h) {
+            static unsigned next;
+            unsigned i = next++ % 64;
+            failed[i].lo = run_lo;
+            failed[i].hi = run_hi;
+            failed[i].skip = 0;
+            return NULL;
+        }
         base = lo;
         len = (uint64_t)(hi - lo);
-        if (!(h = open_heap(base, len))) return NULL;
         vs_log("d3d12_xs: imported the tight range %p+%#llx instead", base, (unsigned long long)len);
     }
     heaps[nheaps] = (heap_ent){.base = base, .size = len, .heap = h};
