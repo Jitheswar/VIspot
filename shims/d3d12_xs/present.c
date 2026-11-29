@@ -755,6 +755,16 @@ static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12R
         tex_report();
         if (p->presents % 600 == 0) d3d12_xs_stats();
     }
+    /* Loading can run at a few presents per second: memory every 10 s too. */
+    static UINT64 last_memory_ms;
+    UINT64 now = GetTickCount64();
+    if (hr == S_OK && now - last_memory_ms >= 10000) {
+        if (last_memory_ms) {
+            mem_log_budget();
+            tex_residency_brief();
+        }
+        last_memory_ms = now;
+    }
     return hr;
 }
 

@@ -2232,6 +2232,7 @@ static HRESULT WINAPI dev_create_committed_resource3(void *obj, const D3D12_HEAP
         hr = fn(d10, &h, f, desc1, layout, clear, NULL, ncast, cast, iid, out);
         if (FAILED(hr) && (f & D3D12_HEAP_FLAG_ALLOW_DISPLAY))
             hr = fn(d10, &h, f & ~D3D12_HEAP_FLAG_ALLOW_DISPLAY, desc1, layout, clear, NULL, ncast, cast, iid, out);
+        if (SUCCEEDED(hr) && out) mem_ledger_committed(obj, &h, *out);
         ((ID3D12Device *)d10)->lpVtbl->Release((ID3D12Device *)d10);
     }
     const D3D12_RESOURCE_DESC *d = orig_desc1;

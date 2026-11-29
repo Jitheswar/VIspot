@@ -142,7 +142,7 @@ int main(void) {
                 (void **)&a));
     CHECK(place(dev, (UINT64)(uintptr_t)mem_b, &desc, D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource,
                 (void **)&b));
-    uint64_t c[3];
+    uint64_t c[5];
     if (residency(a, c) < 0) {
         printf("SKIP reserved textures unavailable on this device: committed images (residency off)\n");
         printf("PASS d3d12 residency (skipped)\n");

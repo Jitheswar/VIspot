@@ -346,6 +346,9 @@ __declspec(dllexport) BOOL VispotXMemContigRun(const void *va, void **chunk_view
  * "Reclaim guards"). va/pages are 64 KiB title pages; pfns are internal page
  * indices (not title frame numbers) and only round-trip through these calls. */
 __declspec(dllexport) BOOL WINAPI VispotXMemGuardAvailable(void) { return phys_guard_available(); }
+__declspec(dllexport) SIZE_T WINAPI VispotXMemMapChanges(uint64_t *seq, uintptr_t *va, uint64_t *len, SIZE_T cap) {
+    return phys_map_changes(seq, va, len, cap);
+}
 __declspec(dllexport) void WINAPI VispotXMemSetGuardHook(vispot_xmem_guard_hook hook) { phys_set_guard_hook(hook); }
 __declspec(dllexport) HRESULT WINAPI VispotXMemGuard(void *va, uint64_t pages, uint32_t owner, uint64_t *pfns,
                                                     void **views) {

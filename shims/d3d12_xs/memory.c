@@ -750,7 +750,11 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
             hr = ID3D12Device_CreateCommittedResource(real, &hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON,
                                                       clear, &IID_ID3D12Resource, (void **)&res);
             if (SUCCEEDED(hr) && record_tex_va(res, va, desc)) tex_register(real, res, va, desc, FALSE);
+            reserved = FALSE;
         }
+        if (SUCCEEDED(hr) && res)
+            mem_ledger_add(res, reserved ? MEM_RESERVED_TEX : mem_texture_kind(&d),
+                           reserved ? 0 : mem_resource_bytes(real, res));
     }
     if (SUCCEEDED(hr)) {
         uint64_t size = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? d.Width : 0;
@@ -987,6 +991,7 @@ HRESULT WINAPI dev_create_committed_resource(void *obj, const D3D12_HEAP_PROPERT
     D3D12_RESOURCE_DESC d = *desc;
     mem_desc_to_desktop(&d);
     HRESULT hr = ID3D12Device_CreateCommittedResource(real, &h, flags & 0xffff, &d, state, clear, iid, out);
+    if (SUCCEEDED(hr) && out) mem_ledger_committed(obj, &h, *out);
     if (FAILED(hr))
         vs_log("d3d12_xs: CreateCommittedResource(dim=%d %llux%u fmt=%d layout=%#x flags=%#x) -> %#lx", desc->Dimension,
                (unsigned long long)desc->Width, desc->Height, desc->Format, (unsigned)desc->Layout,
@@ -1023,6 +1028,92 @@ D3D12_RESOURCE_ALLOCATION_INFO *WINAPI dev_get_alloc_info1(D3D12_RESOURCE_ALLOCA
     ret->SizeInBytes = offset;
     ret->Alignment = align;
     return ret;
+}
+
+
+/* ---- Device-memory ledger ------------------------------------------------
+ * Live backend allocations by kind, for the periodic stats. Each resource or
+ * heap carries a token (SetPrivateDataInterface) that vkd3d-proton releases
+ * when the object is destroyed, so the counts are exact without release hooks.
+ * Bytes are GetResourceAllocationInfo sizes (64 KiB-aligned for textures; this
+ * overstates small committed images that vkd3d-proton suballocates). */
+static const GUID ledger_id = {0x6b1f3d2a, 0x77c4, 0x4e0b, {0x9a, 0x51, 0x2d, 0x8e, 0x13, 0x6c, 0x40, 0xf7}};
+static volatile LONG64 ledger_bytes[MEM_KINDS], ledger_count[MEM_KINDS];
+static const char *const ledger_name[MEM_KINDS] = {
+    "RT", "DS", "UAV", "CPU tex", "reserved tex", "title committed", "title upload/readback", "tile pools",
+    "staging", "shim internal"};
+typedef struct { IUnknownVtbl *vt; LONG refs; int kind; uint64_t bytes; } ledger_token;
+static HRESULT WINAPI lt_qi(IUnknown *u, REFIID iid, void **out) {
+    if (IsEqualGUID(iid, &IID_IUnknown)) { *out = u; u->lpVtbl->AddRef(u); return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI lt_addref(IUnknown *u) { return InterlockedIncrement(&((ledger_token *)u)->refs); }
+static ULONG WINAPI lt_release(IUnknown *u) {
+    ledger_token *t = (ledger_token *)u;
+    LONG r = InterlockedDecrement(&t->refs);
+    if (!r) {
+        InterlockedAdd64(&ledger_bytes[t->kind], -(LONG64)t->bytes);
+        InterlockedDecrement64(&ledger_count[t->kind]);
+        HeapFree(GetProcessHeap(), 0, t);
+    }
+    return r;
+}
+static IUnknownVtbl lt_vtbl = {lt_qi, lt_addref, lt_release};
+void mem_ledger_add(void *object, int kind, uint64_t bytes) {
+    if (!object || kind < 0 || kind >= MEM_KINDS) return;
+    ledger_token *t = HeapAlloc(GetProcessHeap(), 0, sizeof *t);
+    if (!t) return;
+    *t = (ledger_token){&lt_vtbl, 1, kind, bytes};
+    InterlockedAdd64(&ledger_bytes[kind], (LONG64)bytes);
+    InterlockedIncrement64(&ledger_count[kind]);
+    /* ID3D12Object::SetPrivateDataInterface is slot 6 on resources and heaps. */
+    ((ID3D12Object *)object)->lpVtbl->SetPrivateDataInterface((ID3D12Object *)object, &ledger_id,
+                                                              (const IUnknown *)t);
+    lt_release((IUnknown *)t); /* the object holds it now (or it is uncounted again) */
+}
+uint64_t mem_resource_bytes(ID3D12Device *dev, ID3D12Resource *res) {
+    D3D12_RESOURCE_DESC d;
+    D3D12_RESOURCE_ALLOCATION_INFO info;
+    res->lpVtbl->GetDesc(res, &d);
+    dev->lpVtbl->GetResourceAllocationInfo(dev, &info, 0, 1, &d);
+    return info.SizeInBytes == UINT64_MAX ? 0 : info.SizeInBytes;
+}
+int mem_texture_kind(const D3D12_RESOURCE_DESC *d) {
+    if (d->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) return MEM_DS;
+    if (d->Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) return MEM_RT;
+    if (d->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) return MEM_UAV;
+    return MEM_CPU_TEX;
+}
+/* Committed resource the title created (slots 27/127, CreateCommittedResourceX). */
+void mem_ledger_committed(void *obj_or_null, const D3D12_HEAP_PROPERTIES *hp, void *out) {
+    if (!out || !mem_device) return;
+    ID3D12Resource *res = NULL;
+    if (FAILED(IUnknown_QueryInterface((IUnknown *)out, &IID_ID3D12Resource, (void **)&res))) return;
+    (void)obj_or_null;
+    int kind = hp && (hp->Type == D3D12_HEAP_TYPE_UPLOAD || hp->Type == D3D12_HEAP_TYPE_READBACK ||
+                      hp->Type == D3D12_HEAP_TYPE_CUSTOM) ? MEM_TITLE_HOST : MEM_TITLE_COMMITTED;
+    mem_ledger_add(res, kind, mem_resource_bytes(mem_device, res));
+    ID3D12Resource_Release(res);
+}
+static void log_ledger(uint64_t vram, uint64_t sys, uint64_t imports) {
+    char line[1024];
+    int at = 0;
+    uint64_t device = 0, host = 0;
+    for (int k = 0; k < MEM_KINDS; k++) {
+        LONG64 b = ledger_bytes[k], c = ledger_count[k];
+        if (k == MEM_TITLE_HOST || k == MEM_STAGING) host += b;
+        else device += b;
+        if (at < (int)sizeof line - 64)
+            at += snprintf(line + at, sizeof line - at, "%s%s %lld = %.0f", k ? ", " : "", ledger_name[k],
+                           (long long)c, b / 1048576.0);
+    }
+    /* "system" counts host imports and host-visible heaps; the rest of it is
+     * device-local demand the driver placed in system memory. */
+    double spill = ((double)sys - (double)imports - (double)host) / 1048576.0;
+    vs_log("d3d12_xs: device memory by kind (MiB): %s; device-local known %.0f, VRAM+spill %.0f, spill ~%.0f, "
+           "unattributed ~%.0f", line, device / 1048576.0, (vram + (spill > 0 ? spill * 1048576.0 : 0)) / 1048576.0,
+           spill, (vram + (spill > 0 ? spill * 1048576.0 : 0) - (double)device) / 1048576.0);
 }
 
 /* Video/system memory use against the driver budget (DXVK dxgi reports
@@ -1077,6 +1168,7 @@ void mem_log_budget(void) {
            local.CurrentUsage / 1048576.0, local.Budget / 1048576.0, peak_local / 1048576.0,
            nonlocal.CurrentUsage / 1048576.0, nonlocal.Budget / 1048576.0, peak_nonlocal / 1048576.0, n,
            pinned / 1048576.0);
+    log_ledger(local.CurrentUsage, nonlocal.CurrentUsage, pinned);
 }
 
 /* Byte shift of a placed buffer's backend start (0 for all other resources). */

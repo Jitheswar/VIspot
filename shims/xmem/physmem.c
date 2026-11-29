@@ -446,6 +446,45 @@ static uint64_t fast_run(region_t *r, uint64_t idx, const uint64_t *pfns, uint64
     return m;
 }
 
+
+/* ---- Map-change log --------------------------------------------------------
+ * Every VA range whose page mapping changed (map, remap, unmap), in order, so
+ * d3d12_xs residency re-checks only the textures over changed pages. A ring:
+ * a reader that falls behind more than MAPLOG entries is told to re-check
+ * everything. Written under `lock` (exclusive), read under it (shared). */
+#define MAPLOG 8192u
+static struct { uintptr_t va; uint64_t len; } maplog[MAPLOG];
+static uint64_t maplog_seq;               /* entries ever written */
+static volatile uint64_t maplog_reported; /* entries a reader has seen (never merged into) */
+static void maplog_note(const void *va, uint64_t len) {
+    uint64_t last = maplog_seq - 1;
+    if (maplog_seq > maplog_reported && maplog[last % MAPLOG].va + maplog[last % MAPLOG].len == (uintptr_t)va) {
+        maplog[last % MAPLOG].len += len; /* contiguous with the previous entry */
+        return;
+    }
+    maplog[maplog_seq % MAPLOG].va = (uintptr_t)va;
+    maplog[maplog_seq % MAPLOG].len = len;
+    maplog_seq++;
+}
+size_t phys_map_changes(uint64_t *seq, uintptr_t *va, uint64_t *len, size_t cap) {
+    AcquireSRWLockShared(&lock);
+    uint64_t from = *seq, to = maplog_seq;
+    size_t n = 0;
+    if (to - from > MAPLOG || from > to) {
+        *seq = to;
+        ReleaseSRWLockShared(&lock);
+        return SIZE_MAX; /* overflowed: everything may have changed */
+    }
+    for (uint64_t i = from; i < to && n < cap; i++, n++) {
+        va[n] = maplog[i % MAPLOG].va;
+        len[n] = maplog[i % MAPLOG].len;
+    }
+    *seq = from + n;
+    if (*seq > maplog_reported) maplog_reported = *seq; /* (one reader: d3d12_xs residency) */
+    ReleaseSRWLockShared(&lock);
+    return n;
+}
+
 int phys_map(void *va, uint64_t count, const uint64_t *pfns) {
     int ok = 1;
     uint64_t idx;
@@ -500,6 +539,7 @@ int phys_map(void *va, uint64_t count, const uint64_t *pfns) {
         ok = map_slot(r, i, pfns ? pfns[k] : PHYS_NO_PAGE);
         k++;
     }
+    if (r && count && idx + count <= r->pages) maplog_note(va, count * PG);
     ReleaseSRWLockExclusive(&lock);
     return ok;
 }
@@ -531,6 +571,7 @@ int phys_map_scatter(void *const *vas, uint64_t count, const uint64_t *pfns) {
             break;
         }
         ok = map_slot(r, idx, pfns ? pfns[k] : PHYS_NO_PAGE);
+        maplog_note(vas[k], PG);
     }
     ReleaseSRWLockExclusive(&lock);
     return ok;

@@ -41,6 +41,7 @@ void tex_reset_journal(void **journal);
 void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT count,
                  ID3D12CommandList *const *lists, void *const *journals);
 void tex_report(void);
+void tex_residency_brief(void);
 void tex_note_copy(void *res, BOOL written);
 void tex_collect(void);
 /* Title-memory reclaim (texture_upload.c): restore reclaimed title pages in a
@@ -94,6 +95,13 @@ void d3d12_xs_stats(void);
 extern volatile LONG64 d3d12_present_count;
 ID3D12Resource *mem_texture_at(uint64_t va);
 void mem_log_budget(void);
+/* Device-memory ledger (memory.c): live backend allocations by kind. */
+enum { MEM_RT, MEM_DS, MEM_UAV, MEM_CPU_TEX, MEM_RESERVED_TEX, MEM_TITLE_COMMITTED, MEM_TITLE_HOST, MEM_TILE_POOL,
+       MEM_STAGING, MEM_SHIM, MEM_KINDS };
+void mem_ledger_add(void *object, int kind, uint64_t bytes);
+uint64_t mem_resource_bytes(ID3D12Device *dev, ID3D12Resource *res);
+int mem_texture_kind(const D3D12_RESOURCE_DESC *d);
+void mem_ledger_committed(void *obj, const D3D12_HEAP_PROPERTIES *hp, void *out);
 ID3D12Resource *mem_materialize_texture(void *device, uint64_t va, const D3D12_RESOURCE_DESC *desc);
 void desc_log_views_of(void *res);
 /* Xbox list WaitOnMemory (fence.c). */

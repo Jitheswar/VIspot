@@ -20,10 +20,12 @@ cc="${VISPOT_MINGW_CC:-x86_64-w64-mingw32-gcc}"
 "$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" \
   -o "$out/d3d12_residency.exe" "$root/tests/win/d3d12_residency.c" -ldxguid
 "$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" \
+  -o "$out/d3d12_partial_residency.exe" "$root/tests/win/d3d12_partial_residency.c" -ldxguid
+"$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" \
   -o "$out/d3d12_reclaim.exe" "$root/tests/win/d3d12_reclaim.c" -ldxguid
 "$cc" -O2 -Wall -Wextra -Werror -o "$out/residency_policy.exe" "$root/tests/win/residency_policy.c"
 "$cc" -O2 -Wall -Wextra -Werror -o "$out/xcrdapi_pages.exe" "$root/shims/xcrdapi/tests/pages.c"
 "$root/third_party/opus/build-opus.sh" >/dev/null
 "$cc" -O2 -Wall -Wextra -Werror -I"$root/target/opus-mingw/include" -o "$out/xapu_opus.exe" "$root/tests/win/xapu_opus.c" \
   "$root/target/opus-mingw/lib/libopus.a"
-echo "built $out/{d3d12_smoke,d3d12_present,d3d12_texture_upload,placeholder_probe,xmem_phys,xmem_amd,xgameruntime_smoke,gameinput_smoke,xcrdapi_pages,xapu_opus,d3d12_import_placement,d3d12_residency,d3d12_reclaim,residency_policy}.exe"
+echo "built $out/{d3d12_smoke,d3d12_present,d3d12_texture_upload,placeholder_probe,xmem_phys,xmem_amd,xgameruntime_smoke,gameinput_smoke,xcrdapi_pages,xapu_opus,d3d12_import_placement,d3d12_residency,d3d12_partial_residency,d3d12_reclaim,residency_policy}.exe"

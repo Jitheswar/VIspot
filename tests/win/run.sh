@@ -29,6 +29,9 @@ run residency_policy 'PASS residency policy' $R "$t/residency_policy.exe"
 # Forced VRAM pressure: any texture no slot references is unbound.
 run d3d12_residency 'PASS d3d12 residency \(lazy' env VISPOT_TEX_SCAN_PERIOD=1 VISPOT_TEX_VRAM_HEADROOM_MIB=1000000 \
   $R "$t/d3d12_residency.exe"
+# Per-unit residency: page changes in private memory are found by the re-check every submission.
+run d3d12_partial_residency 'PASS d3d12 partial residency' env VISPOT_TEX_SCAN_PERIOD=1 VISPOT_TEX_RECHECK_EVERY=1 \
+  $R "$t/d3d12_partial_residency.exe"
 # Title-memory reclaim: quiet after 4 submissions; every byte through both aliases.
 run d3d12_reclaim 'PASS d3d12 reclaim' env VISPOT_TEX_RECLAIM=1 VISPOT_TEX_SCAN_PERIOD=1 VISPOT_TEX_RECLAIM_QUIET=4 \
   $R "$t/d3d12_reclaim.exe"
