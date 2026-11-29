@@ -141,22 +141,45 @@ void tex_install_title_hooks(void) {
  * title is held inside a runtime call that legitimately takes long (a backend
  * pipeline compile: one FidelityFX module takes 41 s cold on this GPU, which
  * the title waits for at world entry), that time is not the title's hang. So
- * a title Sleep of 100 ms or more returns only once no runtime call has held
- * the title for over 1 s. Honest: GPU hangs, deadlocks and waits elsewhere
+ * a title Sleep of 1 s or more (the watchdog's tick; run g4 showed that also
+ * holding shorter sleeps, e.g. the main thread's, stalls the title) returns
+ * only once no runtime call has held the title for over 1 s. Background
+ * compile workers never hold (title_hold_worker). Honest: GPU hangs, deadlocks and waits elsewhere
  * still count, and a held call older than VISPOT_SLEEP_HOLD_MAX_S (300) no
  * longer extends anything, so a compile that never ends still trips the
  * watchdog. VISPOT_SLEEP_HOLD=0 disables. */
 static volatile LONG holds;
 static volatile LONG64 hold_since;
 static volatile LONG64 held_sleeps, held_ms;
+static DWORD worker_tls = TLS_OUT_OF_INDEXES;
+static BOOL CALLBACK worker_tls_init(INIT_ONCE *o, void *p, void **c) {
+    worker_tls = TlsAlloc();
+    return TRUE;
+}
+static INIT_ONCE worker_once = INIT_ONCE_STATIC_INIT;
+void title_hold_worker(void) { /* called once by each background compile worker */
+    InitOnceExecuteOnce(&worker_once, worker_tls_init, NULL, NULL);
+    if (worker_tls != TLS_OUT_OF_INDEXES) TlsSetValue(worker_tls, (void *)1);
+}
+static BOOL on_worker(void) {
+    InitOnceExecuteOnce(&worker_once, worker_tls_init, NULL, NULL);
+    return worker_tls != TLS_OUT_OF_INDEXES && TlsGetValue(worker_tls);
+}
+static _Thread_local int held_here; /* this thread's open holds (only non-workers count) */
 void title_hold_begin(void) {
+    if (on_worker()) return;
+    held_here++;
     if (InterlockedIncrement(&holds) == 1) hold_since = (LONG64)GetTickCount64();
 }
-void title_hold_end(void) { InterlockedDecrement(&holds); }
+void title_hold_end(void) {
+    if (!held_here) return;
+    held_here--;
+    InterlockedDecrement(&holds);
+}
 static VOID (WINAPI *real_sleep)(DWORD);
 static VOID WINAPI hook_sleep(DWORD ms) {
     real_sleep(ms);
-    if (ms < 100 || !holds) return;
+    if (ms < 1000 || !holds) return;
     static uint64_t cap;
     if (!cap) {
         char v[12];

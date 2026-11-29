@@ -14,6 +14,7 @@ void *abi_original(void **vtbl, unsigned slot);
  * tick its stall watchdog; see "Held calls". */
 void title_hold_begin(void);
 void title_hold_end(void);
+void title_hold_worker(void);
 void title_install_sleep_hook(void);
 
 /* d3d12_xs.c: backend object behind an Xbox wrapper. */

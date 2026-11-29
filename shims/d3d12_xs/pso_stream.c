@@ -525,6 +525,7 @@ static void mesh_job_run(mesh_job *j);
 static DWORD WINAPI mesh_worker(void *arg) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     in_mesh_worker = 1;
+    title_hold_worker();
     for (;;) {
         EnterCriticalSection(&mesh_q_lock);
         while (!mesh_q_head) SleepConditionVariableCS(&mesh_q_cv, &mesh_q_lock, INFINITE);
