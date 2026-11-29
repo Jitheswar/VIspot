@@ -25,7 +25,7 @@ laptop GPU, 13th-gen Intel i5, 15 GB RAM, Series S profile at 1080p):
 |---|---|
 | Boot, Rockstar intro, menus, legal screens | Working, 30 fps, correct picture. Some slow stretches in the intro (under investigation) |
 | Story loading | Gets through; earlier crashes and runaway RAM are fixed |
-| Open world | Reached. Then runs out of graphics memory after a minute or two (being fixed) |
+| Open world | Not seen yet. The game starts drawing the world behind the loading screen, then runs out of graphics memory before the loading screen clears (being fixed) |
 
 What's being worked on, and the measured results so far, is in
 [`analysis/`](analysis/); start with
