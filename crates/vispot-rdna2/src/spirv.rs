@@ -5414,10 +5414,10 @@ mod tests {
             .flat_map(|f| f.blocks.iter())
             .flat_map(|b| &b.instructions)
         {
-            if let (Some(r), Some(t)) = (i.result_id, i.result_type) {
-                if let Some(&w) = types.get(&t) {
-                    width.insert(r, w);
-                }
+            if let (Some(r), Some(t)) = (i.result_id, i.result_type)
+                && let Some(&w) = types.get(&t)
+            {
+                width.insert(r, w);
             }
             if i.class.opcode == Op::IAdd {
                 let w = types[&i.result_type.unwrap()];

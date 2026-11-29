@@ -11,15 +11,25 @@ use vispot_rdna2::abi;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let path = args.get(1).expect("usage: pipeline_time <module.spv> [subgroup]");
+    let path = args
+        .get(1)
+        .expect("usage: pipeline_time <module.spv> [subgroup]");
     let subgroup: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(32);
     let bytes = std::fs::read(path).expect("read module");
-    let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
     unsafe {
         let entry = ash::Entry::load().expect("Vulkan loader");
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let instance = entry
-            .create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
+            .create_instance(
+                &vk::InstanceCreateInfo::default().application_info(&app),
+                None,
+            )
             .expect("instance");
         let want = std::env::var("VISPOT_GPU").ok();
         let mut devs: Vec<(i32, vk::PhysicalDevice, String)> = instance
@@ -28,12 +38,19 @@ fn main() {
             .into_iter()
             .map(|p| {
                 let pr = instance.get_physical_device_properties(p);
-                let name = pr.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = pr
+                    .device_name_as_c_str()
+                    .map(|c| c.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 let rank = match pr.device_type {
                     vk::PhysicalDeviceType::DISCRETE_GPU => 0,
                     vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
                     _ => 2,
-                } - if want.as_ref().is_some_and(|w| name.contains(w.as_str())) { 10 } else { 0 };
+                } - if want.as_ref().is_some_and(|w| name.contains(w.as_str())) {
+                    10
+                } else {
+                    0
+                };
                 (rank, p, name)
             })
             .collect();
@@ -55,7 +72,9 @@ fn main() {
             .min((p12.max_per_stage_update_after_bind_resources - 1) / 3)
             .min(1_000_000);
         let prio = [1.0f32];
-        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfam).queue_priorities(&prio)];
+        let qci = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(qfam)
+            .queue_priorities(&prio)];
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
             .descriptor_indexing(true)
@@ -86,7 +105,11 @@ fn main() {
             | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
             | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
         let bf = [flags; 3];
-        let types = [vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::STORAGE_IMAGE];
+        let types = [
+            vk::DescriptorType::SAMPLED_IMAGE,
+            vk::DescriptorType::STORAGE_IMAGE,
+            vk::DescriptorType::STORAGE_IMAGE,
+        ];
         let b: Vec<_> = types
             .iter()
             .enumerate()
@@ -108,10 +131,14 @@ fn main() {
                 None,
             )
             .expect("set layout");
-        let pcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(abi::PC_SIZE)];
+        let pcr = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(abi::PC_SIZE)];
         let layout = dev
             .create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl]).push_constant_ranges(&pcr),
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&[dsl])
+                    .push_constant_ranges(&pcr),
                 None,
             )
             .expect("pipeline layout");
@@ -119,7 +146,8 @@ fn main() {
         let sm = dev
             .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
             .expect("shader module");
-        let mut rss = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(subgroup);
+        let mut rss = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(subgroup);
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(sm)
@@ -128,7 +156,9 @@ fn main() {
         eprintln!("{name}: compiling {} words ({path})", words.len());
         let r = dev.create_compute_pipelines(
             vk::PipelineCache::null(),
-            &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)],
+            &[vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(layout)],
             None,
         );
         println!(
