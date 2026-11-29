@@ -148,9 +148,21 @@ static int read_rec(const uint8_t *p, uint32_t *id) {
     return 1;
 }
 
+/* Descriptor-sync telemetry (always on, guarded by `lock`): what the
+ * write-watch rescan costs and how many shadow slots really change, logged
+ * per frame every DS_LOG_PRESENTS presents. `in_sync` attributes changes to
+ * the rescan; the rest come from device copies/creates (already exact). */
+#define DS_LOG_PRESENTS 300
+static struct {
+    uint64_t calls, ticks, gww_ticks, pages, scanned, sync_changed, other_changed, max_ticks;
+    LONG64 present0;
+    int in_sync;
+} ds;
+
 /* Copies view `id` into the shadow slot if it differs. Caller holds lock. */
 static void shadow_update(dheap_t *h, uint32_t index, uint32_t id) {
     if (!h->shadow_gpu || index >= h->shadow_n || h->slot_view[index] == id) return;
+    if (ds.in_sync) ds.sync_changed++; else ds.other_changed++;
     if (h->slot_view[index] == UINT32_MAX) { /* reserved for raw-table textures */
         static volatile LONG n;
         if (InterlockedIncrement(&n) <= 4) vs_log("d3d12_xs: WARNING title view in reserved raw-table slot %u", index);
@@ -562,27 +574,65 @@ void desc_copy(UINT ndst, const D3D12_CPU_DESCRIPTOR_HANDLE *dst, const UINT *ds
     }
 }
 
+static double ds_ms(uint64_t ticks) {
+    static LARGE_INTEGER f;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    return f.QuadPart ? (double)ticks * 1000.0 / (double)f.QuadPart : 0.0;
+}
+
+/* Called with `lock` held after a sync: one line per DS_LOG_PRESENTS presents. */
+static void ds_report(void) {
+    LONG64 now = d3d12_present_count;
+    if (!ds.present0) { ds.present0 = now ? now : 1; memset(&ds, 0, offsetof(typeof(ds), present0)); return; }
+    LONG64 frames = now - ds.present0;
+    if (frames < DS_LOG_PRESENTS) return;
+    double f = (double)frames;
+    vs_log("d3d12_xs: descriptor sync (per frame over %lld presents): %.1f submissions, rescan %.3f ms "
+           "(GetWriteWatch %.3f ms, worst submission %.3f ms), %.1f dirty pages, %.0f records scanned, "
+           "%.1f slots changed by rescan, %.1f by device copies/creates",
+           (long long)frames, (double)ds.calls / f, ds_ms(ds.ticks) / f, ds_ms(ds.gww_ticks) / f,
+           ds_ms(ds.max_ticks), (double)ds.pages / f, (double)ds.scanned / f, (double)ds.sync_changed / f,
+           (double)ds.other_changed / f);
+    memset(&ds, 0, offsetof(typeof(ds), present0));
+    ds.present0 = now;
+}
+
 /* Rescans write-watch-dirty pages of shader-visible heaps (before submit). */
 void desc_sync(void) {
     static void *addrs[4096];
+    LARGE_INTEGER t0, t1, g0, g1;
     AcquireSRWLockExclusive(&lock);
+    QueryPerformanceCounter(&t0);
+    ds.in_sync = 1;
     for (uint32_t i = 0; i < nheaps; i++) {
         dheap_t *h = heaps[i];
         if (!h->shadow_gpu) continue;
         for (;;) {
             ULONG_PTR count = sizeof addrs / sizeof addrs[0];
             ULONG gran = 0;
-            if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, h->mem, (SIZE_T)h->bytes, addrs, &count, &gran) || !count)
-                break;
+            QueryPerformanceCounter(&g0);
+            UINT r = GetWriteWatch(WRITE_WATCH_FLAG_RESET, h->mem, (SIZE_T)h->bytes, addrs, &count, &gran);
+            QueryPerformanceCounter(&g1);
+            ds.gww_ticks += (uint64_t)(g1.QuadPart - g0.QuadPart);
+            if (r || !count) break;
+            ds.pages += count;
             for (ULONG_PTR k = 0; k < count; k++) {
                 uint64_t off = (uint64_t)((uint8_t *)addrs[k] - h->mem);
                 for (uint64_t o = off; o < off + gran && o < h->bytes; o += SLOT) {
                     uint32_t id;
+                    ds.scanned++;
                     if (read_rec(h->mem + o, &id)) shadow_update(h, (uint32_t)(o / SLOT), id);
                 }
             }
             if (count < sizeof addrs / sizeof addrs[0]) break;
         }
     }
+    ds.in_sync = 0;
+    QueryPerformanceCounter(&t1);
+    uint64_t dt = (uint64_t)(t1.QuadPart - t0.QuadPart);
+    ds.calls++;
+    ds.ticks += dt;
+    if (dt > ds.max_ticks) ds.max_ticks = dt;
+    ds_report();
     ReleaseSRWLockExclusive(&lock);
 }

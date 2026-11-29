@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Constant-ring read pattern: workgroup g of "draw" d reads the 256-byte
+// constant block of draw d (every lane loads one uvec4 of it, like a CB
+// fetch), plus a bulk mode that streams the whole buffer once.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Src { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Dst { uint v[]; };
+layout(push_constant) uniform PC {
+    Src src; Dst dst;
+    uint mode;        // 0 = per-draw constants, 1 = bulk stream
+    uint draw;        // first draw of this dispatch (mode 0)
+    uint block_vec4;  // uvec4s per draw block (16 = 256 B)
+    uint reps;        // inner loop over the block (ALU work per constant)
+} pc;
+void main() {
+    uint acc = 0u;
+    if (pc.mode == 0u) {
+        uint base = (pc.draw + gl_WorkGroupID.y) * pc.block_vec4;
+        for (uint r = 0u; r < pc.reps; r++) {
+            uvec4 c = pc.src.v[base + (gl_LocalInvocationID.x + r) % pc.block_vec4];
+            acc += c.x ^ c.y ^ c.z ^ c.w;
+        }
+    } else {
+        uint i = gl_GlobalInvocationID.x;
+        uvec4 c = pc.src.v[i];
+        acc = c.x ^ c.y ^ c.z ^ c.w;
+    }
+    if (acc == 0x9e3779b9u) pc.dst.v[gl_LocalInvocationID.x] = acc; // keep loads alive
+}

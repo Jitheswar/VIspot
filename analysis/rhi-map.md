@@ -114,7 +114,7 @@ from imported host memory are 3-4× slower than from device memory.
 |---|---|---|
 | Streamed textures (dual view) | **Leave the data path as is.** DirectStorage completion is the exact producer notification. Write-watch on the *CPU view* catches the rare other writers. | The GPU view is never CPU-written. Every protection or watch must cover the CPU-view alias of the same pages. Remaps go through `0x140f2c470` → `XMemMapPhysicalPagesScatter` (already an import boundary): drop stale backend images/imports there. |
 | Self-allocated textures and static buffers (heap 2) | Write-watch dirty plus upload per ExecuteCommandLists, with a 64 KiB generation stamp | Written once at creation. Steady-state cost is near zero. |
-| Constant ring (0x8404) | **Ring, not tracking:** device-local + host-visible (ReBAR) placement of the whole 27 MiB region, or a per-frame copy of the bump range | It is read through the host import today (3-4× slower). Moving it needs the CPU base `[0x1475df140]` and GPU base `[0x1475df138]` to stay consistent; victory P4.4 lists the copies and blockers. Measure first (§0.2). |
+| Constant ring (0x8404) | **Measured: leave as is** (≤110 KiB/frame; ReBAR would save ≤0.005 ms GPU but cost ~1.3 ms CPU on title reads; see "Measured" below). Was: **Ring, not tracking:** device-local + host-visible (ReBAR) placement of the whole 27 MiB region, or a per-frame copy of the bump range | It is read through the host import today (3-4× slower). Moving it needs the CPU base `[0x1475df140]` and GPU base `[0x1475df138]` to stay consistent; victory P4.4 lists the copies and blockers. Measure first (§0.2). |
 | Descriptor regions A/B | Keep the record scheme. Optionally use writer notifications instead of write-watch (victory layer 1: 11 replaced, 14 wrapped, 449 changes per frame, all notified) | Only worth doing if the §0.3 rescan cost is large. victory saw no frame-time gain. |
 | Onion heaps 0/4/5 (CPU-written dynamic buffers) | Write-watch plus upload for small ones. Device-local + host-visible (ReBAR) for hot ranges found by the §0.1 map | Vertex/index data read from imports should be copied to the device. |
 | GPU→CPU readback (triple-buffered rings; reader `0x145121690`) | Asynchronous download at fence completion, one batch per fence. The title reads a slot 3 frame ticks later without a fence wait. | Read-protect only ranges with a history of CPU reads, and download a 512 KiB window per fault. |
@@ -189,3 +189,83 @@ pages, which never pass through this allocator. So informed placement must
 target the streamed-texture path (CreatePlacedResourceX over the page pool,
 and remaps at XMemMapPhysicalPagesScatter), not this allocator. The probe
 stays opt-in for classifying static buffers.
+
+## Measured: constant-ring traffic and descriptor rescan cost (§0.2, §0.3; run rp1, 2026-11-29)
+
+Run `rp1`: `VISPOT_RING_PROBE=1 scripts/quality-run.sh rp1 400 60` on Series S, through the intro, setup and
+legal screens into story loading and the story card (~360 s). Log: `.cache/logs/q-rp1.log`. The GPU side was
+measured on the same RTX 3050 6 GB laptop GPU (full 8 GiB BAR1) with `tests/bench/run.sh`.
+
+**Ring layout at run time.** CPU base == GPU base `0xf07f0000`. The next region starts at `0xf22f0000`, so the
+ring is exactly 27,648 KiB (432 × 64 KiB pages). It sits inside the 175 MiB host import
+`0xf0600000+0xaff0000`, so today every shader read of a constant crosses PCIe into pinned host memory. Its
+pages are xmem physical-page views, which cannot carry `MEM_WRITE_WATCH`. The probe (`shims/d3d12_xs/ring_probe.c`)
+therefore compares snapshots taken one frame and 30 frames apart.
+
+**CPU writes to the ring per frame** (changed 64 B lines are a lower bound; 64 KiB pages touched are the
+write-watch-equivalent upper bound):
+
+| Phase | KiB/frame (changed lines) | 64 KiB pages/frame |
+|---|---|---|
+| Intro, setup and legal screens (frames 50-4400) | 0.1-45, typically ~1 | 1.0 (one new page each frame) |
+| Story loading / story card (frames 4450-4650) | 48-110 | 1.7-3 |
+| One 9 s loading frame (frame 4748) | 2,823 (many frames' worth of work) | 131 |
+
+The ring advances about one 64 KiB page per frame and wraps its 27 MiB in ~430 frames (about 14 s).
+
+**GPU read cost by placement** (`tests/bench/ring_read.c`; 256-byte per-draw constant blocks at fresh ring
+positions each frame; 8 workgroups per draw; GPU timestamps; median of 9 runs):
+
+| Placement | 2,000 draws (4 MiB of constants) | 200 draws (0.4 MiB) | Bulk read | CPU write | CPU read |
+|---|---|---|---|---|---|
+| Device-local (VRAM) | 0.23-0.25 ms | 0.025 ms | 162 GB/s | — | — |
+| Imported host memory (today) | 0.39 ms | 0.041 ms | 12.4 GB/s | 20-33 GB/s (cached) | cached |
+| ReBAR (DEVICE_LOCAL \| HOST_VISIBLE) | 0.23-0.25 ms | 0.025 ms | 162 GB/s | ~10 GB/s (write-combined) | **1.3 ms per 20 KiB (uncached)** |
+
+The import penalty scales with bytes read: about 0.04 ms of GPU time per MiB of constants. At the title's
+measured ≤110 KiB a frame, **moving the ring to VRAM/ReBAR saves at most ~0.005 ms of GPU time per frame**.
+The 3-4× NVIDIA slowdown is real for bulk reads (13×) but tiny at this volume. Against that, the title's own
+~20 KiB a frame CPU read from the ring (victory §A2) would cost **~1.3 ms of CPU per frame** from uncached
+ReBAR.
+
+**Verdict for option (a): not implemented.** It is a net loss. Mapping ReBAR at the title VA is also blocked:
+Wine 11.20's `winevulkan.dll` does not expose `VK_EXT_map_memory_placed` to PE code (absent from its
+415-entry extension table, although the NVIDIA driver supports it). The only way left would be moving the
+driver's BAR mapping under Wine's VM bookkeeping.
+
+**Descriptor rescan cost** (`desc_sync`, always-on telemetry line `descriptor sync (per frame over 300
+presents)`; 15 windows over the run):
+
+| Metric (per frame) | Menus / intro | Story loading |
+|---|---|---|
+| Submissions | 2.0 | 2.0 |
+| Rescan CPU time | 0.10-0.18 ms | 0.37-0.45 ms |
+| … of which `GetWriteWatch` | 97-99 % | 98 % |
+| Dirty 4 KiB pages | 0.8-1.6 | 1.8-3.4 |
+| Records scanned | 100-200 | 230-440 |
+| Slots changed by the rescan | 0-0.4 | 0.2-2.2 |
+| Slots changed by device copies/creates (already exact) | 0-38 | 4-58 |
+| Worst single submission | 0.2-5.7 ms | 3.7-23 ms (rare spikes) |
+
+Wine's write-watch already runs without faults here. The cost is two syscalls per submission over the
+~38 MiB + 5 MiB shader-visible heaps, plus scanning one or two pages. Exact writer notifications could remove
+at most ~0.15-0.45 ms a frame, out of a 33.3 ms frame that spends 13-28 ms idle in `WaitFrameEventX`
+in these phases.
+
+**Verdict for option (b): not implemented.** Writer notifications would need a byte-checked hook on every
+title record writer (victory P4.3 lists 14+), plus a check mode, to save under 1.5 % of a frame. The rare
+5-23 ms worst submissions scan at most a few pages, so they are time spent in `GetWriteWatch` itself or
+preemption (likely contention on Wine's VM lock with allocation-heavy threads; not verified), not scan work. Revisit them only if the in-world stall monitor attributes stalls to them.
+
+**Frame times** (present-to-present / time in WaitFrameEventX, 120-present windows) show the telemetry and
+probe cost nothing measurable:
+
+| Run | Intro / account screens | Setup screens | Story card |
+|---|---|---|---|
+| g6 (before, no probe) | 33.33 / 27.8 ms | 33.33 / 13.1-14.2 ms | 144.9, 359.4 ms |
+| rp1 (probe + telemetry) | 33.33 / 27.6-27.9 ms | 33.33 / 13.2-14.1 ms | 66.9, 211.6, 380.8 ms |
+
+Both mechanisms keep an off switch in place of code: the ring probe is opt-in (`VISPOT_RING_PROBE=1`, period
+`VISPOT_RING_PROBE_PERIOD_S`), and the rescan telemetry is a few QPC reads per submission. The highest-value
+frame-time work is elsewhere: CPU time per frame in recording and submission (about 20 ms busy in the setup
+screens), and the loading stalls.
