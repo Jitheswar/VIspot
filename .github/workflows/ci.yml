@@ -22,11 +22,12 @@ jobs:
   shims:
     # Ubuntu's mingw-w64 headers (v11) lack D3D12 types the shims use
     # (pipeline state streams, raytracing SRVs); Arch tracks current mingw-w64.
-    # wine provides winebuild for the vispot_unix builtin (Unixlib) DLL.
+    # wine: winebuild for the vispot_unix builtin; cmake+ninja: libopus;
+    # rustup: vispot_rdna2.dll (its build script installs the toolchain).
     runs-on: ubuntu-24.04
     container: archlinux:base-devel
     steps:
-      - run: pacman -Syu --noconfirm --needed mingw-w64-gcc vulkan-headers git wine
+      - run: pacman -Syu --noconfirm --needed mingw-w64-gcc vulkan-headers git wine cmake ninja rustup
       - uses: actions/checkout@v4
       - run: shims/build.sh
       - run: tests/win/build.sh
