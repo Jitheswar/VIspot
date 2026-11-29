@@ -204,6 +204,13 @@ typedef struct {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT aux_fp;
     UINT aux_rows;
     BOOL aux_pending;
+    /* VISPOT_PLANE_DUMP=<seconds> (diagnosis): both planes copied to readback
+     * and written as small PPM/PGM files under .cache/plane-dump/. */
+    ID3D12Resource *dump[2];
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT dump_fp[2];
+    UINT dump_rows[2];
+    BOOL dump_pending;
+    UINT64 dump_last_ms;
 } presenter;
 
 volatile LONG64 d3d12_present_count;
@@ -493,6 +500,7 @@ static void release_copy_resources(presenter *p) {
     }
 }
 
+static void plane_dump_write(presenter *p);
 static HRESULT wait_for_copy(presenter *p) {
     if (!p->source_in_flight) return S_OK;
     if (FAILED(p->submission_error)) return p->submission_error;
@@ -505,7 +513,7 @@ static HRESULT wait_for_copy(presenter *p) {
     }
     if (completed < p->submitted) return WAIT_TIMEOUT_HR;
     release_copy_resources(p);
-    if (completed != UINT64_MAX) { probe_report(p); aux_report(p); }
+    if (completed != UINT64_MAX) { probe_report(p); aux_report(p); plane_dump_write(p); }
     return completed == UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
 }
 
@@ -519,6 +527,8 @@ static void destroy_presenter(presenter *p) {
     if (p->completion) CloseHandle(p->completion);
     if (p->fence) ID3D12Fence_Release(p->fence);
     if (p->probe) ID3D12Resource_Release(p->probe);
+    for (UINT i = 0; i < 2; i++)
+        if (p->dump[i]) ID3D12Resource_Release(p->dump[i]);
     if (p->output) ID3D12Resource_Release(p->output);
     if (p->compose_heap) ID3D12DescriptorHeap_Release(p->compose_heap);
     if (p->compose_pso) ID3D12PipelineState_Release(p->compose_pso);
@@ -654,6 +664,143 @@ static HRESULT compose_prepare(presenter *p, ID3D12CommandQueue *queue, const co
     return hr;
 }
 
+
+/* ---- VISPOT_PLANE_DUMP ---------------------------------------------------- */
+static UINT plane_dump_seconds(void) {
+    static int seconds = -1;
+    if (seconds < 0) {
+        char v[16];
+        DWORD n = GetEnvironmentVariableA("VISPOT_PLANE_DUMP", v, sizeof v);
+        seconds = n && n < sizeof v ? atoi(v) : 0;
+        if (seconds < 0) seconds = 0;
+    }
+    return (UINT)seconds;
+}
+
+static void plane_dump_record(presenter *p, const compose_job *job) {
+    for (UINT i = 0; i < 2; i++) {
+        ID3D12Resource *plane = job->plane[i];
+        D3D12_RESOURCE_DESC desc;
+        plane->lpVtbl->GetDesc(plane, &desc);
+        if (p->dump[i] && (p->dump_fp[i].Footprint.Width != desc.Width ||
+                           p->dump_fp[i].Footprint.Height != desc.Height ||
+                           p->dump_fp[i].Footprint.Format != desc.Format)) {
+            ID3D12Resource_Release(p->dump[i]);
+            p->dump[i] = NULL;
+        }
+        if (!p->dump[i]) {
+            ID3D12Device *device = NULL;
+            if (FAILED(ID3D12Resource_GetDevice(plane, &IID_ID3D12Device, (void **)&device))) return;
+            UINT64 bytes = 0;
+            ID3D12Device_GetCopyableFootprints(device, &desc, 0, 1, 0, &p->dump_fp[i], &p->dump_rows[i], NULL, &bytes);
+            D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_READBACK};
+            D3D12_RESOURCE_DESC buf = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes, .Height = 1,
+                                       .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+                                       .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+            if (FAILED(ID3D12Device_CreateCommittedResource(device, &heap, D3D12_HEAP_FLAG_NONE, &buf,
+                                                            D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+                                                            &IID_ID3D12Resource, (void **)&p->dump[i])))
+                p->dump[i] = NULL;
+            ID3D12Device_Release(device);
+            if (!p->dump[i]) return;
+        }
+    }
+    D3D12_RESOURCE_BARRIER b[2];
+    for (UINT i = 0; i < 2; i++)
+        b[i] = (D3D12_RESOURCE_BARRIER){.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            .Transition = {job->plane[i], 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE}};
+    const UINT planes = job->plane[0] == job->plane[1] ? 1 : 2;
+    ID3D12GraphicsCommandList_ResourceBarrier(p->list, planes, b);
+    for (UINT i = 0; i < 2; i++) {
+        D3D12_TEXTURE_COPY_LOCATION dst = {p->dump[i], D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                           {.PlacedFootprint = p->dump_fp[i]}};
+        D3D12_TEXTURE_COPY_LOCATION src = {job->plane[i], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = 0}};
+        ID3D12GraphicsCommandList_CopyTextureRegion(p->list, &dst, 0, 0, 0, &src, NULL);
+    }
+    for (UINT i = 0; i < 2; i++) {
+        b[i].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        b[i].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+    }
+    ID3D12GraphicsCommandList_ResourceBarrier(p->list, planes, b);
+    p->dump_pending = TRUE;
+}
+
+/* One texel as 8-bit RGBA (premultiplied as stored). */
+static void dump_texel(DXGI_FORMAT f, const BYTE *t, BYTE out[4]) {
+    UINT32 v = *(const UINT32 *)t;
+    switch (f) {
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        out[0] = t[2]; out[1] = t[1]; out[2] = t[0]; out[3] = t[3]; return;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM:
+        out[0] = (BYTE)((v >> 2) & 0xff); out[1] = (BYTE)((v >> 12) & 0xff);
+        out[2] = (BYTE)((v >> 22) & 0xff); out[3] = (BYTE)((v >> 30) * 85); return;
+    default:
+        out[0] = t[0]; out[1] = t[1]; out[2] = t[2]; out[3] = t[3]; return;
+    }
+}
+
+static void plane_dump_write(presenter *p) {
+    if (!p->dump_pending) return;
+    p->dump_pending = FALSE;
+    char dir[MAX_PATH], path[MAX_PATH + 96];
+    DWORD n = GetEnvironmentVariableA("VKD3D_SHADER_CACHE_PATH", dir, sizeof dir);
+    if (!n || n >= sizeof dir - 96 || dir[0] != '/') return;
+    snprintf(path, sizeof path, "Z:%s/../plane-dump", dir);
+    CreateDirectoryA(path, NULL);
+    const UINT64 seconds = (GetTickCount64() - p->first_present_ms) / 1000;
+    for (UINT i = 0; i < 2; i++) {
+        const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp = &p->dump_fp[i];
+        const UINT bpp = fp->Footprint.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
+        BYTE *data = NULL;
+        D3D12_RANGE range = {0, (SIZE_T)fp->Footprint.RowPitch * p->dump_rows[i]};
+        if (bpp != 4 || FAILED(ID3D12Resource_Map(p->dump[i], 0, &range, (void **)&data)) || !data) continue;
+        const UINT w = fp->Footprint.Width, h = p->dump_rows[i];
+        const UINT step = (w + 959) / 960, ow = w / step, oh = h / step;
+        BYTE *rgb = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)ow * oh * 4);
+        UINT64 rgb_nonzero = 0, alpha_nonzero = 0;
+        if (rgb) {
+            for (UINT y = 0; y < oh; y++)
+                for (UINT x = 0; x < ow; x++) {
+                    BYTE t[4];
+                    dump_texel(fp->Footprint.Format, data + (SIZE_T)y * step * fp->Footprint.RowPitch + (SIZE_T)x * step * 4, t);
+                    BYTE *o = rgb + ((SIZE_T)y * ow + x) * 4;
+                    o[0] = t[0]; o[1] = t[1]; o[2] = t[2]; o[3] = t[3];
+                    rgb_nonzero += (t[0] | t[1] | t[2]) != 0;
+                    alpha_nonzero += t[3] != 0;
+                }
+            for (UINT a = 0; a < (i ? 2u : 1u); a++) {
+                snprintf(path, sizeof path, "Z:%s/../plane-dump/%05llu-p%u%s.%s", dir,
+                         (unsigned long long)seconds, i, a ? "-alpha" : "", a ? "pgm" : "ppm");
+                HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (f == INVALID_HANDLE_VALUE) continue;
+                char header[64];
+                int hl = snprintf(header, sizeof header, "%s\n%u %u\n255\n", a ? "P5" : "P6", ow, oh);
+                DWORD written;
+                WriteFile(f, header, (DWORD)hl, &written, NULL);
+                BYTE *line = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)ow * 3);
+                for (UINT y = 0; line && y < oh; y++) {
+                    UINT k = 0;
+                    for (UINT x = 0; x < ow; x++) {
+                        const BYTE *o = rgb + ((SIZE_T)y * ow + x) * 4;
+                        if (a) line[k++] = o[3];
+                        else { line[k++] = o[0]; line[k++] = o[1]; line[k++] = o[2]; }
+                    }
+                    WriteFile(f, line, k, &written, NULL);
+                }
+                if (line) HeapFree(GetProcessHeap(), 0, line);
+                CloseHandle(f);
+            }
+            HeapFree(GetProcessHeap(), 0, rgb);
+        }
+        D3D12_RANGE none = {0, 0};
+        ID3D12Resource_Unmap(p->dump[i], 0, &none);
+        vs_log("d3d12_xs: plane dump t=%llus present #%llu plane %u %ux%u fmt=%u rgb-nonzero=%.2f%% alpha-nonzero=%.2f%%",
+               (unsigned long long)seconds, (unsigned long long)p->presents, i, w, h, fp->Footprint.Format,
+               ow && oh ? 100.0 * rgb_nonzero / ((double)ow * oh) : 0.0,
+               ow && oh ? 100.0 * alpha_nonzero / ((double)ow * oh) : 0.0);
+    }
+}
+
 static void compose_record(presenter *p, const compose_job *job) {
     ID3D12GraphicsCommandList *l = p->list;
     const UINT planes = job->plane[0] == job->plane[1] ? 1 : 2;
@@ -699,6 +846,13 @@ static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12R
         const D3D12_RESOURCE_STATES source_state =
             job ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_PRESENT;
         if (job) compose_record(p, job);
+        if (job && plane_dump_seconds()) {
+            const UINT64 now_ms = GetTickCount64();
+            if (now_ms - p->dump_last_ms >= plane_dump_seconds() * 1000ull) {
+                p->dump_last_ms = now_ms;
+                plane_dump_record(p, job);
+            }
+        }
         D3D12_RESOURCE_BARRIER barriers[] = {
             {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
              .Transition = {source, 0, source_state, D3D12_RESOURCE_STATE_COPY_SOURCE}},
