@@ -87,3 +87,32 @@ from the `frame timing` log, VRAM/RAM/pinned peaks, `journalctl -k` free of
 NVRM out-of-memory errors, and the Windows test suite. Long soak runs
 (`scripts/inputs/auto.txt` into story loading and the world) guard against
 leaks and regressions.
+
+## Strategy: where the UMA tax is paid (owner discussion, 2026-11-29)
+
+- A compatibility layer has a ceiling: data that both CPU and GPU touch must
+  exist on both sides and be synchronized. That baseline cost cannot be
+  removed without rebuilding the renderer for PC. A full decompile, non-UMA
+  rewrite and recompile is out of scope: it is enormous, decompiled game code
+  must never enter the repo, and it would still need every RDNA2 shader
+  translated, because the title ships no other shader form.
+- VIspot's advantages over a generic Xbox emulator:
+  - the CPU runs natively, so there is no CPU translation tax;
+  - VIspot is title-specific, so it can use the title's own knowledge of what
+    each allocation is for (RAGE allocators, declared memory classes),
+    instead of usage heuristics.
+- Therefore:
+  1. Informed placement. Hook the few title allocator / placement choke
+     points (analysis/rhi-map.md), where purpose is known, and place memory
+     as a PC port would:
+     - GPU-only textures and targets in VRAM;
+     - per-frame CPU-written rings in ReBAR;
+     - readback data in host memory.
+     Hook only where the call frequency times the hook cost is clearly below
+     the saving.
+  2. Exact page-protection coherency for data that genuinely crosses
+     (write-protect, then dirty upload; read-protect, then download on
+     fault). No "no-copy" guesses: an unexpected access is always caught.
+  3. Every mechanism is measured (faults/s, cost per fault, bytes copied per
+     frame, frame time) and kept only on a measured win. Each has an off
+     switch.
