@@ -784,3 +784,454 @@ fn title_mesh_pipelines_compile() {
     println!("{}: {built} title mesh pipelines built", g.name);
     assert!(built >= 50);
 }
+
+// ---------------------------------------------------------------------------
+// Robustness programs (hang and fault classes seen on NVIDIA). All assembled
+// offline with `llvm-mc -mcpu=gfx1030 -mattr=+wavefrontsize64`; none is
+// built from game bytes. Each is `HEAD + <variant> + BODY + s_endpgm`.
+
+/// Thread index: `v0 = wave * 64 + lane` (as in `NGG`).
+const HEAD: [u32; 8] = [
+    0x9383ff03, 0x00040018, 0xd7650000, 0x020100c1, 0xd7660000, 0x020200c1, //
+    0xd7460000, 0x04010c03,
+];
+
+/// Every lane exports a vertex and a primitive (no EXEC mask):
+/// ```text
+/// ; vertex n: as in `NGG` (quad 0 = vertices 0-3 red, quad 1 = 4-7 green)
+/// v_lshrrev_b32 v9, 2, v0 ; v_and_b32 v10, 1, v0 ; v_add_nc_u32 v1, v9, v10
+/// v_cvt_f32_u32 v1, v1 ; v_subrev_f32 v1, 1.0, v1
+/// v_and_b32 v3, 2, v0 ; v_cvt_f32_u32 v3, v3 ; v_subrev_f32 v2, 1.0, v3
+/// v_cvt_f32_u32 v5, v9 ; v_sub_f32 v4, 1.0, v5 ; v_mov_b32 v6, 0 ; v_mov_b32 v7, 1.0
+/// exp param0, v4, v5, v6, v7          ; BODY[12..14]
+/// exp pos0, v1, v2, v6, v7 done
+/// ; primitive n: b = 4 * (n >> 1), o = n & 1: (b + o, b + 1 + 2o, b + 2)
+/// v_lshrrev_b32 v11, 1, v0 ; v_lshlrev_b32 v12, 2, v11 ; v_and_b32 v13, 1, v0
+/// v_add_nc_u32 v14, v12, v13 ; v_lshl_add_u32 v15, v13, 1, v12 ; v_add_nc_u32 v15, 1, v15
+/// v_add_nc_u32 v16, 2, v12
+/// v_lshl_or_b32 v17, v15, 10, v14 ; v_lshl_or_b32 v17, v16, 20, v17
+/// exp prim, v17, off, off, off done   ; BODY[28..30]
+/// ```
+/// Primitives 0-3 are the two quads; primitive 4+ names vertices 8 and up.
+const BODY: [u32; 30] = [
+    0x2c120082, 0x36140081, 0x4a021509, 0x7e020d01, 0x0a0202f2, 0x36060082, //
+    0x7e060d03, 0x0a0406f2, 0x7e0a0d09, 0x08080af2, 0x7e0c0280, 0x7e0e02f2, //
+    0xf800020f, 0x07060504, 0xf80008cf, 0x07060201, 0x2c160081, 0x34181682, //
+    0x361a0081, 0x4a1c1b0c, 0xd746000f, 0x0431030d, 0x4a1e1e81, 0x4a201882, //
+    0xd76f0011, 0x0439150f, 0xd76f0011, 0x04452910, 0xf8000941, 0x00000011,
+];
+const ENDPGM: u32 = 0xbf810000;
+const S_BARRIER: u32 = 0xbf8a0000;
+
+fn program(words: &[u32], lanes: u16, max_v: u16, max_p: u16) -> GraphicsProgram {
+    let mut p = synthetic_program();
+    p.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    p.interface.mesh = Some(MeshInfo {
+        lanes,
+        max_vertices: max_v,
+        max_primitives: max_p,
+        lds_bytes: 0,
+    });
+    p
+}
+
+fn concat(parts: &[&[u32]]) -> Vec<u32> {
+    parts.iter().flat_map(|p| p.iter().copied()).collect()
+}
+
+/// Every lane exports, but only 8 vertices / 8 primitives are declared:
+/// lanes 8+ write past both maxima, and primitives 4-7 name vertices 8-15
+/// (past the vertex count). The NVIDIA references hit MMU faults on such
+/// writes; hardware drops them.
+fn overrun_program() -> GraphicsProgram {
+    program(&concat(&[&HEAD, &BODY, &[ENDPGM]]), 128, 8, 8)
+}
+
+/// Wave 1 ends before a whole-group barrier (an early exit around it):
+/// ```text
+/// s_cmp_eq_u32 s3, 1 ; s_cbranch_scc1 31 (-> s_endpgm) ; s_barrier
+/// ```
+fn early_exit_program() -> GraphicsProgram {
+    let pre = [0xbf068103, 0xbf85001f, S_BARRIER];
+    program(&concat(&[&HEAD, &pre, &BODY, &[ENDPGM]]), 128, 8, 8)
+}
+
+/// Early exit, a barrier, a wave-divergent region, a second barrier:
+/// ```text
+/// s_cmp_eq_u32 s3, 1 ; s_cbranch_scc1 35 (-> s_endpgm) ; s_barrier
+/// s_cmp_eq_u32 s3, 0 ; s_cbranch_scc1 1 ; v_mov_b32 v11, 0 ; s_barrier
+/// ```
+fn two_barrier_program() -> GraphicsProgram {
+    let pre = [
+        0xbf068103, 0xbf850023, S_BARRIER, 0xbf068003, 0xbf850001, 0x7e160280, S_BARRIER,
+    ];
+    program(&concat(&[&HEAD, &pre, &BODY, &[ENDPGM]]), 128, 8, 8)
+}
+
+/// A wave-divergent barrier the branches rejoin after (wave 0 runs one
+/// barrier fewer): no uniform placement exists.
+/// ```text
+/// s_cmp_eq_u32 s3, 0 ; s_cbranch_scc1 1 ; s_barrier ; s_barrier
+/// ```
+fn rejoining_barrier_program() -> GraphicsProgram {
+    let pre = [0xbf068003, 0xbf850001, S_BARRIER, S_BARRIER];
+    program(&concat(&[&HEAD, &pre, &BODY, &[ENDPGM]]), 128, 8, 8)
+}
+
+/// A barrier inside a (uniform) loop:
+/// ```text
+/// s_mov_b32 s20, 2
+/// L: s_barrier ; s_sub_u32 s20, s20, 1 ; s_cmp_lg_u32 s20, 0 ; s_cbranch_scc1 L (-4)
+/// ```
+fn loop_barrier_program() -> GraphicsProgram {
+    let pre = [0xbe940382, S_BARRIER, 0x80948114, 0xbf078014, 0xbf85fffc];
+    program(&concat(&[&HEAD, &pre, &BODY, &[ENDPGM]]), 128, 8, 8)
+}
+
+/// Exports, then a loop that never ends (`L: s_branch L`).
+fn runaway_program() -> GraphicsProgram {
+    program(&concat(&[&HEAD, &BODY, &[0xbf82ffff, ENDPGM]]), 128, 8, 8)
+}
+
+/// A legitimate 100,000-iteration scalar loop before the exports:
+/// ```text
+/// s_mov_b32 s20, 100000
+/// L: s_sub_u32 s20, s20, 1 ; s_cmp_lg_u32 s20, 0 ; s_cbranch_scc1 L (-3)
+/// ```
+fn long_loop_program() -> GraphicsProgram {
+    let pre = [0xbe9403ff, 100_000, 0x80948114, 0xbf078014, 0xbf85fffd];
+    program(&concat(&[&HEAD, &pre, &BODY, &[ENDPGM]]), 128, 8, 8)
+}
+
+/// A 32-thread wave64 group whose quads come from lanes 32-39 (lanes 0-7
+/// take thread indices 32-39 and export only culled or off-screen data):
+/// ```text
+/// v_xor_b32 v0, 32, v0                      ; after HEAD
+/// v_add_nc_u32 v17, 0x2008020, v17          ; before `exp prim`: indices + 32
+/// ```
+fn upper_lanes_program() -> GraphicsProgram {
+    let words = concat(&[
+        &HEAD,
+        &[0x3a0000a0],
+        &BODY[..28],
+        &[0x4a2222ff, 0x02008020],
+        &BODY[28..],
+        &[ENDPGM],
+    ]);
+    program(&words, 32, 64, 64)
+}
+
+/// LDS ranges: writes 1.0 at byte 512, at 0xfffffffc (its end wraps to 0)
+/// and at 0; reads all three back. Red gets the first two reads added (they
+/// must be 0), blue is the read of byte 0 (1.0 when LDS is allocated, 0 with
+/// no LDS):
+/// ```text
+/// v_mov_b32 v20, 1.0 ; v_mov_b32 v21, 0x200 ; v_mov_b32 v22, -4 ; v_mov_b32 v25, 0
+/// ds_write_b32 v21, v20 ; ds_write_b32 v22, v20 ; ds_write_b32 v25, v20
+/// s_waitcnt lgkmcnt(0)
+/// ds_read_b32 v23, v21 ; ds_read_b32 v24, v22 ; ds_read_b32 v26, v25
+/// v_add_f32 v4, v4, v23 ; v_add_f32 v4, v4, v24
+/// exp param0, v4, v5, v26, v7               ; replaces BODY[12..14]
+/// ```
+fn lds_range_program(lds: u32) -> GraphicsProgram {
+    let lds_part = [
+        0x7e2802f2, 0x7e2a02ff, 0x00000200, 0x7e2c02c4, 0x7e320280, //
+        0xd8340000, 0x00001415, 0xd8340000, 0x00001416, 0xd8340000, 0x00001419, //
+        0xbf8cc07f, //
+        0xd8d80000, 0x17000015, 0xd8d80000, 0x18000016, 0xd8d80000, 0x1a000019, //
+        0x06082f04, 0x06083104, //
+        0xf800020f, 0x071a0504,
+    ];
+    let words = concat(&[&HEAD, &BODY[..12], &lds_part, &BODY[14..], &[ENDPGM]]);
+    let mut p = program(&words, 128, 8, 8);
+    p.interface.mesh.as_mut().unwrap().lds_bytes = lds;
+    p
+}
+
+fn spirv_val(words: &[u32], what: &str) {
+    let ok = std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("SKIP spirv-val: not installed");
+        return;
+    }
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "ngg-{}-{}.spv",
+        what.replace(' ', "-"),
+        std::process::id()
+    ));
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::write(&path, bytes).unwrap();
+    let out = std::process::Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        out.status.success(),
+        "{what}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Operands (as constants) of the module's `OpSetMeshOutputsEXT`.
+fn mesh_output_counts(words: &[u32]) -> (u32, u32) {
+    use rspirv::spirv::Op;
+    let m = rspirv::dr::load_words(words).unwrap();
+    let konst = |id: u32| {
+        m.types_global_values
+            .iter()
+            .find(|i| i.result_id == Some(id) && i.class.opcode == Op::Constant)
+            .map(|i| match i.operands[0] {
+                SOp::LiteralBit32(v) => v,
+                _ => unreachable!(),
+            })
+            .unwrap()
+    };
+    let i = m.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .find(|i| i.class.opcode == Op::SetMeshOutputsEXT)
+        .expect("SetMeshOutputsEXT");
+    (
+        konst(i.operands[0].unwrap_id_ref()),
+        konst(i.operands[1].unwrap_id_ref()),
+    )
+}
+
+#[test]
+fn mesh_output_counts_follow_maxima_and_threads() {
+    // Declared maxima below the thread count: the maxima.
+    let m = emit(
+        &graphics_frontend(&overrun_program()).unwrap(),
+        EmitOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(mesh_output_counts(&m.words), (8, 8));
+    spirv_val(&m.words, "overrun");
+    // Maxima above the thread count: no lane can export past the threads.
+    let p = program(&concat(&[&HEAD, &BODY, &[ENDPGM]]), 64, 256, 256);
+    let m = emit(&graphics_frontend(&p).unwrap(), EmitOptions::default()).unwrap();
+    assert_eq!(mesh_output_counts(&m.words), (64, 64));
+    spirv_val(&m.words, "maxima over threads");
+}
+
+/// A 32-thread wave64 mesh group runs as one whole wave (lanes 32-63
+/// present), not refused as a partial wave.
+#[test]
+fn partial_wave64_mesh_group_spans_whole_wave() {
+    let m = emit(
+        &graphics_frontend(&upper_lanes_program()).unwrap(),
+        EmitOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(m.local_size, [32, 1, 1], "one console wave in two halves");
+    assert_eq!(mesh_output_counts(&m.words), (64, 64));
+    spirv_val(&m.words, "upper lanes");
+}
+
+/// Barrier placements: an early exit around a barrier and a second barrier
+/// after a divergent region are dispatch phases (barriers at function
+/// level, outside every loop); barriers without a uniform placement are
+/// refused instead of being left in a dispatch loop.
+#[test]
+fn mesh_barrier_variants_are_uniform_or_refused() {
+    for (p, what, nbar) in [
+        (early_exit_program(), "early exit", 1),
+        (two_barrier_program(), "two barriers", 2),
+    ] {
+        let fe = graphics_frontend(&p).unwrap();
+        let plan = vispot_rdna2::spirv::mesh_barrier_plan(&fe);
+        assert_eq!(plan.phase.len(), nbar, "{what}: {plan:?}");
+        assert!(plan.residual.is_empty(), "{what}: {plan:?}");
+        let m = emit(&fe, EmitOptions::default()).unwrap();
+        let (loops, barriers) = loops_and_barriers(&m.words);
+        assert_eq!(barriers.len(), nbar, "{what}");
+        assert_eq!(loops.len(), nbar + 1, "{what}: one dispatch loop per phase");
+        for b in &barriers {
+            assert!(
+                !loops.iter().any(|l| l.contains(b)),
+                "{what}: barrier in a loop"
+            );
+        }
+        spirv_val(&m.words, what);
+    }
+    for (p, what) in [
+        (rejoining_barrier_program(), "rejoining branch"),
+        (loop_barrier_program(), "loop"),
+    ] {
+        let fe = graphics_frontend(&p).unwrap();
+        assert!(
+            !vispot_rdna2::spirv::mesh_barrier_plan(&fe)
+                .residual
+                .is_empty(),
+            "{what}"
+        );
+        let err = emit(&fe, EmitOptions::default()).unwrap_err().to_string();
+        assert!(err.contains("uniform control flow"), "{what}: {err}");
+    }
+}
+
+/// The dispatch-loop bound reads the dispatch size (`NumWorkgroups`).
+#[test]
+fn mesh_loop_bound_scales_with_dispatch() {
+    let m = emit(
+        &graphics_frontend(&runaway_program()).unwrap(),
+        EmitOptions::default(),
+    )
+    .unwrap();
+    let md = rspirv::dr::load_words(&m.words).unwrap();
+    let nwg = md.annotations.iter().any(|i| {
+        i.class.opcode == rspirv::spirv::Op::Decorate
+            && i.operands.get(1) == Some(&SOp::Decoration(Decoration::BuiltIn))
+            && i.operands.get(2) == Some(&SOp::BuiltIn(rspirv::spirv::BuiltIn::NumWorkgroups))
+    });
+    assert!(nwg, "NumWorkgroups built-in");
+    spirv_val(&m.words, "runaway");
+}
+
+#[test]
+fn lds_range_modules_validate() {
+    for lds in [0, 512] {
+        let m = emit(
+            &graphics_frontend(&lds_range_program(lds)).unwrap(),
+            EmitOptions::default(),
+        )
+        .unwrap();
+        spirv_val(&m.words, &format!("lds {lds}"));
+    }
+}
+
+/// Draws `groups` groups and checks every pixel: `left` / `right` halves.
+fn renders_quads(m: &Emitted, groups: u32, what: &str, left: [f32; 4], right: [f32; 4]) {
+    let Some(g) = Gpu::new() else {
+        eprintln!("SKIP: no Vulkan 1.3 mesh-shader device");
+        return;
+    };
+    let fs = fragment(Some(1));
+    let push = vec![0u8; abi::GFX_PC_SIZE as usize];
+    let t = std::time::Instant::now();
+    let px = unsafe { g.draw(m, &fs, groups, &push) }.unwrap();
+    let mut bad = vec![];
+    for y in 0..H {
+        for x in 0..W {
+            let want = if x < W / 2 { left } else { right };
+            let got = px[(y * W + x) as usize];
+            if got != want {
+                bad.push((x, y, got));
+            }
+        }
+    }
+    println!(
+        "{}: {what}, {groups} groups, {:?}, {} of {} pixels wrong",
+        g.name,
+        t.elapsed(),
+        bad.len(),
+        W * H
+    );
+    assert!(
+        bad.is_empty(),
+        "{what}: first mismatches {:?}",
+        &bad[..bad.len().min(8)]
+    );
+}
+
+const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+
+fn emitted(p: &GraphicsProgram) -> Emitted {
+    emit(&graphics_frontend(p).unwrap(), EmitOptions::default()).unwrap()
+}
+
+/// Exports past the maxima and primitives naming vertices past the count
+/// are dropped / culled: exactly the two quads, no device fault.
+#[test]
+#[ignore = "local: needs a Vulkan 1.3 GPU with VK_EXT_mesh_shader"]
+fn overrun_exports_are_bounded_on_gpu() {
+    renders_quads(
+        &emitted(&overrun_program()),
+        64,
+        "overrun exports",
+        RED,
+        GREEN,
+    );
+}
+
+#[test]
+#[ignore = "local: needs a Vulkan 1.3 GPU with VK_EXT_mesh_shader"]
+fn barrier_variants_complete_on_gpu() {
+    renders_quads(
+        &emitted(&early_exit_program()),
+        64,
+        "early exit",
+        RED,
+        GREEN,
+    );
+    renders_quads(
+        &emitted(&two_barrier_program()),
+        64,
+        "two barriers",
+        RED,
+        GREEN,
+    );
+}
+
+#[test]
+#[ignore = "local: needs a Vulkan 1.3 GPU with VK_EXT_mesh_shader"]
+fn upper_lanes_export_on_gpu() {
+    renders_quads(
+        &emitted(&upper_lanes_program()),
+        1,
+        "lanes 32-63",
+        RED,
+        GREEN,
+    );
+}
+
+/// A runaway loop ends at a (test-sized) dispatch budget: 64 groups share
+/// 4,096 iterations, 64 each. The exports before it land.
+#[test]
+#[ignore = "local: needs a Vulkan 1.3 GPU with VK_EXT_mesh_shader"]
+fn runaway_loop_ends_at_dispatch_budget_on_gpu() {
+    let m =
+        vispot_rdna2::spirv::with_mesh_trip_bounds(
+            4096,
+            1,
+            1 << 20,
+            || emitted(&runaway_program()),
+        );
+    renders_quads(&m, 64, "runaway loop", RED, GREEN);
+}
+
+/// A legitimate long loop is not cut by the default bound.
+#[test]
+#[ignore = "local: needs a Vulkan 1.3 GPU with VK_EXT_mesh_shader"]
+fn long_loop_completes_on_gpu() {
+    renders_quads(
+        &emitted(&long_loop_program()),
+        4,
+        "100k-iteration loop",
+        RED,
+        GREEN,
+    );
+}
+
+/// LDS reads past the allocation (or with no LDS) return 0 and such writes
+/// are dropped (they must not alias byte 0).
+#[test]
+#[ignore = "local: needs a Vulkan 1.3 GPU with VK_EXT_mesh_shader"]
+fn lds_out_of_range_reads_zero_on_gpu() {
+    let blue = |c: [f32; 4]| [c[0], c[1], 1.0, c[3]];
+    renders_quads(
+        &emitted(&lds_range_program(512)),
+        4,
+        "LDS 512 B",
+        blue(RED),
+        blue(GREEN),
+    );
+    renders_quads(&emitted(&lds_range_program(0)), 4, "no LDS", RED, GREEN);
+}

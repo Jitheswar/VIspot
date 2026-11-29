@@ -109,8 +109,39 @@ fn berr<E: fmt::Debug>(e: E) -> EmitError {
 }
 
 const EXIT: u32 = u32::MAX;
-/// Iteration bound of a mesh program's dispatch loop (unreachable in practice).
-const MESH_TRIP_LIMIT: u32 = 1 << 31;
+/// Mesh dispatch-loop bound: the whole dispatch shares a budget of
+/// `MESH_TRIP_BUDGET` group iterations, so each invocation may run
+/// `MESH_TRIP_BUDGET / groups` iterations, clamped to
+/// [`MESH_TRIP_MIN`, `MESH_TRIP_MAX`]. One iteration runs one basic block:
+/// a load/switch/store of the pc plus the block, at least ~8 instructions for
+/// each of the group's two 32-lane subgroups. Even the largest GPUs retire
+/// well under 2^37 such group iterations a second (RTX 5090: ~1.6e12 warp
+/// instructions/s / 16 = 1e11), so a dispatch that reaches the budget runs
+/// for more than 2 s and trips the GPU watchdog anyway: the bound changes no
+/// result. A one-group dispatch is bounded at 2^30 iterations (> 3 s for one
+/// subgroup at 2.4 GHz). Without any bound the NVIDIA driver ran a title
+/// mesh program's loop without end (Xid 109), although the title data ends
+/// it within ~70 iterations; a per-invocation bound alone let a large
+/// dispatch run for minutes.
+const MESH_TRIP_BUDGET: u64 = 1 << 38;
+const MESH_TRIP_MIN: u64 = 1 << 16;
+const MESH_TRIP_MAX: u64 = 1 << 30;
+
+thread_local! {
+    static MESH_TRIP_OVERRIDE: std::cell::Cell<Option<(u64, u64, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test hook: runs `f` with the mesh dispatch-loop bound set to
+/// (budget, min, max) instead of the defaults, on this thread only. Lets a
+/// GPU test end a runaway loop after a few iterations, far from any watchdog.
+#[doc(hidden)]
+pub fn with_mesh_trip_bounds<T>(budget: u64, min: u64, max: u64, f: impl FnOnce() -> T) -> T {
+    let old = MESH_TRIP_OVERRIDE.with(|c| c.replace(Some((budget, min, max))));
+    let r = f();
+    MESH_TRIP_OVERRIDE.with(|c| c.set(old));
+    r
+}
 /// Dispatch pc of an invocation waiting at a phase barrier.
 const PHASE: u32 = u32::MAX - 1;
 
@@ -153,7 +184,9 @@ struct E<'a> {
     pc: Word,
     pc_block: Word,
     lds: Word,
-    lds_dwords: u32,
+    /// Allocated LDS bytes (may be 0): accesses at or past it read 0 and
+    /// drop writes, as on RDNA2.
+    lds_limit: u32,
     imgs: [Word; 3],
     samplers_var: Word,
     sid: Word,
@@ -204,10 +237,21 @@ struct E<'a> {
     phase_end: Option<(usize, usize)>,
 }
 
-/// Workgroup barriers that every path from entry to exit executes exactly
-/// once, in program order: an `s_barrier` (not dropped) in a block outside
-/// every natural loop that post-dominates the entry block. They become
-/// dispatch phase boundaries (see the dispatch loops in `emit_impl`).
+/// Workgroup barriers that become dispatch phase boundaries (see the
+/// dispatch loops in `emit_impl`), in program order. From the current phase
+/// start (initially the entry), the next boundary is the first kept
+/// `s_barrier` (not in `skip`) of a block B that
+/// - is on no cycle (every path runs it at most once), and
+/// - is the only kept-barrier block reachable from the phase start without
+///   passing through B.
+///
+/// So every path from the phase start either runs that barrier or never runs
+/// another barrier (e.g. an early exit around it). An invocation on such a
+/// path finishes (or exits) inside the phase loop and still reaches the
+/// function-level barrier between the loops, like a hardware wave that has
+/// ended and no longer counts. Several barriers in one block follow each
+/// other. Barriers this leaves (in loops, or in branches that rejoin before
+/// another barrier) are not in uniform control flow; see `mesh_plan`.
 fn phase_barriers(
     cfg: &crate::cfg::Cfg,
     insts: &[Instruction],
@@ -217,27 +261,112 @@ fn phase_barriers(
     if n == 0 {
         return vec![];
     }
-    let in_loop: HashSet<usize> = cfg
-        .natural_loops()
-        .iter()
-        .flat_map(|l| l.body.iter().copied())
-        .collect();
-    let ipdom = cfg.post_dominators();
+    let kept = |b: usize| -> Vec<usize> {
+        let blk = &cfg.blocks[b];
+        (blk.first..=blk.last)
+            .filter(|&k| insts[k].name == "s_barrier" && !skip.contains(&insts[k].offset))
+            .collect()
+    };
+    let barrier_block: Vec<bool> = (0..n).map(|b| !kept(b).is_empty()).collect();
+    // A block on a cycle reaches itself through its successors.
+    let cyclic = |b: usize| {
+        cfg.blocks[b]
+            .succs
+            .iter()
+            .any(|&(sx, _)| phase_blocks(cfg, sx, None).contains(&b))
+    };
     let mut out = vec![];
-    let mut b = 0;
-    let mut seen = HashSet::new();
-    while b < n && seen.insert(b) {
-        if !in_loop.contains(&b) {
-            let blk = &cfg.blocks[b];
-            out.extend(
-                (blk.first..=blk.last)
-                    .filter(|&k| insts[k].name == "s_barrier" && !skip.contains(&insts[k].offset))
-                    .map(|k| (b, k)),
-            );
+    let (mut s, mut after) = (0usize, None::<usize>);
+    loop {
+        if cyclic(s) {
+            break;
         }
-        b = ipdom[b];
+        // Barriers still ahead in the start block: straight-line code.
+        if let Some(&k) = kept(s).iter().find(|&&k| after.is_none_or(|a| k > a)) {
+            out.push((s, k));
+            after = Some(k);
+            continue;
+        }
+        let next = phase_blocks(cfg, s, None).into_iter().find(|&bb| {
+            bb != s
+                && barrier_block[bb]
+                && !cyclic(bb)
+                && phase_blocks(cfg, s, Some(bb))
+                    .into_iter()
+                    .all(|x| x == bb || x == s || !barrier_block[x])
+        });
+        let Some(bb) = next else { break };
+        let k = kept(bb)[0];
+        out.push((bb, k));
+        (s, after) = (bb, Some(k));
     }
     out
+}
+
+/// Mesh barrier placement: (dropped, phase boundaries, residual offsets).
+/// Residual barriers are reachable, kept, and not phase boundaries.
+fn mesh_plan(
+    cfg: &crate::cfg::Cfg,
+    insts: &[Instruction],
+) -> (HashSet<u32>, Vec<(usize, usize)>, Vec<u32>) {
+    let skip = execz_skipped_barriers(insts);
+    let phases = phase_barriers(cfg, insts, &skip);
+    let reach = if cfg.blocks.is_empty() {
+        vec![]
+    } else {
+        phase_blocks(cfg, 0, None)
+    };
+    let mut residual = vec![];
+    for b in reach {
+        let blk = &cfg.blocks[b];
+        for (k, i) in insts.iter().enumerate().take(blk.last + 1).skip(blk.first) {
+            if i.name == "s_barrier" && !skip.contains(&i.offset) && !phases.contains(&(b, k)) {
+                residual.push(i.offset);
+            }
+        }
+    }
+    residual.sort_unstable();
+    (skip, phases, residual)
+}
+
+/// `s_barrier`s between a forward `s_cbranch_execz` and its target: only the
+/// waves with live lanes there run them (mesh: dropped, see `emit_impl`).
+fn execz_skipped_barriers(insts: &[Instruction]) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    for b in insts.iter().filter(|i| i.name == "s_cbranch_execz") {
+        if let Some(t) = b.branch_target().filter(|&t| t > b.offset) {
+            out.extend(
+                insts
+                    .iter()
+                    .filter(|i| i.name == "s_barrier" && i.offset > b.offset && i.offset < t)
+                    .map(|i| i.offset),
+            );
+        }
+    }
+    out
+}
+
+/// How the mesh emitter places each `s_barrier` of a program (byte offsets).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MeshBarrierPlan {
+    /// Whole-group barriers run between dispatch phases (uniform control flow).
+    pub phase: Vec<u32>,
+    /// Barriers only waves with live lanes reach (dropped).
+    pub dropped: Vec<u32>,
+    /// Barriers left inside a dispatch loop (not in uniform control flow).
+    pub residual: Vec<u32>,
+}
+
+/// The barrier placement `emit` uses for a mesh program.
+pub fn mesh_barrier_plan(fe: &Frontend) -> MeshBarrierPlan {
+    let (skip, phases, residual) = mesh_plan(&fe.cfg, &fe.insts);
+    let mut dropped: Vec<u32> = skip.into_iter().collect();
+    dropped.sort_unstable();
+    MeshBarrierPlan {
+        phase: phases.iter().map(|&(_, k)| fe.insts[k].offset).collect(),
+        dropped,
+        residual,
+    }
 }
 
 /// Blocks a dispatch phase can run: reachable from `start` without leaving
@@ -998,6 +1127,21 @@ impl<'a> E<'a> {
         let r = self.sel(self.t.bool_, is2, t, raw)?;
         let r = self.sel(self.t.bool_, is1, idx_ok, r)?;
         self.sel(self.t.bool_, is0, structured, r)
+    }
+
+    /// RDNA2 LDS range rule for the dword at byte `a + 4 * d` (`a` the 32-bit
+    /// address sum): in range only when the whole dword lies below the
+    /// allocation. Tested on `a` against a constant, so `a + 4 * d + 4`
+    /// cannot wrap into range.
+    fn lds_in_range(&mut self, a: Word, d: u32, act: Word) -> R<Word> {
+        let ok = match self.lds_limit.checked_sub(4 * d + 3) {
+            Some(lim) if lim > 0 => {
+                let c = self.u(lim);
+                self.bin(Op::ULessThan, a, c)?
+            }
+            _ => self.bool_c(false),
+        };
+        self.bin(Op::LogicalAnd, ok, act)
     }
 
     fn lds_ptr(&mut self, dword: Word) -> R<Word> {
@@ -1802,11 +1946,16 @@ impl<'a> E<'a> {
         } else if i.name.starts_with("s_buffer_load") {
             // Scalar buffer range: num_records bytes, or num_records * stride
             // bytes when the V# has a stride (title CBVs carry stride 16).
+            // In 64 bits: a large num_records x stride must not wrap to a
+            // small range.
             let (a, stride, num, _) = self.vsharp(base)?;
             let z = self.u(0);
             let strided = self.bin(Op::INotEqual, stride, z)?;
-            let bytes = self.bin(Op::IMul, num, stride)?;
-            let num = self.sel(self.t.u32, strided, bytes, num)?;
+            let u64t = self.t.u64;
+            let num64 = self.op(Op::UConvert, u64t, &[num])?;
+            let stride64 = self.op(Op::UConvert, u64t, &[stride])?;
+            let bytes = self.op(Op::IMul, u64t, &[num64, stride64])?;
+            let num = self.sel(u64t, strided, bytes, num64)?;
             for d in 0..count {
                 let c4 = self.u(4 * d as u32);
                 let o = self.bin(Op::IAdd, off, c4)?;
@@ -1816,7 +1965,11 @@ impl<'a> E<'a> {
                     vals.push(v);
                     continue;
                 }
-                let ok = self.bin(Op::ULessThan, o, num)?;
+                // Range test on the unwrapped offset.
+                let off64 = self.op(Op::UConvert, u64t, &[off])?;
+                let c4_64 = self.op(Op::UConvert, u64t, &[c4])?;
+                let o64 = self.op(Op::IAdd, u64t, &[off64, c4_64])?;
+                let ok = self.bin(Op::ULessThan, o64, num)?;
                 let v = self.if_load(ok, 1, |e| {
                     let ad = e.add64(a, o)?;
                     Ok(vec![e.psb_load(ad)?])
@@ -1885,7 +2038,6 @@ impl<'a> E<'a> {
         }
         let addr_op = i.src[0];
         let addr = self.cval(&addr_op, 0, false)?;
-        let lds_bytes = self.u(self.lds_dwords * 4);
         let two = n.contains("2_") || n.contains("2st64");
         let unit: u32 =
             if n.contains("b64") { 8 } else { 4 } * if n.contains("st64") { 64 } else { 1 };
@@ -1914,10 +2066,7 @@ impl<'a> E<'a> {
                 for d in 0..elem_dw {
                     let c = self.u(4 * d);
                     let ad = self.bin(Op::IAdd, a, c)?;
-                    let c4 = self.u(4);
-                    let end = self.bin(Op::IAdd, ad, c4)?;
-                    let ok = self.bin(Op::ULessThanEqual, end, lds_bytes)?;
-                    let ok = self.bin(Op::LogicalAnd, ok, act)?;
+                    let ok = self.lds_in_range(a, d, act)?;
                     let v = self.if_load(ok, 1, |e| {
                         let two_ = e.u(2);
                         let dw = e.bin(Op::ShiftRightLogical, ad, two_)?;
@@ -1941,10 +2090,7 @@ impl<'a> E<'a> {
                     let v = self.cval(&data[j], d as u8, false)?;
                     let c = self.u(4 * d);
                     let ad = self.bin(Op::IAdd, a, c)?;
-                    let c4 = self.u(4);
-                    let end = self.bin(Op::IAdd, ad, c4)?;
-                    let ok = self.bin(Op::ULessThanEqual, end, lds_bytes)?;
-                    let ok = self.bin(Op::LogicalAnd, ok, act)?;
+                    let ok = self.lds_in_range(a, d, act)?;
                     self.if_then(ok, |e| {
                         let two_ = e.u(2);
                         let dw = e.bin(Op::ShiftRightLogical, ad, two_)?;
@@ -1973,10 +2119,7 @@ impl<'a> E<'a> {
             let rtn = n.contains("_rtn");
             let oc = self.u(offs[0]);
             let ad = self.bin(Op::IAdd, addr, oc)?;
-            let c4 = self.u(4);
-            let end = self.bin(Op::IAdd, ad, c4)?;
-            let ok = self.bin(Op::ULessThanEqual, end, lds_bytes)?;
-            let ok = self.bin(Op::LogicalAnd, ok, act)?;
+            let ok = self.lds_in_range(ad, 0, act)?;
             let val = self.cval(&i.src[1], 0, false)?;
             let r = self.if_load(ok, 1, |e| {
                 let two_ = e.u(2);
@@ -4417,6 +4560,15 @@ fn emit_impl<'a>(
         hw.threads[2].max(1) as u32,
     ];
     let group_threads = dims[0] * dims[1] * dims[2];
+    // Mesh: the hardware launches whole waves and a wave64 mesh program
+    // enables all 64 lanes, so lanes past the declared group (e.g. 32-63 of
+    // a 32-thread wave64 group) run and may export. The host group spans
+    // whole console waves; exports stay bounded by the output counts.
+    let group_threads = if mesh {
+        group_threads.next_multiple_of(hw.wave_size())
+    } else {
+        group_threads
+    };
     if !graphics && (hw.rsrc2.tidig_comp_cnt > 2 || group_threads > 1024) {
         return Err(EmitError::Unsupported {
             offset: 0,
@@ -4633,6 +4785,12 @@ fn emit_impl<'a>(
             mk_in(&mut b, t.ptr_in_v3u32, BuiltIn::WorkgroupId),
         )
     };
+    // Mesh: the dispatch size scales the dispatch-loop bound.
+    let bi_nwg = if mesh {
+        mk_in(&mut b, t.ptr_in_v3u32, BuiltIn::NumWorkgroups)
+    } else {
+        0
+    };
 
     let fnty = b.type_function(void, []);
     let fid = b
@@ -4683,19 +4841,27 @@ fn emit_impl<'a>(
     // in the waves with live lanes there (e.g. wave 0 around GS_ALLOC_REQ).
     // A Vulkan workgroup barrier must be reached by every invocation, so
     // those are dropped; whole-group barriers stay.
-    let mut skip_barriers = HashSet::new();
-    if mesh {
-        for b in fe.insts.iter().filter(|i| i.name == "s_cbranch_execz") {
-            if let Some(t) = b.branch_target().filter(|&t| t > b.offset) {
-                skip_barriers.extend(
-                    fe.insts
-                        .iter()
-                        .filter(|i| i.name == "s_barrier" && i.offset > b.offset && i.offset < t)
-                        .map(|i| i.offset),
-                );
-            }
+    // Mesh: every other `s_barrier` must be a phase boundary (uniform control
+    // flow). A residual one would run inside a dispatch loop, where a wave
+    // that skips it (e.g. one with no vertices or primitives) leaves the
+    // others waiting: a GPU hang on NVIDIA. Such a program fails translation
+    // (reported as unsupported) rather than risk the device. No title mesh
+    // program has one (`examples/mesh_audit.rs`).
+    let (skip_barriers, mesh_phases) = if mesh {
+        let (skip, phases, residual) = mesh_plan(&fe.cfg, &fe.insts);
+        if let Some(&offset) = residual.first() {
+            return Err(EmitError::Unsupported {
+                offset,
+                what: format!(
+                    "mesh s_barrier outside workgroup-uniform control flow ({} of them)",
+                    residual.len()
+                ),
+            });
         }
-    }
+        (skip, phases)
+    } else {
+        (HashSet::new(), vec![])
+    };
 
     let mut e = E {
         b,
@@ -4710,7 +4876,7 @@ fn emit_impl<'a>(
         pc: pcvar,
         pc_block: 0,
         lds,
-        lds_dwords,
+        lds_limit: lds_bytes,
         imgs,
         samplers_var,
         sid: 0,
@@ -4915,8 +5081,31 @@ fn emit_impl<'a>(
     }
     let c0u = e.u(0);
     e.st(e.pc, c0u)?;
+    let mut trip_limit = 0;
     if let Some(t) = trips {
         e.st(t, c0u)?;
+        // MESH_TRIP_BUDGET / (groups in the dispatch), clamped (u64: the
+        // group count can exceed 32 bits).
+        let n = e.b.load(v3u32, None, bi_nwg, None, vec![]).map_err(berr)?;
+        let u64t = e.t.u64;
+        let mut groups = e.c(u64t, 1);
+        for axis in 0..3 {
+            let x = e.b.composite_extract(u32t, None, n, [axis]).map_err(berr)?;
+            let x = e.op(Op::UConvert, u64t, &[x])?;
+            groups = e.op(Op::IMul, u64t, &[groups, x])?;
+        }
+        let one = e.c(u64t, 1);
+        let groups = e.ext(u64t, GLOp::UMax, &[groups, one])?;
+        let (budget, lo, hi) = MESH_TRIP_OVERRIDE.with(|c| c.get()).unwrap_or((
+            MESH_TRIP_BUDGET,
+            MESH_TRIP_MIN,
+            MESH_TRIP_MAX,
+        ));
+        let budget = e.c(u64t, budget);
+        let share = e.op(Op::UDiv, u64t, &[budget, groups])?;
+        let (lo, hi) = (e.c(u64t, lo), e.c(u64t, hi));
+        let share = e.ext(u64t, GLOp::UClamp, &[share, lo, hi])?;
+        trip_limit = e.op(Op::UConvert, u32t, &[share])?;
     }
 
     // Dispatch loops. A workgroup barrier that every path reaches exactly
@@ -4928,11 +5117,7 @@ fn emit_impl<'a>(
     // Mesh only: compute barriers inside the dispatch loop are verified on
     // GPUs (tests/gpu.rs), and splitting one large FidelityFX compute program
     // there (pass5) changed its GPU results; that is still unexplained.
-    let phases = if mesh {
-        phase_barriers(&e.fe.cfg, &e.fe.insts, &e.skip_barriers)
-    } else {
-        vec![]
-    };
+    let phases = mesh_phases;
     for p in 0..=phases.len() {
         e.phase_start = p.checked_sub(1).map(|q| phases[q]);
         e.phase_end = phases.get(p).copied();
@@ -4973,18 +5158,16 @@ fn emit_impl<'a>(
         let p_now = e.ld(e.pc)?;
         let ex = e.u(EXIT);
         let go = e.bin(Op::INotEqual, p_now, ex)?;
-        // Mesh: the loop also ends after MESH_TRIP_LIMIT iterations. A
-        // program needs far fewer (it would run for seconds and trip the GPU
-        // watchdog first), so this never changes a result. Without a bound
-        // the NVIDIA driver ran a title mesh program's loop without end
-        // (Xid 109), although the title data ends it within ~70 iterations
-        // (a debug record written at a 4,096 bound never fired).
+        // Mesh: the loop also ends at the dispatch-scaled bound (see
+        // MESH_TRIP_BUDGET; never reached by a program that completes
+        // inside the GPU watchdog). It is part of the back-edge test, not a
+        // separate return out of the loop.
         let go = if let Some(t) = trips {
             let n = e.ld(t)?;
             let one = e.u(1);
             let n = e.bin(Op::IAdd, n, one)?;
             e.st(t, n)?;
-            let lim = e.u(MESH_TRIP_LIMIT);
+            let lim = trip_limit;
             let under = e.bin(Op::ULessThan, n, lim)?;
             e.bin(Op::LogicalAnd, go, under)?
         } else {
@@ -5049,7 +5232,7 @@ fn emit_impl<'a>(
                 iface.push(e.sampler_heap_var);
             }
             if g.stage == crate::translator::Stage::Mesh {
-                iface.extend([lds, bi_sgid, bi_wg]);
+                iface.extend([lds, bi_sgid, bi_wg, bi_nwg]);
                 e.b.extension("SPV_EXT_mesh_shader");
                 e.b.capability(Capability::MeshShadingEXT);
                 if g.clip.is_some() {

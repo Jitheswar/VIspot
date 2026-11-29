@@ -136,6 +136,9 @@ pub(super) struct Gfx {
     /// cull outputs. Vertex outputs (`position`, `clip`, `cull`, `params`)
     /// are then arrays indexed by the exporting lane.
     pub mesh_max: (u32, u32),
+    /// Mesh: `SetMeshOutputsEXT` counts, the maxima clamped to the host
+    /// group's hardware threads (no lane can export past them).
+    pub mesh_count: (u32, u32),
     pub prim_idx: Word,
     pub prim_cull: Word,
 }
@@ -252,6 +255,7 @@ impl<'a> E<'a> {
             depth: None,
             uses_demote: false,
             mesh_max: (0, 0),
+            mesh_count: (0, 0),
             prim_idx: 0,
             prim_cull: 0,
         };
@@ -761,9 +765,12 @@ impl<'a> E<'a> {
     }
 
     /// Mesh stage interface: per-vertex output arrays sized to the declared
-    /// maxima, `SetMeshOutputsEXT(max, max)` (it must dominate every output
-    /// write, so the GS_ALLOC_REQ counts cannot be used), every primitive
-    /// slot culled up front (a slot no lane exports must not rasterise),
+    /// maxima, `SetMeshOutputsEXT` with the maxima clamped to the group's
+    /// hardware threads (it must dominate every output write, so the
+    /// GS_ALLOC_REQ counts cannot be used; lane n exports vertex/primitive
+    /// n, so no slot past the thread count is ever written), every counted
+    /// primitive slot culled up front (a slot no lane exports must not
+    /// rasterise),
     /// `s3` = merged wave info (wave index at bit 24) and `v5` = group id x
     /// lanes.
     fn mesh_setup(&mut self, g: &GraphicsStage, gx: &mut Gfx) -> R<()> {
@@ -778,6 +785,10 @@ impl<'a> E<'a> {
             )));
         }
         gx.mesh_max = (mv, mp);
+        // The host group spans whole console waves (see emit_impl).
+        let threads = (m.lanes as u32).next_multiple_of(if self.wave64 { 64 } else { 32 });
+        let (nv, np) = (mv.min(threads), mp.min(threads));
+        gx.mesh_count = (nv, np);
         let u32t = self.t.u32;
         let c24 = self.u(24);
         let w = self.bin(Op::ShiftLeftLogical, self.mesh_sgid, c24)?;
@@ -899,11 +910,12 @@ impl<'a> E<'a> {
             .decorate(gx.prim_cull, Decoration::PerPrimitiveEXT, []);
         gx.iface.extend([gx.prim_idx, gx.prim_cull]);
 
+        let (cnv, cnp) = (self.u(nv), self.u(np));
         let inst = SInst::new(
             Op::SetMeshOutputsEXT,
             None,
             None,
-            vec![SOp::IdRef(cmv), SOp::IdRef(cmp)],
+            vec![SOp::IdRef(cnv), SOp::IdRef(cnp)],
         );
         self.b
             .insert_into_block(InsertPoint::End, inst)
@@ -912,7 +924,7 @@ impl<'a> E<'a> {
         for h in 0..self.halves {
             self.set_half(h)?;
             let tid = self.mesh_tid()?;
-            let ok = self.bin(Op::ULessThan, tid, cmp)?;
+            let ok = self.bin(Op::ULessThan, tid, cnp)?;
             self.if_then(ok, |e| {
                 let t_ = e.bool_c(true);
                 let pb = e.b.type_pointer(None, StorageClass::Output, bt);
@@ -937,7 +949,9 @@ impl<'a> E<'a> {
 
     /// One half's mesh export: `pos*` / `param*` write vertex `tid`, `prim`
     /// writes primitive `tid` (three 9-bit indices at bits 0/10/20, bit 31 =
-    /// culled).
+    /// culled). Exports past the output counts are dropped (as the hardware
+    /// does); a primitive naming a vertex past the vertex count is culled
+    /// with zero indices (Vulkan leaves such indices undefined).
     fn mesh_export(&mut self, i: &Instruction) -> R<()> {
         let Extra::Exp {
             target, en, compr, ..
@@ -949,7 +963,7 @@ impl<'a> E<'a> {
         let vals = self.exp_values(i, en, compr)?;
         let tid = self.mesh_tid()?;
         let g = self.gfx.as_ref().unwrap();
-        let (mv, mp) = g.mesh_max;
+        let (mv, mp) = g.mesh_count;
         // (variable, element type, extra index, value bits)
         let mut stores: Vec<(Word, IoType, Option<u32>, Word)> = vec![];
         let limit;
@@ -999,15 +1013,24 @@ impl<'a> E<'a> {
                 let inb = self.bin(Op::ULessThan, tid, cmp)?;
                 let cond = self.bin(Op::LogicalAnd, act, inb)?;
                 let m9 = self.u(0x1ff);
+                let nv = self.u(mv);
                 let mut idx = [0; 3];
+                let mut oob = self.bool_c(false);
                 for (k, x) in idx.iter_mut().enumerate() {
                     let sh = self.u(10 * k as u32);
                     let y = self.bin(Op::ShiftRightLogical, v, sh)?;
                     *x = self.bin(Op::BitwiseAnd, y, m9)?;
+                    let past = self.bin(Op::UGreaterThanEqual, *x, nv)?;
+                    oob = self.bin(Op::LogicalOr, oob, past)?;
+                }
+                let z = self.u(0);
+                for x in idx.iter_mut() {
+                    *x = self.sel(self.t.u32, oob, z, *x)?;
                 }
                 let c31 = self.u(31);
                 let hi = self.bin(Op::ShiftRightLogical, v, c31)?;
                 let culled = self.nz(hi)?;
+                let culled = self.bin(Op::LogicalOr, culled, oob)?;
                 let (v3, bt) = (self.t.v3u32, self.t.bool_);
                 return self.if_then(cond, |e| {
                     let iv = e.b.composite_construct(v3, None, idx).map_err(berr)?;

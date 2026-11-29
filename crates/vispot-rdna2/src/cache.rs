@@ -1,7 +1,8 @@
 //! Content-addressed SPIR-V cache (`<repo>/.cache/shaders/`).
 //!
 //! Key = shader HASH digest + [`crate::abi::TRANSLATOR_ABI`] + crate version +
-//! emit options, so any translator or option change invalidates entries.
+//! [`EMITTER_REVISION`] + emit options, so any translator or option change
+//! invalidates entries.
 //! Each entry is `<key>.spv` (little-endian words) plus `<key>.meta` (text,
 //! includes an FNV-1a checksum of the module). Both files are written to a
 //! temporary name in the same directory and atomically renamed; a reader
@@ -13,6 +14,12 @@ use crate::spirv::{EmitOptions, Emitted, IoVar, ModuleStage};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+/// Revision of the emitted code. Bump whenever the SPIR-V emitted for the
+/// same input changes (the binding contract, `TRANSLATOR_ABI`, may not).
+/// 1: exact LDS ranges, 64-bit scalar buffer ranges, mesh output counts,
+/// phase barriers and dispatch-scaled loop bound.
+pub const EMITTER_REVISION: u32 = 1;
 
 pub struct ShaderCache {
     dir: PathBuf,
@@ -59,7 +66,7 @@ impl ShaderCache {
             String::new()
         };
         format!(
-            "{h}-abi{TRANSLATOR_ABI}-v{}-ftz{}{rt}",
+            "{h}-abi{TRANSLATOR_ABI}-v{}-e{EMITTER_REVISION}-ftz{}{rt}",
             env!("CARGO_PKG_VERSION"),
             opts.ftz32 as u8
         )
