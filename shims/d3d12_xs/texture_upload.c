@@ -1411,6 +1411,25 @@ static BOOL inspect_subresource(const placed_texture *t, const texture_subresour
            watch_hit(t->watch, t->va + sub->offset, sub->size) : (t->scan_unwatched && scan_due(t)));
 }
 
+/* An unbound unit of t may have been written since the last submission: a
+ * write-watch hit on it, or (unwatched memory) its due scan, which is every
+ * submission for video planes. Unbound units are skipped by stage_texture, so
+ * without this check a unit left unbacked because its bytes were all zero
+ * (zero-content residency) only saw later plain CPU stores at the staggered
+ * re-check, VISPOT_TEX_RECHECK_EVERY (256) submissions later. Meanwhile it read
+ * as zero: a Bink chroma plane read as 0 instead of 128 turned the intro green
+ * (R and B lost, G + 135). */
+static BOOL rz_unbound_written(const placed_texture *t) {
+    for (UINT i = 0; i < t->count; i++) {
+        const texture_subresource *sub = &t->sub[i];
+        if ((!sub->rz_tiles && !sub->rz_packed) || rz_unit_bound(t, i)) continue;
+        if (t->watch && t->watch->valid ? watch_hit(t->watch, t->va + sub->offset, sub->size)
+                                        : t->scan_unwatched && scan_due(t))
+            return TRUE;
+    }
+    return FALSE;
+}
+
 static BOOL storage_overlaps(const placed_texture *t) {
     BOOL hit = FALSE;
     AcquireSRWLockShared(&io_lock);
@@ -1461,7 +1480,8 @@ static staging *stage_texture(placed_texture *t) {
             BOOL zero = !acc;
             if (zero != sub->rz_zero) {
                 sub->rz_zero = zero;
-                if (zero) t->rz_gone_check = TRUE;
+                /* Zero: release it. Nonzero again: cancel a pending release. */
+                t->rz_gone_check = TRUE;
             }
         }
         if (!sub->dirty && hash == sub->digest) continue;
@@ -2794,7 +2814,8 @@ void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT c
                 if (!(t->slot_refs > 0 || t->needed || t->pinned)) continue;
                 t->last_reach = rz_epoch;
                 BOOL all = t->pinned || !partial; /* GPU-written: backed in full */
-                if (!t->rz_full && (all || !t->rz_checked || t->rz_recheck || rz_stagger_due(t))) {
+                if (!t->rz_full &&
+                    (all || !t->rz_checked || t->rz_recheck || rz_stagger_due(t) || rz_unbound_written(t))) {
                     t->rz_recheck = FALSE;
                     int r = rz_bind_units(t, all);
                     t->rz_checked = rz_epoch;

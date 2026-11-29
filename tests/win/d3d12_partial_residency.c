@@ -8,6 +8,12 @@
  *  - committing and writing mip 0: the next submission backs it and uploads
  *    it exactly;
  *  - decommitting mip 0 again: its tiles are released, the rest stays exact.
+ * --video-plane (run with the default re-check stagger): a Bink-style
+ * single-mip R8 plane whose bytes start all zero (unbacked) is then written
+ * with plain CPU stores only (no XG call, no page mapping change), in
+ * unwatched and in write-watched memory. The very next submission must back
+ * and upload it; zeroed and written again, likewise. Before the fix it read
+ * zero for up to VISPOT_TEX_RECHECK_EVERY (256) submissions: the green intro.
  * Every byte is checked through GPU readback. */
 #define COBJMACROS
 #include <windows.h>
@@ -15,6 +21,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include "vs_xbox_list.h"
 
 #define CHECK(x) do { HRESULT hr = (x); if (FAILED(hr)) { \
@@ -103,7 +110,110 @@ static int verify(ID3D12Resource *image, UINT k, BYTE seed, BOOL zero, const cha
     return bad;
 }
 
-int main(void) {
+/* Reads the single-mip R8 texture back; every byte must equal want. */
+static int verify_r8(ID3D12Resource *image, UINT w, UINT h, BYTE want, const char *what) {
+    D3D12_RESOURCE_DESC d = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = w, .Height = h,
+        .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R8_UNORM, .SampleDesc.Count = 1};
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
+    UINT rows;
+    UINT64 row_bytes, total;
+    ID3D12Device_GetCopyableFootprints(dev, &d, 0, 1, 0, &fp, &rows, &row_bytes, &total);
+    D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC bd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = total, .Height = 1,
+        .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    ID3D12Resource *rb = NULL;
+    CHECK(ID3D12Device_CreateCommittedResource(dev, &heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                               NULL, &IID_ID3D12Resource, (void **)&rb));
+    D3D12_TEXTURE_COPY_LOCATION src = {.pResource = image, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION dst = {.pResource = rb, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                       .PlacedFootprint = fp};
+    ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &src, NULL);
+    if (submit()) return 1;
+    D3D12_RANGE all = {0, (SIZE_T)total}, none = {0, 0};
+    BYTE *p;
+    CHECK(ID3D12Resource_Map(rb, 0, &all, (void **)&p));
+    int bad = 0;
+    for (UINT y = 0; y < h && !bad; ++y)
+        for (UINT x = 0; x < w; ++x)
+            if (p[(SIZE_T)y * fp.Footprint.RowPitch + x] != want) {
+                printf("FAIL %s: row %u byte %u = %02x, expected %02x\n", what, y, x,
+                       p[(SIZE_T)y * fp.Footprint.RowPitch + x], want);
+                bad = 1;
+                break;
+            }
+    ID3D12Resource_Unmap(rb, 0, &none);
+    ID3D12Resource_Release(rb);
+    return bad;
+}
+
+/* --video-plane: see the header. hcpu/scpu: shader-visible and staging heaps. */
+static int video_plane_case(create_computer_fn layout, residency_fn residency, BYTE *hcpu, BYTE *scpu) {
+    enum { PW = 1024, PH = 512 }; /* 512 KiB: a reserved (residency-managed) image */
+    D3D12_RESOURCE_DESC pd = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = PW, .Height = PH,
+        .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R8_UNORM, .SampleDesc.Count = 1,
+        .Layout = 0x11a};
+    void *pc = NULL;
+    CHECK(layout(&pd, &pc));
+    UINT64 plen = ((size_fn)(*(void ***)pc)[3])(pc);
+    place_fn place = (place_fn)(*(void ***)dev)[133];
+    for (UINT watched = 0; watched < 2; watched++) {
+        const char *kind = watched ? "write-watched" : "unwatched";
+        BYTE *pmem = VirtualAlloc(NULL, plen, MEM_RESERVE | MEM_COMMIT | (watched ? MEM_WRITE_WATCH : 0),
+                                  PAGE_READWRITE);
+        REQUIRE(pmem);
+        ID3D12Resource *v = NULL;
+        CHECK(place(dev, (UINT64)(uintptr_t)pmem, &pd, D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource,
+                    (void **)&v));
+        uint64_t c[5];
+        if (residency(v, c) < 0) {
+            printf("SKIP reserved textures unavailable on this device\nPASS d3d12 video plane residency (skipped)\n");
+            exit(0);
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE s = {(SIZE_T)scpu + (2 + watched) * 32};
+        ID3D12Device_CreateShaderResourceView(dev, v, NULL, s);
+        memcpy(hcpu + (4 + watched) * 32, scpu + (2 + watched) * 32, 32);
+        D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            .Transition = {v, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE}};
+        ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);
+        if (idle(3)) return 1;
+        residency(v, c);
+        if (c[3]) {
+            printf("FAIL %s all-zero plane backed: %llu of %llu tiles\n", kind, (unsigned long long)c[3],
+                   (unsigned long long)c[4]);
+            return 1;
+        }
+        char what[96];
+        /* Bink decodes a frame: plain stores, nothing else. Neutral chroma. */
+        memset(pmem, 0x80, plen);
+        snprintf(what, sizeof what, "%s plane, next submission after its first frame", kind);
+        if (verify_r8(v, PW, PH, 0x80, what)) return 1;
+        /* A black frame (all zero) for a while: its tiles go. */
+        memset(pmem, 0, plen);
+        if (idle(8)) return 1;
+        residency(v, c);
+        if (c[3]) {
+            printf("FAIL %s zeroed plane kept %llu tiles\n", kind, (unsigned long long)c[3]);
+            return 1;
+        }
+        memset(pmem, 0x5a, plen);
+        snprintf(what, sizeof what, "%s plane, next submission after a black frame", kind);
+        if (verify_r8(v, PW, PH, 0x5a, what)) return 1;
+        /* Zero, then content again before the release completes. */
+        memset(pmem, 0, plen);
+        if (idle(1)) return 1;
+        memset(pmem, 0x33, plen);
+        snprintf(what, sizeof what, "%s plane, content right after a zero frame", kind);
+        if (verify_r8(v, PW, PH, 0x33, what)) return 1;
+        if (idle(8)) return 1;
+        snprintf(what, sizeof what, "%s plane, settled after a zero frame", kind);
+        if (verify_r8(v, PW, PH, 0x33, what)) return 1;
+    }
+    printf("PASS d3d12 video plane residency (zero plane unbacked; plain CPU writes backed and uploaded by the next "
+           "submission, unwatched and write-watched)\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
     vs_xbox_list = 1;
     HMODULE d3d = LoadLibraryA("d3d12_xs.dll"), xg = LoadLibraryA("xg_xs.dll");
     REQUIRE(d3d && xg);
@@ -164,12 +274,13 @@ int main(void) {
     /* Reach it: a view in a shader-visible slot. */
     D3D12_DESCRIPTOR_HEAP_DESC sv = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16,
                                      D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-    D3D12_DESCRIPTOR_HEAP_DESC cpu_only = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    D3D12_DESCRIPTOR_HEAP_DESC cpu_only = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
     ID3D12DescriptorHeap *heap = NULL, *staging = NULL;
     CHECK(ID3D12Device_CreateDescriptorHeap(dev, &sv, &IID_ID3D12DescriptorHeap, (void **)&heap));
     CHECK(ID3D12Device_CreateDescriptorHeap(dev, &cpu_only, &IID_ID3D12DescriptorHeap, (void **)&staging));
     BYTE *hcpu = (BYTE *)(uintptr_t)((rax_fn)(*(void ***)heap)[9])(heap);
     BYTE *scpu = (BYTE *)(uintptr_t)((rax_fn)(*(void ***)staging)[9])(staging);
+    if (argc > 1 && !strcmp(argv[1], "--video-plane")) return video_plane_case(layout, residency, hcpu, scpu);
     D3D12_CPU_DESCRIPTOR_HANDLE s0 = {(SIZE_T)scpu};
     ID3D12Device_CreateShaderResourceView(dev, t, NULL, s0);
     memcpy(hcpu + 2 * 32, scpu, 32);
