@@ -2493,6 +2493,7 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
     present_device_slots(vs_meta(dev)->slots);
     patch_backend_abi(real);
     mem_init(real);
+    title_install_sleep_hook();
     desc_init(real);
     vs_meta(dev)->slots[133] = (void *)dev_create_placed_resource_x; /* +0x428 */
     vs_meta(dev)->slots[14] = (void *)dev_create_descriptor_heap;    /* +0x70 */

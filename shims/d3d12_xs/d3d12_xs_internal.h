@@ -10,6 +10,12 @@ typedef struct {
 int abi_patch_object(void *obj, const abi_slot *slots, unsigned nslots, const char *what);
 void *abi_original(void **vtbl, unsigned slot);
 
+/* title_hooks.c: runtime calls that hold the title (pipeline compiles) do not
+ * tick its stall watchdog; see "Held calls". */
+void title_hold_begin(void);
+void title_hold_end(void);
+void title_install_sleep_hook(void);
+
 /* d3d12_xs.c: backend object behind an Xbox wrapper. */
 void *xobj_real(void *obj);
 

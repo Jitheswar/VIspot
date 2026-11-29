@@ -440,6 +440,7 @@ static int format_int_class(DXGI_FORMAT f) {
 /* Backend creation through the persistent pipeline cache: a stored blob is
  * passed as CachedPSO (dropped and recompiled if the backend rejects it);
  * slow compiles are stored for the next boot. */
+static _Thread_local int in_mesh_worker; /* background compile worker (not the title) */
 static HRESULT create_cached(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, BOOL mesh,
                              ID3D12PipelineState **out) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC g = *desc;
@@ -489,8 +490,10 @@ static HRESULT create_cached(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE
         pcache_reject(key, hr);
         t0 = GetTickCount64();
     }
+    if (!in_mesh_worker) title_hold_begin(); /* a synchronous create: the title waits for it */
     hr = mesh ? create_mesh_pipeline(device, &g, out)
               : ID3D12Device_CreateGraphicsPipelineState(device, &g, &IID_ID3D12PipelineState, (void **)out);
+    if (!in_mesh_worker) title_hold_end();
     if (SUCCEEDED(hr) && pcache_enabled()) pcache_store(key, *out, GetTickCount64() - t0);
     return hr;
 }
@@ -521,6 +524,7 @@ static volatile LONG mesh_q_len;
 static void mesh_job_run(mesh_job *j);
 static DWORD WINAPI mesh_worker(void *arg) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    in_mesh_worker = 1;
     for (;;) {
         EnterCriticalSection(&mesh_q_lock);
         while (!mesh_q_head) SleepConditionVariableCS(&mesh_q_cv, &mesh_q_lock, INFINITE);

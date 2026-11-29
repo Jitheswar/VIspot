@@ -18,6 +18,7 @@
 #include "vispot_shim.h"
 #include <d3d12.h>
 #include <psapi.h>
+#include <stdlib.h>
 #include "d3d12_xs_internal.h"
 
 static LPVOID (WINAPI *real_virtual_alloc)(LPVOID, SIZE_T, DWORD, DWORD);
@@ -58,7 +59,8 @@ static BOOL WINAPI hook_write_file(HANDLE file, LPCVOID buffer, DWORD size, LPDW
     return real_write_file(file, buffer, size, written, overlapped);
 }
 
-static const struct { const char *name; void *hook; } hooks[] = {
+typedef struct { const char *name; void *hook; } title_hook;
+static const title_hook hooks[] = {
     {"VirtualAlloc", (void *)hook_virtual_alloc},
     {"VirtualFree", (void *)hook_virtual_free},
     {"ReadFile", (void *)hook_read_file},
@@ -66,7 +68,7 @@ static const struct { const char *name; void *hook; } hooks[] = {
 };
 
 /* Points module's imports named in hooks[] at the wrappers; returns the count. */
-static UINT patch_module(HMODULE module) {
+static UINT patch_module(HMODULE module, const title_hook *hooks, UINT nhooks) {
     BYTE *base = (BYTE *)module;
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
@@ -82,7 +84,7 @@ static UINT patch_module(HMODULE module) {
         for (; names->u1.AddressOfData; names++, slots++) {
             if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
             const char *name = (const char *)((IMAGE_IMPORT_BY_NAME *)(base + names->u1.AddressOfData))->Name;
-            for (UINT h = 0; h < ARRAYSIZE(hooks); h++) {
+            for (UINT h = 0; h < nhooks; h++) {
                 if (strcmp(name, hooks[h].name)) continue;
                 DWORD old;
                 if (!VirtualProtect(&slots->u1.Function, sizeof slots->u1.Function, PAGE_READWRITE, &old)) break;
@@ -96,6 +98,31 @@ static UINT patch_module(HMODULE module) {
     return patched;
 }
 
+/* Patches hooks[] into the import tables of the title's own modules (the
+ * executable and DLLs from its directory); returns patched slots, *modules. */
+static UINT patch_title(const title_hook *hooks, UINT nhooks, UINT *modules_touched) {
+    *modules_touched = 0;
+    /* The title's directory: modules loaded from it are the title's own. */
+    WCHAR dir[MAX_PATH], path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, dir, MAX_PATH);
+    if (!n || n >= MAX_PATH) return 0;
+    while (n && dir[n - 1] != L'\\' && dir[n - 1] != L'/') n--;
+    dir[n] = 0;
+    HMODULE modules[512];
+    DWORD bytes = 0;
+    if (!K32EnumProcessModules(GetCurrentProcess(), modules, sizeof modules, &bytes)) return 0;
+    UINT count = bytes / sizeof modules[0], patched = 0, touched = 0;
+    for (UINT i = 0; i < count && i < ARRAYSIZE(modules); i++) {
+        DWORD m = GetModuleFileNameW(modules[i], path, MAX_PATH);
+        if (!m || m >= MAX_PATH || (modules[i] != GetModuleHandleW(NULL) && _wcsnicmp(path, dir, n))) continue;
+        UINT k = patch_module(modules[i], hooks, nhooks);
+        patched += k;
+        touched += k != 0;
+    }
+    *modules_touched = touched;
+    return patched;
+}
+
 void tex_install_title_hooks(void) {
     HMODULE kb = GetModuleHandleA("kernelbase.dll");
     real_virtual_alloc = (void *)GetProcAddress(kb, "VirtualAlloc");
@@ -103,23 +130,62 @@ void tex_install_title_hooks(void) {
     real_read_file = (void *)GetProcAddress(kb, "ReadFile");
     real_write_file = (void *)GetProcAddress(kb, "WriteFile");
     if (!real_virtual_alloc || !real_virtual_free || !real_read_file || !real_write_file) return;
-    /* The title's directory: modules loaded from it are the title's own. */
-    WCHAR dir[MAX_PATH], path[MAX_PATH];
-    DWORD n = GetModuleFileNameW(NULL, dir, MAX_PATH);
-    if (!n || n >= MAX_PATH) return;
-    while (n && dir[n - 1] != L'\\' && dir[n - 1] != L'/') n--;
-    dir[n] = 0;
-    HMODULE modules[512];
-    DWORD bytes = 0;
-    if (!K32EnumProcessModules(GetCurrentProcess(), modules, sizeof modules, &bytes)) return;
-    UINT count = bytes / sizeof modules[0], patched = 0, touched = 0;
-    for (UINT i = 0; i < count && i < ARRAYSIZE(modules); i++) {
-        DWORD m = GetModuleFileNameW(modules[i], path, MAX_PATH);
-        if (!m || m >= MAX_PATH || (modules[i] != GetModuleHandleW(NULL) && _wcsnicmp(path, dir, n))) continue;
-        UINT k = patch_module(modules[i]);
-        patched += k;
-        touched += k != 0;
-    }
+    UINT touched = 0, patched = patch_title(hooks, ARRAYSIZE(hooks), &touched);
     vs_log("d3d12_xs: reclaim: %u title imports (VirtualAlloc/VirtualFree/ReadFile/WriteFile) hooked in %u modules",
            patched, touched);
+}
+
+/* ---- Held calls and the title's stall watchdog ------------------------------
+ * A title thread ticks once a second with Sleep and ends the process after 30
+ * ticks without progress from the main thread (story-loading.md §6). When the
+ * title is held inside a runtime call that legitimately takes long (a backend
+ * pipeline compile: one FidelityFX module takes 41 s cold on this GPU, which
+ * the title waits for at world entry), that time is not the title's hang. So
+ * a title Sleep of 100 ms or more returns only once no runtime call has held
+ * the title for over 1 s. Honest: GPU hangs, deadlocks and waits elsewhere
+ * still count, and a held call older than VISPOT_SLEEP_HOLD_MAX_S (300) no
+ * longer extends anything, so a compile that never ends still trips the
+ * watchdog. VISPOT_SLEEP_HOLD=0 disables. */
+static volatile LONG holds;
+static volatile LONG64 hold_since;
+static volatile LONG64 held_sleeps, held_ms;
+void title_hold_begin(void) {
+    if (InterlockedIncrement(&holds) == 1) hold_since = (LONG64)GetTickCount64();
+}
+void title_hold_end(void) { InterlockedDecrement(&holds); }
+static VOID (WINAPI *real_sleep)(DWORD);
+static VOID WINAPI hook_sleep(DWORD ms) {
+    real_sleep(ms);
+    if (ms < 100 || !holds) return;
+    static uint64_t cap;
+    if (!cap) {
+        char v[12];
+        DWORD n = GetEnvironmentVariableA("VISPOT_SLEEP_HOLD_MAX_S", v, sizeof v);
+        cap = (uint64_t)(n && n < sizeof v ? atoi(v) : 300) * 1000;
+    }
+    uint64_t start = GetTickCount64();
+    while (holds) {
+        uint64_t age = GetTickCount64() - (uint64_t)hold_since;
+        if (age < 1000 || age > cap) break;
+        real_sleep(50);
+    }
+    uint64_t waited = GetTickCount64() - start;
+    if (waited >= 50) {
+        LONG64 k = InterlockedIncrement64(&held_sleeps);
+        InterlockedAdd64(&held_ms, (LONG64)waited);
+        if (vs_should_log((LONG)k))
+            vs_log("d3d12_xs: title sleep #%lld held %llu ms while a pipeline compile held the title (%lld ms total)",
+                   (long long)k, (unsigned long long)waited, (long long)held_ms);
+    }
+}
+void title_install_sleep_hook(void) {
+    char v[4];
+    DWORD n = GetEnvironmentVariableA("VISPOT_SLEEP_HOLD", v, sizeof v);
+    if (n == 1 && v[0] == '0') return;
+    real_sleep = (void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "Sleep");
+    if (!real_sleep) return;
+    static const title_hook sleep_hook[] = {{"Sleep", (void *)hook_sleep}};
+    UINT touched = 0, patched = patch_title(sleep_hook, 1, &touched);
+    vs_log("d3d12_xs: %u title Sleep imports hooked in %u modules (held pipeline compiles do not tick the stall "
+           "watchdog)", patched, touched);
 }
