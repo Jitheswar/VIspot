@@ -14,6 +14,7 @@
 #include <d3d12.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include "vs_xbox_list.h"
 
 #define CHECK(x) do { HRESULT hr = (x); if (FAILED(hr)) { \
@@ -177,6 +178,17 @@ int main(void) {
                        D3D12_RESOURCE_STATE_COPY_SOURCE}};
     ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &to_src);
     if (idle(2)) return 1;
+    char gate[8];
+    if (GetEnvironmentVariableA("VISPOT_TEX_VRAM_GATE_PCT", gate, sizeof gate) && atoi(gate) == 1) {
+        /* Admission gate at 1% of the budget: no tile pool may be created, so
+         * the texture stays unbacked (deferred) instead of spilling. */
+        if (residency(t, c) != 0 || c[3]) {
+            printf("FAIL gate: %llu tiles bound past the admission line\n", (unsigned long long)c[3]);
+            return 1;
+        }
+        printf("PASS d3d12 residency gate (no pool past the line; texture deferred)\n");
+        return 0;
+    }
     REQUIRE(residency(t, c) == 1);
     uint64_t total = c[4], partial = c[3];
     if (!(partial && partial + 15 <= total)) {
@@ -247,7 +259,47 @@ int main(void) {
     }
     REQUIRE(exact >= 1);
 
-    printf("PASS d3d12 partial residency (%llu of %llu tiles while mip 0 unmapped; bound, uploaded and released "
+    /* All-zero title bytes need no tiles; content arriving binds and uploads
+     * it exactly, and zeroing it again releases it. */
+    D3D12_RESOURCE_DESC zd = desc;
+    zd.MipLevels = 1;
+    void *zc = NULL;
+    CHECK(layout(&zd, &zc));
+    UINT64 zlen = ((size_fn)(*(void ***)zc)[3])(zc);
+    BYTE *zmem = VirtualAlloc(NULL, zlen, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+    REQUIRE(zmem);
+    ID3D12Resource *z = NULL;
+    CHECK(place(dev, (UINT64)(uintptr_t)zmem, &zd, D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource,
+                (void **)&z));
+    D3D12_CPU_DESCRIPTOR_HANDLE s1 = {(SIZE_T)scpu + 32};
+    ID3D12Device_CreateShaderResourceView(dev, z, NULL, s1);
+    memcpy(hcpu + 3 * 32, scpu + 32, 32);
+    D3D12_RESOURCE_BARRIER zsrc = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        .Transition = {z, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE}};
+    ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &zsrc);
+    if (idle(2)) return 1;
+    residency(z, c);
+    if (c[3]) {
+        printf("FAIL all-zero texture backed: %llu of %llu tiles\n", (unsigned long long)c[3], (unsigned long long)c[4]);
+        return 1;
+    }
+    if (verify(z, 0, 0, TRUE, "all-zero texture")) return 1;
+    fill(0, 0x77);
+    CHECK(((tile_fn)(*(void ***)zc)[8])(zc, zmem, 0, 0, linear, W * 4, W * 4 * H));
+    if (idle(2)) return 1;
+    REQUIRE(residency(z, c) == 1 && c[3] == c[4]);
+    if (verify(z, 0, 0x77, FALSE, "content after zero")) return 1;
+    memset(zmem, 0, zlen);
+    if (idle(6)) return 1;
+    residency(z, c);
+    if (c[3]) {
+        printf("FAIL zeroed texture kept %llu tiles\n", (unsigned long long)c[3]);
+        return 1;
+    }
+    if (verify(z, 0, 0, TRUE, "zeroed again")) return 1;
+
+    printf("PASS d3d12 partial residency (zero content unbacked, bound on write, released on zero; "
+           "%llu of %llu tiles while mip 0 unmapped; bound, uploaded and released "
            "with its pages; %llu superseded tiles released, %u other mips exact)\n", (unsigned long long)partial,
            (unsigned long long)total, (unsigned long long)superseded, exact);
     return 0;

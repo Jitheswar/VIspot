@@ -1096,6 +1096,27 @@ void mem_ledger_committed(void *obj_or_null, const D3D12_HEAP_PROPERTIES *hp, vo
     mem_ledger_add(res, kind, mem_resource_bytes(mem_device, res));
     ID3D12Resource_Release(res);
 }
+/* Device-local demand: VRAM in use plus device allocations the driver placed
+ * in system memory (system use minus host imports and host-visible heaps).
+ * Returns 0 if the budget is unavailable. */
+static IDXGIAdapter3 *budget_adapter(void);
+int mem_device_demand(uint64_t *demand, uint64_t *budget) {
+    IDXGIAdapter3 *adapter = budget_adapter();
+    DXGI_QUERY_VIDEO_MEMORY_INFO local = {0}, nonlocal = {0};
+    if (!adapter || FAILED(IDXGIAdapter3_QueryVideoMemoryInfo(adapter, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) ||
+        FAILED(IDXGIAdapter3_QueryVideoMemoryInfo(adapter, 0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal)) ||
+        !local.Budget)
+        return 0;
+    uint64_t pinned = 0;
+    AcquireSRWLockShared(&lock);
+    for (unsigned i = 0; i < nheaps; i++) pinned += heaps[i].size;
+    ReleaseSRWLockShared(&lock);
+    uint64_t host = (uint64_t)ledger_bytes[MEM_TITLE_HOST] + (uint64_t)ledger_bytes[MEM_STAGING];
+    uint64_t spill = nonlocal.CurrentUsage > pinned + host ? nonlocal.CurrentUsage - pinned - host : 0;
+    *demand = local.CurrentUsage + spill;
+    *budget = local.Budget;
+    return 1;
+}
 static void log_ledger(uint64_t vram, uint64_t sys, uint64_t imports) {
     char line[1024];
     int at = 0;

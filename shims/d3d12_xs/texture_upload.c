@@ -30,6 +30,7 @@ typedef struct {
     uint32_t rz_start, rz_tiles, rz_pool, rz_first;
     BOOL rz_bound, rz_packed;
     BOOL rz_super; /* a newer live texture occupies its mapped title pages */
+    BOOL rz_zero;  /* its title bytes were all zero at the last upload (bound units) */
     uint64_t rz_gone; /* epoch its title pages were first seen unmapped while bound (0: mapped) */
 } texture_subresource;
 
@@ -332,6 +333,12 @@ static HRESULT rz_queues(ID3D12Device *dev) {
     return hr;
 }
 
+static uint64_t rz_gate_hits, rz_deferred_units, rz_deferred_tiles;
+static int rz_gate_pct(void) {
+    static int v = -1;
+    if (v < 0) v = env_int("VISPOT_TEX_VRAM_GATE_PCT", 90); /* 0: no gate */
+    return v;
+}
 static BOOL rz_alloc_tiles(ID3D12Device *dev, UINT tiles, UINT *pool, UINT *first) {
     for (UINT i = 0; i < rz_npools; i++) {
         if (!rz_pools[i].heap || rz_pools[i].tiles - rz_pools[i].used < tiles) continue;
@@ -342,6 +349,16 @@ static BOOL rz_alloc_tiles(ID3D12Device *dev, UINT tiles, UINT *pool, UINT *firs
     while (slot < rz_npools && rz_pools[slot].heap) slot++;
     if (slot == RZ_MAX_POOLS) return FALSE;
     UINT size = tiles > RZ_POOL_TILES ? tiles : RZ_POOL_TILES;
+    /* Admission gate: never create a pool past the line. The NVIDIA Linux
+     * driver does not page device memory out gracefully: allocations past
+     * VRAM land in pinned system memory and then fail. Counts real device
+     * allocations (VRAM plus what already spilled), never free tiles. */
+    uint64_t demand, budget;
+    if (rz_gate_pct() && mem_device_demand(&demand, &budget) &&
+        demand + (uint64_t)size * RZ_TILE > budget / 100 * rz_gate_pct()) {
+        ++rz_gate_hits;
+        return FALSE;
+    }
     D3D12_HEAP_DESC hd = {.SizeInBytes = (UINT64)size * RZ_TILE, .Properties = {.Type = D3D12_HEAP_TYPE_DEFAULT},
         .Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
         .Flags = D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES};
@@ -468,6 +485,54 @@ static BOOL rz_unit_mapped(const placed_texture *t, UINT i) {
         if (t->sub[k].rz_packed && committed_bytes(t->va + t->sub[k].offset, t->sub[k].size)) return TRUE;
     return FALSE;
 }
+
+/* All-zero title bytes in [va, va + size) (unmapped ranges count as zero):
+ * such a unit needs no tiles, unbound tiles read as zero. Exact. */
+static uint64_t rz_zero_checks, rz_zero_bytes_read, rz_zero_skips;
+static BOOL range_is_zero(uintptr_t va, uint64_t size) {
+    static uint64_t buf[16384]; /* 128 KiB; caller holds upload_lock */
+    uintptr_t a = va, end = va + size;
+    while (a < end) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((void *)a, &mbi, sizeof mbi)) return FALSE;
+        uintptr_t hi = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        if (hi <= a) return FALSE;
+        if (hi > end) hi = end;
+        if (mbi.State == MEM_COMMIT)
+            for (uintptr_t p = a; p < hi;) {
+                SIZE_T n = hi - p < sizeof buf ? hi - p : sizeof buf;
+                if (!ReadProcessMemory(GetCurrentProcess(), (void *)p, buf, n, NULL)) return FALSE;
+                rz_zero_bytes_read += n;
+                uint64_t acc = 0;
+                SIZE_T w = n / 8;
+                for (SIZE_T k = 0; k < w; k++) acc |= buf[k];
+                for (SIZE_T k = w * 8; k < n; k++) acc |= ((const BYTE *)buf)[k];
+                if (acc) return FALSE;
+                p += n;
+            }
+        a = hi;
+    }
+    return TRUE;
+}
+static BOOL rz_zero_backing_on(void) {
+    static int on = -1;
+    if (on < 0) on = env_int("VISPOT_TEX_ZERO_UNBACKED", 1) != 0;
+    return on;
+}
+/* A unit is backed when its title span has committed pages, no newer
+ * texture occupies them, and its bytes are not all zero. */
+static BOOL rz_unit_wanted(const placed_texture *t, UINT i) {
+    if (!rz_unit_mapped(t, i)) return FALSE;
+    if (!rz_zero_backing_on()) return TRUE;
+    ++rz_zero_checks;
+    for (UINT k = i; k < t->count; k++) {
+        if (k != i && !(t->sub[i].rz_packed && t->sub[k].rz_packed)) continue;
+        if (!range_is_zero(t->va + t->sub[k].offset, t->sub[k].size)) return TRUE;
+        if (!t->sub[i].rz_packed) break;
+    }
+    ++rz_zero_skips;
+    return FALSE;
+}
 static void rz_mark_unit_dirty(placed_texture *t, UINT i) {
     for (UINT k = 0; k < t->count; k++)
         if (k == i || (t->sub[i].rz_packed && t->sub[k].rz_packed)) {
@@ -483,19 +548,23 @@ static void rz_update_state(placed_texture *t) {
 /* Binds t's unbound units (all of them, or those with title pages) on the
  * upload queue and marks them for a full upload from title memory. Returns
  * the units bound, -1 if tiles ran out. Caller holds upload_lock. */
+static uint64_t rz_want_tiles; /* deferred by the gate: eviction pressure for the next pass */
 static int rz_bind_units(placed_texture *t, BOOL all) {
     if (FAILED(rz_queues(t->device))) return -1;
-    int bound = 0;
+    int bound = 0, deferred = 0;
     for (UINT i = 0; i < t->count; i++) {
         texture_subresource *u = &t->sub[i];
         if (!u->rz_tiles || u->rz_bound) continue;
-        if (!all && !rz_unit_mapped(t, i)) continue;
+        if (!all && !rz_unit_wanted(t, i)) continue;
         /* A pending unbind of t is earlier on the same queue: the bind follows it. */
         UINT pool, first;
         if (!rz_alloc_tiles(t->device, u->rz_tiles, &pool, &first)) {
             ++rz_bind_failures;
-            rz_update_state(t);
-            return -1;
+            ++rz_deferred_units;
+            rz_deferred_tiles += u->rz_tiles;
+            rz_want_tiles += u->rz_tiles;
+            deferred++;
+            continue; /* retried next submission, after eviction */
         }
         D3D12_TILED_RESOURCE_COORDINATE at = {.Subresource = i};
         D3D12_TILE_REGION_SIZE size = {.NumTiles = u->rz_tiles};
@@ -508,6 +577,7 @@ static int rz_bind_units(placed_texture *t, BOOL all) {
         u->rz_first = first;
         u->rz_bound = TRUE;
         u->rz_gone = 0;
+        u->rz_zero = FALSE;
         t->tiles_bound += u->rz_tiles;
         rz_resident_tiles += u->rz_tiles;
         rz_mark_unit_dirty(t, i);
@@ -516,7 +586,8 @@ static int rz_bind_units(placed_texture *t, BOOL all) {
     }
     if (bound && !t->resident) ++rz_binds;
     rz_update_state(t);
-    return bound;
+    if (deferred) t->rz_recheck = TRUE;
+    return deferred && !bound ? -1 : bound;
 }
 
 /* Unbinds unit i on the upload queue; its tiles are free at once (any later
@@ -712,8 +783,8 @@ static BOOL rz_release_gone(placed_texture *t, uint64_t safe) {
     for (UINT i = 0; i < t->count; i++) {
         texture_subresource *u = &t->sub[i];
         if (!u->rz_tiles || !u->rz_bound) continue;
-        if (check) {
-            BOOL mapped = rz_unit_mapped(t, i);
+        if (check || u->rz_zero) {
+            BOOL mapped = rz_unit_mapped(t, i) && !u->rz_zero;
             if (mapped && u->rz_gone) { u->rz_gone = 0; t->rz_gone_n--; }
             else if (!mapped && !u->rz_gone) { u->rz_gone = rz_epoch; t->rz_gone_n++; }
         }
@@ -757,14 +828,16 @@ int mem_vram(uint64_t *usage, uint64_t *budget);
  * idle eviction is the default path. Caller holds upload_lock. */
 static void rz_evict_for_budget(void) {
     static uint64_t checked;
-    if (rz_epoch - checked < 16 || !rz_resident_tiles) return;
+    if ((rz_epoch - checked < 16 && !rz_want_tiles) || !rz_resident_tiles) return;
     checked = rz_epoch;
     static int after = -1;
     if (after < 0) after = env_int("VISPOT_TEX_EVICT_AFTER", 120);
     uint64_t usage = 0, budget = 0, over = 0;
     uint64_t headroom = (uint64_t)env_int("VISPOT_TEX_VRAM_HEADROOM_MIB", 512) << 20;
-    if (mem_vram(&usage, &budget) && budget && usage + headroom > budget)
+    if (mem_device_demand(&usage, &budget) && budget && usage + headroom > budget)
         over = (usage + headroom - budget + RZ_TILE - 1) / RZ_TILE;
+    if (rz_want_tiles > over) over = rz_want_tiles; /* the gate deferred binds: make room */
+    rz_want_tiles = 0;
     if (!over && !after) return;
     uint32_t n = 0;
     for (placed_texture *t = textures; t; t = t->next) n += t->reserved && t->resident;
@@ -1030,6 +1103,7 @@ static void notify_write(const void *address, uint64_t size, const VispotXGCompu
     for (placed_texture *t = textures; t; t = t->next) {
         if (t->inactive || begin >= t->va + t->size || end <= t->va) continue;
         t->last_change = submissions;
+        if (t->reserved) t->rz_recheck = TRUE; /* unbound (zero) units may have content now */
         if (computer && index < t->count && t->va + t->sub[index].offset == begin &&
             same_layout && same_layout(computer, t->computer)) {
             t->sub[index].dirty = t->sub[index].force = TRUE;
@@ -1377,6 +1451,19 @@ static staging *stage_texture(placed_texture *t) {
         if (!inspect_subresource(t, sub)) continue;
         if (t->reserved && !rz_unit_bound(t, i)) continue; /* uploaded in full when bound */
         uint64_t hash = digest(snapshot + sub->offset, sub->size);
+        if (t->reserved && sub->rz_tiles && !sub->rz_packed && rz_zero_backing_on()) {
+            /* Exact: a bound unit whose bytes are now all zero is released
+             * (unbacked tiles read zero); nonzero again clears it. */
+            const uint64_t *w = (const uint64_t *)(snapshot + sub->offset);
+            uint64_t acc = 0;
+            for (uint64_t k = 0; k < sub->size / 8; k++) acc |= w[k];
+            for (uint64_t k = sub->size / 8 * 8; k < sub->size; k++) acc |= snapshot[sub->offset + k];
+            BOOL zero = !acc;
+            if (zero != sub->rz_zero) {
+                sub->rz_zero = zero;
+                if (zero) t->rz_gone_check = TRUE;
+            }
+        }
         if (!sub->dirty && hash == sub->digest) continue;
         sub->dirty = TRUE;
         if (sub->split) continue;
@@ -2708,9 +2795,9 @@ void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT c
                 t->last_reach = rz_epoch;
                 BOOL all = t->pinned || !partial; /* GPU-written: backed in full */
                 if (!t->rz_full && (all || !t->rz_checked || t->rz_recheck || rz_stagger_due(t))) {
+                    t->rz_recheck = FALSE;
                     int r = rz_bind_units(t, all);
                     t->rz_checked = rz_epoch;
-                    t->rz_recheck = FALSE;
                     if (r > 0) bound = TRUE;
                     if (r < 0) continue; /* stays needed; retried next submission */
                 }
@@ -3005,13 +3092,16 @@ static void report_bindable(void) {
         vs_log("d3d12_xs: residency: reserved textures %llu (%.0f MiB if all bound), resident %.0f MiB in pools of "
                "%.0f MiB, pinned %llu, binds %llu, evictions %llu, bind failures %llu; units bound %llu, released "
                "(title unmapped or superseded) %llu; superseded units %llu (%.0f MiB; identical re-placements %llu); "
-               "map changes %llu (overflows %llu); partial snapshots %llu",
+               "map changes %llu (overflows %llu); partial snapshots %llu; zero units skipped %llu of %llu checks (%.0f MiB "
+               "read); gate: new pools refused %llu, units deferred %llu (%.0f MiB)",
                (unsigned long long)reserved, reserved_tiles / 16.0, rz_resident_tiles / 16.0, pool_tiles / 16.0,
                (unsigned long long)pinned, (unsigned long long)rz_binds, (unsigned long long)rz_evictions,
                (unsigned long long)rz_bind_failures, (unsigned long long)rz_unit_binds,
                (unsigned long long)rz_unit_releases, (unsigned long long)rz_super_units, rz_super_tiles / 16.0,
                (unsigned long long)rz_super_same, (unsigned long long)rz_change_ranges,
-               (unsigned long long)rz_change_overflows, (unsigned long long)partial_snapshots);
+               (unsigned long long)rz_change_overflows, (unsigned long long)partial_snapshots,
+               (unsigned long long)rz_zero_skips, (unsigned long long)rz_zero_checks, rz_zero_bytes_read / 1048576.0,
+               (unsigned long long)rz_gate_hits, (unsigned long long)rz_deferred_units, rz_deferred_tiles / 16.0);
         tex_unlock();
     }
     if (tex_residency_on()) report_reserved_mapping();
@@ -3026,7 +3116,7 @@ void tex_residency_brief(void) {
     uint64_t pool_tiles = 0;
     for (UINT i = 0; i < rz_npools; i++) pool_tiles += rz_pools[i].heap ? rz_pools[i].tiles : 0;
     vs_log("d3d12_xs: residency (10 s): resident %.0f MiB in pools of %.0f MiB, binds %llu, units bound %llu, "
-           "released %llu, evictions %llu, bind failures %llu; staging live %.0f MiB",
+           "released %llu, evictions %llu, deferred by gate %llu; staging live %.0f MiB",
            rz_resident_tiles / 16.0, pool_tiles / 16.0, (unsigned long long)rz_binds,
            (unsigned long long)rz_unit_binds, (unsigned long long)rz_unit_releases,
            (unsigned long long)rz_evictions, (unsigned long long)rz_bind_failures, staging_live / 1048576.0);

@@ -102,6 +102,7 @@ void mem_ledger_add(void *object, int kind, uint64_t bytes);
 uint64_t mem_resource_bytes(ID3D12Device *dev, ID3D12Resource *res);
 int mem_texture_kind(const D3D12_RESOURCE_DESC *d);
 void mem_ledger_committed(void *obj, const D3D12_HEAP_PROPERTIES *hp, void *out);
+int mem_device_demand(uint64_t *demand, uint64_t *budget);
 ID3D12Resource *mem_materialize_texture(void *device, uint64_t va, const D3D12_RESOURCE_DESC *desc);
 void desc_log_views_of(void *res);
 /* Xbox list WaitOnMemory (fence.c). */
