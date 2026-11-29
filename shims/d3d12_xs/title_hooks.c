@@ -141,15 +141,20 @@ void tex_install_title_hooks(void) {
  * title is held inside a runtime call that legitimately takes long (a backend
  * pipeline compile: one FidelityFX module takes 41 s cold on this GPU, which
  * the title waits for at world entry), that time is not the title's hang. So
- * a title Sleep of 1 s or more (the watchdog's tick; run g4 showed that also
+ * (also resource placement and creation, whose driver allocations stalled
+ * 20 s and more under host-memory pressure in run g5) a title Sleep of 1 s or more (the watchdog's tick; run g4 showed that also
  * holding shorter sleeps, e.g. the main thread's, stalls the title) returns
  * only once no runtime call has held the title for over 1 s. Background
  * compile workers never hold (title_hold_worker). Honest: GPU hangs, deadlocks and waits elsewhere
  * still count, and a held call older than VISPOT_SLEEP_HOLD_MAX_S (300) no
  * longer extends anything, so a compile that never ends still trips the
  * watchdog. VISPOT_SLEEP_HOLD=0 disables. */
+/* Open holds per thread (start time of the outermost one): the watchdog is
+ * held only while one single call has run for over 1 s, never because short
+ * calls on several threads overlap. */
+#define HOLD_SLOTS 64
+static struct { volatile LONG tid; volatile LONG64 since; } hold_slot[HOLD_SLOTS];
 static volatile LONG holds;
-static volatile LONG64 hold_since;
 static volatile LONG64 held_sleeps, held_ms;
 static DWORD worker_tls = TLS_OUT_OF_INDEXES;
 static BOOL CALLBACK worker_tls_init(INIT_ONCE *o, void *p, void **c) {
@@ -166,15 +171,36 @@ static BOOL on_worker(void) {
     return worker_tls != TLS_OUT_OF_INDEXES && TlsGetValue(worker_tls);
 }
 static _Thread_local int held_here; /* this thread's open holds (only non-workers count) */
+static _Thread_local int held_slot = -1;
 void title_hold_begin(void) {
     if (on_worker()) return;
-    held_here++;
-    if (InterlockedIncrement(&holds) == 1) hold_since = (LONG64)GetTickCount64();
+    if (held_here++) return; /* nested: the outermost call's start counts */
+    LONG tid = (LONG)GetCurrentThreadId();
+    for (int i = 0; i < HOLD_SLOTS; i++)
+        if (InterlockedCompareExchange(&hold_slot[i].tid, tid, 0) == 0) {
+            hold_slot[i].since = (LONG64)GetTickCount64();
+            held_slot = i;
+            InterlockedIncrement(&holds);
+            return;
+        }
 }
 void title_hold_end(void) {
-    if (!held_here) return;
-    held_here--;
-    InterlockedDecrement(&holds);
+    if (!held_here || --held_here) return;
+    if (held_slot >= 0) {
+        hold_slot[held_slot].since = 0;
+        InterlockedExchange(&hold_slot[held_slot].tid, 0);
+        held_slot = -1;
+        InterlockedDecrement(&holds);
+    }
+}
+/* Age of the oldest open hold (0 if none). */
+static uint64_t hold_age(void) {
+    uint64_t now = GetTickCount64(), age = 0;
+    for (int i = 0; i < HOLD_SLOTS; i++) {
+        uint64_t since = (uint64_t)hold_slot[i].since;
+        if (hold_slot[i].tid && since && now > since && now - since > age) age = now - since;
+    }
+    return age;
 }
 static VOID (WINAPI *real_sleep)(DWORD);
 static VOID WINAPI hook_sleep(DWORD ms) {
@@ -188,7 +214,7 @@ static VOID WINAPI hook_sleep(DWORD ms) {
     }
     uint64_t start = GetTickCount64();
     while (holds) {
-        uint64_t age = GetTickCount64() - (uint64_t)hold_since;
+        uint64_t age = hold_age();
         if (age < 1000 || age > cap) break;
         real_sleep(50);
     }

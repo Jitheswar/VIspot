@@ -664,6 +664,7 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
     mem_desc_to_desktop(&d);
     ID3D12Resource *res = NULL;
     HRESULT hr;
+    title_hold_begin(); /* driver allocations can stall under host-memory pressure */
     AcquireSRWLockExclusive(&lock);
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         heap_loc loc;
@@ -790,6 +791,7 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
     }
 out:
     ReleaseSRWLockExclusive(&lock);
+    title_hold_end();
     if (SUCCEEDED(hr)) {
         if (iid && !IsEqualGUID(iid, &IID_ID3D12Resource)) {
             void *q = NULL;
@@ -1013,7 +1015,9 @@ HRESULT WINAPI dev_create_committed_resource(void *obj, const D3D12_HEAP_PROPERT
     h.CreationNodeMask = h.VisibleNodeMask = 0;
     D3D12_RESOURCE_DESC d = *desc;
     mem_desc_to_desktop(&d);
+    title_hold_begin();
     HRESULT hr = ID3D12Device_CreateCommittedResource(real, &h, flags & 0xffff, &d, state, clear, iid, out);
+    title_hold_end();
     if (SUCCEEDED(hr) && out) mem_ledger_committed(obj, &h, *out);
     if (FAILED(hr))
         vs_log("d3d12_xs: CreateCommittedResource(dim=%d %llux%u fmt=%d layout=%#x flags=%#x) -> %#lx", desc->Dimension,
