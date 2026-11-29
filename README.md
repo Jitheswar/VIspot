@@ -1,0 +1,157 @@
+# VIspot
+
+VIspot runs an Xbox Series X|S game natively on Linux. The game is your own
+legally dumped copy of *Grand Theft Auto VI* (`game_scarlett_master.exe`, a
+Microsoft GDK title).
+
+The Xbox Series CPU is an ordinary x86-64 (AMD Zen 2) chip, so VIspot does not
+emulate a CPU. The game's code runs directly on your processor, and VIspot
+supplies everything around it that a PC doesn't have:
+
+- **Windows-style loading** through Wine, sandboxed and offline.
+- **Xbox system libraries** rewritten from scratch: memory, DirectStorage,
+  game runtime, input, audio.
+- **Graphics:** Xbox Direct3D 12 is translated to Vulkan through vkd3d-proton.
+- **Shaders:** the game's shaders ship as Xbox GPU machine code (AMD RDNA2).
+  VIspot translates them to Vulkan SPIR-V with its own translator,
+  `vispot-rdna2`.
+
+## Status
+
+**Not playable yet.** What works today, on the reference machine (RTX 3050 6 GB
+laptop GPU, 13th-gen Intel i5, 15 GB RAM, Series S profile at 1080p):
+
+| Stage | State |
+|---|---|
+| Boot, Rockstar intro, menus, legal screens | Working, 30 fps, correct picture. Some slow stretches in the intro (under investigation) |
+| Story loading | Gets through; earlier crashes and runaway RAM are fixed |
+| Open world | Reached. Then runs out of graphics memory after a minute or two (being fixed) |
+
+What's being worked on, and the measured results so far, is in
+[`analysis/`](analysis/); start with
+[`benchmarks.md`](analysis/benchmarks.md),
+[`story-loading.md`](analysis/story-loading.md) and
+[`texture-residency.md`](analysis/texture-residency.md).
+
+## Ground rules
+
+- **Your game folder is never written to.** It is mounted read-only. Nothing is
+  copied out of it, and archives are never unpacked.
+- **Completely offline.** The game runs with networking cut off, so it can
+  never contact Microsoft or game servers. Online features fail quietly.
+- **Everything stays inside this folder.** Wine prefix, shader caches, saves and
+  logs live in `.cache/`; build output goes in `target/`. Both are gitignored.
+- **No game data in git.** Screenshots, shader dumps and reference images stay
+  in the ignored folders.
+- **Quality first.** Performance work must not lower image quality. Anything
+  that would is opt-in and off by default.
+
+## Requirements
+
+- Linux with a Vulkan 1.3 GPU driver. Developed on NVIDIA; mesh shader support
+  (`VK_EXT_mesh_shader`) is needed.
+- Wine 11.20 (Staging), `bwrap` (bubblewrap), the DXVK `dxgi.dll`
+- MinGW-w64 (`x86_64-w64-mingw32-gcc`), the Rust toolchain (edition 2024),
+  `meson`/`ninja` for vkd3d-proton
+- Python 3 with `numpy` and `Pillow` (quality reports only)
+- Optional: a Wayland session; Hyprland gets automatic window placement
+
+## Setup
+
+1. Tell VIspot where the game is. Either set `VISPOT_GAME_DIR`, or create
+   `.vispot.local` in this folder (it's gitignored):
+
+   ```
+   VISPOT_GAME_DIR=/path/to/your/game
+   ```
+
+2. Build:
+
+   ```bash
+   cargo build --release           # Rust crates (CLI and shader translator)
+   scripts/build-vkd3d.sh          # pinned vkd3d-proton with VIspot's patch
+   shims/build.sh                  # Xbox system DLLs -> target/win64-dlls/
+   ```
+
+3. Check that the game executable is found and valid:
+
+   ```bash
+   cargo run -p vispot -- check
+   ```
+
+## Playing
+
+```bash
+scripts/run.sh
+```
+
+Started from a terminal, the game gets your input only. Controllers work
+through Wine's XInput. The keyboard acts as a gamepad:
+
+| Gamepad | Keys | Gamepad | Keys |
+|---|---|---|---|
+| Left stick | W A S D | Right stick | arrow keys |
+| A | Enter, Space | B | Esc |
+| X | E | Y | Y |
+| LB / RB | Q / R | LT / RT | Z / C |
+| View / Menu | Tab / Backspace | Stick clicks | Left Shift / V |
+| D-pad | 1 2 3 4 | | |
+
+There's no mouse support yet. To remap keys, see
+[`analysis/input.md`](analysis/input.md).
+
+Useful options:
+
+| Variable | Effect |
+|---|---|
+| `VISPOT_CONSOLE=s` / `x` | Series S profile, 1080p (default), or Series X, 4K |
+| `VISPOT_INPUT_SCRIPT=none` | Never inject scripted button presses |
+| `scripts/run.sh --timeout SECS` | Stop the game after SECS seconds |
+
+Logs go to the terminal; `vispot[...]` lines come from VIspot itself.
+
+## Testing
+
+```bash
+cargo test                 # translator and Rust unit tests
+tests/win/run.sh           # Windows-side tests under Wine (needs the GPU)
+```
+
+The full in-game check plays the game unattended. Scripted button presses get
+it through the menus, and it grades stability, memory, leaks, shaders, frame
+pacing and picture:
+
+```bash
+scripts/quality-run.sh NAME 1200 120   # 20-minute run, a screenshot every 2 minutes
+```
+
+The report is written to `target/quality/NAME/report.md`. Picture checks compare
+screenshots with known-good reference screens kept in `target/quality/golden/`.
+
+## Layout
+
+```
+crates/vispot         CLI: finds and checks the game, lists its imports
+crates/vispot-rdna2   Xbox GPU (RDNA2) machine code -> Vulkan SPIR-V translator
+shims/                Xbox system DLLs (one folder per DLL), built with MinGW
+  d3d12_xs            Xbox Direct3D 12 on top of vkd3d-proton
+  xmem, xg_xs         Xbox memory and texture layouts
+  xcrdapi             DirectStorage (asset streaming)
+  xgameruntime        GDK runtime: users, saves (in .cache/saves), offline stubs
+  gameinput, xapu, acphal, chad   input and audio
+  vispot_unix         small Linux-side helper loaded by Wine
+scripts/              launcher, test runs, quality reports, RE helpers
+tests/win/            Windows-side test programs
+third_party/          pinned upstream code and patches (vkd3d-proton, addrlib, opus)
+analysis/             findings, designs and benchmark results
+```
+
+`AGENTS.md` holds the full engineering rules and roadmap;
+`analysis/architecture.md` holds the design decisions.
+
+## Licensing
+
+VIspot's own code is MIT / Apache-2.0. Wine and vkd3d-proton are LGPL-2.1+ and
+are used as separate components; Mesa addrlib is MIT. No GPL emulator code
+(such as shadPS4) is copied into VIspot. Licensed Xbox SDK (GDKX) tools can be
+used locally if you have them. They are never committed.
