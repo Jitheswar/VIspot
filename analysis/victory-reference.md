@@ -1414,6 +1414,550 @@ and a few root causes, listed below.
 
 ---
 
+## P. victory-rhi (read 2026-11-29)
+
+`cyberclanker/victory-rhi`, **GPL-3.0** (`LICENSE` and the GitHub license
+field). Facts and mechanisms only, in our words; nothing copied. Pointers are
+`[P:file or commit]`. All addresses are RVAs in the retail
+`game_scarlett_master.exe`. **Build check:** all 29 byte-checked hook sites
+whose expected bytes are listed in `crates/victory-rhi/src/*.rs` match our
+dump at the same RVAs (compared in memory, nothing kept). So every address
+below applies to our build unchanged. Their build id is a BLAKE3 of the file
+(`b99f876b...`, `apps/victory/src/native_1440p.rs`).
+
+### P1. What it is
+
+- **Lineage.** It is not a GitHub fork. The default branch `gtx970` is
+  foxhound (`readmet3xt-lab/foxhound` `9f8838b`, our [4]) plus 22 commits.
+  Branch `main` is that foxhound base alone. Foxhound is a fork of
+  Marvisak/VIctory, so this is the same Windows-only D3D12 HLE layer (no
+  Wine, no Vulkan). Some early commits are ports from VIctory-NVIDIA's
+  `gtx970` branch: mesh emulation, the FSR stand-in, the visual-settings
+  override.
+- **Goal.** First, make foxhound run on a **GTX 970 (Maxwell, 4 GB,
+  ~3.3 GB budget), i7-4770, 16 GB RAM, Windows 10 22H2**. Then, from
+  2026-11-28, "move the boundary up": replace the title's renderer backend
+  one function at a time, so that the title's UMA habits are handled where
+  their purpose is known, not at the emulated D3D12.X/XMem level.
+  [P:README-GTX970-PLAN1-SMALL.md, README-GTX970-PLAN2-BIG.md,
+  docs/rhi-replacement-plan.md]
+- **Activity.** 24 commits in all (22 of its own), 2026-11-27 08:15 to
+  2026-11-29 05:48. The repo was created and pushed on 2026-11-29 (10
+  stars). Every commit carries an AI co-author line.
+- **Maturity.** Research stage. Two whole layers (descriptors, texture state
+  tracker) are replaced, and **both are off by default**. The unified-memory
+  steps (constant ring, creation, page release) are designed but **not
+  implemented**. The static map `docs/rhi-map.md` (six passes) is the main
+  output.
+- **Claimed results (GTX 970, Series S profile):**
+  - The opening's 3D world is reached at a median 3.5 fps over 900 s, with
+    1 pipeline refused [P:30438d1].
+  - With `VICTORY_RENDER_SCALE=0.5`, frames take a median 250 to 345 ms,
+    with stalls of 1 to 12 s.
+  - No gameplay or fps result is claimed for any RHI hook.
+
+### P2. Approach: where it intervenes
+
+- **Level: the title's own RAGE renderer backend.** Hooks go into title
+  functions, below the engine's passes and above D3D12.X. They do not touch
+  the IAT or vtables. The import table is 70 `jmp [rip]` thunks
+  (`0x5F3FCC0`..`0x5F3FFC0`), with no direct `call [IAT]` sites, and the
+  engine calls the D3D12.X vtables directly, with no wrapper classes.
+  [P:rhi-map §2]
+- **How they found the functions.** Static work in Python (`pefile` +
+  `capstone`; the scripts are kept outside the repo):
+  - raw `E8`/`E9` call scans;
+  - cross-references of RIP-relative globals;
+  - vtable slot offsets at calls through the device globals.
+
+  Two runtime checks back this up:
+  - a **call census** (`VICTORY_CALL_CENSUS`): stubbed copies of the device
+    and list vtables count calls by slot and by return address;
+  - an **allocation census** (`VICTORY_ALLOC_CENSUS`): every XMem
+    allocation is recorded with its decoded attributes, and
+    `QueryWorkingSetEx` gives residency.
+
+  [P:rhi-map §5, §9, census.rs, alloccensus.rs, ceac9c2, 40d914a]
+- **Hook mechanics.** Every site lists the bytes it expects, and the
+  installer runs after the image is mapped and before any title code runs.
+  If any site in a layer fails its check, nothing in that layer is patched;
+  if patching fails midway, the patched sites are restored. There are two
+  kinds of hook:
+  - *Replace:* the first 12 bytes become `mov rax, imm64; jmp rax` to an
+    `extern "win64"` function.
+  - *Wrap:* a trampoline runs the title's displaced prologue and then jumps
+    back. The prologues are listed by hand against a whitelist of forms, and
+    RIP-relative and relative jumps are re-encoded. Where fewer than 12
+    bytes can move, a 5-byte jump goes to a near island.
+
+  **Per-call cost** is one absolute indirect jump, plus a lock-free bit set
+  for a notifying wrap. No per-hook timing is published. The descriptor
+  flush alone was called 343,128 times in the opening, with the median frame
+  unchanged at 299 ms. [P:crates/victory-rhi/src/{lib.rs, tramp.rs},
+  b2831c7, d13968b, 104a260]
+- **Validation (new to us): shadow and check modes.**
+  - The title's function always runs. A Rust model runs on the same inputs.
+    The results, the written bytes (*snapshot shadowing*: the write set is
+    copied before the call) and the device/list calls each would make
+    (thread-local call logs) are compared.
+  - 52 functions were checked this way over about 185 million + 14 million
+    calls in the opening, with 0 mismatches.
+  - Offline, the models are also checked against vectors from an
+    interpreter that runs the title's own instructions (760 random cases,
+    0 differences; the vectors stay outside the repo).
+
+  [P:shadow.rs, snap.rs, batch{,2,3}.rs, 0a9afef, 104a260]
+- **Decompile/recompile?** Neither. The title is patched in memory with
+  byte-checked jumps. The replacements are hand-written Rust ports of
+  individual functions (for example `tracker_model.rs`), not decompiled
+  output.
+- **How allocation purpose is decided.** Not yet at the allocator. The
+  census only decodes XMem attributes (memory type, cache mode, page size,
+  allocator id, GPU access bits). The map shows that purpose is visible at
+  the backend's creation points (P4.2), but the "place GPU-only data in host
+  GPU memory" step was never built. [P:rhi-replacement-plan "Step 3"]
+
+### P3. Unified memory: what it does and what it learned
+
+- **The memory model is unchanged from foxhound/VIctory-NVIDIA** (F1): title
+  memory is host RAM, and textures and read buffers get host copies on the
+  card. The new parts are measurements, one replaced coherency mechanism, and
+  two failed experiments.
+- **Allocation census (GTX 970, in the world):**
+  - The title holds 7.8 GB live but only 1.5 GB resident.
+  - Pool views come to 8.4 GB (1.5 GB resident).
+  - GPU-flagged pools: 1.6 GB cached (0.9 GB resident) and 1.3 GB
+    write-combined (0.5 GB resident).
+  - About 3 GB of RAM is the title's; the rest of the 13.9 GB private is
+    the layer's: 1.65 GB of buffer windows, 1.9 GB of process heap, and
+    4.7 GB committed of write-combined shared buffers.
+
+  [P:ceac9c2, PLAN1 "What fills the memory"]
+- **Layer 1: page protection replaced by notifications, for descriptors
+  only.**
+  - Every title function that writes a 32-byte descriptor record calls a
+    lock-free notifier, which sets one bit per record (plus a summary bit
+    per 64 records). The heap sync reads those bits instead of
+    write-watching the heap pages.
+  - With `=1` the descriptor regions are **not write-watched at all**: in
+    the opening, 2,816 heap pages were no longer watched and 3,827 records
+    a frame were synced from notifications.
+  - **The ring part of the same heap keeps its write watch**, because
+    constants are written there by plain copies.
+
+  [P:b48a006, layer_descriptors.rs, descriptor/notify.rs]
+- **How they avoid "no-copy" mistakes: check mode, which is exactly our
+  standard.**
+  - `=check` keeps the write watch authoritative. Every record it finds
+    changed is judged against the notifications of that round and the one
+    before. Changes made through the layer's own device methods count as
+    known. Any other change is an *escaped writer*, which is printed and
+    counted.
+  - The first run found 13,738 unnotified records a frame. They came from
+    the free-list build and the renderer init, which write 327,000 records
+    once. After those two were wrapped: 2-3 records in 750 s, all the
+    layer's own tag.
+
+  [P:rhi-replacement-plan "First check run", f4ed802]
+- **Readback needs no fence-exact copy.**
+  - The title's GPU-to-CPU data are triple-buffered
+    "CpuReadBackShaderResourceBuffer" rings. Users include:
+    - cascade-shadow classification;
+    - puddle detection;
+    - the terrain virtual texture;
+    - the visibility buffer;
+    - coarse voxelization;
+    - lighting, imposters, weather, and lightning.
+  - The reader takes a slot only **three ticks of a frame counter after it
+    was written**, without a fence wait (two ticks with a context flag;
+    immediately for one-buffer "flag 8" rings).
+  - Static scans found no other CPU read of GPU data: no Map, no CPU read
+    of culling results, and no re-read of placed texels.
+
+  [P:rhi-map §7.2, §7.3, §8.5, §12.5]
+- **The CPU waits on the GPU once a frame.** The submitting thread waits
+  about 130 ms a frame for a "title memory read" settle (plan 2 change 4,
+  not done). Their guess is that it is a result-check read that the
+  previous frame's copy could answer. Not traced.
+- **Failed: wrapping title memory in place**
+  (`ID3D12Device3::OpenExistingHeapFromAddress`, standalone test on the
+  970).
+  - It works only over the base of a **whole committed region or whole
+    view**. A range inside a reservation, a partly committed region, or a
+    committed part of a `SEC_RESERVE` section returns `E_INVALIDARG`.
+  - The pages become pinned: decommit and `PAGE_NOACCESS` are refused.
+  - Shader reads ran at **3.1 GB/s**, against 12.4 GB/s from an upload heap
+    and about 102 GB/s from VRAM.
+  - Dropped for title memory. [P:PLAN2 "Result of the test program",
+    2c79c40]
+- **Failed: shrinking the title's pools.** The pool budget table at
+  `0x6186250` has two rows (Series S, then X): a total plus nine pool
+  sizes.
+  - Pools 0-5 are committed up front in 2 MiB pages; 6-8 are only
+    recorded.
+  - Scaling them to 4 or 6 GiB stopped the title in 10-31 s on its own
+    `int3` at `0x22106E0`, called from its out-of-memory path `0x2219650`.
+  - Their conclusion: "the pools have no slack". The pools cost RAM only
+    where touched anyway. [P:PLAN2 "Tried and dropped", 95ea106]
+- **Other results on 4 GB / 16 GB (GTX 970):**
+  - *Half-size textures* (drop mip 0 under pressure): 38 % more textures
+    fit in the same 787 MB, but frame time did not improve and stalls
+    looked worse. The stalls follow RAM paging, not textures.
+  - *Render-target reserve as a third of the budget:* right, but frees
+    nothing by itself.
+  - *Smaller idle pools under 24 GB:* resident RAM 9.97 to 6.39 GB, frame
+    time unchanged.
+  - *FSR 4 replaced by a bilinear stretch:* card time 317 to ~200 ms. Its
+    INT8 network costs ~200 ms on a GPU without DP4A.
+  - *Render scale 0.5:* 304 to 252 ms, and the card time barely moved.
+  - *Removing every full barrier* (measurement only): no change.
+
+  [P:PLAN1, ee65aa8, ec60778, 3120ca7, 1615746]
+
+### P4. Title functions and structures they document (our build)
+
+These are roles only, in our words. The full tables are in their
+`docs/rhi-map.md` (sections 2-12); read it there rather than here. "(G)"
+marks their own guesses.
+
+**P4.1 Device, globals and the memory map**
+
+- The device is created once in the renderer's init `0x2478440`. The call
+  at `0x24785B7` stores it at `0x75DF048`; copies are kept at `0x75DEFF8`
+  to `0x75DF040` and `0x8759D00`.
+- Start-up chain: `0x22406F0` → `0x43A4900` → `0x5804360` → `0x19F4DF0` →
+  `0x2478440`. The shutdown is `0x248B570`.
+- Xbox-only device slots used:
+  - `0x428`: a resource at a given GPU VA (every buffer and texture);
+  - `0x250`: a heap over memory;
+  - `0x230`: placed SRV;
+  - `0x248`: CreateCommandListX.
+- **CPU→GPU VA remap:** a single range (CPU base `0x9E1DAC0`, size
+  `0x9E1DAC8`, GPU base `0x9E1DAD0`), written once in the pool setup
+  `0x1E6C110`. The rule is gpu = cpu − base + gpu base inside the range,
+  and the same address outside it. It is applied before slot `0x428`.
+- **Pools:**
+  - `0x1E6C110` (from `0x5C4CEB0` ← `0x19F4DF0`): XMemVirtualAlloc, then
+    AllocatePhysical, then MapPhysical, then device `0x250`.
+  - `0x1E1CF60` sets up the budgeted pools from the table `0x6186250` and
+    calls `D3D12ConfigureVirtualMemoryX`.
+  - Other memory users: `0x2473090`, `0x2474660` (maps physical pages),
+    `0x2215FD0` (working set, transfer), `0x2474500` (XMemAlloc), and the
+    scatter maps `0xB18DC0` and `0xF2C470`.
+
+**P4.2 Allocation and creation: the informed-placement choke points**
+
+- **GPU memory allocator `0x2474690`**, with 3 call sites (the buffer
+  creator once, the texture creator twice).
+  - Two 2-bit fields decoded from its flags choose the heap of the title's
+    general allocator `0x4FAC3C0`, through `0x221AD20` or `0x24746D0` and
+    the heap picker `0x4FC99C0`. One bit rounds size and alignment up to
+    128.
+  - **This is the narrowest point where every GPU buffer and texture
+    passes with its size and flags.**
+- **Buffer creator `0x6DC20`** (one caller, `0x4EC54F0`). Fields of the
+  buffer object:
+
+  | Offset | Meaning |
+  |---|---|
+  | `+8` | size |
+  | byte `+0x10` | allocation bits |
+  | word `+0xE` | usage (bit 2 = CBV) |
+  | `+0x18` | CPU address |
+  | `+0x20` | resource |
+  | `+0x38` | GPU address or CBV handle |
+
+  It allocates through `0x2474690`, unless the init struct supplies memory,
+  then copies the initial data and calls device `0x428`.
+- **Texture creator `0x193DE10`** (callers `0x131A270`, `0x325090`,
+  `0x34BEB0`). It picks the layout with `XGSuggestSwizzleMode` (through
+  `0x4ECC940`), gets size and alignment from `0x51FBDD0`, and memory from
+  `0x2474690`. Then one of three things happens:
+  - the CPU swizzle `0x16F7100` (XGCreateTextureComputer, mip by mip);
+  - a committed path at `0x193E1B4`;
+  - a **pre-tiled in-place path** (`[tex+0x44] & 0x10`, branch at
+    `0x193DF59`), which only computes the layout and calls device `0x428`
+    over memory it is given.
+- **Streamed textures are created over the pages they were loaded into.**
+  - The streamed constructor `0x325090` (callers `0x51E4180`, `0x325060`)
+    may lower the mip count until the texture fits, then calls `0x193DE10`
+    in place.
+  - DirectStorage is a plain file device (`0x28C9460`; reads `0x28C8BE0`
+    and `0x28C9CD0`; factory at `[0x78F5E78]`, made in `0x1D8E4D0`).
+  - The CPU swizzle is used only for linear sources: water and river
+    reflections and "DownloadedTexture" (`0x979C40`), and `0x3441F0`.
+- **Texture memory ownership.** Bit 4 of `[tex+0x10]` means "owns its
+  memory". A placed (streamed) texture frees only its resource and its SRV
+  slot, because its pages belong to the streaming pool, which reuses them
+  at once.
+  - Destructors: `0x4FB0460` and `0x34BEB0`.
+  - Owned memory is freed through `0x1086B0` (nothing if it is in the
+    ring), then `0x2472EF0` / `0xBFAE70`.
+  - The pool's own allocate and free functions were not found.
+- **Graphics pipelines:**
+  - `0xB5A5D0` looks them up (a CityHash64 key in the map `0x75D5B20`).
+  - On a miss, the compile runs on a job or inline in `0x2479760`. That path
+    tries the title's pipeline cache first (`[0x75DDB90]`,
+    ".d3d12PipelineCache"), then calls device `0x2B0` (a stream PSO).
+  - Compute pipelines: `0xF9F650` and `0x247FD30` (a library first, via
+    device `0x218`).
+  - Root signatures are made by `0xFA09F0`, 106 at run time.
+
+**P4.3 Descriptors (layer 1's ground truth)**
+
+- **Main CBV/SRV/UAV heap object `0x75E7378`.**
+  - Built through `0x5CABB00` over title-reserved memory `[0x75DF188]`.
+  - Its fields hold the CPU start and end, the stride, and the GPU minus CPU
+    delta (`[0x75E73B0]`).
+- **The heap spans three regions:**
+  - A (descriptors);
+  - B (more descriptors);
+  - the **constant ring C**.
+
+  So ring pointer + delta is a shader-visible address, used for descriptor
+  tables, root CBVs and root SRVs.
+- **Other heap objects:**
+
+  | Object | Heap |
+  |---|---|
+  | `0x75E73C0` | visible samplers |
+  | `0x75E7408` | staging samplers |
+  | `0x75E7450` | RTV, 4,096 entries |
+  | `0x75E7498` | DSV, 2,048 entries |
+
+  The increment is `[0x75E7000]` (32). The staging-to-visible sampler
+  distance is `[0x75E7010]`.
+- **Free lists.** A free slot's first dword is the next index. The head is
+  index | tag << 32; only a push advances the tag. They are lock-free and
+  can run on any thread.
+  - Main list: pop `0x55AC240` (stub `0x6DE60`, 28 sites); push `0x4FB0580`
+    (thunks `0x4FB0570`, `0x108670`); built by `0x555E340`; globals
+    `0x75E74E0`..`F0`.
+  - RTV: pop `0x2474350`, push `0x47C960`.
+  - DSV: pop `0x24743C0`, push `0x56C2F20`.
+- **Creation wrappers:**
+
+  | Address | Creates |
+  |---|---|
+  | `0x164EE0` | SRV |
+  | `0x4ECC800` | texture SRV, via slot `0x230` |
+  | `0x16475F0` | UAV |
+  | `0xCC2960` | RTV |
+  | `0x14A6940` | DSV |
+  | `0x12B9800` | sampler |
+
+  The flush `0x4ECC830` runs after a write: a `clwb` for CBV/SRV/UAV, and
+  CopyDescriptorsSimple for samplers.
+- **Writers that bypass the wrappers:**
+  - placed buffer SRVs `0x4D9DCE0` and `0x4E32500` (**the per-frame churn:
+    about 2,600 a frame**);
+  - ring SRV `0x4D9F200`;
+  - CBV records `0x4DA8E70` and `0x4E6D0A0`;
+  - ring CBVs `0x4D9F510` and `0x4EECCB0`;
+  - table copies `0x4FD2B50`, `0x4FD2BF0`, `0x4FD2C60` and `0x555EB70`,
+    plus the scratch SRV copy `0x4E31BB0`;
+  - ring-table fills `0x4D9EFC0` and `0x4EEC8D0` (ymm copies, always raw).
+- **The `[device+0x18]` byte.** When it is non-zero, copies go through
+  CopyDescriptorsSimple. When it is zero, raw 16-byte CBVs and xmm copies
+  are written instead.
+- **The title never turns a handle into a bindless index at run time**:
+  everything goes through tables. The only CPU reads of descriptor memory
+  that are not 32-byte copies are the free lists' next-index loads.
+- **Census, per frame:**
+  - about 4,300 placed SRVs, 2,100 CBVs and 3,700 descriptor copies are
+    created **again every frame**;
+  - 1,396 direct Dispatch calls (reached by tail jumps from `0x56A20` and
+    `0x13E340`);
+  - 2,124 ExecuteIndirect calls.
+
+  [P:rhi-map §6.1, §9, §10, §11.1, §12.1]
+
+**P4.4 The constant ring (the main CPU→GPU stream)**
+
+- **Layout.** It is carved in `0x1E86440` (sized by `0x5C5FF00`) from one
+  XMemVirtualAlloc that holds, in order: region A, region B, the ring, and
+  two more regions (`[0x75DF148]`, `[0x75DF150]`). The default is 32 blocks
+  of 256 KiB = 8 MiB.
+- **Globals:**
+
+  | Global | Role |
+  |---|---|
+  | `[0x75DF140]` | CPU base |
+  | `[0x75DF138]` | GPU base |
+  | `[0x75DF1B8]` | block base, set by `0x247AC20` |
+  | `[0x75DF1C0]` | node table, 0x58-byte nodes |
+  | `[0x75DF108]` | a buffer resource over the ring and the two regions after it |
+
+- **Allocation:**
+  - Contexts take whole blocks (`0x5C280` / `0x4E9B480`) and bump down
+    within them (`0x4D9D990`). The allocators are `0x4D9F3E0` (graphics)
+    and `0x4E32420` (compute).
+  - The slow path `0x49B0` uses a shared pressure word `[ctx+0x12198]` with
+    a cross-thread handshake. Who sets its bit 25 was not found.
+  - A block is recycled once its fence token has passed (`0x4DAD000`,
+    which never blocks).
+- **What lives in it:**
+  - per-draw constants (`0x378C0` via the thunk `0x4E3D460`, 199-271
+    sites; compute `0x4C100`);
+  - per-draw descriptor tables;
+  - root-SRV structured data (`0x517A290`, 70-81 callers);
+  - indirect argument records;
+  - texture-copy staging (`0x4F4210`).
+- **Every function that depends on the ring's base or delta is listed** in
+  their §7.4 and §11.2.
+- **Their relocation design (not built):**
+  - set the CPU base to host upload memory and the GPU base to its address;
+  - keep the delta consistent;
+  - patch the copies (`[0x75DF0E8]`, `[0x75DF120]`, `ctx+0x126B8`/`0x126D0`).
+- **Blockers they list:**
+  - descriptor tables live in the ring;
+  - the inline root arguments carry 32-bit addresses;
+  - the ring's resource also spans the two later regions;
+  - the ring must never be written by shaders.
+- **Measured cost today:** 120-170 ms a frame of waits in foxhound, because
+  the ring sits in a 174 MB heap the layer treats as shader-writable.
+
+**P4.5 Recording, threads, barriers**
+
+- **Per-context object.** The main list is at `[ctx+0x127C8]`, made lazily
+  by `0x188430`. The compute list is at `[ctx+0x12348]`, made by
+  `0x2474A90`. The dirty bits are at `+0x20`.
+- **Flushes and draws:**
+  - graphics draw-state flush: `0x32520` (6 KB);
+  - root-argument flush: `0x32130`;
+  - compute flushes: `0x248C2A0` and `0x248C6B0`;
+  - draws: `0x248CE00`, `0x248D000`, `0x248D1B0`, `0x248D350` and
+    `0x248D500`;
+  - indirect dispatch: `0x248CA90` (111 callers);
+  - mesh dispatch: `0x248CD20`.
+- **ExecuteIndirect signatures:**
+
+  | Global | Kind | Stride |
+  |---|---|---|
+  | `0x75E75D8` | DRAW | 16 |
+  | `0x75E75E0` | DRAW_INDEXED | 20 |
+  | `0x75E75E8` | Xbox mesh, argument type `0x69` | 12 |
+  | `0x75E75F0` | DISPATCH | 12 |
+  | `0x75E75F8` | standard DISPATCH_MESH | 12 |
+
+- **Queues and threads:**
+  - One DIRECT queue (`0x8759FF8`); no async compute, no copy queue.
+  - Five "Subrender" workers (entry `0x43C4140`) each own a 0x47AC0-byte
+    context in TLS.
+  - The submit thread is `0x2481E90`.
+  - Closed lists are queued by `0x2A42D0`.
+- **Texture state tracker `0x4DBCE00`** (640 callers). Per-texture records
+  live at `[0xA943AC0][id−1]` (the id is `word[tex+0x12]`), with a {state,
+  epoch} column per context. The resolver at list close puts a fix-up list
+  on the default context `0x75DEFE8`, in front of the list it fixes.
+- **Inline packets.** The packet formats and the list's flag bytes are
+  documented in §8.1.
+  - They note that the root-header tables start at `list+0x144`/`+0x344`,
+    and that the pipeline copy ends at `+0x564`.
+  - **A comment in our `d3d12_xs.c` already names `+0x344` and `~+0x564`.**
+- **Free per-draw hook point.** The pre-draw callback at `ctx+0x122C0`/`C8`
+  is empty in normal runs.
+- **Per-pass control.** The phase setter is `0x369A50` (60 sites). Phases
+  62-80 are the main scene, under `0x15B4AB0`.
+
+**P4.6 Other title addresses**
+
+- Visual-settings `GetFloat`: `0x501ACA0`.
+- Hang watchdog quit flag: they poke `0x71B6330` = 1. **This differs from
+  VIctory-NVIDIA's bit 0 at `0x71B6340`** (F4). It is unresolved which one
+  is the flag; both writers check the bytes first.
+- Pool table: `0x6186250`. Out-of-memory `int3`: `0x22106E0`, reached from
+  `0x2219650`.
+
+### P5. Measured results and known problems
+
+- **Layer 1 (descriptors)** works and is checked:
+  - 11 functions replaced and 14 wrapped;
+  - 449 changes a frame, all notified;
+  - no faults, and the picture is as before.
+
+  But **no frame-time gain is published**: the plan expected about 20 ms a
+  frame of CPU from no longer scanning heap pages. It stays off by default.
+  [P:b48a006, f4ed802]
+- **Layer 2 (texture state tracker):**
+  - 7.1 million calls, 0 mismatches;
+  - 16,134 calls (0.4 %) not judged, because the model wrote outside the
+    planned write set.
+
+  With it on, the title's white flash at a bright cut lasts about 430
+  frames instead of one. So it is **off, cause unknown**. [P:974deee]
+- **Shadowing must run before the list calls are deferred.** It was invalid
+  with list translation moved to the layer's threads
+  (`VICTORY_THIN=1`), so all list-driving models looked wrong. [P:0a9afef]
+- **The process heap census costs about 30 % in frame time** (451 against
+  345 ms), so it is for diagnostics only. [P:ee65aa8]
+- **Open, by their own account:**
+  - who sets the ring's pressure bit;
+  - where the readback rings are read (`0x5121690`);
+  - the streaming pool's allocate, free and reuse functions;
+  - which threads pop and push descriptors.
+
+### P6. Applicable to VIspot (ranked against our strategy)
+
+1. **Allocator choke points for informed placement (the main payoff).**
+   - Every GPU buffer and texture passes `0x2474690`, which sees size and
+     the flags that pick the heap, with only 3 call sites. The callers'
+     objects show the purpose:
+     - `0x6DC20`: the buffer's usage word and CPU address;
+     - `0x193DE10`: the texture's pre-tiled bit and ownership bit.
+   - Streamed textures are created **in place over loaded pages**, with no
+     CPU re-read found. Dynamic and procedural ones go through the CPU
+     swizzle `0x16F7100`.
+   - **Next step for us:** a byte-checked wrap of `0x2474690`, or of its
+     two callers, that only *records* (purpose, size, address) into our
+     allocation map. Then measure which classes the CPU really touches,
+     before moving anything. Call counts are creation-rate only, so the
+     hook cost is negligible.
+2. **The constant ring is the per-frame CPU-written stream to put in
+   ReBAR.**
+   - It is 8 MiB (32 × 256 KiB) inside the main descriptor heap, with one
+     CPU→GPU delta. Its globals and every user are listed (P4.4).
+   - It must be **split from descriptor regions A/B**: their layer 1 splits
+     the heap at `[0x75DF188] + [0x75DF190]`.
+   - Relocating it to host-visible device memory removes a copy and a
+     shader-writable-heap wait (120-170 ms a frame in foxhound).
+   - Its blockers are concrete: 32-bit inline table addresses, descriptor
+     tables inside it, and a resource that spans two later regions.
+   - Measure our ring traffic first (bytes a frame, faults on its pages).
+3. **Descriptor-writer notifications instead of `GetWriteWatch` on our
+   title heaps** (`shims/d3d12_xs/descriptors.c` write-watches and
+   rescans). The writer list is complete and validated by check mode.
+   About 6,400 views are created again every frame (plus 3,700 copies): placed buffer SRVs
+   `0x4D9DCE0`/`0x4E32500`, CBVs and copies. Adopt it only with our own
+   check mode (watch authoritative, count escaped writers), and keep the
+   watch on the ring part. The gain is unmeasured even there: measure our
+   rescan cost per frame first.
+4. **Readback rings tolerate three frames of latency, without a fence.**
+   Download-on-fault can be deferred or batched for those buffers (find
+   their objects through `0x1ADC2C0` / the factory `0x1D40F90`). This also
+   bears on our CPU-waits-on-GPU settles: their 130 ms a frame
+   "title memory read" wait (P3) is likely one of these.
+5. **Do not wrap title memory as a GPU heap in place.** On Windows it
+   works only for whole committed views, pins the pages, and reads at
+   3.1 GB/s. The Linux analogue (`VK_EXT_external_memory_host` over title
+   pages) is likely to share the "whole aligned region, pinned, slow over
+   PCIe" limits, so test before designing around it.
+6. **Do not shrink the title's pool budgets** (`0x6186250`): the title
+   breaks at `0x22106E0` within seconds. The pools cost only touched
+   pages anyway.
+7. **Method worth copying in our own code:** byte-checked sites with an
+   all-or-nothing install, a shadow/check mode for each replaced function,
+   and a call census by (slot, return address). These are what "only hooks
+   with a measured win" needs. Implement them clean-room (C or Rust in
+   `d3d12_xs`).
+8. **Low priority:**
+   - On low-VRAM PCs, the FSR 4 INT8 network costs ~200 ms without DP4A
+     (not our 3050).
+   - Half-size textures and the render-target reserve fixes did not help
+     where RAM paging dominated.
+
+---
+
 ## Sources
 
 Reference HEADs read on 2026-11-27, with depth-1 clones and full history for
@@ -1490,6 +2034,21 @@ Reference HEADs read on 2026-11-27, with depth-1 clones and full history for
   Paths: `README.md`, `docs/comparative-performance-hypotheses.md`,
   `crates/victory-gpu/src/watch.rs`. Commits: `c931d12`, `bd33acc`,
   `a13a719`, `911267c`, `1ca533d`, `6f99f75`.
+
+- **[P]** `cyberclanker/victory-rhi` @ `974deee3e` (branch `gtx970`,
+  2026-11-29; `main` = foxhound `9f8838b`). GPL-3.0. Read with all 22
+  commits since `9f8838b`: `30438d1`, `3120ca7`, `1615746`, `c4dc198`,
+  `ec60778`, `2c79c40`, `ee65aa8`, `95ea106`, `ceac9c2`, `5cab2c1`,
+  `b2831c7`, `4466ab7`, `f600fc9`, `d13968b`, `40d914a`, `104a260`,
+  `0a9afef`, `c81cecd`, `d2064f6`, `b48a006`, `f4ed802`, `974deee`. Paths:
+  `docs/{rhi-map.md, rhi-replacement-plan.md}`,
+  `README-GTX970-PLAN1-SMALL.md`, `README-GTX970-PLAN2-BIG.md`,
+  `crates/victory-rhi/{README.md, src/lib.rs, src/descriptor_flush.rs}`,
+  `crates/victory-gpu/src/{census.rs, alloccensus.rs}`,
+  `crates/victory-hle/src/modules/xmem.rs`,
+  `crates/victory-loader/src/prepare.rs`,
+  `apps/victory/src/native_1440p.rs`. The hook sites' expected bytes were
+  compared in memory with our dump (29/29 match) and not kept.
 
 Nothing was copied from these repositories. The clones were removed after
 reading.
