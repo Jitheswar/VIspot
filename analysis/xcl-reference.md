@@ -531,10 +531,349 @@ between VIspot and what made their boots progress:
 
 ---
 
+## Updates since 753e8b1 (read 2026-11-29)
+
+The range `753e8b1a2568..d8bd9a382` has 927 commits (763 without merges, 19
+of those triage scripts). Many were written on side branches days before
+the merge, so their dates go back to 2026-11-23. Each line says what changed,
+how, and the commit. Most of the work is lock splitting, telemetry and exact
+pipeline-generation bookkeeping. None of that is listed. The README still
+gives **~5 fps in the world** on an RTX 5090. Even with the switches below,
+XCL's own runs stay **over the video memory budget** in the world (for
+example 3.1 GB over on a 16 GB card, `24fdb7b9`). XCL has not solved the
+memory problem; it has only made it smaller.
+
+Background for the memory lines. XCL also keeps every CPU-written texture
+twice: once in title memory and once as a PC texture. Each placed texture is
+a reserved resource. Its 64 KiB tiles map onto video-memory pages keyed by
+the **title address**, so two placements over the same title pages share one
+VRAM page. An older sampled texture under a newer one at a different range is
+shadowed, and its unshared tiles are unmapped. That model was already there
+at 753e8b1. What follows is new.
+
+### Video memory and RAM (blocker 1)
+
+- **Lazy level backing, and giving back levels that lost their texels.**
+  With `XCL_TEXTURE_LEVEL_PAGES=1` a streamed texture's mip level gets pages
+  only at the first upload that has texels for it. New: when the title takes
+  memory away from the large levels of a texture it no longer shows at that
+  size, those levels upload as all zeros. A group of levels that is all zero
+  now gives its tiles back (NULL mapping, pages returned to the pool after the
+  idle time). This is exact because unmapped tiles read as zero on tiled tier
+  2. Without it, target pages grew from 2.7 to 4.2 GB in four minutes of
+  world on an 8 GB card, more than the title's whole texture pool (63,632
+  pages, 3.98 GB), and VRAM reached 10.2 GB on a 7.1 GB budget.
+  `db0780c3`, `0c837846`
+- **A sparse page pool committed up front is backed only on first use.** On
+  the Series S profile the title commits a 63,632-page pool (4.3 GB) at once,
+  and 3.75 GB of it is never written by the CPU. With `XCL_SPARSE_LAZY=1` a
+  committed tile gets VRAM at its first CPU bytes, its first recorded GPU
+  write, or its first placed buffer. Bytes that find no memory are owed until
+  some is free. On an RTX 3060 Ti 8 GB this took VRAM from 7,503 to
+  3,022 MB, and 60 s produced 542 frames against 376. Off by default.
+  `d24b4250`
+- **Pool heaps that become entirely free are released.** The 64 MiB heaps
+  behind title-texture pages used to only grow; two runs showed 350 MB of
+  free pool tiles on a full card. A heap with every tile free is now retired.
+  It is released after the mapping fence passes and 2 s go by, and only through
+  `late_release`, after every queue has passed work that may still read a
+  released texture's tiles (a heap freed under that work is a GPU page fault).
+  Sparse-window pool heaps shrank from 64 MiB to 4 MiB because titles free
+  tiles in runs spread across every heap. In one world load 1.5 of 4.6 GB was
+  unmapped but only 3 of 78 heaps went back. With 4 MiB heaps 1.25 GB goes
+  back and 0.2 GB stays. `2385fb23`, `508672fa`, `76969bc1`
+- **Free-tile allocation is per heap and best-fit.** Free tiles are kept per
+  heap, and a texture is placed in one heap if any heap fits it (preferred
+  heap first, then best fit, then the heap with the most free tiles). Reused
+  tiles are taken from the fullest partly-used heap, so nearly empty heaps can
+  drain and be retired. The flat FIFO before scattered one texture over dozens
+  of heaps and needed one `UpdateTileMappings` call per heap. That was the
+  "world freeze at 180 s" (PR #1747). The per-heap packing took 17% of
+  `UpdateTileMappings` calls away and 224 MB off peak commit. `7ef81b41`,
+  `8cf249e5`
+- **Freed tiles cool for 2 s before reuse.** This was added to sparse
+  windows; `vram` already did it. Without it, last-in-first-out reuse let
+  title work still running on another queue read the new owner's bytes. It
+  is a time bound, not a fence. `9554f33e`
+- **Small sampled textures go on 4 KiB placements.** A texture the shared
+  pages refuse used to be committed, at 64 KiB minimum. There were 8,361 of
+  them (523 MiB), mostly ~5k Texture1D RGBA8 of 4 KiB or less. With
+  `XCL_SMALL_TEXTURES=1` these go into 4 MiB heaps of XCL's own when
+  `GetResourceAllocationInfo` reports 4 KiB alignment. Result: 8,192 textures
+  in 58 MiB, and -461 MB of VRAM. Frame rate did not change. `24fdb7b9`
+- **Command allocators leaked through parked list segments.** Spare segments
+  still counted as users of the PC allocator they last recorded on, so each
+  later Reset set aside another allocator, and none was ever reused. PC
+  allocators fell from 1,928 to ~880, and **non-local (system) video memory
+  from 9.6 to 5.4 GB** at 240 s. `bf42a6ee`; also `31930d85`, `8e7b566a`,
+  `0ac14d3c`
+- **Mesh record buffers are capped by DXGI headroom.** The two-pass mesh
+  record pool is capped at 25% of the remaining local budget (floor
+  `budget/32` clamped to 256-512 MiB, ceiling `min(budget/4, 2 GiB)`). Waits
+  are bounded, and record buffers shrink step by step. `a2c10b4a`, `42ae6051`
+- **Compute pipelines can be evicted under pressure (opt-in, experimental).**
+  Above 90% of budget, `XCL_PSO_PRESSURE_EVICT=1` releases at most one
+  rebuildable compute pipeline every 2 s. A candidate must have been unused
+  for 600 frames. Eviction stops below 75%. The README says Release does not
+  prove the driver freed the memory. `5ec65338` and its chain
+- **Dropping top mips under budget was tried and reverted.** From 75% of the
+  budget, new sampled textures got no tiles for their largest mips, and views
+  were clamped with `ResourceMinLODClamp` (largest side 2048 from 75%, 1024
+  from 85%, 512 from 92%). It was reverted the same day; the revert gives no
+  reason. `005a4427`, `81c0cff2`
+- **Coherent title memory moved into a driver heap (Windows/NVIDIA).** GPU
+  loads from imported host pages (`OpenExistingHeapFromAddress`) ran 8-24x
+  slower, and atomics 13-22x slower, than from a driver CUSTOM write-back L0
+  heap of the same CPU caching. One captured frame took 1,427 ms of GPU time
+  imported and 172 ms in a driver heap. XCL releases the window, holds every
+  other free gap of 1 GiB or more so the driver's mapping can only land in the
+  hole, and copies the pages back. The mixed mode keeps one range of the
+  window in GPU_UPLOAD (BAR) VRAM and the rest in L0 heaps: 25 fps against
+  12. CPU reads through the BAR ran at 12-84 MiB/s, so XCL reads those
+  ranges with a GPU copy. An opt-in sets the BAR segment to maximum residency
+  priority, because Windows demoted that 1.8 GB heap first when over budget.
+  `8d36887d`, `dbaa3b24`, `b3d63124`, `2fc61b64`, `da9c69f7`
+- **Memory telemetry by owner.** Every 2 s XCL logs memory by owner, the
+  budget on every memory line, and an over-budget warning. `d3e60ecb`,
+  `de57fe43`, `e2716790`, `33c18faf`, `db157fe5`
+- **Groundwork for budget eviction of texture SRVs, not a policy yet.**
+  `XCL_TEXTURE_BUDGET_EVICT` records the exact generation of every live
+  texture SRV (all eight console words, heap generation, leases). The commits
+  say outright that recorded lists can still name older descriptor contents,
+  so it does not yet make eviction GPU-safe. `d87f1a05`, `00dfb305`,
+  `d4084ba0`, `a3b43590`, `c524972c`
+
+### Mesh/GPU hangs and the first world frames (blocker 2)
+
+- **Direct DXIL: barriers across several hardware waves go to the HLSL
+  path.** A plain group barrier waits for every hardware wave. A console wave
+  that has left, or that ran one barrier fewer, never arrives: on NVIDIA the
+  GPU hangs. All 36 of the title's mesh programs have this pattern. The first
+  wave of a group whose vertex or primitive count is 0 or over 128 runs a
+  barrier that the other waves branch around. 216 compute programs have it
+  too. The HLSL path uses a barrier that counts only the waves still present.
+  The world ended in a driver time-out in 2 of 3 runs. `fb55e49e`
+- **Split wave64 exchanges hung NVIDIA at group barriers when several
+  programs ran at once.** Hangs (driver event 153) came in 11 of 25 parallel
+  runs on an RTX 5070. Compute and mesh groups of one console wave now
+  exchange through bounded group-shared counters, and so does the ES phase of
+  geometry. Later, a one-wave group was given the barrier again; that is safe
+  because both halves take the same wave-uniform branches. A missed
+  rendezvous now fails closed: both halves return. It no longer stands in a
+  zero. A branch on a partial DispatchX limit is made wave-uniform with
+  `WaveActiveAllTrue`. `1be95b1b`, `685cf9cb`, `6ee3743c`, `4701a874`,
+  `86a90eeb`, `ad19a1c1`
+- **Mesh exports are bounded by the record's slots.** A thread past
+  `max_vertices`/`max_primitives` wrote into the next record, or past the
+  buffer through a root UAV. Hardware drops such exports. On an RTX 5090
+  there were five "SM Warp Exception, MMU Fault" errors seconds after the
+  first two-pass mesh draws. `46b385a9`
+- **The loop bound is shared by the dispatch.** A per-lane bound of 65,536
+  passes still lets a big dispatch outlast Windows' 2 s TDR: one program
+  dispatched as 16x16x16 groups would take 31 s. A known-size dispatch now
+  passes its share of 2^28 passes per group, between 1,024 and 65,536 per
+  lane. `2536d2ff`, `a0b82da2`
+- **Other device-hang causes found in the world:**
+  - The argument-rewrite pass of an `ExecuteIndirect(DispatchMesh)` declared
+    a count-buffer UAV that was never set, and the driver loaded from address
+    0. Every declared view now gets an address. `6737e7bd`
+  - Indirect draws with garbage counts are zeroed above 2^28 vertices or 2^24
+    instances. `38774461`
+  - Dispatches over 65,535 groups in X are folded into Y. The title's
+    indirect arguments reached 72-75k groups, a hang at ~100 s. `fe650b66`
+  - A command list resubmitted before its previous run finished now waits for
+    it (2 s limit). The title does this about once a second in the world, and
+    it is correlated with MMU faults. `2e72554c`
+  - A texture upload on the title's queue now waits for pending tile mappings
+    first. Without the wait there was a copy-engine page fault in 3 of 4
+    world loads. `e9c60bd4`
+- **Console cache flushes are UAV barriers.** List slots 131 and 132 (newer
+  layout) and `FlushPipelineX` were no-ops. The title calls them thousands of
+  times a minute to order indirect-argument writers before their readers.
+  `0d25b89c`
+- **Barriers with console-only flag bits are kept.** Before, a record with
+  extra flag bits (for example `0x4`, `0x10000`, `0x80000000`) was dropped
+  whole, losing the transition. The fix masks the flags down to
+  `BEGIN_ONLY|END_ONLY` and keeps the barrier. `b3e67617`
+- **Mesh pipelines in the AS slot are translated, no longer refused.** This
+  corrects §3. The black screen came from the translated MS going over the
+  ms_6_6 output budget; the DXC vertex-chunk budget fixed that. The container
+  is moved to the MS slot, and its stand-in is a mesh pipeline. `70f91859`,
+  `7654a2a4`
+- **Depth buffers with UAV access get a twin texture (opt-in).** Before,
+  UAVs of such buffers were null views, which lost the stencil codes the
+  lighting tests. `XCL_DEPTH_UAV_TWIN=1` gives them a twin texture (R8 for
+  stencil) and redirects clears to it. `6580640a`, `4f32a5ab`, `8f775c95`
+- **Two-pass mesh cost.** `XCL_GPU_TIMES` showed two-pass draws taking 114 ms
+  of a 195 ms frame. The cost was the barrier drain between the passes, not
+  the shaders. Double-buffered records halve the barriers (`XCL_TWO_PASS_BATCH`).
+  Moving the state sets into the batched runs gave 10.2 → 11.1 fps.
+  `5506ab14`, `6f3ad70c`
+- **3D render targets of unknown console size no longer overwrite their
+  neighbours.** They keep only the pages of their first level's texels and
+  get their own tiles for the rest. A placement over part of a live target
+  supersedes it. This fixed colour-grading LUTs that came out teal or
+  negative. `b59d2638`, `fa61e10e`, `5d00b390`, `c22c0ac2`
+
+### Title-thread cost during resource bursts (blocker 3)
+
+- **Reserved sampled textures are recycled by exact (desc, state).**
+  `CreateReservedResource` + `GetResourceTiling` cost ~111-140 µs per texture
+  on NVIDIA and 0.6-1.7 ms on AMD. Released textures go into a FIFO pool of
+  512 per device once every queue has passed them; their tiles are unmapped on
+  a background thread. `cd1c1d8d`
+- **The last Release of a texture is handed to XCL's thread.** Before, it
+  signalled every queue and waited for idle, 130-190 µs each; a title releases
+  thousands when it changes place. Now it costs 2-5 µs. Queues found busy are
+  assumed busy for 5 ms. Only buffers over pages about to be freed keep the
+  synchronous path. `0ba3b8c4`, `680a7193`, `6a7e44e2`
+- **Texture uploads run on the title's own DIRECT queue, ahead of its lists,
+  with no CPU wait.** Before, uploads went to XCL's queue with a CPU fence
+  wait. While the world streamed over the VRAM budget, the submit thread sat
+  in that wait, presents dropped to a few per 20 s, and the title's watchdog
+  killed it on the loading screen. Batches retire by fence, and only above
+  512 MB in flight does the oldest get waited for. `cfa24826`, `124ccfb1`,
+  `5e525c99`
+- **Other per-submit and per-texture costs removed:**
+  - The submit scan of all 65,000 textures (2-9 ms) became an index by 1 MiB
+    source pieces. `9acc0314`
+  - `VirtualQuery` on a 2 GB region took 20-30 ms a call, 30-50 ms a frame;
+    it was replaced by working-set queries. `55e58c35`
+  - Thread creation per batch became a reused detile worker pool. `34273586`
+  - Zero-filled mips share one staging span. `a6dcf43a`
+  - Mirror-range lookups are cached per thread. `66f0ea54`
+- **CLZERO loops are patched to a native stub, and wait instructions are
+  rewritten after their first fault.** On Intel a thread sat in the CLZERO
+  handler at every dump while the world loaded; GPU work was 0.17-0.51 s in
+  frames of 17-43 s. Each 12-byte loop becomes a call to a `rep stosb` stub
+  that preserves the loop's registers and flags. MONITORX/MWAITX sites become
+  NOPs or `pause`. Presents went from 1.24 to 2-3.5 per second. `f9362ed3`,
+  `d634138c`
+- **Pipelines.** All ~2,700 lazy graphics pipelines the title makes in its
+  first 6 s are compiled in the background, in the previous run's first-use
+  order. Without that, 14 new pipelines meant 156 s with no frame. Wait
+  budgets per bind (`XCL_GFX_PSO_WAIT_MS`, `XCL_CS_PSO_WAIT_MS`) keep cold
+  compiles off title threads. One 827 KB compute program took 57 s in the
+  driver and stalled a frame for all of it. Late builds wait for half the
+  commit headroom instead of all of it. `69a48a24`, `58674b54`, `a2883d87`,
+  `4bc4cea9`, `7716b4cf`
+- **Diagnostics.** `XCL_STALL_TRACE`, `XCL_GPU_PROFILE` / `XCL_GPU_TIMES`
+  (per-program GPU time) and a submit-cost breakdown. In the world, each
+  submit waited ~2.1 ms for the sparse lock, ~45 ms a frame
+  (`XCL_SUBMIT_LOCK_FIRST`). The intro cutscene at 0.3-0.5 fps had the GPU at
+  98-100%. `ad05bf97`, `ea22791d`, `eb784bc3`, `3c1a475a`
+
+### Loading screen to world (blocker 4)
+
+- **The fence-cycle detector broke false cycles.** A wait already satisfied
+  by an earlier signal was counted as waiting on the new one. Pipelined frames
+  looked like cycles and were released on the CPU early, 14-32 times per
+  world load on an RTX 4070 Laptop. `4cdb71f1`, `f98a1d6b`
+- **The GPU-wait watchdog lost wakeups.** A notify sent without the
+  watchdog's lock could fall between its check and its sleep. It also now
+  fails closed: an expired wait stops the title rather than counting as done.
+  `62f37212`, `dd84e0ad`
+- **DirectStorage.**
+  - `EnqueueSetEvent` is an ordered marker. `21e225e4`
+  - Queues created with `AutoSubmitDisabled` (desc +0x18 bit 0) wait for
+    `Submit`. `5b1518fc`
+  - Requests into a GPU-only view address are written through the CPU view.
+    `5dca2597`
+  - Input buffers of small sequential reads are reused. `73643dae`
+  - VIspot already has the first two and the page-list re-read.
+- **Queue `CopyPageMappingsBatchX` (slot 29/31).** It was a stub, and
+  streamed textures uploaded as zeros. VIspot already implements it as
+  `queue_update_page_mappings`. `1ae1a17e`
+- **Indirect dispatches are no longer skipped while their pipeline
+  builds.** A dispatch deferred to submit time was dropped, yet its labels and
+  fences still fired. The title then saw work as done whose outputs were never
+  written. Such a dispatch now waits for its pipeline. `ec538f11`
+- **Release of unified-memory blocks.** It now tells sparse the block's
+  size and unlinks the tiles over it. Before, reused blocks showed the
+  previous owner's pages. `c3b80c43`
+
+### Relevant to VIspot now (ranked)
+
+1. **Decide backing by texel content, not only by committed pages
+   (`db0780c3`).**
+   - VIspot's uncommitted "Residency units" work in `texture_upload.c`
+     already backs each mip unit only while its title pages are committed.
+   - XCL's further rule: a level group whose texels are **all zero** gets no
+     tiles, or gives its tiles back, even when its memory is present.
+     Unbacked tiles read as zero, so this is exact.
+   - VIspot measured 3.85 GB of texture memory that is allocated and zeroed
+     but not yet streamed (rc2). Under a committed-pages rule that memory is
+     still backed once it is bindable. A zero check per unit at upload (the
+     CRC `digest` is already computed) would keep it unbacked.
+   - XCL saw target pages grow 2.7 → 4.2 GB in 4 minutes without this rule.
+     It is the closest match to the 300-340 s VRAM fill.
+2. **Audit system-memory growth by owner before blaming textures.** XCL's
+   largest RAM win was not textures: leaked command allocators cost ~4 GB of
+   non-local memory by 240 s (`bf42a6ee`).
+   - VIspot's RAM goes from 5 to 9.5 GB in the late load.
+   - Split that growth into command allocators and lists, mesh scratch,
+     staging, pool heaps, host imports and driver spill (as `d3e60ecb` does).
+   - Check that allocator and list pools are actually reused. This is cheap
+     and may explain much of the RAM jump.
+3. **Release fully free pool heaps and pack tiles best-fit
+   (`2385fb23`, `508672fa`, `8cf249e5`, `7ef81b41`).**
+   - VIspot's 64 MiB pooled heaps for reserved images need both rules.
+   - The release has to be fence-gated against released textures' last work
+     (late release), not just time-gated.
+   - Smaller heaps let freed runs actually return.
+4. **The mesh hang patterns (`fb55e49e`, `1be95b1b`, `46b385a9`,
+   `2536d2ff`).**
+   - VIspot's fix (uniform barriers, bounded loop) matches XCL's findings.
+   - Also check three things in `vispot-rdna2` mesh output:
+     - exports are bounded by `max_vertices`/`max_primitives`;
+     - no plain workgroup barrier sits where some waves skip it (the
+       zero-count first wave);
+     - loop bounds scale with dispatch size, not just per lane.
+   - Then the in-world checks:
+     - garbage-count indirect args (`38774461`);
+     - X > 65,535 group folding (`fe650b66`);
+     - resubmitting a list still in flight (`2e72554c`);
+     - every declared UAV is bound (`6737e7bd`).
+5. **Console barrier flag bits and cache flushes.** `list_barrier` in
+   `shims/d3d12_xs/d3d12_xs.c` passes title barrier records straight to
+   vkd3d-proton, console-only flag bits included.
+   - XCL saw such records (`0x4`, `0x10000`, `0x80000000` bits) and now masks
+     the flags to `BEGIN_ONLY|END_ONLY` (`b3e67617`). Do the same and log the
+     bits once.
+   - XCL also turns slot 132 into a UAV barrier. VIspot keeps 132 a no-op by
+     default because of the black-UI result, so retest that once the flags
+     are masked.
+6. **Intro lag: take resource churn off the title thread.**
+   - Recycle reserved images by exact description (`cd1c1d8d`). In vkd3d
+     terms, avoid a fresh sparse `VkImage` and memory requirements query per
+     texture.
+   - Defer final Release to a worker (`0ba3b8c4`).
+   - Run uploads on the title's queue with fence retirement instead of CPU
+     waits (`cfa24826`).
+   - Index textures by source range instead of scanning them all
+     (`9acc0314`).
+   - These match "slow frames coincide with bursts of creation and imports".
+7. **Host imports are slow for GPU reads (`8d36887d`).** On NVIDIA/Windows,
+   imported host pages ran 8-24x slower for GPU loads than driver host
+   memory. VIspot imports ~2.4 GB of title memory. If GPU time in the world
+   is high, test whether driver-allocated `HOST_CACHED` memory placed at the
+   title address (`VK_EXT_map_memory_placed`, if the driver exposes it) beats
+   `VK_EXT_external_memory_host`. Not verified on Linux.
+8. **Small textures and lazy sparse commit.** 4 KiB placements
+   (`24fdb7b9`) matter less for VIspot, since vkd3d-proton already
+   suballocates small images. Lazy commit (`d24b4250`) applies wherever
+   VIspot backs title-committed GPU memory before it is written.
+9. **Don't copy the mip-drop-under-budget idea yet.** It was reverted
+   with no reason given (`81c0cff2`).
+
+---
+
 ## Sources
 
 All repositories are GPL-3.0. They were read on 2026-11-28 as depth-1 clones
 under `target/ref2/`, removed afterwards, plus commit metadata through `gh api`.
+The update section was read on 2026-11-29 from a blobless clone under
+`target/ref/xcl/` (removed afterwards).
 
 - **xcl-dev/xcl** @ `753e8b1a2568`. Paths:
   - `README.md`, `HANDOFF.md`, `docs/wave64-on-wave32.md`
@@ -552,6 +891,11 @@ under `target/ref2/`, removed afterwards, plus commit metadata through `gh api`.
     `7881dbc94`, `ec356bc5c`, `cafda82ea`, `2dcc926d8`.
   - Its PR and issue numbers (for example #2057) did not resolve through the
     API.
+- **xcl-dev/xcl** @ `d8bd9a382` (HEAD, 2026-11-29), range `753e8b1a2568..d8bd9a382`
+  (927 commits). Read: commit messages of the whole range; diffs and doc
+  comments of `crates/xcl/src/hle/d3d12x/{vram.rs, uma_driver.rs,
+  late_release.rs, title_textures.rs}`; `README.md` diff. Commits cited are
+  in "Updates since 753e8b1".
 - **trustno1-coder/VIctory-NVIDIA** @ `a4d05e7fd0af` (foxhound base). Paths:
   - `README.md`, `docs/{findings.md, README-foxhound.md, bug-journal.md}`
   - `crates/victory-loader/src/{console_insn.rs, write_sites.rs}`

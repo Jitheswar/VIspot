@@ -681,6 +681,739 @@ shared with the CPU removed the device in another tree. [1:findings.md, README]
 
 ---
 
+## F. VRAM and memory on NVIDIA (VIctory-NVIDIA)
+
+Read at `829188e96` (2026-11-29). Pointers are `[6:file, commit]`. Unless a
+line says otherwise, paths are under `crates/victory-gpu/src/` and line
+numbers are of `829188e`. Their host is Windows D3D12 (WDDM). Only the
+`docs/linux-proton.md` runs use Wine/vkd3d-proton.
+
+### F1. Texture storage: one host copy per title texture, cut from pooled blocks
+
+- **Title GPU memory is host memory.** Heaps and resources are plain process
+  memory, and a resource's GPU address is its CPU address. Every texture gets
+  a separate **host copy** (a D3D12 texture on the card). Buffers get a host
+  copy only when a draw reads them. They do not alias title memory into one
+  big GPU heap for textures. [6:resource.rs header, docs/architecture.md]
+- **Each texture lives three times, not twice.** It lives in title memory,
+  as the host texture, and as a **staging buffer** in system memory the size
+  of the texture. The staging buffer is kept after the upload so that an
+  unchanged texture is not uploaded again. One run held 2,246 of them
+  (2.1 GB), and run "crash-1" held 5.2 GB of staging blocks. Since then they
+  are let go after 2 to 10 s idle on a PC with 32 GB or less (300 s above
+  that). The audit proposes dropping a staging buffer right after a clean
+  upload, because the digest that says "unchanged" is kept apart from the
+  bytes. A change detiles and uploads the whole texture, not only the pages
+  written. [6:texture.rs:745 `let_go_idle`, pool.rs:35, host.rs:386-399,
+  docs/unified-memory-audit.md §5.3]
+- **When host copies are made: lazily, on first use, through a paced
+  queue.** A texture the title placed without a resource object (its
+  streamed and interface textures) gets a resource "the first time a draw
+  reads one". The host copy is made when a slot is viewed or a draw needs
+  it. A per-frame texture pass works through the waiting slots under a time
+  cap: 16 to 32 ms a pass in the launchers, `VICTORY_TEXTURE_STAGE_MS`. At
+  world entry about 24,000 were queued. Small unordered-access textures
+  (1 MiB or less) are made as soon as their view is written.
+  [6:resource.rs:4631 `PLACED_TEXTURES`, `made_with_view` :1806, pool.rs
+  header, 231a865]
+- **Dedupe key.** A placed texture is keyed by **(address, description)**,
+  and the description leaves out two filler words (1 and 13), which hold
+  stack garbage. Before that change, two views of one texture that differed
+  only in the filler each got a resource and a host copy, "on a card that
+  fills at world entry". Different shapes or formats at one address still
+  get separate copies. [6:resource.rs:4799 `texture_at`]
+- **Views in another format over a texture the host writes** get no shared
+  image. A second texture is made and kept current by an "alias copy" of
+  every level on each use. The case was R9G9B9E5 views over R32_UINT
+  compute targets (sky, light probes, bounce light), which were black before
+  the copy was added. A view placed partway into a target (a level, a
+  layer, an atlas corner) is not handled: it is logged as reading stale
+  memory. [6:resource.rs:1597-1720 `alias_of`, texture.rs:362 `alias`, fork
+  PR #1336]
+- **Pooled placement.** Textures the title fills are placed into **64 MiB
+  D3D12 heaps** ("blocks"). Pieces larger than half a block get their own
+  allocation. A separate allocation cost about 310 µs on one thread,
+  against 6 µs for a placed piece. Without the pool, the world spent about
+  40 s without textures. A freed piece is reused only after 2 s. Up to 64
+  empty blocks (4 GiB) are kept while the card is under 85 % of its budget,
+  2 otherwise. Small textures with 4 KiB alignment get **blocks of their
+  own** (f590af8). Mixing them into 64 KiB-aligned blocks made walls black
+  on an RTX 4070 Ti SUPER, because the card maps a block's memory in pages
+  of one size or the other. Pieces are cut from the fullest block with room
+  (5b6d24c). [6:pool.rs:1-60, f590af8, 5b6d24c, 674be5e]
+- **Transient targets are aliased by physical page** (`alias_rt.rs`,
+  6ba7fa8, on by default since 2026-11-28). The console fits all transient
+  render-graph targets in one **710 MiB** physical-page pool and aliases
+  passes onto the same 64 KiB pages. One committed resource per virtual
+  address inflated that to **1.5 to 3.1 GiB** of VRAM. Now a target whose
+  title memory is physical pages (pools under 2 GiB) is a **reserved
+  resource**. Its tiles map 1:1 onto lazily made 16 MiB Tier-2 heaps, keyed
+  by the title's (section, page index), and aliasing barriers are issued on
+  write hand-offs. Ownership of each physical page is tracked for those
+  barriers (bf8a6d6). This applies only to textures the title does not
+  fill. [6:alias_rt.rs:1-15, 6ba7fa8, bf8a6d6]
+- **Levels on demand (tiled/reserved).** Streamed 2D textures of 1 MiB or
+  more whose levels are not all mapped become reserved resources, and only
+  the levels the title holds get tiles. Their own estimate is "2.2 to
+  3.0 GB of 4.3 to 5.5 GB of host copies" in unmapped levels. A defect sent
+  these textures to the pool first, so the feature never ran until 28724d5
+  fixed it. 3666c16 made it automatic at DXGI budgets of 8 GiB or less, and
+  the same day `victory play` turned it **off again because foliage
+  flickered**. The PowerShell launcher still sets `auto`. Tiles are never
+  taken back while the copy lives. [6:tiles.rs:10-14, 79 `wanted`,
+  resource.rs:1880-1915, 28724d5, 3666c16, apps/victory/src/play.rs:91]
+
+### F2. Budget, residency and eviction
+
+- **The budget comes from DXGI.** They call
+  `QueryVideoMemoryInfo(LOCAL / NON_LOCAL)` about once a second (`room()`
+  caches the answer for 0.1 s). `VICTORY_VRAM_BUDGET_MB` (at least 2048)
+  caps the budget used. The texture line, buffer card copies and the target
+  reserve are all derived from it. [6:host.rs:1234 `vram_budget_cap`,
+  15445, resource.rs:2503 `room_lately`, pool.rs:49]
+- **The core mechanism is an admission gate, not residency.** A new host
+  copy of a texture is admitted only while:
+  1. it is under a floor of min(2 GiB, budget/4), or
+  2. (process VRAM in use − free space in texture blocks + reserve for
+     buffer card copies + reserve for render targets) is under the **line**.
+
+  The line is the budget minus max(768 MiB, budget/20), but never under
+  90 %. The launchers override it to **86 %** (80 % with frame generation,
+  74 % at 3x or more). 256 MiB inside the line is kept for "first uploads",
+  slots that draw black until they have a copy (faces, a phone screen).
+  Those may go over the line by 128 MiB, but never past 80 % for texture
+  copies or past the whole-card budget. [6:resource.rs:2050 `room`,
+  2561 `room_line`, 2588 `line_for`, 2160 `room_for_first_upload`,
+  scripts/play-foxhound.ps1:200-231]
+- **Guards added for the "free space is not room" trap.** `VICTORY_ROOM_REAL`
+  (de2d4ba, on) refuses when process use is within 256 MiB of the budget,
+  even if free holes in blocks make the credited sum look small. a38716d
+  (issue #1496: 17,043 MiB used against a 14,767 MiB budget, 71,820 uploads
+  allowed and 0 refused) admits an over-budget upload only into a free range
+  that exists in a block now, so that no new 64 MiB block is made past the
+  budget. e29da09 stops a refused request from spending the per-window
+  allowance, which starved smaller faces. [6:de2d4ba, a38716d, e29da09]
+- **Render-target reserve.** Render targets are made with no room test, so
+  the texture queue keeps room for targets that do not exist yet. Measured:
+  652 MB before the world, 2,255 to 2,352 MB just after its first frame, and
+  2,800 to 3,100 MB two minutes later. At the first world frame of run 193
+  the texture queue had already put 7.3 GB of textures on the card (2.3 GB
+  freed within 13 s). The card stood at 99 to 100.5 % of budget and buffer
+  card copies were refused for good. The reserve used to be a flat 3 GiB
+  (2.5 GiB at 8 GiB or less). Now it is 1.5 times the peak the targets have
+  held (between 256 MiB and the setting), and it is released once the
+  targets stop growing for 20 s. A flat reserve on an 8 GB 4060 Laptop
+  (Series S targets of 390 MB) left 2,675 MB unused while faces stayed
+  black. [6:resource.rs:2333-2440 `targets_room_kept`, 05a269d, c9c5354,
+  3666c16, docs/windows-memory.md]
+- **What happens to a refused texture.** It waits in the queue, and its
+  slot shows a **neutral (0.5, 0.5, 0.5, 0.5) stand-in** rather than zeros
+  (zeros look green under YCoCg/BC5 and black under alpha). It is uploaded
+  when room appears. The game does not die from this: the result is late or
+  missing textures. [6:c9c5354, 5b6d24c, docs/troubleshooting.md "Black
+  areas ... on an 8 GB card"]
+- **Eviction is by the layer's own reference counts, not D3D12 `Evict`.**
+  - *Idle sweep* (`let_go_idle`, before each submission): a host copy of a
+    title-filled texture goes once no unreset list and no descriptor slot
+    holds it and it has been idle for the set time and 4 frames. It is made
+    again from title memory on the next use. Before this, placed copies were
+    never released: 18,639 copies (2.5 GB) after nine minutes. Copies whose
+    first page the title **unmapped** (streamed out) go first, after 6 s,
+    whatever the card's use. The relaxed rule with no pressure is 10
+    minutes. 3246d25 fixed host-RAM pressure short-circuiting VRAM eviction:
+    when both are pressured, the card rule wins. [6:resource.rs:2900-3020,
+    3648, 5b6d24c, 91cd117, 3246d25]
+  - *Slot eviction* (`VICTORY_SLOT_EVICT=1`, on in both launchers): above
+    **85 %** of budget it lets go of idle copies that only table slots show.
+    It works down to 75 %, at most 256 MiB a pass, oldest first. Over budget,
+    a copy counts as idle after 3 s, otherwise after 4 to 15 s. Slots go back
+    to waiting first. A copy any list holds is never taken. A copy that came
+    back is protected for a while. Eviction by "sampled lately" marks
+    (739f833) was turned **off** because evicted foliage flickered.
+    [6:resource.rs:3355-3470, 739f833, 0b6f6a5, play.rs:129-132]
+  - *Soft budget* `VICTORY_TEXTURE_SOFT_MB` (off): sweeps copies idle 5 s
+    down to a byte target and never refuses. The hard
+    `VICTORY_TEXTURE_BUDGET_MB=5000` refused copies and turned a café black
+    while idle copies stayed. [6:resource.rs:2868-2898, 409d3a7]
+- **D3D12 residency is barely used.** The audit found no `Evict`, no
+  `SetVideoMemoryReservation`, and `SetResidencyPriority` only behind an
+  opt-in switch. New heaps are made not resident and then waited on with
+  `MakeResident` plus a tiny copy-queue fence. `MakeResident` alone
+  returned before the GPU mapping was live and lost runs n08 and n11.
+  `VICTORY_RESIDENT_LATER` (af3adb3, off) uses `EnqueueMakeResident`.
+  `VICTORY_RESIDENCY_HIGH` (49dd441, off) gives buffers, targets, depth and
+  UAVs maximum priority so plain textures demote first. It is off because
+  runs fell into frames 40 % slower after 167 to 240 s. [6:host.rs:300-600,
+  docs/unified-memory-audit.md §5.4, af3adb3, 49dd441]
+- **When VRAM is exhausted anyway.** On Windows the OS demotes card memory
+  into system memory. That "ended runs 20 and 24" and is why the gate
+  exists. NVIDIA's Linux driver **does not demote the way Windows does**, so
+  a budget above what is actually free on the card is worse under Proton.
+  An RTX 4090 ran longer with `VICTORY_VRAM_BUDGET_MB=12000`, and 19,000
+  held once the raw-access-chains fault was off. On a 4 GB RTX 3050 Laptop
+  (24 GB RAM), use ran 500 MB over the DXGI budget (3,516 of 3,015 MB) with
+  about 19,500 slots waiting. That run was slow (2.3 fps) and washed out,
+  but it did not crash. [6:resource.rs:2047, docs/linux-proton.md:288-301,
+  docs/windows-memory.md "On a 4 GB card"]
+
+### F3. Stated and measured minimums, and host RAM
+
+- **Requirement:** Windows 10/11, **32 GB RAM or more**, an SSD and an RTX
+  20 or newer (mesh shaders and SM 6.6). The main test PC has 64 GB and an
+  RTX 5070 12 GB. [6:README.md:95, 466, 502]
+- **The title alone needs about 13.5 GB.** "The title's own pages are the
+  console's 13.5 GB before the layer adds a byte", so "16 GB of RAM is not
+  in reach" by the audit's measures. Measured commit: 30 to 46 GB on big
+  PCs. A 420 s Series X run had 36 GB private, 12.8 GB of host textures and
+  10.9 GB of pool blocks. Reclaiming unmapped textures under host pressure
+  (91cd117) brought that to 30.8, 6.3 and 6.1 GB.
+  [6:docs/unified-memory-audit.md §0, §6, 91cd117]
+- **Low-spec runs on record:**
+  - *8 GB 3060 Ti, 32 GB, no pagefile:* died at the first scene load on the
+    Windows commit limit (event 2004), with only 1.4 GB of local VRAM used.
+    With a 2 GB pagefile it reached the opening cutscene, with commit
+    peaking at 30.7 to 32 GB.
+  - *4 GB 3050 Laptop, 24 GB:* ran (above).
+  - *8 GB 5060 Laptop, 16 GB, Series S:* plays at 14 to 16 fps only with
+    finer buffer windows (`VICTORY_WINDOW_KB=1024`, 5e6a816). That cut
+    windows from 3.4 to 2.6 GB and the card's share of RAM from 6.0 to
+    5.2 GB.
+  - *16 GiB RTX 4060 Laptop under Wine:* showed correct-looking frames with
+    file-backed physical pages (`VICTORY_FILE_BACKED_PAGES=1`), a cgroup
+    ceiling of 9,216 MiB that was hit 114 times, heavy writeback stalls, a
+    GPU peak of 5,903 MiB and 2.3 GiB minimum free. Gameplay is not
+    certified.
+
+  [6:docs/windows-memory.md, docs/linux-proton.md:350-440, 5e6a816]
+
+### F4. Late-loading / first-in-world memory crashes and their fixes
+
+None is identical to our VRAM-full crash, but four are at the same moment
+(world load) and bear on it:
+
+- **Upload buffer refused at world load on 15.7 GB RAM** (#944): 368 upload
+  buffers of 256 KiB were refused with `E_OUTOFMEMORY` in 4 s, while the PC
+  still had memory free. Upload and shared buffers draw on one budget. Fix
+  (d8ae70b): on an `E_OUTOFMEMORY` refusal, free every spare upload and
+  scratch chunk no list holds, then retry once.
+- **Commit failure while streaming `core_restofworld.rpf` on 16 GB**
+  (b03c881, #1049): `VirtualAlloc(MEM_COMMIT)` failed at the Windows commit
+  limit, so `XMemMapPhysicalPages` returned null. The title stored the null
+  and dereferenced `[null+0xe]` 2 s later. Fix: drop the spare upload
+  buffers and retry the commit once.
+- **NVIDIA shader compiler OOM** (60a08ef): with a dozen pipeline workers,
+  `ptxas` hit "Memory allocation failure" and ended the process. A driver
+  allocation failure cannot be caught. Fix: a compile starts only if
+  committable memory, less the running compiles times a learned per-compile
+  cost, stays above a 4 GiB commit floor. Below 1 GiB of free RAM, compiles
+  go one at a time. Deferred compiles are retried, not refused. 227b7aa uses
+  4 pipeline workers instead of 12 on PCs with 16 GB or less.
+- **"D3D12 XDXR Error: Failed to allocate upload buffer" right after the
+  loading screen** (e69e39c): the ray-tracing upload window in
+  [4 GiB, 2^37) was already full by the first ray-traced frame. Fix: reserve
+  32 × 64 MiB at the top of that window first thing in `main`.
+- **The hang watchdog at world load.** `+0x23cf683` (a write to 0) is the
+  title killing itself after 30 one-second ticks without a heartbeat. On a
+  5060 Laptop every such end followed 30 s of stopped frames while loading
+  into the world. aee4c45 sets the watchdog's quit flag at start (bit 0 at
+  `+0x71b6340`, only when the expected bytes are found).
+  `VICTORY_HELD_FRAME_MS` (62ddb99) stops pipeline waits before 30 s.
+  [6:aee4c45, 62ddb99, docs/crash-addresses.md]
+- **The title is told the title budget.** `GlobalMemoryStatusEx` used to
+  report the PC's RAM. It now reports the title's limit (13.5 GB on
+  Series X) as total physical memory, consistent with
+  `XMemGetWorkingSetStatistics`, but keeps the host's real committable
+  figure (9531a5b, 143667d). Graphics `XMemAllocDefault` types now come from
+  write-watched title graphics memory below 2^40 (2c3d969). The audit notes
+  that "used" counts the whole process's commit, so the title may think it
+  is 13 GB over. [6:9531a5b, 143667d, 2c3d969, docs/unified-memory-audit.md
+  §6.5]
+
+### F5. Mesh shaders on NVIDIA, and loading to world
+
+- **6bbb6bc (2026-11-29), found with a GDK-compiler shader oracle:**
+  - A wave64 mesh program enables all 64 lanes, and newer compilers give
+    lanes 32 to 63 of a 32-thread group vertices and primitives to export.
+    The host group now spans whole console waves.
+  - A mesh loop whose latch jumps back unconditionally had its iteration
+    limit exit through a `ret`. Even when not taken, that lost the group's
+    LDS round trip and triangles **on NVIDIA**. The limit now leaves through
+    a branch that dominates every such latch.
+
+  Related fixes: d84252e and 216bca9 (forward all dispatch dimensions,
+  reject grids over the D3D12 limit), 64c0741 and 8fdfef0 (pixel masks and
+  signatures when linking oversized mesh shaders), and 94ed6d2
+  (`VICTORY_LDS_MESH_FREE`: LDS past the header reads back, so pedestrians
+  animate).
+- **Intel only:** 63d8873 / `mesh_rest.rs`. A mesh pipeline left bound while
+  copies, clears or dispatches were recorded hung an Arc B580 on the first
+  big world frame. A vertex "rest" pipeline is bound first. This is off on
+  NVIDIA.
+- **Proton / NVIDIA GPU faults** (`docs/linux-proton.md`):
+  - `VK_NV_raw_access_chains` wraps a 32-bit offset and reads 4 GiB past a
+    buffer (Xid 13/109). Disable it with
+    `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`.
+  - An Xid 31 MMU fault in the chase cutscene went away with
+    `VKD3D_CONFIG=no_descriptor_heap` (`VK_EXT_descriptor_heap`,
+    vkd3d-proton#3197).
+  - vkd3d-proton 3.2.0's dxil-spirv stack overflow on 7 compute shaders
+    left heads and textures missing.
+- **Loading time and burst CPU work:**
+  - def7cda: the title reads its archives in about 80,000 small synchronous
+    `ReadFile` calls, half of them with `FILE_FLAG_NO_BUFFERING`, at about
+    1 ms each on a SATA SSD. Dropping that flag (and `RANDOM_ACCESS`) for
+    read-only opens took start-to-world from 129-139 s to 47-48 s.
+  - ee85549: Wine does not answer `MemoryRegionInformationEx`, which caused
+    about 16,000 `VirtualQuery` calls a frame under a lock. Fixing it took
+    18.6 to 20.5 fps.
+  - Wine server view-tree patch: 13.7-15.3 to 19.1-19.3 fps.
+  - 53af860: at scene changes, title-memory reads queued behind remaps for
+    up to 550 ms a frame. A per-range lock fixes that (off by default).
+  - a162ae7: do not reserialize the 1 GB+ pipeline library mid-burst.
+  - 5b7ce88: DirectStorage worker buffers are reused, with a 256 MB budget.
+
+### F6. Texture formats
+
+- **BCn stays BCn on the card.** Formats pass straight through, except the
+  16-bit depth+stencil (mapped to 24-bit) and three render-target
+  stand-ins: B5G5R5A1 and B4G4R4A4 become RGBA8 (2×), and R9G9B9E5 becomes
+  RGBA16F (2×), only where the host refuses them as targets.
+  [6:resource.rs:249-300 `pc_format`, `target_format`]
+- **BCPack is decoded to BCn blocks on the CPU** inside DirectStorage and
+  written to title memory. That is lossless block-stream unpacking, not
+  decompression to RGBA, so it adds no memory. [6:crates/victory-formats/src/bcpack.rs
+  header, crates/victory-hle/src/modules/dstorage.rs:16, 1287]
+- **The audit says GPU detiling (`VICTORY_GPU_DETILE`) costs more memory,
+  not less.** The raw staging buffer is kept, plus a power-of-two
+  device-local buffer. [6:docs/unified-memory-audit.md §5.2]
+
+### F7. Updates since d12eb1b (to 829188e, 1,070 non-merge commits)
+
+The fork moved onto foxhound's tree on 2026-11-26 and merged six waves of
+community pull requests. Lines marked **[VRAM]**, **[mesh]**, **[lag]** or
+**[world]** bear on our current blockers.
+
+- **[VRAM]** 6ba7fa8 / bf8a6d6: transient targets are aliased onto physical
+  pages through reserved resources (F1). This cuts 1.5-3.1 GiB of targets
+  toward the console's 710 MiB.
+- **[VRAM]** 05a269d, c9c5354, 3666c16: the target reserve follows its peak
+  and settles. 2.5 GiB at 8 GiB or less. Neutral stand-in for slots that
+  wait.
+- **[VRAM]** de2d4ba, a38716d, e29da09, f0c5d59, a33b427, 7fb6676: admission
+  counts real use near the budget, admits over-budget uploads only into
+  existing holes, and sizes first uploads by their real bytes.
+- **[VRAM]** 5b6d24c, 91cd117, 3246d25: streamed-out (unmapped) copies are
+  evicted first, unmapped copies are reclaimed under RAM pressure, and VRAM
+  eviction is no longer disabled by RAM pressure.
+- **[VRAM]** 739f833, 0b6f6a5: slot eviction on 8 GB cards and its log.
+  Sampled-mark eviction was turned off again for foliage flicker.
+- **[VRAM]** 28724d5 / 3666c16: levels on demand really reserves now, and
+  was auto at 8 GiB or less, then turned off in `victory play`.
+- **[VRAM]** f590af8: 4 KiB textures get their own blocks (black walls on a
+  4070 Ti SUPER).
+- **[VRAM]** 674be5e, 409d3a7: empty blocks kept in proportion to the
+  budget. Soft texture budget.
+- **[VRAM]** 11cb2dd, 43a998a, f718ae4: buffer windows and ray-tracing
+  arenas on the card leave the texture line's room. Windows go to card
+  memory when the shared budget is small.
+- **[VRAM]** 553020f, 374806c: DLSS "out of VRAM" (status 39) is not a
+  failure.
+- **[RAM]** d8ae70b (#944) and b03c881 (#1049): retry after freeing spares
+  on `E_OUTOFMEMORY` and on commit failure at world load.
+- **[RAM]** 60a08ef: compiles admitted by commit (`ptxas` OOM). 227b7aa:
+  fewer workers and smaller staging caches on 16 GB. 5e6a816: finer windows
+  on 16 GB.
+- **[RAM]** 9531a5b, 143667d, 2c3d969: `GlobalMemoryStatusEx` and
+  `XMemAllocDefault` now follow the title budget and title memory.
+- **[RAM]** 5b7ce88, e8e2dfc, 924911f: DirectStorage buffer budget, pagefile
+  growth counted as commit headroom, and spare pools kept under pressure
+  when RAM is free.
+- **[mesh]** 6bbb6bc: whole console waves for wave64 mesh, the mesh loop
+  limit's exit (lost LDS and triangles on NVIDIA), and f16 writes into v2.
+- **[mesh]** d84252e, 216bca9, 64c0741, 8fdfef0, 94ed6d2: dispatch
+  dimensions, oversized mesh linking, and LDS past the header. 63d8873:
+  Intel rest pipeline.
+- **[world]** aee4c45, 62ddb99: the title watchdog's quit flag at world
+  load, and pipeline waits that stop before 30 s.
+- **[world]** e69e39c: the ray-tracing upload window is reserved at start.
+  30b979e: no arena search storm when the low range is full (frames of
+  7-32 s led to the watchdog).
+- **[world]** 49269a7: a packed structure replaced at the same address
+  keeps its pages, so rays no longer walk stale nodes.
+- **[lag]** def7cda: buffered archive reads, start to world 129-139 s down
+  to 47-48 s.
+- **[lag]** ee85549: Wine placeholder detection, about 16,000
+  `VirtualQuery` calls a frame removed.
+- **[lag]** 53af860: range lock at scene changes. a162ae7: no library save
+  mid-burst. f23ddf5, 029e24a: TextureQueue indexed by due frame, with
+  batched writes (the texture queue's lock was 226-278 ms per 5 s outdoors).
+- **[lag]** 4dcd646, d897248, 059e5c5, 9dc0a60: late fills, compares, sends
+  and the changed-word pass moved off the submitting thread (off by
+  default).
+- **[lag]** 3634e25, 66ee318: pageable CPU mirrors for per-submission card
+  uploads.
+- c71e16e: title memory is kept below 128 GiB, the reach of the
+  by-address directory. Wine placed about 7.5 GB above it and vehicle
+  panels vanished.
+- Docs: `unified-memory-audit.md`, `windows-memory.md` and
+  `crash-addresses.md` are new. `linux-proton.md` gained the 4090 and
+  4060-Laptop runs.
+
+### F8. What this means for our crash
+
+- **They avoid the state we die in.** Their texture copies are gated so
+  that process VRAM stays under a line, about 86 % of the DXGI budget, with
+  room kept for targets and buffers. Past that, textures wait and draw a
+  neutral grey. Nothing is allowed to spill on purpose. With our 5.5 GB
+  budget that line is about 4.7 GB for *everything*, and we put 3.6 GB
+  over budget into pinned system memory. On Linux, NVIDIA does not demote,
+  so the spill turns into host RAM (our 5 to 9.5 GB jump) and then an
+  allocation failure.
+- **Their eviction keys on "nothing references it and idle N s", with
+  streamed-out first.** This matches our design, but they also cap
+  creation. Our 22-27k live textures (about 6 GB) cannot fit a 4.7 GB line
+  with any idle-only eviction, so admission has to refuse or defer.
+- **Cheap wins they found that may apply to us:**
+  - Dedupe placed images by (address, description) with filler words
+    ignored.
+  - Alias transient targets onto physical pages (console 710 MiB against
+    1.5-3.1 GiB).
+  - Reserve render-target room from the peak.
+  - Drop CPU staging copies quickly on 16 GB hosts.
+  - Admit or defer driver compiles by available commit.
+  - On `E_OUTOFMEMORY`, free spares and retry.
+
+---
+
+## O. More VIctory-family projects (read 2026-11-29)
+
+All five are Windows-only D3D12 layers (no Wine, no Vulkan) and all five
+are **GPL-3.0** (checked `LICENSE` and the GitHub license field). Kelvaroq's
+`research/` folder is GPL-2.0-or-later because it links Unicorn. Kelvaroq
+also says its name and logo are not covered by the licence. VItoriaBr and
+DexNom ship no BCPack table and say it is supplied separately. Pointers are
+`[On:file or commit]`. Facts only, nothing copied.
+
+**Family tree.** Marvisak/VIctory is the root. fxceless/victory-fork forked
+it on 2026-11-24 (shared history ends at `ffe310e`). On 2026-11-27 fxceless
+**replaced its own tree with VIctory-NVIDIA `959dcaf`**, so it is now
+effectively a mirror of [6] plus water fixes. DexNom is a GitHub fork of
+Marvisak (shared to `940d32f`, 2026-11-25) with 21 commits that import a
+private Radeon renderer ("ZSlayerHQ/victory-world-runtime"). VItoriaBr is a
+Marvisak + fxceless merge fork (shared with fxceless to `085ee7c`) that also
+merges DexNom, VIctory-NVIDIA, "Belobug" and "myokex/victory-amd" commits.
+Kelvaroq is a launcher plus 64 patch files applied on top of
+victory-fork `f85101b`. None of them adds a texture/VRAM design that F does
+not already describe from [6]. Their new value for us is in measured costs
+and a few root causes, listed below.
+
+### O1. Marvisak/VIctory (upstream)
+
+- **No commits after `63bcca43c6a0`** (2026-11-25). The only branch besides
+  `main` is `fix/tests-without-gpu` (skips hardware shader tests). That
+  last commit changes the README's status to: "not playable yet, because
+  of the framerate: about 1 frame per second in the world"; boots, menus at
+  30 fps, world load, intro cutscene and prologue all work. 2,411 open
+  issues. [O1:README.md]
+
+### O2. fxceless/victory-fork (12 commits after `3e573d2556ad`)
+
+- **Status:** RTX 4070, 32 GB, 1920x1080 internal upscaled to 2560x1440,
+  ray tracing on: about **15 fps** on a pier. The README's reason for
+  rebasing onto VIctory-NVIDIA: in a 25-minute session that tree averaged
+  about 17 fps in the open world against about 10 fps for fxceless's own
+  code. [O2:368967f README]
+- **[VRAM] `2eade68`, "no new texture block past the texture line".** Same
+  root cause as [6] a38716d. Texture blocks are 64 MB and go back to the
+  card only when wholly empty. The gate subtracted free space inside blocks
+  from use, so long sessions ran **0.8-1.0 GB over budget (11.3 GB used vs
+  a 10.3 GB budget) with 1.5-2.6 GB free inside blocks**. Frames went from
+  ~90 to ~160 ms, with stalls of over 1 s while the submit thread waited on
+  the card. Fix: a new block is made only if real use + the block + buffer
+  reserve + the render-target reserve stays under the line. Otherwise the
+  texture takes a free piece or waits and keeps showing its older view.
+  The sweep keeps some room free inside blocks so the gate cannot
+  deadlock. Measured on a 4070 over 4.5 min: 8,078-8,707 MB used against a
+  ~10,000 MB budget at all 49 readings, 163 blocks refused, no black
+  textures seen. **Lesson for us: a sub-allocator's free holes do not count
+  as room. Count the committed blocks.** [O2:2eade68, pool.rs,
+  resource.rs]
+- **[lag] `9e90746`: static-sampler order breaks the driver's disk
+  cache.** NVIDIA's D3D12 driver gives each distinct static sampler a slot
+  in a driver-wide sampler table, in the order root signatures holding them
+  are first created, and bakes the slot into the compiled pipeline.
+  Pipeline threads created root signatures in a different order each run,
+  so the driver's on-disk cache missed. Measured: **406 compute pipelines
+  over 1 s each (3-10 s each, 2,259 s in all)**, about 8 minutes at
+  2-9 fps after every start. Misses were 0 of 803 for pipelines with 0-2
+  static samplers, 27 of 91 with 3-5, and 379 of 419 with 6-9. Fix:
+  persist every static sampler ever seen in first-seen order in a file next
+  to the pipeline library. At start, create one root signature per listed
+  sampler, in that order, and keep them for the run, before any real one
+  is made. Result: 0 of 1,314 slow, all pipelines ready 34 s after start.
+  Their probe found that **the table holds 2,032 distinct samplers and the
+  2,032nd removes the device**. This fix is only in history. It is not in
+  the `368967f` tree, whose README still lists "several hundred pipelines
+  again at every start" as known. [O2:9e90746
+  `pipeline/sampler_order.rs`, 7353d14]
+- `de57b01` / `6b3ce6c`: "ray guide" (`VICTORY_RAY_GUIDE`). It builds host
+  DXR structures from the title's BVH so the title's software walkers get
+  hardware candidates. It was withdrawn as a gain: 3,598 of 4,007 bottom
+  levels failed its soundness check, so about 590 of 2,000 instances a
+  frame were missing. Dropped from `368967f`.
+- `cd93552` / `f299fba`: water fixes that go beyond D3. A 64-lane
+  tile-list compaction (`CS_TransmissionVolumetrics_GenerateTiles`) run as
+  two 32-lane host waves let the second wave overwrite the first wave's
+  slots (79 unlit 16x16 tiles in one frame). The fix is one atomic slot
+  per lane. Also: console lanes split across several host waves take
+  thread ids from a group counter (some threads ran twice, others never,
+  on NVIDIA). `VICTORY_THIN_GATE` pauses list translation while dynamic
+  descriptor slots are short, so draws are not dropped. Busy scenes went
+  from about 6 to 15 fps at 3-5k draws. [O2:f299fba, cd93552]
+- `8ddcf35`: an unspill table was sized 128 but scalar operand codes go to
+  at least 215. Check that our scalar-operand decode tables cover the
+  whole SSRC encoding range, not only the physical SGPRs.
+
+### O3. DexNom/VIctory ("DexNom RayTime (AMD)", fork of Marvisak)
+
+- **Hardware and progress:** RX 7900 XTX 24 GB, Core Ultra 9 285K, 64 GB,
+  Windows 11. Series X profile, RT on, 2560x1440 render, FSR 4.1.2 Quality
+  to 4K. Reaches the City waterfront at **about 1.0-1.3 fps** warm. NVIDIA
+  is "untested". [O3:README.md, BENCHMARK.md]
+- **[lag] Over-broad "may write" ranges cost 3x.** Their translator marked
+  every mapped guest-memory window as writable for any shader with a store,
+  even a read-only BVH traversal that writes to a separate UAV. Fixing it
+  took City frames from 3,469 to 969 ms mean. Guest memory compared per
+  frame fell from 12,793 to 2,655 MB, and the wait for guest-memory reads
+  from 2,036 to 95 ms. Copy model only, but the same principle applies to
+  any write-back or invalidate we do after a dispatch. [O3:BENCHMARK.md,
+  bc3cd4b]
+- **[lag] Range lock instead of a global remap lock:** one texture staging
+  waited **846 ms** on the global mapping lock. With a lock over only the
+  source address range, staging an unrelated texture during a 1 s remap
+  took 77 µs. [O3:BENCHMARK.md, 5f4c3df `texture.rs`, `watch.rs`]
+- **[xmem] Windows placeholder facts** (relevant to our
+  `VirtualAlloc2`/`MapViewOfFile3` backend, to be checked under Wine):
+  - Unmapping one page in the middle of a section view removes the
+    **whole view**. So the "being remapped" extent must be widened to every
+    intersected view, and readers of neighbouring pages must wait.
+  - After partial remaps, a range can consist of several adjacent
+    placeholders. `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)` can replace
+    only a single placeholder, so they split the two outer edges and then
+    `VirtualFree(MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)` before retrying.
+
+  [O3:5f4c3df `crates/victory-hle/src/modules/xmem.rs`
+  `unmap_extent`, `join_placeholders`, and the tests
+  `physical_runs_can_rejoin_fragmented_placeholders`]
+- **Sparse/partial textures:** "streamed textures can upload when only
+  their middle pages are resident". Overlapping memory notifications are
+  merged, and all tracked textures are rescanned if the notification queue
+  fills. [O3:README "Changes in this snapshot", 921d8d3] VItoriaBr found
+  that the `VirtualQuery` walk over uncommitted interior mips cost **752 ms
+  a frame (5 s stalls) for 0 hits** on a 5060 Ti and reverted it
+  (VItoriaBr c931d12).
+- **Streaming numbers:** in a City save reload, texture views due for
+  upload fell from 10,577 to 5,916 to 36 over 18 s, at about 391 MB of
+  uploads a frame. [O3:BENCHMARK.md]
+- **Shader coverage:** 25,742 of 25,758 archive shaders translate. All
+  2,191 vertex shaders pass the DXIL validator after fixing signature
+  element order and keeping declared interpolation (39 had failed). A
+  static sampler chosen across a uniform branch recovered 40 variants.
+  Blending must be disabled on integer render targets: the windshield-wiper
+  PSO failed creation otherwise. [O3:BENCHMARK.md, ddb7332]
+
+### O4. stellarr-studio/kelvaroq (not a GitHub fork)
+
+- **What:** Stellarr Studio SAS (France). Says all code is "produced with
+  the Moon AI platform". A Rust launcher (hardware detection, shader
+  preload screen, save snapshots, live monitor), a Unicorn-based CPU
+  reference interpreter for startup, and `native/patches/0000-0064`
+  applied to victory-fork `f85101b`. Docs are mostly French
+  (`documentation.md`).
+- **Progress:** RTX 5080, 3840x2160: prologue at about 7.6 fps on "heavy
+  frames" (3,000 draws or more): median 108.5 ms, p95 261.5 ms, GPU busy
+  about 30 %. An external 36-minute run on a 7950X / RTX 4090 / 32 GB at
+  1440p averaged 10 fps, with no crash. Its **RAM peaked at 15.5 GB at the
+  start of loading**, then about 10.5 GB and later about 7 GB. The
+  launcher warns below 16 GiB of RAM. The README claims an unreleased
+  "unified memory layer" (game GPU memory in VRAM behind the card's page
+  tables, only CPU-touched pages moved) with **22 ms of GPU work per
+  open-world frame** and loading/intro locked at 30 fps. It is not public
+  and has no code; treat it as a claim. [O4:README.md, RELEASE_NOTES.md]
+- **[perf] The CPU ceiling is fine.** With nothing drawn, the title's own
+  code holds a locked 30 fps in the heaviest prologue scene (5,331 heavy
+  frames, p99 33.9 ms). The switch for this, `VICTORY_NO_DRAWS`, drops
+  every draw and dispatch. "Cold Project VI" measured 42-53 ms a frame the
+  same way. **This is a cheap experiment for us: run with all draws dropped
+  to split title CPU from our layer.** [O4:README "The wall",
+  0061-no-draw.patch]
+- **[mesh][perf] Indirect mesh draws through a GPU clamp pass are 3.5x
+  slower.** 4,500-6,400 indirect mesh draws a frame cost 58-94 ms of GPU
+  (~14 µs each, against ~4 µs with direct counts). The cause was a
+  per-draw clamp compute pass between two full UAV waits, so the GPU
+  drained twice per draw (3,200 of 3,950 full waits at 1,700 draws). Fix
+  (patch 0041, `VICTORY_MESH_LAUNCH`): their own amplification shader in
+  front of each translated mesh shader reads the three group counts where
+  the title wrote them, clamps them to 65,535 and launches the mesh groups
+  itself. There is no extra pass or wait. The NVIDIA driver rejects an
+  amplification stage in front of a mesh shader that declares no payload,
+  but accepts a mesh shader that declares a 4-byte payload with no
+  amplification stage, so all translated mesh shaders declare 4 bytes.
+  Count-buffer and multi-record calls keep the clamp. The title asks for
+  about 30,000 mesh groups a frame. Median heavy frame went from 198 to
+  120 ms. **For us:** if `d3d12_xs` or vkd3d-proton clamps or patches
+  `DispatchMesh` arguments with a compute pass plus barriers per draw, this
+  is the cost. A native `vkCmdDrawMeshTasksIndirectEXT` (or a task-shader
+  clamp) avoids it. [O4:documentation.md §0041,
+  0041-mesh-launch-wide-hash.patch]
+- **[lag] Texture staging on the recording thread.** The fork capped the
+  per-frame texture pass at 250 ms (750 ms in catch-up). With thousands of
+  slots due, **all 81 of 81 passes used the full 250 ms**, so no frame
+  could be shorter. An older note: "making and staging 192 MB of textures
+  took 1.6-2.2 s of each of the world's first twenty frames". At scene
+  start, about 22,000 slots were due, which meant 2-3 minutes of black
+  surfaces at 192 MB a frame. Patch 0015 makes it a **per-frame time
+  slice of 6 ms (18 ms while a backlog drains)**, shared by all passes in
+  the frame. **This matches our intro-lag lead** (bursts on the title
+  thread): bound per-frame import/creation work by time and carry the rest
+  over. [O4:0015-texture-stage-budget.patch, documentation.md]
+- **[lag] Lost invalidations.** The upstream invalidation queue **dropped
+  every pending notification once 32,768 ranges had queued**. One run
+  counted 131,072 dropped, so a texture whose descriptor did not change
+  missed its rewrite. Kelvaroq merges contiguous or overlapping ranges. When
+  the queue is full, it merges a new range into its nearest neighbour and
+  rechecks the gap between them. [O4:documentation.md "Textures réécrites"]
+- **[lag] Smaller measured wins:**
+  - One batched residency query for 256 texture blocks took 6.6 µs, against
+    104 µs for one query per block.
+  - Per-mip row-copy plans kept per staging texture: 181 to 35 µs for five
+    refreshes.
+  - An in-process `rep movsb` copy with a vectored handler that replays
+    faulting reads, instead of `ReadProcessMemory`, removed frame spikes
+    over 1 s.
+  - One `GetWriteWatch` per reservation per submission: median 129 to
+    110 ms.
+  - Async present at most 2 frames ahead: p95 568 to 262 ms.
+  - Reading table constants from the GPU copy instead of filling them on
+    the CPU at submit, where the CPU waited for in-flight shaders: about
+    214 ms a frame of waits before.
+
+  [O4:documentation.md §0038-0048]
+- **[VRAM] Mip-group admission** (patch 0054, credited to "XCL 3ea5edc").
+  Under a texture budget, a reserved texture's mips get tiles in groups,
+  coarsest and packed tail first. A little freed memory can then show a
+  coarse level while level 0 waits for room. A copy is reclaimed only
+  after it has been observed unbound for a whole cold interval and every
+  submission that could have sampled it has completed. Bindless slots can
+  be sampled at any time. [O4:0054-textures.patch]
+- **Launcher auto-profile by VRAM/RAM.** On the smallest class it uses
+  64 MB/frame of texture staging, 256 MB of card buffer copies and a 32 MB
+  copy-queue landing. Worker threads are half the physical cores (1 to 12).
+  Texture residency still follows the live DXGI budget. [O4:README
+  "Hardware profiles"]
+
+### O5. uiliannn/VItoriaBr (Marvisak + fxceless merge fork, PT-BR/EN)
+
+- **Hardware and progress:** Ryzen 7 5700X, 40 GB, RTX 5060 Ti 16 GB
+  (driver 621.24). Menus and videos run at 30 fps. "Loading into the world
+  (~50 s)" works. In the open world: 4-6 fps on the default preset
+  (5.8 fps at 4K with its v19 preset). Self-reported 22 fps from an
+  "experimental GPT build" at 1080p that is not in the tree. 2 h 12 min
+  session at 14.9 GB RAM. Mostly an integrator of other forks' commits,
+  each credited. [O5:README.md]
+- **[world] DirectStorage writes the guards do not see.** DirectStorage
+  writes into physical pages through the runtime's own view, not the
+  title's address. No title page faults, nothing is remapped, and no
+  descriptor is written, so host copies keep stale bytes. **10,000-50,000
+  guarded blocks per run** lay under such writes. `VICTORY_PAGE_WRITES`:
+  bit 1 opens those blocks so they count as written, and bit 2 makes the
+  placed textures under them due again (`slots`). The README credits this
+  with recovering **7,000+ textures a session** (black skin and floors).
+  **Check for us:** if `XCRDAPI` fills through any alias other than the
+  title VA our texture tracking watches, every texture streamed that way
+  must be marked dirty explicitly at request completion. [O5:watch.rs
+  `page_writes`, `title_memory_written`, README tuning notes]
+- **[mesh] NVIDIA Blackwell mesh safety (wave32):**
+  - Clamp `SetMeshOutputCounts` to the thread count, and bound every
+    vertex, index and primitive store by the declared maximums.
+  - Make every LDS access RDNA2-exact for out-of-bounds: reads return 0
+    and writes are dropped.
+  - Zero out-of-range `DispatchMesh` indirect args and cap valid mesh
+    groups at 16,384.
+  - Submit one command list per fence wait to stay under the 2 s TDR.
+
+  The README calls this "zero TDR". The group caps look like safety
+  limits, not exact semantics. [O5:bd33acc, a13a719, 911267c, 1ca533d,
+  6f99f75]
+- **Coverage on a 5060 Ti:** 25,741 of 25,758 translate to DXIL and 25,344
+  PSOs are accepted, including **all 8,765 mesh** PSOs. All 397 refused
+  are wave64-only compute. [O5:README table]
+- **8 GB preset (RX 6500 XT, PCIe 3.0 x4, HDD):**
+  `VICTORY_CARD_BUFFERS_MB=1024`, `VICTORY_TEXTURE_BUDGET_MB=5120`,
+  `VICTORY_PAGE_WRITES=slots`, 1920x1080 output. On 16 GB RAM, use a
+  16-24 GB pagefile, or loading fails with Windows error 1455 (commit
+  limit). This agrees with F3 that 16 GB is marginal. [O5:README]
+- **Measured:** `VICTORY_CARD_FETCH_INFLIGHT=1` cut copy-back from 162 to
+  45 ms but raised GPU time from 50-65 to 200-330 ms, so the net was
+  slower (1.9-2.6 vs 3.5-6.0 fps). Moving work from CPU to GPU is not
+  automatically a win. [O5:README]
+
+### O6. Relevant to VIspot now (ranked)
+
+1. **[lag] Bound per-frame streaming and import work by time, not only
+   bytes** (Kelvaroq 0015: 6 ms a frame, 18 ms in catch-up). A 250 ms
+   per-pass cap made every world frame at least 250 ms, and 192 MB of
+   staging took 1.6-2.2 s in each of the first 20 world frames. This fits
+   our intro-lag lead. Measure our largest single-frame import burst on
+   the title thread.
+2. **[VRAM] Count committed blocks, not "used minus holes"** (fxceless
+   2eade68 = [6] a38716d). With 1.5-2.6 GB free inside blocks, use still
+   ran 1 GB over budget. If our VMA-like pools or vkd3d-proton heaps
+   credit free sub-ranges, the gate on our 3050 6 GB will over-admit.
+   Refuse new blocks past the line and let textures wait while showing an
+   older or coarser view.
+3. **[VRAM, low-VRAM] Show coarse mips first under pressure** (Kelvaroq
+   0054 after XCL 3ea5edc): give packed-tail and coarse levels memory
+   before level 0. This is the only low-VRAM idea here that F does not
+   already cover. With 22-27k textures in a ~4.7 GB line, it lets the
+   world appear with reduced detail instead of failing allocation.
+4. **[world] Dirty-marking for DirectStorage writes through non-title
+   views** (VItoriaBr `VICTORY_PAGE_WRITES`): 7,000+ stale textures per
+   session. Check how `XCRDAPI` writes and whether our texture change
+   detection sees it.
+5. **[lag] Pipeline cache identity on NVIDIA depends on sampler-creation
+   order** (fxceless 9e90746). It cost about 8 minutes of 2-9 fps after
+   every start. Hypothesis to test under vkd3d-proton: NVIDIA Vulkan
+   samplers also live in a driver-wide table (`maxSamplerAllocationCount`
+   4000), and immutable samplers may be baked into pipelines the same way.
+   Check whether our `.cache/pipelines` hit rate drops between identical
+   runs for PSOs with many static samplers. If it does, pre-create
+   samplers in a persisted first-seen order. Also, the D3D12 driver's
+   limit is **2,032 distinct static samplers before device removal**.
+6. **[perf] Run once with every title draw dropped** (Kelvaroq/Cold
+   Project VI `NO_DRAWS`): the title alone holds 30 fps in the prologue.
+   This gives us our layer's CPU overhead floor on our hardware.
+7. **[mesh] Avoid a per-draw clamp pass plus barriers for indirect mesh
+   draws** (Kelvaroq 0041: 14 vs 4 µs per draw, 198 to 120 ms frames).
+   For safety on NVIDIA: clamp `SetMeshOutputCounts` to the thread count,
+   make LDS out-of-bounds accesses exact, and zero out-of-range
+   `DispatchMesh` args (VItoriaBr). A mesh shader that declares a payload
+   but has no amplification stage is accepted by NVIDIA's D3D12 driver.
+8. **[xmem] Windows placeholder semantics** (DexNom): a partial unmap
+   removes the whole intersected view, and replacing a multi-placeholder
+   range requires `MEM_COALESCE_PLACEHOLDERS` first. Check our
+   `physmem.c` against Wine's behaviour. Also use **range locks** for
+   remap versus texture reads (846 ms to 77 µs).
+9. **[lag] Do not let the invalidation queue drop on overflow** (Kelvaroq:
+   32,768-range queue cleared, 131,072 notifications lost). Merge ranges
+   instead.
+10. **[RAM] 16 GB hosts:** Kelvaroq's tester peaked at 15.5 GB RAM during
+    loading, and VItoriaBr needs a 16-24 GB pagefile on 16 GB. Our
+    15.6 GB laptop is at the edge before any spill. Pinned-memory spill
+    from VRAM makes it worse.
+
+---
+
 ## Sources
 
 Reference HEADs read on 2026-11-27, with depth-1 clones and full history for
@@ -720,6 +1453,43 @@ Reference HEADs read on 2026-11-27, with depth-1 clones and full history for
 - **[5]** `microsoft/silicon-rans` @ `2f6827d8a4e6` (MIT): `README.md` and
   `mdu_minirans.v`, the hardware rANS fragment format. Checked only for
   license and README facts.
+- **[6]** `trustno1-coder/VIctory-NVIDIA` @ `829188e96` (2026-11-29), read
+  with history since 2026-11-26, including all of `d12eb1b23da4..829188e`.
+  Paths:
+  - `crates/victory-gpu/src/{resource.rs, pool.rs, texture.rs, host.rs,
+    residency.rs, tiles.rs, alias_rt.rs, mesh_rest.rs, texback.rs}`
+  - `crates/victory-formats/src/bcpack.rs`
+  - `crates/victory-hle/src/modules/dstorage.rs`
+  - `apps/victory/src/{play.rs, heap_budget.rs}`
+  - `scripts/play-foxhound.ps1`
+  - `README.md`
+  - `docs/{unified-memory-audit.md, windows-memory.md, linux-proton.md,
+    troubleshooting.md, crash-addresses.md, findings.md, architecture.md}`
+  - Commits are named inline in section F. Issues: #944, #1049, #1496,
+    #609, #628, #1428.
+
+- **[O1]** `Marvisak/VIctory` @ `63bcca43c6a0` (unchanged since [2];
+  checked 2026-11-29). GPL-3.0. `README.md`.
+- **[O2]** `fxceless/victory-fork` @ `368967f8fea2` (2026-11-28), with all 12
+  commits in `3e573d2556ad..368967f`: `2eade68`, `9e90746`, `de57b01`,
+  `6b3ce6c`, `368967f`, `cd93552`, `f299fba`, `8ddcf35`, `7353d14`. GPL-3.0.
+  Paths: `crates/victory-gpu/src/{pool.rs, resource.rs,
+  pipeline/sampler_order.rs}`, `crates/victory-shader/src/emit/water_tile_slots.rs`,
+  `README.md`.
+- **[O3]** `DexNom/VIctory` @ `4ad869278a34` (2026-11-27), GitHub fork of
+  Marvisak (shared to `940d32f`). GPL-3.0. Paths: `README.md`,
+  `BENCHMARK.md`, `crates/victory-hle/src/modules/xmem.rs`,
+  `crates/victory-gpu/src/{texture.rs, watch.rs}`. Commits: `5f4c3df`,
+  `bc3cd4b`, `921d8d3`, `ddb7332`, `76749ce`.
+- **[O4]** `stellarr-studio/kelvaroq` @ `6fdf85a5f99d` (2026-11-29).
+  GPL-3.0-or-later; `research/` GPL-2.0-or-later; name/logo reserved.
+  Paths: `README.md`, `documentation.md`, `RELEASE_NOTES.md`,
+  `native/patches/{0015, 0041, 0054, 0061, 0062, 0063}-*.patch` (base:
+  victory-fork `f85101b`).
+- **[O5]** `uiliannn/VItoriaBr` @ `15779f8197fe` (2026-11-27). GPL-3.0.
+  Paths: `README.md`, `docs/comparative-performance-hypotheses.md`,
+  `crates/victory-gpu/src/watch.rs`. Commits: `c931d12`, `bd33acc`,
+  `a13a719`, `911267c`, `1ca533d`, `6f99f75`.
 
 Nothing was copied from these repositories. The clones were removed after
 reading.
