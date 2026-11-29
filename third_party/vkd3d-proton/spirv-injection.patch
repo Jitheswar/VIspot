@@ -1,3 +1,27 @@
+diff --git i/libs/d3d12core/d3d12core.def w/libs/d3d12core/d3d12core.def
+index abd56d6..3ac0f6c 100644
+--- i/libs/d3d12core/d3d12core.def
++++ w/libs/d3d12core/d3d12core.def
+@@ -2,4 +2,5 @@ LIBRARY d3d12core.dll
+ 
+ EXPORTS
+     D3D12GetInterface
++    vkd3d_vispot_cache_marker_version
+     D3D12SDKVersion DATA PRIVATE
+diff --git i/libs/d3d12core/main.c w/libs/d3d12core/main.c
+index fa299e3..a418cb3 100644
+--- i/libs/d3d12core/main.c
++++ w/libs/d3d12core/main.c
+@@ -1353,3 +1353,9 @@ HRESULT WINAPI DLLEXPORT D3D12GetInterface(REFCLSID rcslid, REFIID iid, void **d
+ /* Just expose the latest stable AgilitySDK version.
+  * This is actually exported as a UINT and not a function it seems. */
+ DLLEXPORT const UINT D3D12SDKVersion = D3D12_SDK_VERSION;
++
++/* VIspot: version of the CachedPSO pipeline-cache marker (state.c) this build accepts. */
++UINT WINAPI DLLEXPORT vkd3d_vispot_cache_marker_version(void)
++{
++    return 1;
++}
 diff --git i/libs/vkd3d-shader/dxbc.c w/libs/vkd3d-shader/dxbc.c
 index 11ecf59..c313761 100644
 --- i/libs/vkd3d-shader/dxbc.c
@@ -288,3 +312,101 @@ index 883e01c..4618d25 100644
          /* If we failed, fall back to a host-visible allocation. Generally
           * the app will access the memory thorugh the main host pointer,
           * so it's fine. */
+diff --git i/libs/vkd3d/state.c w/libs/vkd3d/state.c
+index 1945f15..f4178b7 100644
+--- i/libs/vkd3d/state.c
++++ w/libs/vkd3d/state.c
+@@ -6381,9 +6381,31 @@ static HRESULT d3d12_pipeline_create_private_root_signature(struct d3d12_device
+     return S_OK;
+ }
+ 
++/* VIspot: a CachedPSO blob that is exactly this marker lends the creation a
++ * caller-owned VkPipelineCache (the caller persists it per pipeline). The
++ * cache is used only during this call: it is never destroyed or serialized
++ * here, and the vkd3d disk cache is bypassed for that pipeline. */
++#define VISPOT_CACHE_MARKER_MAGIC 0x43505356u /* "VSPC" */
++struct vispot_cache_marker
++{
++    uint32_t magic;
++    uint32_t version;
++    uint64_t vk_pipeline_cache;
++};
++
++static VkPipelineCache vispot_borrowed_cache(const struct d3d12_cached_pipeline_state *cached)
++{
++    const struct vispot_cache_marker *m = cached->blob.pCachedBlob;
++    if (cached->blob.CachedBlobSizeInBytes != sizeof(*m) || !m ||
++            m->magic != VISPOT_CACHE_MARKER_MAGIC || m->version != 1)
++        return VK_NULL_HANDLE;
++    return (VkPipelineCache)m->vk_pipeline_cache;
++}
++
+ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindPoint bind_point,
+         const struct d3d12_pipeline_state_desc *desc, struct d3d12_pipeline_state **state)
+ {
++    VkPipelineCache borrowed_cache;
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+     const struct d3d12_cached_pipeline_state *desc_cached_pso;
+     struct d3d12_cached_pipeline_state cached_pso;
+@@ -6429,7 +6451,13 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindP
+ 
+     desc_cached_pso = &desc->cached_pso;
+ 
+-    if (desc->cached_pso.blob.CachedBlobSizeInBytes)
++    if ((borrowed_cache = vispot_borrowed_cache(&desc->cached_pso)))
++    {
++        memset(&cached_pso, 0, sizeof(cached_pso));
++        desc_cached_pso = &cached_pso;
++        object->vk_pso_cache = borrowed_cache;
++    }
++    else if (desc->cached_pso.blob.CachedBlobSizeInBytes)
+     {
+         hr = d3d12_cached_pipeline_state_validate(device, &desc->cached_pso, &object->pipeline_cache_compat);
+ 
+@@ -6462,7 +6490,7 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindP
+         desc_cached_pso = &cached_pso;
+     }
+ 
+-    if (desc_cached_pso->blob.CachedBlobSizeInBytes == 0 && device->disk_cache.library)
++    if (desc_cached_pso->blob.CachedBlobSizeInBytes == 0 && device->disk_cache.library && !borrowed_cache)
+     {
+         if (SUCCEEDED(vkd3d_pipeline_library_find_cached_blob_from_disk_cache(&device->disk_cache,
+                 &object->pipeline_cache_compat, &cached_pso)))
+@@ -6484,7 +6512,7 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindP
+ 
+     hr = S_OK;
+ 
+-    if (!VKD3D_CONFIG_FLAG_IS_SET(GLOBAL_PIPELINE_CACHE))
++    if (!VKD3D_CONFIG_FLAG_IS_SET(GLOBAL_PIPELINE_CACHE) && !borrowed_cache)
+         if (FAILED(hr = vkd3d_create_pipeline_cache_from_d3d12_desc(device, desc_cached_pso, &object->vk_pso_cache)))
+             ERR("Failed to create pipeline cache, hr %d.\n", (int)hr);
+ 
+@@ -6530,13 +6558,18 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindP
+         d3d12_pipeline_state_destroy_shader_modules(object, device);
+         if (object->pipeline_type == VKD3D_PIPELINE_TYPE_GRAPHICS || object->pipeline_type == VKD3D_PIPELINE_TYPE_MESH_GRAPHICS)
+             d3d12_pipeline_state_free_cached_desc(&object->graphics.cached_desc);
+-        VK_CALL(vkDestroyPipelineCache(device->vk_device, object->vk_pso_cache, NULL));
++        if (!borrowed_cache)
++            VK_CALL(vkDestroyPipelineCache(device->vk_device, object->vk_pso_cache, NULL));
+         rwlock_destroy(&object->lock);
+ 
+         vkd3d_free(object);
+         return hr;
+     }
+ 
++    /* Later pipeline variants of this PSO compile without the lent cache. */
++    if (borrowed_cache)
++        object->vk_pso_cache = VK_NULL_HANDLE;
++
+     /* The strategy here is that we need to keep the SPIR-V alive somehow.
+      * If we don't need to serialize SPIR-V from the PSO, then we don't need to keep the code alive as pointer/size pairs.
+      * The scenarios for this case is:
+@@ -6573,7 +6606,7 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindP
+          * We are at risk of compiling code on the fly in some upcoming situations. */
+         object->pso_is_loaded_from_cached_blob = true;
+     }
+-    else if (device->disk_cache.library)
++    else if (device->disk_cache.library && !borrowed_cache)
+     {
+         /* We compiled this PSO without any cache (internal or app-provided),
+          * so we should serialize this to internal disk cache.
