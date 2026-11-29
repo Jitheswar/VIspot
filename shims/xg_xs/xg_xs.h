@@ -27,6 +27,12 @@ HRESULT VispotXGDetileSubresource(const VispotXGComputer *computer, UINT plane,
                                 UINT subresource, const void *src, size_t src_size,
                                 void *dst, size_t dst_size, size_t row_pitch, size_t slice_pitch);
 
+/* Inverse of VispotXGDetileSubresource: one linear subresource into the
+ * complete tiled allocation `dst` (VIspot-internal; reports no title write). */
+HRESULT VispotXGRetileSubresource(const VispotXGComputer *computer, UINT plane,
+                                UINT subresource, const void *src, size_t src_size,
+                                void *dst, size_t dst_size, size_t row_pitch, size_t slice_pitch);
+
 #ifdef __cplusplus
 }
 #endif

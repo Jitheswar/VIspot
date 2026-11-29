@@ -1,0 +1,61 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
+/* vispot_unix.dll: Wine builtin PE half of VIspot's Unixlib (the "memfd/mmap
+ * Unixlib fallback" of AGENTS.md). Two host memory operations that no Win32
+ * call provides under Wine 11.20 (tests/win/d3d12_reclaim and the probe notes
+ * in analysis/texture-residency.md):
+ *  - VispotUnixDiscardShared: madvise(MADV_REMOVE) on a view of a pagefile
+ *    section (Wine backs those with shmem), which frees its pages for every
+ *    view. MEM_RESET / DiscardVirtualMemory on a view keep the data.
+ *  - VispotUnixWriteForce: writes bytes into this process through
+ *    /proc/self/mem, which reaches PAGE_NOACCESS private pages without making
+ *    them accessible to other threads first.
+ * Raw `syscall` from PE code does not reach Linux under Wine 11 (it is taken
+ * as an NT system call), hence the Unixlib. The .so half is
+ * unix/vispot_unix_so.c. Loaded by Wine as a builtin (scripts/run.sh:
+ * WINEDLLPATH + vispot_unix=b); without it the callers disable themselves. */
+#include <windows.h>
+#include <stdint.h>
+
+typedef LONG NTSTATUS_;
+typedef NTSTATUS_ (WINAPI *query_vm_fn)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *);
+typedef NTSTATUS_ (WINAPI *dispatch_fn)(uint64_t, unsigned int, void *);
+#define MEMORY_WINE_UNIX_FUNCS 1000
+
+extern IMAGE_DOS_HEADER __ImageBase;
+static uint64_t unix_handle;
+static dispatch_fn dispatch;
+static BOOL ready;
+
+enum { UNIX_DISCARD_SHARED, UNIX_WRITE_FORCE };
+struct discard_args { uint64_t addr, len; int32_t result, pad; };
+struct write_args { uint64_t dst, src, len; int32_t result, pad; };
+
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        query_vm_fn query = (query_vm_fn)(void *)GetProcAddress(nt, "NtQueryVirtualMemory");
+        dispatch_fn *pointer = (dispatch_fn *)(void *)GetProcAddress(nt, "__wine_unix_call_dispatcher");
+        dispatch = pointer ? *pointer : NULL;
+        ready = query && dispatch &&
+                !query((HANDLE)~(ULONG_PTR)0, &__ImageBase, MEMORY_WINE_UNIX_FUNCS, &unix_handle, sizeof unix_handle,
+                       NULL);
+    }
+    return TRUE;
+}
+
+__declspec(dllexport) BOOL WINAPI VispotUnixReady(void) { return ready; }
+
+/* 0 or -errno. addr/len must be 4 KiB aligned and inside one shared view. */
+__declspec(dllexport) int WINAPI VispotUnixDiscardShared(void *addr, SIZE_T len) {
+    if (!ready) return -38; /* ENOSYS */
+    struct discard_args a = {(uint64_t)(uintptr_t)addr, len, 0, 0};
+    return dispatch(unix_handle, UNIX_DISCARD_SHARED, &a) ? -38 : a.result;
+}
+
+/* 0 or -errno: copies len bytes to dst regardless of dst's protection
+ * (private memory only; shared views refuse with -EIO). */
+__declspec(dllexport) int WINAPI VispotUnixWriteForce(void *dst, const void *src, SIZE_T len) {
+    if (!ready) return -38;
+    struct write_args a = {(uint64_t)(uintptr_t)dst, (uint64_t)(uintptr_t)src, len, 0, 0};
+    return dispatch(unix_handle, UNIX_WRITE_FORCE, &a) ? -38 : a.result;
+}

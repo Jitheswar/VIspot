@@ -36,6 +36,10 @@ typedef struct {
     uint64_t dirty[CHUNK_PAGES / 64]; /* page has been handed out before */
     uint32_t nfree;
     uint8_t **mapped_at;         /* VISPOT_XMEM_ALIAS_LOG: last VA each page was mapped at */
+    /* Reclaim guards (see "Reclaim guards" below). */
+    uint64_t guard[CHUNK_PAGES / 64]; /* every alias and the chunk view are protected */
+    uint64_t gone[CHUNK_PAGES / 64];  /* ...and the backing was discarded */
+    uint32_t *owner;                  /* per page: guard owner (lazy) */
 } chunk_t;
 
 typedef struct {
@@ -70,6 +74,27 @@ static int resolve(void) {
         return 0;
     }
     return 1;
+}
+
+/* Reclaim guards: pages guarded by d3d12_xs (see below). Every xmem
+ * operation that would remap, unmap, free or write a guarded page first hands
+ * its owners to the guard hook, outside the lock, which restores them. */
+static volatile LONG guarded_pages;
+static _Thread_local int in_page_callback; /* inside phys_access_pages' callback (lock held) */
+static vispot_xmem_guard_hook guard_hook;
+static int page_guarded(uint64_t pfn);
+static size_t add_owner(uint32_t *owners, size_t n, size_t cap, uint64_t pfn);
+static void run_guard_hook(const uint32_t *owners, size_t n);
+#define GUARD_OWNERS 64
+static uint32_t span_find(region_t *r, uint64_t idx);
+/* Owners of guarded pages in the view containing mapped slot i. */
+static size_t span_owners(region_t *r, uint64_t i, uint32_t *owners, size_t no) {
+    uint32_t si = span_find(r, i);
+    for (uint32_t k = 0; k < r->spans[si].len && no < GUARD_OWNERS; k++) {
+        uint32_t pfn = r->slot[r->spans[si].start + k];
+        if (pfn != SLOT_UNSPLIT && page_guarded(pfn)) no = add_owner(owners, no, GUARD_OWNERS, pfn);
+    }
+    return no;
 }
 
 /* Diagnostics: VISPOT_XMEM_ALIAS_LOG=1 logs pages mapped at a second VA while
@@ -233,7 +258,16 @@ int phys_alloc_pages(uint64_t *count, uint64_t *pfns) {
 
 int phys_free_pages(uint64_t *count, const uint64_t *pfns) {
     if (!count || !pfns) return 0;
-    AcquireSRWLockExclusive(&lock);
+    for (int tries = 0;; tries++) {
+        AcquireSRWLockExclusive(&lock);
+        uint32_t owners[GUARD_OWNERS];
+        size_t no = 0;
+        for (uint64_t k = 0; guarded_pages && k < *count && no < GUARD_OWNERS; k++)
+            if (page_guarded(pfns[k])) no = add_owner(owners, no, GUARD_OWNERS, pfns[k]);
+        if (!no || tries >= 64) break;
+        ReleaseSRWLockExclusive(&lock);
+        run_guard_hook(owners, no);
+    }
     uint64_t freed = 0;
     for (uint64_t k = 0; k < *count; k++) {
         if (!page_valid(pfns[k])) continue;
@@ -413,13 +447,32 @@ static uint64_t fast_run(region_t *r, uint64_t idx, const uint64_t *pfns, uint64
 }
 
 int phys_map(void *va, uint64_t count, const uint64_t *pfns) {
-    AcquireSRWLockExclusive(&lock);
     int ok = 1;
     uint64_t idx;
-    region_t *r = find_region(va, &idx);
-    if (!r || ((uintptr_t)va & (PG - 1)) || idx + count > r->pages) {
-        vs_log("xmem: map %p x%llu outside MEM_PHYSICAL reservations", va, (unsigned long long)count);
-        ok = 0;
+    region_t *r;
+    for (int tries = 0;; tries++) {
+        AcquireSRWLockExclusive(&lock);
+        r = find_region(va, &idx);
+        if (!r || ((uintptr_t)va & (PG - 1)) || idx + count > r->pages) {
+            vs_log("xmem: map %p x%llu outside MEM_PHYSICAL reservations", va, (unsigned long long)count);
+            ok = 0;
+            break;
+        }
+        /* Pages leaving or joining these slots must not be guarded, nor any
+         * page sharing a view with a changed slot (fragmenting a view remaps
+         * its other pages). */
+        uint32_t owners[GUARD_OWNERS];
+        size_t no = 0;
+        for (uint64_t k = 0; guarded_pages && k < count && no < GUARD_OWNERS; k++) {
+            uint32_t old = r->slot[idx + k];
+            if (pfns && old == pfns[k]) continue; /* unchanged */
+            if (old != SLOT_UNSPLIT) no = span_owners(r, idx + k, owners, no);
+            if (pfns && pfns[k] != PHYS_NO_PAGE && page_guarded(pfns[k]))
+                no = add_owner(owners, no, GUARD_OWNERS, pfns[k]);
+        }
+        if (!no || tries >= 64) break;
+        ReleaseSRWLockExclusive(&lock);
+        run_guard_hook(owners, no);
     }
     for (uint64_t k = 0; ok && k < count;) {
         uint64_t i = idx + k;
@@ -452,7 +505,22 @@ int phys_map(void *va, uint64_t count, const uint64_t *pfns) {
 }
 
 int phys_map_scatter(void *const *vas, uint64_t count, const uint64_t *pfns) {
-    AcquireSRWLockExclusive(&lock);
+    for (int tries = 0;; tries++) {
+        AcquireSRWLockExclusive(&lock);
+        uint32_t owners[GUARD_OWNERS];
+        size_t no = 0;
+        for (uint64_t k = 0; guarded_pages && k < count && no < GUARD_OWNERS; k++) {
+            uint64_t idx;
+            region_t *r = find_region(vas[k], &idx);
+            if (r && r->slot[idx] != SLOT_UNSPLIT && !(pfns && r->slot[idx] == pfns[k]))
+                no = span_owners(r, idx, owners, no);
+            if (pfns && pfns[k] != PHYS_NO_PAGE && page_guarded(pfns[k]))
+                no = add_owner(owners, no, GUARD_OWNERS, pfns[k]);
+        }
+        if (!no || tries >= 64) break;
+        ReleaseSRWLockExclusive(&lock);
+        run_guard_hook(owners, no);
+    }
     int ok = 1;
     for (uint64_t k = 0; ok && k < count; k++) {
         uint64_t idx;
@@ -582,8 +650,20 @@ HRESULT phys_access_pages(const uint64_t *indices, size_t count,
     }
 
     /* Serialize writes and keep the backing and all aliases stable for the
-     * callback. File I/O and decompression happen before acquiring this lock. */
-    AcquireSRWLockExclusive(&lock);
+     * callback. File I/O and decompression happen before acquiring this lock.
+     * Guarded pages are restored first: the callback writes through the
+     * chunk views and may notify d3d12_xs, which must not need this lock. */
+    for (int tries = 0;; tries++) {
+        AcquireSRWLockExclusive(&lock);
+        uint32_t owners[GUARD_OWNERS];
+        size_t no = 0;
+        for (size_t i = 0; guarded_pages && i < count && no < GUARD_OWNERS; ++i)
+            if (page_valid(indices[i]) && page_guarded(indices[i]))
+                no = add_owner(owners, no, GUARD_OWNERS, indices[i]);
+        if (!no || tries >= 64) break;
+        ReleaseSRWLockExclusive(&lock);
+        run_guard_hook(owners, no);
+    }
     for (size_t i = 0; i < count; ++i) {
         uint64_t pfn = indices[i];
         if (!page_valid(pfn)) {
@@ -621,7 +701,9 @@ HRESULT phys_access_pages(const uint64_t *indices, size_t count,
             }
         }
     }
+    in_page_callback = 1;
     hr = callback(context, pages, aliases, alias_count);
+    in_page_callback = 0;
 
 unlock:
     ReleaseSRWLockExclusive(&lock);
@@ -630,4 +712,259 @@ out:
     if (pages && pages != local_pages) HeapFree(heap, 0, pages);
     if (sorted && sorted != local_sorted) HeapFree(heap, 0, sorted);
     return hr;
+}
+
+/* ---- Reclaim guards ------------------------------------------------------
+ * VIspot-internal (d3d12_xs texture_upload.c "Title-memory reclaim"). A
+ * guarded page has every mapped alias and its chunk-view page protected:
+ * PAGE_READONLY while d3d12_xs verifies that it can rebuild the page exactly,
+ * then PAGE_NOACCESS with the backing discarded (madvise MADV_REMOVE through
+ * vispot_unix.dll: Wine backs pagefile sections with shmem, and no Win32 call
+ * frees a section page). A restore writes the exact bytes through the chunk
+ * view while the title's aliases are still inaccessible, then reopens them.
+ * Aliases cannot change while a page is guarded: phys_map/_scatter/_free and
+ * phys_access_pages hand guarded pages to the guard hook (d3d12_xs restores
+ * their owners) before touching them. Lock order: callers (d3d12_xs) may hold
+ * their own locks; this lock is innermost and never calls out. */
+static int page_guarded(uint64_t pfn) {
+    uint64_t ci = pfn / CHUNK_PAGES, i = pfn % CHUNK_PAGES;
+    return ci < nchunks && (chunks[ci]->guard[i / 64] >> (i % 64) & 1);
+}
+static int page_gone(uint64_t pfn) {
+    uint64_t i = pfn % CHUNK_PAGES;
+    return (int)(chunks[pfn / CHUNK_PAGES]->gone[i / 64] >> (i % 64) & 1);
+}
+static uint32_t page_owner(uint64_t pfn) {
+    chunk_t *c = chunks[pfn / CHUNK_PAGES];
+    return c->owner ? c->owner[pfn % CHUNK_PAGES] : 0;
+}
+static size_t add_owner(uint32_t *owners, size_t n, size_t cap, uint64_t pfn) {
+    uint32_t o = page_owner(pfn);
+    for (size_t i = 0; i < n; i++)
+        if (owners[i] == o) return n;
+    if (n < cap) owners[n++] = o;
+    return n;
+}
+static void run_guard_hook(const uint32_t *owners, size_t n) {
+    vispot_xmem_guard_hook hook = guard_hook;
+    static volatile LONG missing;
+    if (hook) hook(owners, n);
+    else VS_LOG_ONCE_PER_POW2(missing, "xmem: guarded page touched but no guard hook is registered");
+}
+static void *chunk_page(uint64_t pfn) { return chunks[pfn / CHUNK_PAGES]->view + (pfn % CHUNK_PAGES) * PG; }
+
+void phys_set_guard_hook(vispot_xmem_guard_hook hook) { guard_hook = hook; }
+
+typedef int (WINAPI *discard_fn)(void *, SIZE_T);
+static discard_fn discard_shared(void) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    static discard_fn fn;
+    BOOL pending = FALSE;
+    if (InitOnceBeginInitialize(&once, 0, &pending, NULL) && pending) {
+        HMODULE m = LoadLibraryA("vispot_unix.dll");
+        BOOL (WINAPI *ready)(void) = m ? (void *)GetProcAddress(m, "VispotUnixReady") : NULL;
+        fn = ready && ready() ? (discard_fn)(void *)GetProcAddress(m, "VispotUnixDiscardShared") : NULL;
+        InitOnceComplete(&once, 0, NULL);
+    }
+    return fn;
+}
+BOOL phys_guard_available(void) { return discard_shared() != NULL; }
+
+/* Every mapped title alias of the requested pages (sorted by pfn), via the
+ * same span walk as phys_access_pages. Caller holds the lock; *out is freed
+ * by the caller. */
+static size_t collect_aliases(const requested_page *sorted, size_t count, vispot_xmem_alias **out) {
+    size_t n = 0, cap = 64;
+    vispot_xmem_alias *v = HeapAlloc(GetProcessHeap(), 0, cap * sizeof *v);
+    for (uint32_t r = 0; v && r < nregions; ++r) {
+        const region_t *region = &regions[r];
+        for (uint32_t s = 0; v && s < region->nspans; ++s) {
+            const struct span *span = &region->spans[s];
+            if (!span->view) continue;
+            uint64_t first = region->slot[span->start];
+            for (size_t i = first_requested_page(sorted, count, first); i < count && sorted[i].pfn < first + span->len; ++i) {
+                if (n == cap) {
+                    vispot_xmem_alias *g = HeapReAlloc(GetProcessHeap(), 0, v, cap * 2 * sizeof *v);
+                    if (!g) { HeapFree(GetProcessHeap(), 0, v); v = NULL; break; }
+                    v = g;
+                    cap *= 2;
+                }
+                v[n++] = (vispot_xmem_alias){sorted[i].index, region->base + (span->start + sorted[i].pfn - first) * PG};
+            }
+        }
+    }
+    *out = v;
+    return v ? n : SIZE_MAX;
+}
+
+static int protect(void *va, DWORD prot, DWORD *old) {
+    DWORD o;
+    if (!VirtualProtect(va, (SIZE_T)PG, prot, &o)) {
+        vs_log("xmem: guard: VirtualProtect(%p, %#lx) failed err=%lu", va, (unsigned long)prot, GetLastError());
+        return 0;
+    }
+    if (old) *old = o;
+    return 1;
+}
+
+/* Sets every alias and chunk-view page of pfns[0..n) to prot. Caller holds the lock. */
+static int protect_all(const uint64_t *pfns, size_t n, DWORD prot, int views) {
+    requested_page local[16], *sorted = n <= 16 ? local : HeapAlloc(GetProcessHeap(), 0, n * sizeof *sorted);
+    if (!sorted) return 0;
+    for (size_t i = 0; i < n; i++) sorted[i] = (requested_page){pfns[i], i};
+    if (n > 1) qsort(sorted, n, sizeof *sorted, compare_pages);
+    vispot_xmem_alias *aliases;
+    size_t na = collect_aliases(sorted, n, &aliases);
+    int ok = na != SIZE_MAX;
+    for (size_t i = 0; ok && i < na; i++) ok = protect(aliases[i].address, prot, NULL);
+    for (size_t i = 0; ok && views && i < n; i++) ok = protect(chunk_page(pfns[i]), prot, NULL);
+    if (aliases) HeapFree(GetProcessHeap(), 0, aliases);
+    if (sorted != local) HeapFree(GetProcessHeap(), 0, sorted);
+    return ok;
+}
+
+/* Guards the `pages` 64 KiB pages mapped at va (owner != 0): every alias and
+ * the chunk view become read-only. Fails without changes if any slot is
+ * unmapped, any page is already guarded or repeats, or any alias is not
+ * plain PAGE_READWRITE. Returns the pages and their chunk-view addresses. */
+HRESULT phys_guard(void *va, uint64_t pages, uint32_t owner, uint64_t *pfns, void **views) {
+    if (!owner || !pages || ((uintptr_t)va & (PG - 1))) return E_INVALIDARG;
+    AcquireSRWLockExclusive(&lock);
+    HRESULT hr = S_OK;
+    uint64_t idx;
+    region_t *r = find_region(va, &idx);
+    if (!r || idx + pages > r->pages) hr = E_INVALIDARG;
+    for (uint64_t k = 0; SUCCEEDED(hr) && k < pages; k++) {
+        uint32_t pfn = r->slot[idx + k];
+        if (pfn == SLOT_UNSPLIT || !page_valid(pfn) || page_guarded(pfn)) hr = E_FAIL;
+        for (uint64_t j = 0; SUCCEEDED(hr) && j < k; j++)
+            if (pfns[j] == pfn) hr = E_FAIL;
+        pfns[k] = pfn;
+    }
+    /* Only plain read-write title views are guarded (and later reopened). */
+    requested_page local[16], *sorted = NULL;
+    vispot_xmem_alias *aliases = NULL;
+    size_t na = 0;
+    if (SUCCEEDED(hr)) {
+        sorted = pages <= 16 ? local : HeapAlloc(GetProcessHeap(), 0, pages * sizeof *sorted);
+        if (!sorted) hr = E_OUTOFMEMORY;
+    }
+    if (SUCCEEDED(hr)) {
+        for (uint64_t k = 0; k < pages; k++) sorted[k] = (requested_page){pfns[k], k};
+        if (pages > 1) qsort(sorted, pages, sizeof *sorted, compare_pages);
+        na = collect_aliases(sorted, pages, &aliases);
+        if (na == SIZE_MAX) hr = E_OUTOFMEMORY;
+    }
+    for (size_t i = 0; SUCCEEDED(hr) && i < na; i++) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery(aliases[i].address, &mbi, sizeof mbi) || mbi.Protect != PAGE_READWRITE ||
+            (uint8_t *)mbi.BaseAddress + mbi.RegionSize < (uint8_t *)aliases[i].address + PG)
+            hr = E_ACCESSDENIED;
+    }
+    if (SUCCEEDED(hr)) {
+        size_t done = 0;
+        for (; done < na && protect(aliases[done].address, PAGE_READONLY, NULL); done++) {}
+        uint64_t vdone = 0;
+        if (done == na)
+            for (; vdone < pages && protect(chunk_page(pfns[vdone]), PAGE_READONLY, NULL); vdone++) {}
+        if (done < na || vdone < pages) { /* undo */
+            for (size_t i = 0; i < done; i++) protect(aliases[i].address, PAGE_READWRITE, NULL);
+            for (uint64_t k = 0; k < vdone; k++) protect(chunk_page(pfns[k]), PAGE_READWRITE, NULL);
+            hr = E_FAIL;
+        }
+    }
+    for (uint64_t k = 0; SUCCEEDED(hr) && k < pages; k++) {
+        chunk_t *c = chunks[pfns[k] / CHUNK_PAGES];
+        uint32_t i = (uint32_t)(pfns[k] % CHUNK_PAGES);
+        if (!c->owner) c->owner = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CHUNK_PAGES * sizeof *c->owner);
+        if (c->owner) c->owner[i] = owner;
+        c->guard[i / 64] |= 1ull << (i % 64);
+        views[k] = chunk_page(pfns[k]);
+        InterlockedIncrement(&guarded_pages);
+    }
+    if (aliases) HeapFree(GetProcessHeap(), 0, aliases);
+    if (sorted && sorted != local) HeapFree(GetProcessHeap(), 0, sorted);
+    ReleaseSRWLockExclusive(&lock);
+    return hr;
+}
+
+/* Guarded (read-only) pages become inaccessible and their backing is freed. */
+HRESULT phys_guard_discard(const uint64_t *pfns, uint64_t n) {
+    discard_fn discard = discard_shared();
+    if (!discard) return E_NOTIMPL;
+    AcquireSRWLockExclusive(&lock);
+    HRESULT hr = S_OK;
+    for (uint64_t k = 0; k < n && SUCCEEDED(hr); k++)
+        if (!page_valid(pfns[k]) || !page_guarded(pfns[k]) || page_gone(pfns[k])) hr = E_INVALIDARG;
+    if (SUCCEEDED(hr) && !protect_all(pfns, (size_t)n, PAGE_NOACCESS, 1)) {
+        protect_all(pfns, (size_t)n, PAGE_READONLY, 1);
+        hr = E_FAIL;
+    }
+    for (uint64_t k = 0; SUCCEEDED(hr) && k < n; k++) {
+        int e = discard(chunk_page(pfns[k]), (SIZE_T)PG);
+        if (e) {
+            static volatile LONG failures;
+            VS_LOG_ONCE_PER_POW2(failures, "xmem: guard: discard of page %#llx failed (%d)", (unsigned long long)pfns[k], e);
+            /* Its data is still there; the caller restores it unchanged. */
+            hr = E_FAIL;
+            break;
+        }
+        uint32_t i = (uint32_t)(pfns[k] % CHUNK_PAGES);
+        chunks[pfns[k] / CHUNK_PAGES]->gone[i / 64] |= 1ull << (i % 64);
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return hr;
+}
+
+/* Ends the guard of pfns[0..n): discarded pages get data[k * 64 KiB ..] first,
+ * written through the chunk view while the title aliases are still
+ * inaccessible; then every alias and view is read-write again. data may be
+ * NULL only if no page was discarded. */
+HRESULT phys_guard_release(const uint64_t *pfns, uint64_t n, const uint8_t *data) {
+    AcquireSRWLockExclusive(&lock);
+    HRESULT hr = S_OK;
+    for (uint64_t k = 0; k < n && SUCCEEDED(hr); k++)
+        if (!page_valid(pfns[k]) || !page_guarded(pfns[k]) || (page_gone(pfns[k]) && !data)) hr = E_INVALIDARG;
+    for (uint64_t k = 0; SUCCEEDED(hr) && k < n; k++)
+        if (page_gone(pfns[k])) {
+            if (!protect(chunk_page(pfns[k]), PAGE_READWRITE, NULL)) { hr = E_FAIL; break; }
+            memcpy(chunk_page(pfns[k]), data + k * PG, (size_t)PG);
+        }
+    if (SUCCEEDED(hr) && !protect_all(pfns, (size_t)n, PAGE_READWRITE, 1)) hr = E_FAIL;
+    for (uint64_t k = 0; SUCCEEDED(hr) && k < n; k++) {
+        chunk_t *c = chunks[pfns[k] / CHUNK_PAGES];
+        uint32_t i = (uint32_t)(pfns[k] % CHUNK_PAGES);
+        c->guard[i / 64] &= ~(1ull << (i % 64));
+        c->gone[i / 64] &= ~(1ull << (i % 64));
+        if (c->owner) c->owner[i] = 0;
+        InterlockedDecrement(&guarded_pages);
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return hr;
+}
+
+/* Owners of guarded pages in [va, va + len), a title VA range or chunk
+ * views. Inside a phys_access_pages callback none can be guarded (its pages
+ * were restored first) and the lock is held, so it reports none. */
+size_t phys_guard_owners(const void *va, uint64_t len, uint32_t *owners, size_t cap) {
+    if (!guarded_pages || in_page_callback || !len || (uintptr_t)va > UINTPTR_MAX - len) return 0;
+    size_t n = 0;
+    const uint8_t *p = (const uint8_t *)((uintptr_t)va & ~(PG - 1)), *end = (const uint8_t *)va + len;
+    AcquireSRWLockShared(&lock);
+    for (; p < end && n < cap; p += PG) {
+        uint64_t idx, pfn = PHYS_NO_PAGE;
+        region_t *r = find_region(p, &idx);
+        if (r) {
+            if (r->slot[idx] != SLOT_UNSPLIT) pfn = r->slot[idx];
+        } else {
+            for (uint32_t ci = 0; ci < nchunks; ci++)
+                if (p >= chunks[ci]->view && p < chunks[ci]->view + CHUNK_PAGES * PG) {
+                    pfn = (uint64_t)ci * CHUNK_PAGES + (uint64_t)(p - chunks[ci]->view) / PG;
+                    break;
+                }
+        }
+        if (pfn != PHYS_NO_PAGE && page_valid(pfn) && page_guarded(pfn)) n = add_owner(owners, n, cap, pfn);
+    }
+    ReleaseSRWLockShared(&lock);
+    return n;
 }

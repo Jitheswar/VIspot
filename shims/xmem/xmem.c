@@ -342,6 +342,25 @@ __declspec(dllexport) BOOL VispotXMemContigRun(const void *va, void **chunk_view
     return phys_contig_run(va, chunk_view, chunk_bytes, run_va, run_len, run_chunk_off);
 }
 
+/* VIspot-internal exports for d3d12_xs title-memory reclaim (physmem.c,
+ * "Reclaim guards"). va/pages are 64 KiB title pages; pfns are internal page
+ * indices (not title frame numbers) and only round-trip through these calls. */
+__declspec(dllexport) BOOL WINAPI VispotXMemGuardAvailable(void) { return phys_guard_available(); }
+__declspec(dllexport) void WINAPI VispotXMemSetGuardHook(vispot_xmem_guard_hook hook) { phys_set_guard_hook(hook); }
+__declspec(dllexport) HRESULT WINAPI VispotXMemGuard(void *va, uint64_t pages, uint32_t owner, uint64_t *pfns,
+                                                    void **views) {
+    return phys_guard(va, pages, owner, pfns, views);
+}
+__declspec(dllexport) HRESULT WINAPI VispotXMemGuardDiscard(const uint64_t *pfns, uint64_t n) {
+    return phys_guard_discard(pfns, n);
+}
+__declspec(dllexport) SIZE_T WINAPI VispotXMemGuardOwners(const void *va, uint64_t len, uint32_t *owners, SIZE_T cap) {
+    return phys_guard_owners(va, len, owners, cap);
+}
+__declspec(dllexport) HRESULT WINAPI VispotXMemGuardRelease(const uint64_t *pfns, uint64_t n, const uint8_t *data) {
+    return phys_guard_release(pfns, n, data);
+}
+
 /* VIspot-internal export for physical DirectStorage destinations. */
 __declspec(dllexport) HRESULT WINAPI VispotXMemAccessPages(const uint64_t *frames, size_t count,
                                                          vispot_xmem_page_callback callback, void *context) {

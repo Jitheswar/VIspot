@@ -82,8 +82,15 @@ void mem_init(void *real_device) {
 
 static ID3D12Heap *open_heap(void *base, uint64_t len) {
     ID3D12Heap *h = NULL;
+    /* Reclaimed title pages in the range get their bytes back first, and
+     * reclaim never guards imported pages (texture_upload.c). upload_lock
+     * keeps both sides consistent (lock order: this lock, then upload_lock). */
+    int locked = tex_lock_unless_held();
+    tex_before_import(base, len);
     HRESULT hr = ((PFN_Open1)(*(void ***)dev13)[DEVICE13_OPEN_HEAP_FROM_ADDRESS1])(
         dev13, base, (SIZE_T)len, &IID_ID3D12Heap, (void **)&h);
+    if (SUCCEEDED(hr)) tex_note_import(base, len);
+    if (locked) tex_unlock();
     if (FAILED(hr)) {
         /* The patched backend reports a failed host-pointer import instead of
          * silently substituting fresh memory (which the GPU would read as

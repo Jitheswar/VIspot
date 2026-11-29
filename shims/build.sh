@@ -28,6 +28,18 @@ fi
 
 for n in "${dlls[@]}"; do
   name="${pe_name[$n]:-$n.dll}"
+  if [ "$n" = vispot_unix ]; then
+    # Wine builtin PE + Linux .so pair (a Unixlib). Kept out of $out/*.dll,
+    # which run.sh loads as native DLLs; run.sh loads this one as a builtin.
+    mkdir -p "$out/unix"
+    "$cc" -shared -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter -std=gnu11 \
+      -o "$out/unix/vispot_unix.dll" "$root/shims/vispot_unix/vispot_unix.c" -static-libgcc
+    winebuild --builtin "$out/unix/vispot_unix.dll"
+    "${VISPOT_HOST_CC:-gcc}" -shared -fPIC -O2 -Wall -Wextra -Werror -std=gnu11 \
+      -o "$out/unix/vispot_unix.so" "$root/shims/vispot_unix/unix/vispot_unix_so.c"
+    echo "built unix/vispot_unix.dll + .so"
+    continue
+  fi
   if [ "$n" = xg_xs ]; then
     "$root/shims/xg_xs/build.sh"
     echo "built $name"

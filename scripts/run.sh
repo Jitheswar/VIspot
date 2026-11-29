@@ -81,6 +81,17 @@ for d in "$dll_dir"/*.dll; do
   ln -sfn "$d" "$sys32/$b"
   shim_overrides+="${shim_overrides:+,}${b%.dll}"
 done
+# VIspot's Unixlib (shims/vispot_unix): a Wine builtin, found through
+# WINEDLLPATH once its PE half exists in system32. Callers disable the
+# features that need it when it is missing (e.g. an older VISPOT_DLL_DIR).
+builtin_overrides=""
+if [ -f "$dll_dir/unix/vispot_unix.dll" ] && [ -f "$dll_dir/unix/vispot_unix.so" ]; then
+  ln -sfn "$dll_dir/unix/vispot_unix.dll" "$sys32/vispot_unix.dll"
+  export WINEDLLPATH="$dll_dir/unix${WINEDLLPATH:+:$WINEDLLPATH}"
+  builtin_overrides="vispot_unix=b;"
+else
+  rm -f "$sys32/vispot_unix.dll"
+fi
 # D3D12 backend: vkd3d-proton d3d12/d3d12core + DXVK dxgi (paths overridable).
 # Prefer the pinned build when both DLLs exist. VISPOT_VKD3D_REPO=0 uses
 # the installed backend by default.
@@ -121,7 +132,7 @@ fi
 if [ -z "${VISPOT_XG_HARDWARE:-}" ]; then
   case "${console_mode:-}" in 00000060) export VISPOT_XG_HARDWARE=4 ;; *) export VISPOT_XG_HARDWARE=5 ;; esac
 fi
-export WINEDLLOVERRIDES="mscoree,mshtml=;${shim_overrides:+$shim_overrides=n;}${WINEDLLOVERRIDES:-}"
+export WINEDLLOVERRIDES="mscoree,mshtml=;${shim_overrides:+$shim_overrides=n;}${builtin_overrides}${WINEDLLOVERRIDES:-}"
 export WINEDEBUG="${WINEDEBUG:-err+all,fixme-all}"
 export XDG_CACHE_HOME="$c/xdg"
 export VKD3D_SHADER_CACHE_PATH="$c/pipelines"

@@ -366,7 +366,7 @@ uint64_t texel_offset(const CleanComputer *c, UINT plane, UINT mip, uint64_t x, 
 
 HRESULT copy_subresource(const CleanComputer *c, UINT plane, UINT subresource,
                          void *tiled, size_t tiled_size, void *linear, size_t linear_size,
-                         size_t row_pitch, size_t slice_pitch, bool detile) {
+                         size_t row_pitch, size_t slice_pitch, bool detile, bool block_retile = false) {
     if (!c || !tiled || !linear) return E_POINTER;
     if (plane || c->input.numSamples != 1) return E_NOTIMPL;
     if (tiled_size < c->surface.surfSize) return E_INVALIDARG;
@@ -394,7 +394,11 @@ HRESULT copy_subresource(const CleanComputer *c, UINT plane, UINT subresource,
     const AddrSwizzleMode sw = c->input.swizzleMode;
     const UINT sw_index = static_cast<UINT>(sw); // XG_SWIZZLE_MODE numbering: VAR_* = 12-15, VAR_*_X = 28-31
     const bool var_mode = (sw_index >= 12 && sw_index <= 15) || (sw_index >= 28 && sw_index <= 31);
-    if (detile && !linear_mode && !volume && !var_mode && c->surface.equationIndex != ADDR_INVALID_EQUATION_INDEX) {
+    // Detile: CopySurfaceToMem. Retile (CopyMemToSurface) only for VIspot's
+    // own reclaim path, which verifies every byte; the title's
+    // CopyIntoSubresource keeps the per-texel path.
+    if ((detile || block_retile) && !linear_mode && !volume && !var_mode &&
+        c->surface.equationIndex != ADDR_INVALID_EQUATION_INDEX) {
         ADDR2_COPY_MEMSURFACE_INPUT input = {};
         input.size = sizeof input;
         input.swizzleMode = c->input.swizzleMode;
@@ -414,7 +418,9 @@ HRESULT copy_subresource(const CleanComputer *c, UINT plane, UINT subresource,
         region.pMem = linear;
         region.memRowPitch = row_pitch;
         region.memSlicePitch = slice_pitch;
-        if (Addr2CopySurfaceToMem(addr, &input, &region, 1) == ADDR_OK) return S_OK;
+        if ((detile ? Addr2CopySurfaceToMem(addr, &input, &region, 1)
+                    : Addr2CopyMemToSurface(addr, &input, &region, 1)) == ADDR_OK)
+            return S_OK;
     }
     const UINT step = linear_mode ? width : 1;
     const size_t bytes = linear_mode ? row_bytes : c->format.bytes;
@@ -1214,6 +1220,30 @@ extern "C" __declspec(dllexport) HRESULT VispotXGDetileSubresource(
     if (!c) return E_POINTER;
     return copy_subresource(c, plane, subresource, const_cast<void *>(src), src_size,
                             dst, dst_size, row_pitch, slice_pitch, true);
+}
+
+// Inverse of VispotXGDetileSubresource for VIspot-internal use (title-memory
+// reclaim, texture_upload.c): writes one linear subresource into the tiled
+// allocation. Unlike the title's CopyIntoSubresource it reports nothing to
+// d3d12_xs (the destination is a private buffer, not title memory).
+extern "C" __declspec(dllexport) HRESULT VispotXGRetileSubresource(
+    const VispotXGComputer *computer, UINT plane, UINT subresource, const void *src, size_t src_size,
+    void *dst, size_t dst_size, size_t row_pitch, size_t slice_pitch) {
+    if (!src || !dst) return E_POINTER;
+    if (OfficialComputer *o = as_official(computer)) {
+        if (plane || dst_size < o->layout.size_bytes) return E_INVALIDARG;
+        InitOnceExecuteOnce(&o->fast_once, build_shadow, o, nullptr);
+        if (o->shadow)
+            return copy_subresource(o->shadow, 0, subresource, dst, dst_size, const_cast<void *>(src), src_size,
+                                    row_pitch, slice_pitch, false, true);
+        if (row_pitch > UINT32_MAX || slice_pitch > UINT32_MAX) return E_INVALIDARG;
+        return o->xg->CopyIntoSubresource(dst, o->data_plane[0], subresource, src, static_cast<UINT>(row_pitch),
+                                          static_cast<UINT>(slice_pitch));
+    }
+    CleanComputer *c = as_clean(computer);
+    if (!c) return E_POINTER;
+    return copy_subresource(c, plane, subresource, dst, dst_size, const_cast<void *>(src), src_size,
+                            row_pitch, slice_pitch, false, true);
 }
 
 extern "C" __declspec(dllexport) HRESULT VispotXGSubresourceSpan(

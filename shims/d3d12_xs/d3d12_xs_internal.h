@@ -32,6 +32,7 @@ HRESULT xg_texture_computer(const D3D12_RESOURCE_DESC *desc, VispotXGComputer **
 BOOL tex_register(ID3D12Device *dev, ID3D12Resource *res, uint64_t va, const D3D12_RESOURCE_DESC *desc, BOOL reserved);
 void tex_lock(void);
 void tex_unlock(void);
+int tex_lock_unless_held(void); /* 1: acquired (release with tex_unlock) */
 BOOL tex_release_placement(ID3D12Resource *res, ULONG refs, BOOL staging);
 void mem_release_staged_texture(ID3D12Resource *res);
 void tex_watch_mapped(ID3D12Resource *res);
@@ -42,6 +43,11 @@ void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT c
 void tex_report(void);
 void tex_note_copy(void *res, BOOL written);
 void tex_collect(void);
+/* Title-memory reclaim (texture_upload.c): restore reclaimed title pages in a
+ * range (any thread); GPU imports (memory.c, under tex_lock). */
+void tex_reclaim_restore_range(const void *address, uint64_t size);
+void tex_before_import(const void *base, uint64_t len);
+void tex_note_import(const void *base, uint64_t len);
 ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base);
 void mem_desc_to_desktop(D3D12_RESOURCE_DESC *d);
 DXGI_FORMAT mem_format_to_desktop(DXGI_FORMAT f);

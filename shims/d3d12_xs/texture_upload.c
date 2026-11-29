@@ -45,6 +45,11 @@ typedef struct placed_texture {
     LONG slot_refs;        /* shader-visible / raw-table slots holding a view of it */
     uint64_t last_reach;   /* submission epoch it was last reachable */
     uint64_t unbind_value; /* bind_fence value its unbind completes at (0: none); holds a reference */
+    /* Title-memory reclaim (see "Title-memory reclaim"). */
+    struct rc_rec *rc;     /* its title pages are guarded (holds an image reference) */
+    uint64_t last_change;  /* submission its title bytes or image last changed */
+    uint64_t rc_retry;     /* not a reclaim candidate before this submission */
+    UINT rc_restores;
     texture_subresource sub[];
 } placed_texture;
 
@@ -128,8 +133,16 @@ static void free_heap(void *ptr) {
     if (ptr) HeapFree(GetProcessHeap(), 0, ptr);
 }
 
-void tex_lock(void) { AcquireSRWLockExclusive(&upload_lock); }
-void tex_unlock(void) { ReleaseSRWLockExclusive(&upload_lock); }
+/* The holder is tracked per thread so that the reclaim fault handler can run
+ * on a thread that already holds the lock (it must not reacquire it). */
+static _Thread_local int tex_lock_held;
+void tex_lock(void) { AcquireSRWLockExclusive(&upload_lock); tex_lock_held = 1; }
+void tex_unlock(void) { tex_lock_held = 0; ReleaseSRWLockExclusive(&upload_lock); }
+int tex_lock_unless_held(void) {
+    if (tex_lock_held) return 0;
+    tex_lock();
+    return 1;
+}
 
 /* ---- Residency of CPU-sourced textures ----------------------------------
  * Eligible placed textures (CPU-sourced, large enough; memory.c decides) get a
@@ -453,6 +466,9 @@ __declspec(dllexport) int WINAPI VispotTextureResidency(void *res, uint64_t *cou
 
 /* Local VRAM usage and budget (memory.c). */
 int mem_vram(uint64_t *usage, uint64_t *budget);
+struct rc_rec;
+static void rc_restore(struct rc_rec *r, int why, uintptr_t written);
+#define RC_WHY_EVICT 6 /* (enum below) */
 
 /* Unbind reserved textures no slot references: every one unreachable for
  * VISPOT_TEX_EVICT_AFTER submissions (default 120; 0 = only under pressure),
@@ -505,7 +521,11 @@ static void rz_evict_for_budget(void) {
             }
             rz_choose_evictions(e, k, resident, target, rz_epoch, pass == 0 ? (uint64_t)after : 8);
             for (uint32_t i = 0; i < k; i++)
-                if (e[i].evict) rz_unbind(who[i]), any = TRUE;
+                if (e[i].evict) {
+                    if (who[i]->rc) rc_restore(who[i]->rc, RC_WHY_EVICT, 0); /* title bytes back first */
+                    rz_unbind(who[i]);
+                    any = TRUE;
+                }
         }
         if (any) ID3D12CommandQueue_Signal(upload_queue, bind_fence, ++bind_value);
     }
@@ -620,6 +640,8 @@ BOOL tex_register(ID3D12Device *dev, ID3D12Resource *res, uint64_t va, const D3D
         if (!ok) { hr = E_OUTOFMEMORY; goto fail; }
     }
     tex_lock();
+    /* A placement over reclaimed title pages: they hold the truth again first. */
+    tex_reclaim_restore_range((const void *)(uintptr_t)va, size);
     t->watch = watch_for(va, size);
     /* On a new placement, pages might have been reset by another texture in
      * the region. Inspect this range once even when the watch has no hits. */
@@ -690,6 +712,7 @@ static void notify_write(const void *address, uint64_t size, const VispotXGCompu
     uintptr_t end = begin + size;
     for (placed_texture *t = textures; t; t = t->next) {
         if (t->inactive || begin >= t->va + t->size || end <= t->va) continue;
+        t->last_change = submissions;
         if (computer && index < t->count && t->va + t->sub[index].offset == begin &&
             same_layout && same_layout(computer, t->computer)) {
             t->sub[index].dirty = t->sub[index].force = TRUE;
@@ -707,8 +730,21 @@ static void notify_write(const void *address, uint64_t size, const VispotXGCompu
     }
 }
 
+/* Storage writes (XCRDAPI) are tracked under io_lock, the innermost lock:
+ * XCRDAPI publishes paged writes from inside xmem's page callback, which holds
+ * xmem's lock, while tex_lock holders call into xmem (reclaim guards).
+ * Completed writes are marked dirty at the next submission (io_drain), before
+ * anything inspects the textures, as before. */
+static SRWLOCK io_lock = SRWLOCK_INIT;
+static struct io_range { uintptr_t address; uint64_t size; } *io_done;
+static size_t io_ndone, io_cap;
+void tex_reclaim_restore_range(const void *address, uint64_t size);
+
 __declspec(dllexport) void WINAPI VispotTextureStorageWrite(vs_texture_io *write, UINT event) {
-    tex_lock();
+    /* Reclaimed title pages are restored before the write (outside xmem's
+     * page callback; inside it, xmem restored them already). */
+    if (event == VS_TEXTURE_IO_BEGIN) tex_reclaim_restore_range(write->address, write->size);
+    AcquireSRWLockExclusive(&io_lock);
     if (event == VS_TEXTURE_IO_BEGIN) {
         write->next = storage_writes;
         storage_writes = write;
@@ -716,9 +752,36 @@ __declspec(dllexport) void WINAPI VispotTextureStorageWrite(vs_texture_io *write
         vs_texture_io **link = &storage_writes;
         while (*link && *link != write) link = &(*link)->next;
         if (*link) *link = write->next;
-        if (event == VS_TEXTURE_IO_COMPLETE) notify_write(write->address, write->size, NULL, 0);
+        if (event == VS_TEXTURE_IO_COMPLETE) {
+            if (io_ndone == io_cap) {
+                size_t cap = io_cap ? io_cap * 2 : 256;
+                struct io_range *next = resize(io_done, cap * sizeof *next);
+                if (next) io_done = next, io_cap = cap;
+            }
+            if (io_ndone < io_cap) io_done[io_ndone++] = (struct io_range){(uintptr_t)write->address, write->size};
+            else {
+                static volatile LONG lost;
+                VS_LOG_ONCE_PER_POW2(lost, "d3d12_xs: storage write completion not recorded (out of memory)");
+            }
+        }
     }
-    tex_unlock();
+    ReleaseSRWLockExclusive(&io_lock);
+}
+
+/* Caller holds upload_lock. */
+static void io_drain(void) {
+    if (!io_ndone) return;
+    AcquireSRWLockExclusive(&io_lock);
+    size_t n = io_ndone;
+    struct io_range local[64], *v = n <= 64 ? local : HeapAlloc(GetProcessHeap(), 0, n * sizeof *v);
+    if (v) {
+        memcpy(v, io_done, n * sizeof *v);
+        io_ndone = 0;
+    }
+    ReleaseSRWLockExclusive(&io_lock);
+    if (!v) return;
+    for (size_t i = 0; i < n; i++) notify_write((const void *)v[i].address, v[i].size, NULL, 0);
+    if (v != local) HeapFree(GetProcessHeap(), 0, v);
 }
 
 __declspec(dllexport) void WINAPI VispotTextureSubresourceWritten(const void *address,
@@ -840,6 +903,7 @@ static uint64_t digest(const BYTE *data, size_t size) {
     return value;
 }
 
+static volatile LONG rc_live;
 static BOOL snapshot_texture(const placed_texture *t) {
     if (t->size > snapshot_size) {
         BYTE *next = resize(snapshot, t->size);
@@ -847,7 +911,13 @@ static BOOL snapshot_texture(const placed_texture *t) {
         snapshot = next;
         snapshot_size = t->size;
     }
-    if (!ReadProcessMemory(GetCurrentProcess(), (void *)t->va, snapshot, t->size, NULL)) return FALSE;
+    if (!ReadProcessMemory(GetCurrentProcess(), (void *)t->va, snapshot, t->size, NULL)) {
+        /* Reclaimed title pages (of another texture) are inaccessible:
+         * restore them and read again. */
+        if (!rc_live) return FALSE;
+        tex_reclaim_restore_range((const void *)t->va, t->size);
+        if (!ReadProcessMemory(GetCurrentProcess(), (void *)t->va, snapshot, t->size, NULL)) return FALSE;
+    }
     read_bytes += t->size;
     return TRUE;
 }
@@ -904,12 +974,15 @@ static BOOL inspect_subresource(const placed_texture *t, const texture_subresour
 }
 
 static BOOL storage_overlaps(const placed_texture *t) {
-    for (const vs_texture_io *write = storage_writes; write; write = write->next) {
+    BOOL hit = FALSE;
+    AcquireSRWLockShared(&io_lock);
+    for (const vs_texture_io *write = storage_writes; write && !hit; write = write->next) {
         uintptr_t begin = (uintptr_t)write->address;
         if (write->size <= UINTPTR_MAX - begin && begin < t->va + t->size && begin + write->size > t->va)
-            return TRUE;
+            hit = TRUE;
     }
-    return FALSE;
+    ReleaseSRWLockShared(&io_lock);
+    return hit;
 }
 
 static uint64_t linear_digest(const struct upload_subresource *job, const BYTE *data) {
@@ -1145,6 +1218,7 @@ static upload_batch *submit_upload(ID3D12Device *dev, upload_batch *prior, stagi
             ++images;
             s->texture->uploaded = TRUE;
         }
+        s->texture->last_change = submissions;
         ++uploads;
         for (UINT i = 0; i < s->count; ++i) {
             const struct upload_subresource *job = &s->sub[i];
@@ -1158,6 +1232,911 @@ static upload_batch *submit_upload(ID3D12Device *dev, upload_batch *prior, stagi
         }
     }
     return batch;
+}
+
+/* ---- Title-memory reclaim -------------------------------------------------
+ * A CPU-sourced texture whose title bytes are uploaded and quiet has two
+ * copies: the title pages (the truth) and the backend image. Reclaim frees the
+ * title pages' RAM and rebuilds them exactly when anything touches them.
+ *
+ *  1. Guard: every alias of the texture's title pages becomes read-only
+ *     (physical pages: every mapped VA and xmem's chunk view, VispotXMemGuard;
+ *     private memory: its one VA). Writes now fault and cancel the reclaim.
+ *  2. Verify: the image is read back on the upload queue (after every earlier
+ *     upload into it), re-tiled into the title layout (xg_xs
+ *     VispotXGRetileSubresource) and compared with the title bytes. The
+ *     difference (bytes no subresource covers, e.g. padding) is kept as a
+ *     sparse residual; textures whose residual is large are not reclaimed.
+ *  3. Discard: the pages become inaccessible and their backing is freed
+ *     (physical: madvise MADV_REMOVE on the shmem section via vispot_unix.dll;
+ *     private: MEM_RESET).
+ *  4. Restore, before anything can observe the pages: read the image back,
+ *     re-tile, apply the residual, check the image digest recorded at step 2,
+ *     and write the bytes while the title's aliases are still inaccessible
+ *     (physical: through the chunk view; private: /proc/self/mem through
+ *     vispot_unix.dll); then reopen every alias. Triggers: a CPU access fault
+ *     (any thread; vectored handler), xmem remapping/unmapping/freeing/
+ *     DirectStorage-writing a guarded page (xmem guard hook), title
+ *     VirtualAlloc/VirtualFree/ReadFile/WriteFile on the range (title_hooks.c),
+ *     XCRDAPI writes, a GPU import of the range (memory.c), a new texture
+ *     placed over it, an image that is about to change (GPU write, dirty
+ *     upload, residency unbind, release).
+ * Exact by construction: restored bytes = retile(image) XOR residual, where
+ * residual = title XOR retile(image) at step 2 and the image cannot change
+ * while reclaimed (nothing uploads into it, unbinds it or writes it; the
+ * digest check proves it). Excluded: GPU targets, GPU-written (pinned)
+ * textures, video planes, unaligned spans, textures overlapping another live
+ * texture, and pages imported for the GPU.
+ * VISPOT_TEX_RECLAIM=0 disables it; it also needs vispot_unix.dll. */
+typedef struct rc_rec {
+    placed_texture *t;
+    uint32_t id;
+    BOOL physical, discarded, canceled;
+    uint64_t pages;              /* physical: 64 KiB pages of [t->va, t->va + t->size) */
+    uint64_t *pfns;              /* physical: xmem page indices */
+    void **views;                /* physical: chunk-view address of each page */
+    void *alloc_base;            /* private: AllocationBase when guarded */
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp; /* pending: its readback in the ring */
+    UINT *rows;
+    uint64_t *row_bytes, total;
+    uint64_t digest;             /* of the image's linear rows when verified */
+    uint32_t nruns;
+    struct rc_run { uint32_t off, len; } *runs;
+    BYTE *resid;                 /* nruns runs of residual bytes, back to back */
+    uint64_t resid_bytes;
+} rc_rec;
+
+#undef RC_WHY_EVICT
+enum { RC_WHY_READ, RC_WHY_WRITE, RC_WHY_XMEM, RC_WHY_RANGE, RC_WHY_DIRTY, RC_WHY_PINNED, RC_WHY_EVICT,
+       RC_WHY_RELEASE, RC_WHY_COUNT };
+_Static_assert(RC_WHY_EVICT == 6, "RC_WHY_EVICT forward value");
+static const char *const rc_why_name[RC_WHY_COUNT] = {"read fault", "write fault", "xmem", "range", "dirty",
+                                                      "GPU write", "unbind", "release"};
+enum { RC_REJ_UNALIGNED, RC_REJ_OVERLAP, RC_REJ_MEMORY, RC_REJ_IMPORTED, RC_REJ_GUARD, RC_REJ_RESIDUAL,
+       RC_REJ_RETILE, RC_REJ_DISCARD, RC_REJ_COUNT };
+static const char *const rc_rej_name[RC_REJ_COUNT] = {"unaligned", "overlap", "memory type", "imported",
+                                                      "guard", "residual", "retile", "discard"};
+
+/* rc_live (declared above snapshot_texture): records, pending or discarded. */
+static rc_rec **rc_by_id;          /* id -> record */
+static uint32_t rc_id_cap, rc_id_next = 1, *rc_free_ids, rc_nfree;
+static SRWLOCK rc_tab_lock = SRWLOCK_INIT; /* rc_spans: innermost, never held across calls out */
+static struct rc_span { uintptr_t lo, hi; uint32_t id; } *rc_spans;
+static size_t rc_nspans, rc_spans_cap;
+static uint64_t rc_discarded_bytes, rc_resid_total;
+static uint64_t rc_reclaims, rc_reclaimed_total, rc_restores[RC_WHY_COUNT], rc_restored_total, rc_canceled;
+static uint64_t rc_rejects[RC_REJ_COUNT], rc_reject_bytes[RC_REJ_COUNT], rc_digest_mismatch, rc_restore_failures;
+static uint64_t rc_restore_ticks, rc_restore_max, rc_pass_ticks, rc_pass_reported;
+static _Thread_local int rc_in_restore;
+static int rc_trace; /* VISPOT_TEX_RECLAIM_TRACE=1: log every reclaim step */
+#define RC_TRACE(...) do { if (rc_trace) vs_log("d3d12_xs: reclaim trace: " __VA_ARGS__); } while (0)
+/* Submissions a texture's bytes must stay unchanged before reclaim
+ * (VISPOT_TEX_RECLAIM_QUIET); also the base of the back-off after restores. */
+static uint64_t rc_quiet = 240;
+
+/* GPU imports of title memory (memory.c calls tex_note_import under upload_lock). */
+static struct { uintptr_t lo, hi; } *rc_imports;
+static size_t rc_nimports, rc_imports_cap;
+
+typedef HRESULT (WINAPI *xm_guard_fn)(void *, uint64_t, uint32_t, uint64_t *, void **);
+typedef HRESULT (WINAPI *xm_pages_fn)(const uint64_t *, uint64_t);
+typedef HRESULT (WINAPI *xm_release_fn)(const uint64_t *, uint64_t, const uint8_t *);
+typedef SIZE_T (WINAPI *xm_owners_fn)(const void *, uint64_t, uint32_t *, SIZE_T);
+typedef int (WINAPI *ux_write_fn)(void *, const void *, SIZE_T);
+static xm_guard_fn xm_guard;
+static xm_pages_fn xm_discard;
+static xm_release_fn xm_release;
+static xm_owners_fn xm_owners;
+static ux_write_fn ux_write;
+static __typeof__(&VispotXGRetileSubresource) retile;
+static void WINAPI rc_xmem_hook(const uint32_t *owners, size_t count);
+static LONG CALLBACK rc_fault(EXCEPTION_POINTERS *ep);
+void tex_install_title_hooks(void);
+
+static BOOL CALLBACK rc_load(INIT_ONCE *once, void *param, void **context) {
+    HMODULE xm = GetModuleHandleA("xmem.dll"), ux = LoadLibraryA("vispot_unix.dll"), xg = LoadLibraryA("xg_xs.dll");
+    BOOL (WINAPI *ready)(void) = ux ? (void *)GetProcAddress(ux, "VispotUnixReady") : NULL;
+    BOOL (WINAPI *available)(void) = xm ? (void *)GetProcAddress(xm, "VispotXMemGuardAvailable") : NULL;
+    void (WINAPI *set_hook)(void *) = xm ? (void *)GetProcAddress(xm, "VispotXMemSetGuardHook") : NULL;
+    if (xm) {
+        xm_guard = (xm_guard_fn)(void *)GetProcAddress(xm, "VispotXMemGuard");
+        xm_discard = (xm_pages_fn)(void *)GetProcAddress(xm, "VispotXMemGuardDiscard");
+        xm_release = (xm_release_fn)(void *)GetProcAddress(xm, "VispotXMemGuardRelease");
+        xm_owners = (xm_owners_fn)(void *)GetProcAddress(xm, "VispotXMemGuardOwners");
+    }
+    if (ready && ready()) ux_write = (ux_write_fn)(void *)GetProcAddress(ux, "VispotUnixWriteForce");
+    if (xg) retile = (void *)GetProcAddress(xg, "VispotXGRetileSubresource");
+    BOOL ok = env_int("VISPOT_TEX_RECLAIM", 1) && ux_write && retile && xm_guard && xm_discard && xm_release &&
+              xm_owners && set_hook && available && available();
+    if (ok) {
+        set_hook((void *)rc_xmem_hook);
+        AddVectoredExceptionHandler(1, rc_fault);
+        tex_install_title_hooks();
+    }
+    vs_log("d3d12_xs: title-memory reclaim %s (VISPOT_TEX_RECLAIM=%d, vispot_unix %s, xmem guards %s, retile %s)",
+           ok ? "on" : "off", env_int("VISPOT_TEX_RECLAIM", 1), ux_write ? "ready" : "missing",
+           available && available() ? "ready" : "missing", retile ? "ready" : "missing");
+    rc_trace = env_int("VISPOT_TEX_RECLAIM_TRACE", 0);
+    int quiet = env_int("VISPOT_TEX_RECLAIM_QUIET", 240);
+    rc_quiet = quiet > 0 ? (uint64_t)quiet : 1;
+    *(int *)param = ok;
+    return TRUE;
+}
+static int rc_enabled(void) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    static int ok;
+    InitOnceExecuteOnce(&once, rc_load, &ok, NULL);
+    return ok;
+}
+
+/* Called by memory.c with upload_lock held, before and after a GPU import. */
+void tex_before_import(const void *base, uint64_t len) { tex_reclaim_restore_range(base, len); }
+void tex_note_import(const void *base, uint64_t len) {
+    if (rc_nimports == rc_imports_cap) {
+        size_t cap = rc_imports_cap ? rc_imports_cap * 2 : 256;
+        void *next = resize(rc_imports, cap * sizeof *rc_imports);
+        if (!next) return;
+        rc_imports = next;
+        rc_imports_cap = cap;
+    }
+    rc_imports[rc_nimports].lo = (uintptr_t)base;
+    rc_imports[rc_nimports++].hi = (uintptr_t)base + len;
+}
+static BOOL rc_imported(uintptr_t lo, uintptr_t hi) {
+    for (size_t i = 0; i < rc_nimports; i++)
+        if (lo < rc_imports[i].hi && rc_imports[i].lo < hi) return TRUE;
+    return FALSE;
+}
+
+/* Span table (title VA of each record) for fault and range lookups. */
+static size_t rc_span_at(uintptr_t a) { /* first span with hi > a */
+    size_t lo = 0, hi = rc_nspans;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (rc_spans[mid].hi <= a) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+static BOOL rc_span_add(uintptr_t lo, uintptr_t hi, uint32_t id) {
+    AcquireSRWLockExclusive(&rc_tab_lock);
+    BOOL ok = TRUE;
+    if (rc_nspans == rc_spans_cap) {
+        size_t cap = rc_spans_cap ? rc_spans_cap * 2 : 1024;
+        void *next = resize(rc_spans, cap * sizeof *rc_spans);
+        if (next) rc_spans = next, rc_spans_cap = cap;
+        else ok = FALSE;
+    }
+    if (ok) {
+        size_t at = rc_span_at(lo);
+        memmove(&rc_spans[at + 1], &rc_spans[at], (rc_nspans - at) * sizeof *rc_spans);
+        rc_spans[at] = (struct rc_span){lo, hi, id};
+        rc_nspans++;
+    }
+    ReleaseSRWLockExclusive(&rc_tab_lock);
+    return ok;
+}
+static void rc_span_del(uintptr_t lo, uint32_t id) {
+    AcquireSRWLockExclusive(&rc_tab_lock);
+    for (size_t at = rc_span_at(lo); at < rc_nspans && rc_spans[at].lo <= lo; at++)
+        if (rc_spans[at].id == id) {
+            memmove(&rc_spans[at], &rc_spans[at + 1], (rc_nspans - at - 1) * sizeof *rc_spans);
+            rc_nspans--;
+            break;
+        }
+    ReleaseSRWLockExclusive(&rc_tab_lock);
+}
+/* Owners of records whose pages intersect [a, a + len): the span table
+ * (title VAs) and xmem (every alias and chunk view of guarded pages). */
+static size_t rc_owners(uintptr_t a, uint64_t len, uint32_t *ids, size_t cap) {
+    size_t n = 0;
+    if (!rc_live || !len) return 0;
+    AcquireSRWLockShared(&rc_tab_lock);
+    for (size_t at = rc_span_at(a); at < rc_nspans && rc_spans[at].lo < a + len && n < cap; at++)
+        ids[n++] = rc_spans[at].id;
+    ReleaseSRWLockShared(&rc_tab_lock);
+    uint32_t more[16];
+    size_t m = xm_owners ? xm_owners((const void *)a, len, more, ARRAYSIZE(more)) : 0;
+    for (size_t i = 0; i < m && n < cap; i++) {
+        size_t j = 0;
+        while (j < n && ids[j] != more[i]) j++;
+        if (j == n) ids[n++] = more[i];
+    }
+    return n;
+}
+
+static rc_rec *rc_get(uint32_t id) { return id && id < rc_id_cap ? rc_by_id[id] : NULL; }
+static rc_rec *rc_new(placed_texture *t) {
+    uint32_t id = rc_nfree ? rc_free_ids[--rc_nfree] : rc_id_next;
+    if (id >= rc_id_cap) {
+        uint32_t cap = rc_id_cap ? rc_id_cap * 2 : 4096;
+        rc_rec **next = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap * sizeof *next);
+        uint32_t *ids = resize(rc_free_ids, cap * sizeof *ids);
+        if (!next || !ids) {
+            free_heap(next);
+            if (ids) rc_free_ids = ids;
+            if (rc_nfree < rc_id_cap && id != rc_id_next) rc_free_ids[rc_nfree++] = id;
+            return NULL;
+        }
+        if (rc_by_id) memcpy(next, rc_by_id, rc_id_cap * sizeof *next);
+        free_heap(rc_by_id);
+        rc_by_id = next;
+        rc_free_ids = ids;
+        rc_id_cap = cap;
+    }
+    rc_rec *r = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *r);
+    if (!r) {
+        rc_free_ids[rc_nfree++] = id;
+        return NULL;
+    }
+    if (id == rc_id_next) rc_id_next++;
+    r->t = t;
+    r->id = id;
+    rc_by_id[id] = r;
+    return r;
+}
+static void rc_free(rc_rec *r) {
+    rc_by_id[r->id] = NULL;
+    rc_free_ids[rc_nfree++] = r->id;
+    free_heap(r->pfns);
+    free_heap(r->views);
+    free_heap(r->fp);
+    free_heap(r->rows);
+    free_heap(r->row_bytes);
+    free_heap(r->runs);
+    free_heap(r->resid);
+    free_heap(r);
+}
+
+static void rc_reject(placed_texture *t, int why, uint64_t retry_after) {
+    rc_rejects[why]++;
+    rc_reject_bytes[why] += t->size;
+    t->rc_retry = submissions + retry_after;
+}
+
+/* Private memory: every page of [va, va+size) committed private read-write. */
+static BOOL rc_private_rw(uintptr_t va, uint64_t size, void **alloc_base) {
+    for (uintptr_t p = va; p < va + size;) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((void *)p, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE ||
+            mbi.Protect != PAGE_READWRITE || (p != va && mbi.AllocationBase != *alloc_base))
+            return FALSE;
+        *alloc_base = mbi.AllocationBase;
+        p = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    }
+    return TRUE;
+}
+
+/* Ends a record's guard. data (the exact title bytes of the whole texture) is
+ * required once discarded. Caller holds upload_lock. */
+static HRESULT rc_unguard(rc_rec *r, const BYTE *data) {
+    placed_texture *t = r->t;
+    if (r->physical) return xm_release(r->pfns, r->pages, r->discarded ? data : NULL);
+    DWORD old;
+    if (!r->discarded) return VirtualProtect((void *)t->va, (SIZE_T)t->size, PAGE_READWRITE, &old) ? S_OK : E_FAIL;
+    /* Each page the title has not replaced since (still ours: inaccessible,
+     * committed, same allocation) gets its bytes, written while it is still
+     * inaccessible, then reopens. */
+    HRESULT hr = S_OK;
+    for (uintptr_t p = t->va; p < t->va + t->size;) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((void *)p, &mbi, sizeof mbi)) { hr = E_FAIL; break; }
+        uintptr_t end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        if (end > t->va + t->size) end = t->va + t->size;
+        if (mbi.State == MEM_COMMIT && mbi.Protect == PAGE_NOACCESS && mbi.AllocationBase == r->alloc_base) {
+            int e = ux_write((void *)p, data + (p - t->va), (SIZE_T)(end - p));
+            if (e || !VirtualProtect((void *)p, (SIZE_T)(end - p), PAGE_READWRITE, &old)) {
+                vs_log("d3d12_xs: reclaim: restore of private %p+%#llx failed (%d, err %lu)", (void *)p,
+                       (unsigned long long)(end - p), e, GetLastError());
+                hr = E_FAIL;
+            }
+        } else {
+            static volatile LONG replaced;
+            VS_LOG_ONCE_PER_POW2(replaced, "d3d12_xs: reclaim: title replaced reclaimed private pages %p+%#llx "
+                                 "(state %#lx prot %#lx): not restored", (void *)p, (unsigned long long)(end - p),
+                                 (unsigned long)mbi.State, (unsigned long)mbi.Protect);
+        }
+        p = end;
+    }
+    return hr;
+}
+
+/* Restore-queue objects (any thread, under upload_lock). */
+static ID3D12CommandQueue *rs_queue;
+static ID3D12CommandAllocator *rs_alloc;
+static ID3D12GraphicsCommandList *rs_list;
+static ID3D12Fence *rs_fence;
+static uint64_t rs_value;
+static HANDLE rs_event;
+static ID3D12Resource *rs_buffer;
+static uint64_t rs_size;
+static BYTE *rc_tiled;
+static uint64_t rc_tiled_size;
+
+static ID3D12Resource *rc_readback_buffer(ID3D12Device *dev, uint64_t size) {
+    D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = size, .Height = 1,
+        .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    ID3D12Resource *res = NULL;
+    if (FAILED(ID3D12Device_CreateCommittedResource(dev, &heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                    D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
+                                                    (void **)&res)))
+        return NULL;
+    return res;
+}
+
+/* Footprints of t's subresources at `base` in a buffer; returns the size. */
+static uint64_t rc_footprints(placed_texture *t, uint64_t base, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp, UINT *rows,
+                              uint64_t *row_bytes) {
+    D3D12_RESOURCE_DESC desc = ID3D12Resource_GetDesc(t->image);
+    uint64_t total = UINT64_MAX;
+    ID3D12Device_GetCopyableFootprints(t->device, &desc, 0, t->count, base, fp, rows, row_bytes, &total);
+    return total == UINT64_MAX ? 0 : total;
+}
+static void rc_record_readback(ID3D12GraphicsCommandList *list, placed_texture *t, ID3D12Resource *buffer,
+                               const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp) {
+    for (UINT i = 0; i < t->count; ++i) {
+        D3D12_RESOURCE_STATES state = t->sub[i].state;
+        D3D12_TEXTURE_COPY_LOCATION dst = {.pResource = buffer, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                           .PlacedFootprint = fp[i]};
+        D3D12_TEXTURE_COPY_LOCATION src = {.pResource = t->image, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                           .SubresourceIndex = i};
+        transition(list, t->image, i, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &src, NULL);
+        transition(list, t->image, i, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+    }
+}
+static uint64_t rc_digest(const BYTE *map, placed_texture *t, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp,
+                          const UINT *rows, const uint64_t *row_bytes) {
+    uint64_t h = 0;
+    for (UINT i = 0; i < t->count; ++i)
+        for (UINT r = 0, n = rows[i] * fp[i].Footprint.Depth; r < n; ++r)
+            h = h * UINT64_C(1099511628211) ^ digest(map + fp[i].Offset + (uint64_t)r * fp[i].Footprint.RowPitch,
+                                                     (size_t)row_bytes[i]);
+    return h;
+}
+/* rc_tiled = the title layout of the read-back image (bytes no subresource
+ * writes stay zero). */
+static BOOL rc_retile(placed_texture *t, const BYTE *map, uint64_t map_size,
+                      const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp, const UINT *rows) {
+    if (t->size > rc_tiled_size) {
+        BYTE *next = resize(rc_tiled, (SIZE_T)t->size);
+        if (!next) return FALSE;
+        rc_tiled = next;
+        rc_tiled_size = t->size;
+    }
+    memset(rc_tiled, 0, (size_t)t->size);
+    for (UINT i = 0; i < t->count; ++i) {
+        SIZE_T pitch = fp[i].Footprint.RowPitch;
+        HRESULT hr = retile(t->computer, 0, i, map + fp[i].Offset, (SIZE_T)(map_size - fp[i].Offset), rc_tiled,
+                            (SIZE_T)t->size, pitch, pitch * rows[i]);
+        if (FAILED(hr)) {
+            static volatile LONG failures;
+            VS_LOG_ONCE_PER_POW2(failures, "d3d12_xs: reclaim: retile of subresource %u failed %#lx", i,
+                                 (unsigned long)hr);
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/* Restores a record's pages exactly and drops the record. Caller holds
+ * upload_lock (any thread). */
+static void rc_restore(rc_rec *r, int why, uintptr_t written) {
+    placed_texture *t = r->t;
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    rc_in_restore = 1;
+    RC_TRACE("restore %p+%#llx (%s, %s) begin", (void *)t->va, (unsigned long long)t->size, rc_why_name[why],
+             r->discarded ? "discarded" : "pending");
+    HRESULT hr = S_OK;
+    if (!r->discarded) {
+        hr = rc_unguard(r, NULL);
+        rc_canceled++;
+    } else {
+        ID3D12Device *dev = t->device;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp = HeapAlloc(GetProcessHeap(), 0, t->count * sizeof *fp);
+        UINT *rows = HeapAlloc(GetProcessHeap(), 0, t->count * sizeof *rows);
+        uint64_t *row_bytes = HeapAlloc(GetProcessHeap(), 0, t->count * sizeof *row_bytes);
+        uint64_t total = fp && rows && row_bytes ? rc_footprints(t, 0, fp, rows, row_bytes) : 0;
+        hr = total ? S_OK : E_OUTOFMEMORY;
+        D3D12_COMMAND_QUEUE_DESC qd = {.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+        if (SUCCEEDED(hr) && !rs_queue)
+            hr = ID3D12Device_CreateCommandQueue(dev, &qd, &IID_ID3D12CommandQueue, (void **)&rs_queue);
+        if (SUCCEEDED(hr) && !rs_alloc)
+            hr = ID3D12Device_CreateCommandAllocator(dev, qd.Type, &IID_ID3D12CommandAllocator, (void **)&rs_alloc);
+        if (SUCCEEDED(hr) && !rs_list) {
+            hr = ID3D12Device_CreateCommandList(dev, 0, qd.Type, rs_alloc, NULL, &IID_ID3D12GraphicsCommandList,
+                                                (void **)&rs_list);
+            if (SUCCEEDED(hr)) hr = ID3D12GraphicsCommandList_Close(rs_list);
+        }
+        if (SUCCEEDED(hr) && !rs_fence)
+            hr = ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&rs_fence);
+        if (SUCCEEDED(hr) && !rs_event && !(rs_event = CreateEventA(NULL, FALSE, FALSE, NULL))) hr = E_FAIL;
+        /* A reserved image's tile binding is on the upload queue. */
+        if (SUCCEEDED(hr) && t->reserved && bind_fence && ID3D12Fence_GetCompletedValue(bind_fence) < bind_value)
+            hr = ID3D12CommandQueue_Wait(rs_queue, bind_fence, bind_value);
+        if (SUCCEEDED(hr) && total > rs_size) {
+            if (rs_buffer) ID3D12Resource_Release(rs_buffer);
+            rs_buffer = rc_readback_buffer(dev, total);
+            rs_size = rs_buffer ? total : 0;
+            if (!rs_buffer) hr = E_OUTOFMEMORY;
+        }
+        if (SUCCEEDED(hr)) hr = ID3D12CommandAllocator_Reset(rs_alloc);
+        if (SUCCEEDED(hr)) hr = ID3D12GraphicsCommandList_Reset(rs_list, rs_alloc, NULL);
+        if (SUCCEEDED(hr)) {
+            rc_record_readback(rs_list, t, rs_buffer, fp);
+            hr = ID3D12GraphicsCommandList_Close(rs_list);
+        }
+        if (SUCCEEDED(hr)) {
+            ID3D12CommandList *lists[] = {(ID3D12CommandList *)rs_list};
+            ID3D12CommandQueue_ExecuteCommandLists(rs_queue, 1, lists);
+            hr = ID3D12CommandQueue_Signal(rs_queue, rs_fence, ++rs_value);
+        }
+        if (SUCCEEDED(hr) && ID3D12Fence_GetCompletedValue(rs_fence) < rs_value) {
+            hr = ID3D12Fence_SetEventOnCompletion(rs_fence, rs_value, rs_event);
+            if (SUCCEEDED(hr) && WaitForSingleObject(rs_event, 30000) != WAIT_OBJECT_0) hr = E_FAIL;
+        }
+        BYTE *map = NULL;
+        D3D12_RANGE all = {0, (SIZE_T)total}, none = {0, 0};
+        if (SUCCEEDED(hr)) hr = ID3D12Resource_Map(rs_buffer, 0, &all, (void **)&map);
+        if (SUCCEEDED(hr)) {
+            if (rc_digest(map, t, fp, rows, row_bytes) != r->digest) {
+                /* The image changed while reclaimed: a bug (the bytes below are
+                 * then not the title's). Loud, counted, never silent. */
+                ++rc_digest_mismatch;
+                vs_log("d3d12_xs: reclaim: ERROR image %p changed while its title memory %p+%#llx was reclaimed",
+                       (void *)t->image, (void *)t->va, (unsigned long long)t->size);
+            }
+            if (!rc_retile(t, map, total, fp, rows)) hr = E_FAIL;
+            ID3D12Resource_Unmap(rs_buffer, 0, &none);
+        }
+        if (SUCCEEDED(hr)) {
+            const BYTE *src = r->resid;
+            for (uint32_t k = 0; k < r->nruns; src += r->runs[k].len, k++)
+                for (uint32_t b = 0; b < r->runs[k].len; b++) rc_tiled[r->runs[k].off + b] ^= src[b];
+            hr = rc_unguard(r, rc_tiled);
+        }
+        free_heap(fp);
+        free_heap(rows);
+        free_heap(row_bytes);
+        if (FAILED(hr)) {
+            ++rc_restore_failures;
+            vs_log("d3d12_xs: reclaim: ERROR restoring %p+%#llx (%s) failed %#lx", (void *)t->va,
+                   (unsigned long long)t->size, rc_why_name[why], (unsigned long)hr);
+        }
+        rc_discarded_bytes -= t->size;
+        rc_resid_total -= r->resid_bytes;
+        rc_restored_total += t->size;
+        rc_restores[why]++;
+    }
+    rc_in_restore = 0;
+    RC_TRACE("restore %p done %#lx", (void *)t->va, (unsigned long)hr);
+    rc_span_del(t->va, r->id);
+    InterlockedDecrement(&rc_live);
+    t->rc = NULL;
+    t->last_change = submissions;
+    t->rc_restores++;
+    /* Back off: a texture that keeps being touched stays resident in RAM. */
+    t->rc_retry = submissions + (rc_quiet << (t->rc_restores < 8 ? t->rc_restores : 8));
+    if (written) {
+        /* The write may come through any alias of the pages: the whole
+         * texture is re-uploaded, and textures at that VA are notified. */
+        for (UINT i = 0; i < t->count; ++i) t->sub[i].dirty = t->sub[i].force = TRUE;
+        notify_write((const void *)(written & ~(uintptr_t)0xfff), 0x1000, NULL, 0);
+    }
+    if (r->fp) r->canceled = TRUE; /* still in the reclaim batch: freed (and its reference dropped) there */
+    else {
+        rz_defer_release(t->image);
+        rc_free(r);
+    }
+    QueryPerformanceCounter(&t1);
+    uint64_t dt = (uint64_t)(t1.QuadPart - t0.QuadPart);
+    rc_restore_ticks += dt;
+    if (dt > rc_restore_max) rc_restore_max = dt;
+}
+
+/* Restores every record touching [address, address + size). Any thread. */
+void tex_reclaim_restore_range(const void *address, uint64_t size) {
+    if (!rc_live || !size) return;
+    uint32_t ids[64];
+    size_t n = rc_owners((uintptr_t)address, size, ids, ARRAYSIZE(ids));
+    if (!n) return;
+    int mine = tex_lock_held;
+    if (!mine) tex_lock();
+    for (;;) {
+        for (size_t i = 0; i < n; i++) {
+            rc_rec *r = rc_get(ids[i]);
+            if (r && !r->canceled) rc_restore(r, RC_WHY_RANGE, 0);
+        }
+        if (n < ARRAYSIZE(ids)) break;
+        n = rc_owners((uintptr_t)address, size, ids, ARRAYSIZE(ids));
+        if (!n) break;
+    }
+    if (!mine) tex_unlock();
+}
+
+static void WINAPI rc_xmem_hook(const uint32_t *owners, size_t count) {
+    int mine = tex_lock_held;
+    if (!mine) tex_lock();
+    for (size_t i = 0; i < count; i++) {
+        rc_rec *r = rc_get(owners[i]);
+        if (r && !r->canceled) rc_restore(r, RC_WHY_XMEM, 0);
+    }
+    if (!mine) tex_unlock();
+}
+
+static BOOL rc_access_ok(uintptr_t a, BOOL write) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((void *)a, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD))
+        return FALSE;
+    DWORD p = mbi.Protect & 0xff;
+    if (write) return p == PAGE_READWRITE || p == PAGE_WRITECOPY || p == PAGE_EXECUTE_READWRITE ||
+                      p == PAGE_EXECUTE_WRITECOPY;
+    return p != PAGE_NOACCESS;
+}
+
+/* CPU access to reclaimed (or guarded) title pages, on any thread. */
+static LONG CALLBACK rc_fault(EXCEPTION_POINTERS *ep) {
+    EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2 || rc_in_restore)
+        return EXCEPTION_CONTINUE_SEARCH;
+    uintptr_t a = (uintptr_t)er->ExceptionInformation[1];
+    BOOL write = er->ExceptionInformation[0] == 1;
+    if (!rc_live) return EXCEPTION_CONTINUE_SEARCH;
+    uint32_t ids[4];
+    size_t n = rc_owners(a, 1, ids, ARRAYSIZE(ids));
+    int mine = tex_lock_held;
+    if (!mine) tex_lock(); /* also waits out a restore in progress on another thread */
+    if (mine && n) {
+        static volatile LONG nested;
+        VS_LOG_ONCE_PER_POW2(nested, "d3d12_xs: reclaim: fault at %p inside upload_lock (ip %p)", (void *)a,
+                             er->ExceptionAddress);
+    }
+    for (size_t i = 0; i < n; i++) {
+        rc_rec *r = rc_get(ids[i]);
+        if (r && !r->canceled) rc_restore(r, write ? RC_WHY_WRITE : RC_WHY_READ, write ? a : 0);
+    }
+    if (!mine) tex_unlock();
+    return rc_access_ok(a, write) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+
+/* ---- reclaim batches (render thread, upload queue) ---- */
+static ID3D12CommandAllocator *rc_alloc;
+static ID3D12GraphicsCommandList *rc_list;
+static ID3D12Fence *rc_fence;
+static uint64_t rc_value;
+static ID3D12Resource *rc_ring;
+static uint64_t rc_ring_size;
+static rc_rec **rc_batch;
+static UINT rc_nbatch, rc_batch_cap;
+
+static uint64_t rc_param(const char *name, int fallback) {
+    int v = env_int(name, fallback);
+    return v > 0 ? (uint64_t)v : 0;
+}
+
+/* Verifies and discards a completed batch. Caller holds upload_lock. */
+static void rc_finish_batch(void) {
+    BYTE *map = NULL;
+    D3D12_RANGE all = {0, (SIZE_T)rc_ring_size}, none = {0, 0};
+    if (FAILED(ID3D12Resource_Map(rc_ring, 0, &all, (void **)&map))) map = NULL;
+    for (UINT k = 0; k < rc_nbatch; k++) {
+        rc_rec *r = rc_batch[k];
+        placed_texture *t = r->t;
+        if (r->canceled) {
+            rz_defer_release(t->image);
+            rc_free(r);
+            continue;
+        }
+        int reject = -1;
+        if (!map || !rc_retile(t, map, rc_ring_size, r->fp, r->rows)) reject = RC_REJ_RETILE;
+        if (reject < 0) {
+            r->digest = rc_digest(map, t, r->fp, r->rows, r->row_bytes);
+            /* Residual: title bytes the re-tiled image does not reproduce. The
+             * title pages are read-only, so they are stable here. */
+            const BYTE *title = (const BYTE *)t->va;
+            uint64_t limit = t->size / 16, diff = 0;
+            uint32_t nruns = 0, cap = 0;
+            struct rc_run *runs = NULL;
+            for (uint64_t off = 0; off < t->size && diff <= limit;) {
+                if (!(off & 4095) && off + 4096 <= t->size && !memcmp(title + off, rc_tiled + off, 4096)) {
+                    off += 4096;
+                    continue;
+                }
+                if (off + 8 <= t->size && !memcmp(title + off, rc_tiled + off, 8)) { off += 8; continue; }
+                if (title[off] == rc_tiled[off]) { off++; continue; }
+                uint64_t end = off + 1, gap = 0;
+                for (; end < t->size && gap < 16; end++)
+                    gap = title[end] == rc_tiled[end] ? gap + 1 : 0;
+                end -= gap;
+                if (nruns == cap) {
+                    cap = cap ? cap * 2 : 16;
+                    struct rc_run *next = resize(runs, cap * sizeof *runs);
+                    if (!next) { diff = limit + 1; break; }
+                    runs = next;
+                }
+                runs[nruns++] = (struct rc_run){(uint32_t)off, (uint32_t)(end - off)};
+                diff += end - off;
+                off = end;
+            }
+            if (diff > limit || t->size > UINT32_MAX) {
+                free_heap(runs);
+                reject = RC_REJ_RESIDUAL;
+            } else {
+                r->runs = runs;
+                r->nruns = nruns;
+                r->resid_bytes = diff;
+                r->resid = diff ? HeapAlloc(GetProcessHeap(), 0, (SIZE_T)diff) : NULL;
+                if (diff && !r->resid) reject = RC_REJ_RESIDUAL;
+                BYTE *dst = r->resid;
+                for (uint32_t i = 0; reject < 0 && i < nruns; dst += runs[i].len, i++)
+                    for (uint32_t b = 0; b < runs[i].len; b++)
+                        dst[b] = title[runs[i].off + b] ^ rc_tiled[runs[i].off + b];
+            }
+        }
+        if (reject < 0) { /* discard */
+            HRESULT hr;
+            if (r->physical) hr = xm_discard(r->pfns, r->pages);
+            else {
+                DWORD old;
+                hr = VirtualProtect((void *)t->va, (SIZE_T)t->size, PAGE_NOACCESS, &old) &&
+                     VirtualAlloc((void *)t->va, (SIZE_T)t->size, MEM_RESET, PAGE_NOACCESS) ? S_OK : E_FAIL;
+                if (FAILED(hr)) VirtualProtect((void *)t->va, (SIZE_T)t->size, PAGE_READONLY, &old);
+            }
+            if (FAILED(hr)) reject = RC_REJ_DISCARD;
+        }
+        free_heap(r->fp);
+        r->fp = NULL;
+        if (reject >= 0) RC_TRACE("rejected %p+%#llx: %s", (void *)t->va, (unsigned long long)t->size, rc_rej_name[reject]);
+        if (reject == RC_REJ_DISCARD && r->physical) {
+            /* Pages discarded before the failure get their exact bytes back
+             * (re-tiled image XOR residual = the title bytes read above). */
+            const BYTE *src = r->resid;
+            for (uint32_t k = 0; k < r->nruns; src += r->runs[k].len, k++)
+                for (uint32_t b = 0; b < r->runs[k].len; b++) rc_tiled[r->runs[k].off + b] ^= src[b];
+            r->discarded = TRUE;
+            if (FAILED(rc_unguard(r, rc_tiled)))
+                vs_log("d3d12_xs: reclaim: ERROR unguarding %p+%#llx", (void *)t->va, (unsigned long long)t->size);
+            r->discarded = FALSE;
+        } else if (reject >= 0) {
+            /* Never discarded: the pages still hold their bytes. */
+            if (FAILED(rc_unguard(r, NULL)))
+                vs_log("d3d12_xs: reclaim: ERROR unguarding %p+%#llx", (void *)t->va, (unsigned long long)t->size);
+            rc_span_del(t->va, r->id);
+            InterlockedDecrement(&rc_live);
+            t->rc = NULL;
+            rc_reject(t, reject, reject == RC_REJ_RESIDUAL ? 1u << 20 : 4096);
+            rz_defer_release(t->image);
+            rc_free(r);
+            continue;
+        }
+        RC_TRACE("discarded %p+%#llx (residual %llu bytes in %u runs)", (void *)t->va, (unsigned long long)t->size,
+                 (unsigned long long)r->resid_bytes, r->nruns);
+        r->discarded = TRUE;
+        rc_reclaims++;
+        rc_reclaimed_total += t->size;
+        rc_discarded_bytes += t->size;
+        rc_resid_total += r->resid_bytes;
+    }
+    if (map) ID3D12Resource_Unmap(rc_ring, 0, &none);
+    rc_nbatch = 0;
+}
+
+/* A candidate's cheap conditions. Caller holds upload_lock. */
+static BOOL rc_candidate(const placed_texture *t, ID3D12Device *dev, uint64_t quiet, uint64_t min_size) {
+    if (t->rc || t->inactive || !t->uploaded || t->gpu_target || t->video_plane || t->pinned || t->device != dev ||
+        t->stage_refs || t->unbind_value || (t->reserved && !t->resident) || t->size < min_size ||
+        submissions < t->rc_retry || submissions - t->last_change < quiet)
+        return FALSE;
+    for (UINT i = 0; i < t->count; ++i)
+        if (t->sub[i].dirty || t->sub[i].force || t->sub[i].split) return FALSE;
+    return TRUE;
+}
+
+/* Starts verifying candidates (at most VISPOT_TEX_RECLAIM_MIB per batch).
+ * Caller holds upload_lock; one batch in flight. */
+static void rc_start_batch(ID3D12Device *dev) {
+    static uint64_t min_size, budget;
+    uint64_t quiet = rc_quiet;
+    if (!budget) {
+        min_size = rc_param("VISPOT_TEX_RECLAIM_MIN_KIB", 256) << 10;
+        budget = rc_param("VISPOT_TEX_RECLAIM_MIB", 16) << 20;
+        if (!budget) budget = 1;
+    }
+    if (FAILED(rz_queues(dev))) return;
+    uint64_t used = 0;
+    BOOL recording = FALSE;
+    for (placed_texture *t = textures; t && used < budget; t = t->next) {
+        if (!rc_candidate(t, dev, quiet, min_size)) continue;
+        AcquireSRWLockShared(&rz_lock);
+        BOOL pinned = t->pinned;
+        ReleaseSRWLockShared(&rz_lock);
+        if (pinned) continue;
+        if (storage_overlaps(t)) { rc_reject(t, RC_REJ_OVERLAP, quiet); continue; }
+        MEMORY_BASIC_INFORMATION mbi;
+        BOOL physical = VirtualQuery((void *)t->va, &mbi, sizeof mbi) && mbi.Type == MEM_MAPPED;
+        uint64_t grain = physical ? 0x10000 : 0x1000;
+        if ((t->va | t->size) & (grain - 1)) { rc_reject(t, RC_REJ_UNALIGNED, 1u << 30); continue; }
+        if (!physical && (mbi.Type != MEM_PRIVATE)) { rc_reject(t, RC_REJ_MEMORY, 1u << 30); continue; }
+        if (rc_imported(t->va, t->va + t->size)) { rc_reject(t, RC_REJ_IMPORTED, 1u << 30); continue; }
+        BOOL overlap = FALSE;
+        for (placed_texture *u = textures; u && !overlap; u = u->next)
+            overlap = u != t && !u->inactive && u->va < t->va + t->size && t->va < u->va + u->size;
+        if (overlap) { rc_reject(t, RC_REJ_OVERLAP, quiet * 4); continue; }
+        /* Readback space for its subresources in the ring. */
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp = HeapAlloc(GetProcessHeap(), 0, t->count * sizeof *fp);
+        UINT *rows = HeapAlloc(GetProcessHeap(), 0, t->count * sizeof *rows);
+        uint64_t *row_bytes = HeapAlloc(GetProcessHeap(), 0, t->count * sizeof *row_bytes);
+        uint64_t base = (used + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) &
+                        ~(uint64_t)(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
+        uint64_t end = fp && rows && row_bytes ? rc_footprints(t, base, fp, rows, row_bytes) : 0;
+        if (!end || (used && end > budget)) {
+            free_heap(fp), free_heap(rows), free_heap(row_bytes);
+            if (!end) rc_reject(t, RC_REJ_RETILE, 1u << 30);
+            if (used) break;
+            continue;
+        }
+        if (end > rc_ring_size) { /* grows only while the ring is idle (no batch in flight) */
+            if (used) { free_heap(fp), free_heap(rows), free_heap(row_bytes); break; }
+            if (rc_ring) ID3D12Resource_Release(rc_ring);
+            uint64_t size = end > budget ? end : budget;
+            rc_ring = rc_readback_buffer(dev, size);
+            rc_ring_size = rc_ring ? size : 0;
+            if (!rc_ring) { free_heap(fp), free_heap(rows), free_heap(row_bytes); break; }
+        }
+        rc_rec *r = rc_new(t);
+        if (!r) { free_heap(fp), free_heap(rows), free_heap(row_bytes); break; }
+        r->physical = physical;
+        r->fp = fp;
+        r->rows = rows;
+        r->row_bytes = row_bytes;
+        HRESULT hr = S_OK;
+        if (physical) {
+            r->pages = t->size >> 16;
+            r->pfns = HeapAlloc(GetProcessHeap(), 0, r->pages * sizeof *r->pfns);
+            r->views = HeapAlloc(GetProcessHeap(), 0, r->pages * sizeof *r->views);
+            hr = r->pfns && r->views ? xm_guard((void *)t->va, r->pages, r->id, r->pfns, r->views) : E_OUTOFMEMORY;
+            /* Imports of the same pages through their chunk views. */
+            for (uint64_t k = 0; SUCCEEDED(hr) && k < r->pages; k++)
+                if (rc_imported((uintptr_t)r->views[k], (uintptr_t)r->views[k] + 0x10000)) {
+                    xm_release(r->pfns, r->pages, NULL);
+                    hr = HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION);
+                }
+        } else {
+            DWORD old;
+            hr = rc_private_rw(t->va, t->size, &r->alloc_base) &&
+                 VirtualProtect((void *)t->va, (SIZE_T)t->size, PAGE_READONLY, &old) ? S_OK : E_FAIL;
+        }
+        if (FAILED(hr)) RC_TRACE("guard %p+%#llx failed %#lx", (void *)t->va, (unsigned long long)t->size, (unsigned long)hr);
+        if (FAILED(hr) || !rc_span_add(t->va, t->va + t->size, r->id)) {
+            if (SUCCEEDED(hr)) rc_unguard(r, NULL);
+            rc_reject(t, hr == HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION) ? RC_REJ_IMPORTED : RC_REJ_GUARD,
+                      hr == HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION) ? 1u << 30 : quiet * 4);
+            rc_free(r);
+            continue;
+        }
+        if (!recording) {
+            HRESULT lr = S_OK;
+            if (!rc_alloc)
+                lr = ID3D12Device_CreateCommandAllocator(dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                         &IID_ID3D12CommandAllocator, (void **)&rc_alloc);
+            else lr = ID3D12CommandAllocator_Reset(rc_alloc);
+            if (SUCCEEDED(lr) && !rc_list)
+                lr = ID3D12Device_CreateCommandList(dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, rc_alloc, NULL,
+                                                    &IID_ID3D12GraphicsCommandList, (void **)&rc_list);
+            else if (SUCCEEDED(lr)) lr = ID3D12GraphicsCommandList_Reset(rc_list, rc_alloc, NULL);
+            if (SUCCEEDED(lr) && !rc_fence)
+                lr = ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&rc_fence);
+            if (FAILED(lr)) {
+                rc_unguard(r, NULL);
+                rc_span_del(t->va, r->id);
+                rc_free(r);
+                break;
+            }
+            recording = TRUE;
+        }
+        RC_TRACE("verify %p+%#llx (%s)", (void *)t->va, (unsigned long long)t->size, physical ? "physical" : "private");
+        rc_record_readback(rc_list, t, rc_ring, fp);
+        ID3D12Resource_AddRef(t->image);
+        ++t->stage_refs;
+        t->rc = r;
+        InterlockedIncrement(&rc_live);
+        if (rc_nbatch == rc_batch_cap) {
+            UINT cap = rc_batch_cap ? rc_batch_cap * 2 : 64;
+            rc_rec **next = resize(rc_batch, cap * sizeof *next);
+            if (next) rc_batch = next, rc_batch_cap = cap;
+        }
+        if (rc_nbatch < rc_batch_cap) rc_batch[rc_nbatch++] = r;
+        used = end;
+    }
+    if (!recording) return;
+    if (SUCCEEDED(ID3D12GraphicsCommandList_Close(rc_list))) {
+        ID3D12CommandList *lists[] = {(ID3D12CommandList *)rc_list};
+        ID3D12CommandQueue_ExecuteCommandLists(upload_queue, 1, lists);
+    }
+    ID3D12CommandQueue_Signal(upload_queue, rc_fence, ++rc_value);
+}
+
+/* Before the title's lists run: images about to change get their title bytes
+ * back. Caller holds upload_lock. */
+static void rc_before_submit(void) {
+    if (!rc_live) return;
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    for (uint32_t id = 1; id < rc_id_next && id < rc_id_cap; id++) {
+        rc_rec *r = rc_by_id[id];
+        if (!r || r->canceled) continue;
+        placed_texture *t = r->t;
+        /* pinned is set under rz_lock while a list is recorded, which
+         * happens before that list is submitted here. */
+        BOOL pinned = *(volatile BOOL *)&t->pinned;
+        BOOL dirty = FALSE;
+        for (UINT i = 0; i < t->count && !dirty; ++i) dirty = t->sub[i].dirty;
+        if (pinned) rc_restore(r, RC_WHY_PINNED, 0);
+        else if (t->inactive) rc_restore(r, RC_WHY_RELEASE, 0);
+        else if (dirty) rc_restore(r, RC_WHY_DIRTY, 0);
+    }
+    QueryPerformanceCounter(&t1);
+    rc_pass_ticks += (uint64_t)(t1.QuadPart - t0.QuadPart);
+}
+
+/* After the title's lists: finish the batch in flight, then start the next.
+ * Caller holds upload_lock. */
+static void rc_after_submit(ID3D12Device *dev) {
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    if (rc_nbatch && ID3D12Fence_GetCompletedValue(rc_fence) >= rc_value) rc_finish_batch();
+    if (!rc_nbatch) rc_start_batch(dev);
+    QueryPerformanceCounter(&t1);
+    rc_pass_ticks += (uint64_t)(t1.QuadPart - t0.QuadPart);
+}
+
+/* Tests and diagnostics: 1 if res's title memory is reclaimed (discarded),
+ * 2 while it is being verified, 0 otherwise; counters {reclaims, restores,
+ * discarded bytes, digest mismatches, restore failures}. */
+__declspec(dllexport) int WINAPI VispotTextureReclaimState(void *res, uint64_t *counters) {
+    tex_lock();
+    placed_texture *t = tracked(res);
+    int state = t && t->rc ? (t->rc->discarded ? 1 : 2) : 0;
+    if (counters) {
+        uint64_t restores = 0;
+        for (int i = 0; i < RC_WHY_COUNT; i++) restores += rc_restores[i];
+        counters[0] = rc_reclaims;
+        counters[1] = restores;
+        counters[2] = rc_discarded_bytes;
+        counters[3] = rc_digest_mismatch;
+        counters[4] = rc_restore_failures;
+    }
+    tex_unlock();
+    return state;
+}
+
+static void rc_report(void) {
+    if (!rc_enabled()) return;
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    tex_lock();
+    uint64_t restores = 0;
+    for (int i = 0; i < RC_WHY_COUNT; i++) restores += rc_restores[i];
+    char why[256] = "", rej[320] = "";
+    for (int i = 0, o = 0; i < RC_WHY_COUNT; i++)
+        if (rc_restores[i]) o += snprintf(why + o, sizeof why - o, "%s%s %llu", o ? ", " : "", rc_why_name[i],
+                                          (unsigned long long)rc_restores[i]);
+    for (int i = 0, o = 0; i < RC_REJ_COUNT; i++)
+        if (rc_rejects[i]) o += snprintf(rej + o, sizeof rej - o, "%s%s %llu (%.0f MiB)", o ? ", " : "",
+                                         rc_rej_name[i], (unsigned long long)rc_rejects[i],
+                                         rc_reject_bytes[i] / 1048576.0);
+    vs_log("d3d12_xs: reclaim: %ld textures = %.0f MiB title memory discarded now (residual %.1f MiB); reclaims %llu "
+           "(%.0f MiB), restores %llu (%.0f MiB: %s), canceled %llu; restore mean %.2f ms max %.2f ms; "
+           "pass %.1f ms (interval); digest mismatches %llu, restore failures %llu; rejected: %s",
+           (long)rc_live, rc_discarded_bytes / 1048576.0, rc_resid_total / 1048576.0,
+           (unsigned long long)rc_reclaims, rc_reclaimed_total / 1048576.0, (unsigned long long)restores,
+           rc_restored_total / 1048576.0, why[0] ? why : "none", (unsigned long long)rc_canceled,
+           restores ? 1000.0 * rc_restore_ticks / f.QuadPart / restores : 0.0, 1000.0 * rc_restore_max / f.QuadPart,
+           1000.0 * (rc_pass_ticks - rc_pass_reported) / f.QuadPart, (unsigned long long)rc_digest_mismatch,
+           (unsigned long long)rc_restore_failures, rej[0] ? rej : "none");
+    rc_pass_reported = rc_pass_ticks;
+    tex_unlock();
 }
 
 void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT count,
@@ -1175,6 +2154,7 @@ void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT c
         while (wait && (wait->device != dev || !wait->signaled)) wait = wait->next;
         for (watch_region *w = watches; w; w = w->next) collect_watch(w);
         InterlockedIncrement(&scan_round);
+        io_drain();
         if (tex_residency_on()) {
             ++rz_epoch;
             rz_collect();
@@ -1194,9 +2174,12 @@ void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT c
             if (bound) ID3D12CommandQueue_Signal(upload_queue, bind_fence, ++bind_value);
             rz_evict_for_budget();
         }
+        BOOL reclaim = rc_enabled();
+        if (reclaim) rc_before_submit();
         for (placed_texture *t = textures; t; t = t->next) {
             if (t->inactive) continue;
             if (t->reserved && !t->resident) continue; /* uploaded in full when bound */
+            if (t->rc) continue; /* its title bytes cannot change unseen (restored first) */
             if (t->device != dev) {
                 // Preserve hits when allocating resources across devices.
                 if (t->watch && t->watch->valid)
@@ -1244,6 +2227,8 @@ void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT c
             if (FAILED(hr))
                 VS_LOG_ONCE_PER_POW2(failures, "d3d12_xs: title queue texture upload wait failed %#lx", (unsigned long)hr);
         }
+        /* Reclaim readbacks follow on the upload queue; no title queue waits for them. */
+        if (reclaim) rc_after_submit(dev);
         ID3D12Device_Release(dev);
     }
     QueryPerformanceCounter(&end);
@@ -1402,6 +2387,7 @@ static void report_bindable(void) {
                (unsigned long long)rz_bind_failures);
         tex_unlock();
     }
+    rc_report();
     HeapFree(GetProcessHeap(), 0, set.v);
 }
 

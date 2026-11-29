@@ -105,3 +105,78 @@ needed:
    loads into a usage buffer, which gives per-frame usage. That only informs
    *which* bindable textures to demote. A demoted texture must still be
    readable, so it needs system-memory placement and helps VRAM, not RAM.
+
+## Title-memory reclaim (option 2, implemented)
+
+`texture_upload.c` "Title-memory reclaim", `xmem/physmem.c` "Reclaim
+guards", `d3d12_xs/title_hooks.c`, `shims/vispot_unix` (Unixlib).
+`VISPOT_TEX_RECLAIM=0` turns it off; it also turns itself off when
+`vispot_unix.dll` is missing (e.g. an older `VISPOT_DLL_DIR`).
+
+### Host mechanisms, measured under Wine 11.20 (probe, 512 MiB)
+
+| Memory | Discard | RSS after | Restore without exposing zeros |
+|---|---|---|---|
+| private (`VirtualAlloc`) | `VirtualAlloc(MEM_RESET)` on the PAGE_NOACCESS range | RssAnon 525 → 1 MiB; reads 0 | `/proc/self/mem` write (FOLL_FORCE reaches PAGE_NOACCESS private pages), then reopen |
+| physical (xmem pagefile sections, shmem) | `MEM_RESET` / `DiscardVirtualMemory` keep the data (no free); `madvise(MADV_REMOVE)` on the chunk view frees it for every view | RssShmem 512 MiB → 4 KiB | write through xmem's chunk view while the title's aliases stay PAGE_NOACCESS |
+
+- A raw `syscall` from PE code does not reach Linux under Wine 11 (it
+  returns STATUS_NOT_IMPLEMENTED: Wine treats it as an NT system call). So
+  `MADV_REMOVE` and the `/proc/self/mem` write go through a Wine Unixlib:
+  `vispot_unix.dll` (builtin-marked PE, `winebuild --builtin`) +
+  `vispot_unix.so`, in `target/win64-dlls/unix/`. Wine only loads it as a
+  builtin when its PE half exists in system32 and WINEDLLPATH has the pair;
+  `scripts/run.sh` does both and sets `vispot_unix=b`.
+- Reading a hole of a shmem page re-allocates it, so discarded pages must
+  stay inaccessible until restored (they do).
+- `ReadProcessMemory` on PAGE_NOACCESS pages fails cleanly
+  (ERROR_PARTIAL_COPY), so texture snapshots restore and retry only on failure.
+
+### What is exact, and why
+
+restored bytes = retile(read-back image) XOR residual, where residual = title
+bytes XOR retile(image) computed while every alias was read-only, from the
+same image. The image cannot change while reclaimed: nothing uploads into it,
+unbinds it or lets the GPU write it before the title bytes are restored, and a
+digest of the read-back rows taken at reclaim is re-checked at every restore
+(counted as "digest mismatches"; must stay 0). Bytes no subresource covers
+(mip padding, stale data) live in the residual; textures whose residual is
+over 1/16 of their size are not reclaimed.
+
+Restore triggers: CPU fault on any alias (vectored handler, any thread);
+xmem map/unmap/free/scatter or DirectStorage page writes touching a guarded
+page (guard hook, before xmem's lock is taken); XCRDAPI VA writes; title
+`VirtualAlloc`/`VirtualFree`/`ReadFile`/`WriteFile` (in-memory import hooks
+of the title's own modules); a GPU import of the range (memory.c); a new
+texture placed over it; and before the image changes (GPU write, dirty
+upload, residency unbind, release). A write fault marks the whole texture
+dirty (the write may come through another alias).
+
+Excluded: GPU targets, pinned (GPU-written) textures, video planes, spans not
+aligned to 64 KiB (physical) / 4 KiB (private), textures overlapping another
+live texture, and pages imported for the GPU (by title VA or chunk view).
+
+Lock order: memory.c lock → upload_lock → (rc span table | xmem lock), the
+last two innermost. XCRDAPI's storage-write notifications no longer take
+upload_lock (they run inside xmem's page callback, which holds xmem's lock);
+completions are queued under `io_lock` and marked dirty at the next
+submission, before anything inspects textures.
+
+Knobs: `VISPOT_TEX_RECLAIM_QUIET` (submissions unchanged before reclaim,
+240; also the back-off base after restores), `VISPOT_TEX_RECLAIM_MIB` (read-
+back per batch, 16), `VISPOT_TEX_RECLAIM_MIN_KIB` (256),
+`VISPOT_TEX_RECLAIM_TRACE=1` (every step). The periodic report line
+`d3d12_xs: reclaim:` gives discarded MiB, residual, restores by reason,
+restore mean/max ms, pass ms, rejects by reason.
+
+### Test
+
+`tests/win/d3d12_reclaim`: 512x512 RGBA8, 10 mips, 1.4 MiB title layout with
+a pattern in non-texel bytes, in xmem physical pages mapped at two VAs, plus
+the same texture in private memory. Reclaimed (both aliases PAGE_NOACCESS),
+read back through the alias then the title VA: every byte equal, including
+43,712 residual bytes; written through the alias after a second reclaim:
+restored first, new bytes kept, GPU image re-uploaded and checked; reclaimed
+a third time from the new bytes. Fault path: 1.0 ms for the private
+1.4 MiB texture; 13 ms for the first physical one (includes creating the
+restore queue).

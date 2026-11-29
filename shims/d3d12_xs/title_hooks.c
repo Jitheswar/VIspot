@@ -1,0 +1,125 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
+/* Title import hooks for title-memory reclaim (texture_upload.c).
+ *
+ * Reclaimed title pages are inaccessible until restored. CPU accesses fault
+ * and are restored by the vectored handler, but these calls touch memory
+ * without a fault the title would see:
+ *  - VirtualAlloc(MEM_COMMIT) over committed pages keeps their contents on
+ *    Windows; over reclaimed pages it would reopen them with the backing gone.
+ *  - VirtualFree, then a new allocation at the same address: a later restore
+ *    must not write old bytes into it.
+ *  - ReadFile/WriteFile hand the buffer to the host kernel, which fails with
+ *    EFAULT instead of faulting.
+ * So the in-memory import tables of the title's own modules (the executable
+ * and DLLs from its directory; nothing on disk changes) point these four
+ * imports at wrappers that restore the range first. Installed once, when
+ * reclaim turns on. */
+#define COBJMACROS
+#include "vispot_shim.h"
+#include <d3d12.h>
+#include <psapi.h>
+#include "d3d12_xs_internal.h"
+
+static LPVOID (WINAPI *real_virtual_alloc)(LPVOID, SIZE_T, DWORD, DWORD);
+static BOOL (WINAPI *real_virtual_free)(LPVOID, SIZE_T, DWORD);
+static BOOL (WINAPI *real_read_file)(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+static BOOL (WINAPI *real_write_file)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
+
+static LPVOID WINAPI hook_virtual_alloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect) {
+    if (address && size) tex_reclaim_restore_range(address, size);
+    return real_virtual_alloc(address, size, type, protect);
+}
+
+static BOOL WINAPI hook_virtual_free(LPVOID address, SIZE_T size, DWORD type) {
+    if (address) {
+        uint64_t len = size;
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!len && VirtualQuery(address, &mbi, sizeof mbi)) {
+            /* Size 0 releases the whole allocation. */
+            uint8_t *base = mbi.AllocationBase, *p = base;
+            MEMORY_BASIC_INFORMATION q;
+            while (VirtualQuery(p, &q, sizeof q) && q.AllocationBase == base && q.RegionSize) p += q.RegionSize;
+            address = base;
+            len = (uint64_t)(p - base);
+        }
+        if (len) tex_reclaim_restore_range(address, len);
+    }
+    return real_virtual_free(address, size, type);
+}
+
+static BOOL WINAPI hook_read_file(HANDLE file, LPVOID buffer, DWORD size, LPDWORD read, LPOVERLAPPED overlapped) {
+    if (buffer && size) tex_reclaim_restore_range(buffer, size);
+    return real_read_file(file, buffer, size, read, overlapped);
+}
+
+static BOOL WINAPI hook_write_file(HANDLE file, LPCVOID buffer, DWORD size, LPDWORD written,
+                                   LPOVERLAPPED overlapped) {
+    if (buffer && size) tex_reclaim_restore_range(buffer, size);
+    return real_write_file(file, buffer, size, written, overlapped);
+}
+
+static const struct { const char *name; void *hook; } hooks[] = {
+    {"VirtualAlloc", (void *)hook_virtual_alloc},
+    {"VirtualFree", (void *)hook_virtual_free},
+    {"ReadFile", (void *)hook_read_file},
+    {"WriteFile", (void *)hook_write_file},
+};
+
+/* Points module's imports named in hooks[] at the wrappers; returns the count. */
+static UINT patch_module(HMODULE module) {
+    BYTE *base = (BYTE *)module;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return 0;
+    IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress || !dir.Size) return 0;
+    UINT patched = 0;
+    for (IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir.VirtualAddress); d->Name; d++) {
+        if (!d->OriginalFirstThunk || !d->FirstThunk) continue;
+        IMAGE_THUNK_DATA64 *names = (IMAGE_THUNK_DATA64 *)(base + d->OriginalFirstThunk);
+        IMAGE_THUNK_DATA64 *slots = (IMAGE_THUNK_DATA64 *)(base + d->FirstThunk);
+        for (; names->u1.AddressOfData; names++, slots++) {
+            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
+            const char *name = (const char *)((IMAGE_IMPORT_BY_NAME *)(base + names->u1.AddressOfData))->Name;
+            for (UINT h = 0; h < ARRAYSIZE(hooks); h++) {
+                if (strcmp(name, hooks[h].name)) continue;
+                DWORD old;
+                if (!VirtualProtect(&slots->u1.Function, sizeof slots->u1.Function, PAGE_READWRITE, &old)) break;
+                slots->u1.Function = (ULONGLONG)(uintptr_t)hooks[h].hook;
+                VirtualProtect(&slots->u1.Function, sizeof slots->u1.Function, old, &old);
+                patched++;
+                break;
+            }
+        }
+    }
+    return patched;
+}
+
+void tex_install_title_hooks(void) {
+    HMODULE kb = GetModuleHandleA("kernelbase.dll");
+    real_virtual_alloc = (void *)GetProcAddress(kb, "VirtualAlloc");
+    real_virtual_free = (void *)GetProcAddress(kb, "VirtualFree");
+    real_read_file = (void *)GetProcAddress(kb, "ReadFile");
+    real_write_file = (void *)GetProcAddress(kb, "WriteFile");
+    if (!real_virtual_alloc || !real_virtual_free || !real_read_file || !real_write_file) return;
+    /* The title's directory: modules loaded from it are the title's own. */
+    WCHAR dir[MAX_PATH], path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, dir, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    while (n && dir[n - 1] != L'\\' && dir[n - 1] != L'/') n--;
+    dir[n] = 0;
+    HMODULE modules[512];
+    DWORD bytes = 0;
+    if (!K32EnumProcessModules(GetCurrentProcess(), modules, sizeof modules, &bytes)) return;
+    UINT count = bytes / sizeof modules[0], patched = 0, touched = 0;
+    for (UINT i = 0; i < count && i < ARRAYSIZE(modules); i++) {
+        DWORD m = GetModuleFileNameW(modules[i], path, MAX_PATH);
+        if (!m || m >= MAX_PATH || (modules[i] != GetModuleHandleW(NULL) && _wcsnicmp(path, dir, n))) continue;
+        UINT k = patch_module(modules[i]);
+        patched += k;
+        touched += k != 0;
+    }
+    vs_log("d3d12_xs: reclaim: %u title imports (VirtualAlloc/VirtualFree/ReadFile/WriteFile) hooked in %u modules",
+           patched, touched);
+}

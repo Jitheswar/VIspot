@@ -31,4 +31,13 @@ typedef HRESULT (WINAPI *vispot_xmem_access_pages_fn)(const uint64_t *frames, si
                                                     vispot_xmem_page_callback callback, void *context);
 HRESULT phys_access_pages(const uint64_t *indices, size_t count,
                           vispot_xmem_page_callback callback, void *context);
+
+/* Reclaim guards (VIspot-internal, d3d12_xs). */
+typedef void (WINAPI *vispot_xmem_guard_hook)(const uint32_t *owners, size_t count);
+void phys_set_guard_hook(vispot_xmem_guard_hook hook);
+BOOL phys_guard_available(void);
+HRESULT phys_guard(void *va, uint64_t pages, uint32_t owner, uint64_t *pfns, void **views);
+HRESULT phys_guard_discard(const uint64_t *pfns, uint64_t n);
+HRESULT phys_guard_release(const uint64_t *pfns, uint64_t n, const uint8_t *data);
+size_t phys_guard_owners(const void *va, uint64_t len, uint32_t *owners, size_t cap);
 #endif
