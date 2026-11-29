@@ -30,7 +30,7 @@ run residency_policy 'PASS residency policy' $R "$t/residency_policy.exe"
 run d3d12_residency 'PASS d3d12 residency \(lazy' env VISPOT_TEX_SCAN_PERIOD=1 VISPOT_TEX_VRAM_HEADROOM_MIB=1000000 \
   $R "$t/d3d12_residency.exe"
 # Title-memory reclaim: quiet after 4 submissions; every byte through both aliases.
-run d3d12_reclaim 'PASS d3d12 reclaim' env VISPOT_TEX_SCAN_PERIOD=1 VISPOT_TEX_RECLAIM_QUIET=4 \
+run d3d12_reclaim 'PASS d3d12 reclaim' env VISPOT_TEX_RECLAIM=1 VISPOT_TEX_SCAN_PERIOD=1 VISPOT_TEX_RECLAIM_QUIET=4 \
   $R "$t/d3d12_reclaim.exe"
 run d3d12_import_placement 'PASS d3d12 import placement' $R "$t/d3d12_import_placement.exe"
 run xcrdapi_pages 'PASS XCRDAPI destination pages' $R "$t/xcrdapi_pages.exe"

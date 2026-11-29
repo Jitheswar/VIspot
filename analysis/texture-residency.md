@@ -110,8 +110,14 @@ needed:
 
 `texture_upload.c` "Title-memory reclaim", `xmem/physmem.c` "Reclaim
 guards", `d3d12_xs/title_hooks.c`, `shims/vispot_unix` (Unixlib).
-`VISPOT_TEX_RECLAIM=0` turns it off; it also turns itself off when
-`vispot_unix.dll` is missing (e.g. an older `VISPOT_DLL_DIR`).
+Opt-in: `VISPOT_TEX_RECLAIM=1` (off by default, see "Game results"); it also
+stays off when `vispot_unix.dll` is missing (e.g. an older `VISPOT_DLL_DIR`).
+
+Two record kinds: **image records** (uploaded textures, rebuilt from a GPU
+readback as below) and **zero records** (textures whose title bytes are all
+zero, verified under the read-only guard: discarded pages already read as
+zeros, so a restore only reopens them; no image is involved, so unbacked and
+never-uploaded textures qualify).
 
 ### Host mechanisms, measured under Wine 11.20 (probe, 512 MiB)
 
@@ -180,3 +186,51 @@ restored first, new bytes kept, GPU image re-uploaded and checked; reclaimed
 a third time from the new bytes. Fault path: 1.0 ms for the private
 1.4 MiB texture; 13 ms for the first physical one (includes creating the
 restore queue).
+
+### Game results (VISPOT_MESH_DRAW=0, Series S, scripts/quality-run.sh, 1200 s)
+
+| Run | Reclaim | Died at | Cause | RSS peak | Reclaimed |
+|---|---|---|---|---|---|
+| rz5 (before, 9967090) | — | ~65 s in the world | NVRM OOM in vkAllocateMemory | 8.5 GB | — |
+| rc1 | image records | ~300 s, story loading | VRAM full → NVRM OOM (10) in vkAllocateMemory | 9.3 GB | 45 MiB |
+| rc2 | + per-state telemetry | ~306 s, story loading | same (10 NVRM OOM) | 9.3 GB | 58 MiB |
+| rc3 | + zero records | ~304 s, story loading | same (8) | 9.7 GB | 71 MiB |
+| **rc0** | **off** (same DLLs) | **~340 s, story loading** | **same** | 9.5 GB | — |
+| rc4, rc5 | on + RAM-by-state telemetry | ~300 s | same (6) | 9.0 / 9.5 GB | 70-79 MiB |
+
+No run reached the world, with or without reclaim; rc0 shows the loading
+death is not caused by reclaim (it also happens in the other agent's
+mhfinal run). Every run: 0 digest mismatches, 0 restore failures, 0 visual
+parity regressions.
+
+What the telemetry shows (rc5, last report before the death):
+- `memory: VRAM 5576/5576 MiB, system 5931 MiB, host imports 2277 MiB`: VRAM
+  is full and ~3.6 GB of device allocations sit in pinned system memory. RSS
+  jumps from ~5 GB to ~9.5 GB within 30 s at that point in every run. That
+  spill, not title texture pages, is what exhausts host RAM.
+- Title physical pages in use stay at 4,712 MiB the whole run (allocated up
+  front).
+- **"CPU-sourced distinct 4188 MiB" is VA, not RAM.** Counting distinct
+  *mapped* physical pages (aliases once, unmapped slots not at all) plus
+  private bytes, all CPU-sourced textures together hold ~1.6 GB:
+  never uploaded 475 + 355 (private), small (< 256 KiB) 299 + 10, changed
+  recently 234, backing off 161 + 25, reclaimed 58 + 13. Most never-uploaded
+  textures are sparse: their spans are largely unmapped (xmem refused 568
+  guards, 1,173 MiB, "slot unmapped").
+- Uploaded, quiet, aligned textures (what image records target) are a small
+  slice in loading. Rejects: unaligned 99 MiB (4 KiB-aligned textures inside
+  shared 64 KiB pages), overlap 19 MiB, imported 24 MiB, residual 37 MiB.
+- Cost: the reclaim pass took ~466 ms per 120 presents (~3.9 ms/present on the
+  submission thread) for ~70 MiB held. Restores: mean 1.2-3.5 ms, max 19 ms;
+  almost all from xmem remaps (the title remapping pages under a texture).
+
+So reclaim is exact and works, but in the phase that currently kills the run
+it can free at most ~1.6 GB (realistically a few hundred MiB) against a
+~3.6 GB device-memory spill. It stays opt-in. Next levers, in order:
+1. Keep device allocations out of pinned system memory once VRAM is full
+   (the spill): budget-driven eviction before allocation, smaller reserved
+   pools, mip-drop for cold textures.
+2. Then re-measure in the world (rz5-style): if the title texture RAM there is
+   large, extend reclaim to multi-texture records (shared 64 KiB pages) and to
+   the mapped subset of sparse textures, and move the verify work off the
+   submission thread.

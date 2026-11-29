@@ -9,7 +9,10 @@
  *    padding), with no image digest mismatch or restore failure;
  *  - reclaimed again, a write through the second alias restores first, keeps
  *    the written bytes, and re-uploads: the GPU image matches the new texels;
- *  - a texture in private (VirtualAlloc) memory takes the same path.
+ *  - a texture in private (VirtualAlloc) memory takes the same path;
+ *  - an all-zero texture nothing can reach (never uploaded, reserved image
+ *    unbacked) is reclaimed without an image: it reads back as zeros, and
+ *    after a write through it and a bind, the GPU image has the new texels.
  * The runner sets VISPOT_TEX_RECLAIM_QUIET / _MIN_KIB small. */
 #define COBJMACROS
 #define WIDL_C_INLINE_WRAPPERS
@@ -201,7 +204,13 @@ int main(void) {
     REQUIRE(expected_priv);
     memcpy(expected_priv, priv, (size_t)length);
 
-    ID3D12Resource *a = NULL, *p = NULL;
+    /* All-zero texture (fresh physical pages), never written. */
+    BYTE *va_z = region + ((uint64_t)256 << 20);
+    uint64_t zframes[64], zn = pages;
+    REQUIRE(xalloc(0x280, &zn, zframes) && zn == pages && xmap(va_z, pages, zframes));
+    ID3D12Resource *a = NULL, *p = NULL, *z = NULL;
+    CHECK(place(dev, (UINT64)(uintptr_t)va_z, &desc, D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource,
+                (void **)&z));
     CHECK(place(dev, (UINT64)(uintptr_t)va_a, &desc, D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource,
                 (void **)&a));
     CHECK(place(dev, (UINT64)(uintptr_t)priv, &desc, D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource,
@@ -210,6 +219,7 @@ int main(void) {
     D3D12_DESCRIPTOR_HEAP_DESC sv = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 64,
                                      D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     D3D12_DESCRIPTOR_HEAP_DESC cpu = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    /* (slot 5 receives the zero texture's view later) */
     ID3D12DescriptorHeap *heap = NULL, *staging = NULL;
     CHECK(ID3D12Device_CreateDescriptorHeap(dev, &sv, &IID_ID3D12DescriptorHeap, (void **)&heap));
     CHECK(ID3D12Device_CreateDescriptorHeap(dev, &cpu, &IID_ID3D12DescriptorHeap, (void **)&staging));
@@ -248,6 +258,20 @@ int main(void) {
     if (compare(priv, expected_priv, "restored private bytes")) return 1;
     REQUIRE(c[3] == 0 && c[4] == 0); /* no digest mismatch, no restore failure */
 
+    /* The all-zero texture: reclaimed without an image, reads as zeros. */
+    if (wait_state(z, 1, c)) return 1;
+    REQUIRE(inaccessible(va_z));
+    memset(expected_priv, 0, (size_t)length);
+    if (compare(va_z, expected_priv, "zero texture read back")) return 1;
+    if (wait_state(z, 1, c)) return 1;
+    if (fill(va_z, 0x33)) return 1; /* write fault: reopened, then written */
+    REQUIRE(reclaim_state(z, c) == 0);
+    D3D12_CPU_DESCRIPTOR_HANDLE s2 = {(SIZE_T)scpu + 64};
+    ID3D12Device_CreateShaderResourceView(dev, z, NULL, s2);
+    memcpy(hcpu + 5 * 32, scpu + 64, 32); /* now reachable: bound and uploaded */
+    if (submit()) return 1;
+    if (verify_gpu(z, 0x33, "zero texture written, then bound")) return 1;
+
     /* Reclaimed again, then the title writes new texels through the alias. */
     if (wait_state(a, 1, c)) return 1;
     REQUIRE(inaccessible(va_b));
@@ -261,7 +285,7 @@ int main(void) {
     if (wait_state(a, 1, c)) return 1;
     if (compare(va_a, expected, "bytes after second reclaim")) return 1;
     REQUIRE(c[3] == 0 && c[4] == 0);
-    printf("PASS d3d12 reclaim (two aliases + private, exact restore, write re-upload; reclaims %llu restores %llu)\n",
+    printf("PASS d3d12 reclaim (two aliases + private + all-zero, exact restore, write re-upload; reclaims %llu restores %llu)\n",
            (unsigned long long)c[0], (unsigned long long)c[1]);
     return 0;
 }

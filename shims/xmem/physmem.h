@@ -39,5 +39,7 @@ BOOL phys_guard_available(void);
 HRESULT phys_guard(void *va, uint64_t pages, uint32_t owner, uint64_t *pfns, void **views);
 HRESULT phys_guard_discard(const uint64_t *pfns, uint64_t n);
 HRESULT phys_guard_release(const uint64_t *pfns, uint64_t n, const uint8_t *data);
+#define PHYS_ZERO_DATA ((const uint8_t *)(uintptr_t)1) /* release: discarded pages were all zero */
+uint64_t phys_distinct_pages(const void *const *vas, const uint64_t *sizes, size_t n, uint64_t *stats);
 size_t phys_guard_owners(const void *va, uint64_t len, uint32_t *owners, size_t cap);
 #endif

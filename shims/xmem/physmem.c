@@ -833,12 +833,19 @@ HRESULT phys_guard(void *va, uint64_t pages, uint32_t owner, uint64_t *pfns, voi
     HRESULT hr = S_OK;
     uint64_t idx;
     region_t *r = find_region(va, &idx);
-    if (!r || idx + pages > r->pages) hr = E_INVALIDARG;
+    enum { WHY_NONE, WHY_REGION, WHY_UNMAPPED, WHY_GUARDED, WHY_REPEATED, WHY_PROTECT, WHY_COUNT };
+    static volatile LONG why_count[WHY_COUNT];
+    static const char *const why_name[WHY_COUNT] = {"", "not in a physical region", "slot unmapped",
+                                                    "page already guarded", "page repeated in the range",
+                                                    "alias not plain read-write"};
+    int why = WHY_NONE;
+    if (!r || idx + pages > r->pages) hr = E_INVALIDARG, why = WHY_REGION;
     for (uint64_t k = 0; SUCCEEDED(hr) && k < pages; k++) {
         uint32_t pfn = r->slot[idx + k];
-        if (pfn == SLOT_UNSPLIT || !page_valid(pfn) || page_guarded(pfn)) hr = E_FAIL;
+        if (pfn == SLOT_UNSPLIT || !page_valid(pfn)) hr = E_FAIL, why = WHY_UNMAPPED;
+        else if (page_guarded(pfn)) hr = E_FAIL, why = WHY_GUARDED;
         for (uint64_t j = 0; SUCCEEDED(hr) && j < k; j++)
-            if (pfns[j] == pfn) hr = E_FAIL;
+            if (pfns[j] == pfn) hr = E_FAIL, why = WHY_REPEATED;
         pfns[k] = pfn;
     }
     /* Only plain read-write title views are guarded (and later reopened). */
@@ -859,7 +866,12 @@ HRESULT phys_guard(void *va, uint64_t pages, uint32_t owner, uint64_t *pfns, voi
         MEMORY_BASIC_INFORMATION mbi;
         if (!VirtualQuery(aliases[i].address, &mbi, sizeof mbi) || mbi.Protect != PAGE_READWRITE ||
             (uint8_t *)mbi.BaseAddress + mbi.RegionSize < (uint8_t *)aliases[i].address + PG)
-            hr = E_ACCESSDENIED;
+            hr = E_ACCESSDENIED, why = WHY_PROTECT;
+    }
+    if (why) {
+        LONG n = InterlockedIncrement(&why_count[why]);
+        if (vs_should_log(n))
+            vs_log("xmem: guard %p x%llu refused: %s (#%ld)", va, (unsigned long long)pages, why_name[why], (long)n);
     }
     if (SUCCEEDED(hr)) {
         size_t done = 0;
@@ -925,7 +937,9 @@ HRESULT phys_guard_release(const uint64_t *pfns, uint64_t n, const uint8_t *data
     HRESULT hr = S_OK;
     for (uint64_t k = 0; k < n && SUCCEEDED(hr); k++)
         if (!page_valid(pfns[k]) || !page_guarded(pfns[k]) || (page_gone(pfns[k]) && !data)) hr = E_INVALIDARG;
-    for (uint64_t k = 0; SUCCEEDED(hr) && k < n; k++)
+    /* PHYS_ZERO_DATA: the pages were all zero; their discarded backing reads
+     * as zeros (a shmem hole), so nothing is written. */
+    for (uint64_t k = 0; SUCCEEDED(hr) && data != PHYS_ZERO_DATA && k < n; k++)
         if (page_gone(pfns[k])) {
             if (!protect(chunk_page(pfns[k]), PAGE_READWRITE, NULL)) { hr = E_FAIL; break; }
             memcpy(chunk_page(pfns[k]), data + k * PG, (size_t)PG);
@@ -967,4 +981,35 @@ size_t phys_guard_owners(const void *va, uint64_t len, uint32_t *owners, size_t 
     }
     ReleaseSRWLockShared(&lock);
     return n;
+}
+
+/* Diagnostics: distinct physical pages mapped under n title VA ranges, and
+ * pages in use / guarded / discarded overall. */
+uint64_t phys_distinct_pages(const void *const *vas, const uint64_t *sizes, size_t n, uint64_t *stats) {
+    uint64_t *seen = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ((size_t)MAX_CHUNKS * CHUNK_PAGES / 64) * 8);
+    if (!seen) return 0;
+    uint64_t distinct = 0;
+    AcquireSRWLockShared(&lock);
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t *p = (const uint8_t *)((uintptr_t)vas[i] & ~(PG - 1)), *end = (const uint8_t *)vas[i] + sizes[i];
+        for (; p < end; p += PG) {
+            uint64_t idx;
+            region_t *r = find_region(p, &idx);
+            if (!r || r->slot[idx] == SLOT_UNSPLIT) continue;
+            uint32_t pfn = r->slot[idx];
+            if (!(seen[pfn / 64] >> (pfn % 64) & 1)) seen[pfn / 64] |= 1ull << (pfn % 64), distinct++;
+        }
+    }
+    if (stats) {
+        stats[0] = stats[1] = stats[2] = 0;
+        for (uint32_t c = 0; c < nchunks; c++) {
+            stats[0] += CHUNK_PAGES - chunks[c]->nfree;
+            for (uint32_t w = 0; w < CHUNK_PAGES / 64; w++)
+                stats[1] += (uint64_t)__builtin_popcountll(chunks[c]->guard[w]),
+                stats[2] += (uint64_t)__builtin_popcountll(chunks[c]->gone[w]);
+        }
+    }
+    ReleaseSRWLockShared(&lock);
+    HeapFree(GetProcessHeap(), 0, seen);
+    return distinct;
 }

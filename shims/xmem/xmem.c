@@ -354,6 +354,10 @@ __declspec(dllexport) HRESULT WINAPI VispotXMemGuard(void *va, uint64_t pages, u
 __declspec(dllexport) HRESULT WINAPI VispotXMemGuardDiscard(const uint64_t *pfns, uint64_t n) {
     return phys_guard_discard(pfns, n);
 }
+__declspec(dllexport) uint64_t WINAPI VispotXMemDistinctPages(const void *const *vas, const uint64_t *sizes, SIZE_T n,
+                                                             uint64_t *stats) {
+    return phys_distinct_pages(vas, sizes, n, stats);
+}
 __declspec(dllexport) SIZE_T WINAPI VispotXMemGuardOwners(const void *va, uint64_t len, uint32_t *owners, SIZE_T cap) {
     return phys_guard_owners(va, len, owners, cap);
 }

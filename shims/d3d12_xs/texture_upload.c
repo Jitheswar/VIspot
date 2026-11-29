@@ -1267,11 +1267,14 @@ static upload_batch *submit_upload(ID3D12Device *dev, upload_batch *prior, stagi
  * digest check proves it). Excluded: GPU targets, GPU-written (pinned)
  * textures, video planes, unaligned spans, textures overlapping another live
  * texture, and pages imported for the GPU.
- * VISPOT_TEX_RECLAIM=0 disables it; it also needs vispot_unix.dll. */
+ * Opt-in: VISPOT_TEX_RECLAIM=1 (it also needs vispot_unix.dll). Off by default
+ * because in story loading it frees ~70 MiB for ~4 ms per present (rc2-rc5,
+ * analysis/texture-residency.md); the RAM there is not in uploaded textures. */
 typedef struct rc_rec {
     placed_texture *t;
     uint32_t id;
     BOOL physical, discarded, canceled;
+    BOOL zero;                   /* the pages were all zero: no image involved, a restore just reopens them */
     uint64_t pages;              /* physical: 64 KiB pages of [t->va, t->va + t->size) */
     uint64_t *pfns;              /* physical: xmem page indices */
     void **views;                /* physical: chunk-view address of each page */
@@ -1293,9 +1296,10 @@ _Static_assert(RC_WHY_EVICT == 6, "RC_WHY_EVICT forward value");
 static const char *const rc_why_name[RC_WHY_COUNT] = {"read fault", "write fault", "xmem", "range", "dirty",
                                                       "GPU write", "unbind", "release"};
 enum { RC_REJ_UNALIGNED, RC_REJ_OVERLAP, RC_REJ_MEMORY, RC_REJ_IMPORTED, RC_REJ_GUARD, RC_REJ_RESIDUAL,
-       RC_REJ_RETILE, RC_REJ_DISCARD, RC_REJ_COUNT };
+       RC_REJ_RETILE, RC_REJ_DISCARD, RC_REJ_NONZERO, RC_REJ_COUNT };
 static const char *const rc_rej_name[RC_REJ_COUNT] = {"unaligned", "overlap", "memory type", "imported",
-                                                      "guard", "residual", "retile", "discard"};
+                                                      "guard", "residual", "retile", "discard",
+                                                      "not uploaded, not zero"};
 
 /* rc_live (declared above snapshot_texture): records, pending or discarded. */
 static rc_rec **rc_by_id;          /* id -> record */
@@ -1303,7 +1307,7 @@ static uint32_t rc_id_cap, rc_id_next = 1, *rc_free_ids, rc_nfree;
 static SRWLOCK rc_tab_lock = SRWLOCK_INIT; /* rc_spans: innermost, never held across calls out */
 static struct rc_span { uintptr_t lo, hi; uint32_t id; } *rc_spans;
 static size_t rc_nspans, rc_spans_cap;
-static uint64_t rc_discarded_bytes, rc_resid_total;
+static uint64_t rc_discarded_bytes, rc_resid_total, rc_zero_bytes, rc_zero_reclaims;
 static uint64_t rc_reclaims, rc_reclaimed_total, rc_restores[RC_WHY_COUNT], rc_restored_total, rc_canceled;
 static uint64_t rc_rejects[RC_REJ_COUNT], rc_reject_bytes[RC_REJ_COUNT], rc_digest_mismatch, rc_restore_failures;
 static uint64_t rc_restore_ticks, rc_restore_max, rc_pass_ticks, rc_pass_reported;
@@ -1346,7 +1350,7 @@ static BOOL CALLBACK rc_load(INIT_ONCE *once, void *param, void **context) {
     }
     if (ready && ready()) ux_write = (ux_write_fn)(void *)GetProcAddress(ux, "VispotUnixWriteForce");
     if (xg) retile = (void *)GetProcAddress(xg, "VispotXGRetileSubresource");
-    BOOL ok = env_int("VISPOT_TEX_RECLAIM", 1) && ux_write && retile && xm_guard && xm_discard && xm_release &&
+    BOOL ok = env_int("VISPOT_TEX_RECLAIM", 0) && ux_write && retile && xm_guard && xm_discard && xm_release &&
               xm_owners && set_hook && available && available();
     if (ok) {
         set_hook((void *)rc_xmem_hook);
@@ -1354,7 +1358,7 @@ static BOOL CALLBACK rc_load(INIT_ONCE *once, void *param, void **context) {
         tex_install_title_hooks();
     }
     vs_log("d3d12_xs: title-memory reclaim %s (VISPOT_TEX_RECLAIM=%d, vispot_unix %s, xmem guards %s, retile %s)",
-           ok ? "on" : "off", env_int("VISPOT_TEX_RECLAIM", 1), ux_write ? "ready" : "missing",
+           ok ? "on" : "off", env_int("VISPOT_TEX_RECLAIM", 0), ux_write ? "ready" : "missing",
            available && available() ? "ready" : "missing", retile ? "ready" : "missing");
     rc_trace = env_int("VISPOT_TEX_RECLAIM_TRACE", 0);
     int quiet = env_int("VISPOT_TEX_RECLAIM_QUIET", 240);
@@ -1510,7 +1514,7 @@ static BOOL rc_private_rw(uintptr_t va, uint64_t size, void **alloc_base) {
  * required once discarded. Caller holds upload_lock. */
 static HRESULT rc_unguard(rc_rec *r, const BYTE *data) {
     placed_texture *t = r->t;
-    if (r->physical) return xm_release(r->pfns, r->pages, r->discarded ? data : NULL);
+    if (r->physical) return xm_release(r->pfns, r->pages, !r->discarded ? NULL : r->zero ? (const BYTE *)1 : data);
     DWORD old;
     if (!r->discarded) return VirtualProtect((void *)t->va, (SIZE_T)t->size, PAGE_READWRITE, &old) ? S_OK : E_FAIL;
     /* Each page the title has not replaced since (still ours: inaccessible,
@@ -1523,7 +1527,8 @@ static HRESULT rc_unguard(rc_rec *r, const BYTE *data) {
         uintptr_t end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
         if (end > t->va + t->size) end = t->va + t->size;
         if (mbi.State == MEM_COMMIT && mbi.Protect == PAGE_NOACCESS && mbi.AllocationBase == r->alloc_base) {
-            int e = ux_write((void *)p, data + (p - t->va), (SIZE_T)(end - p));
+            /* Zero records: MEM_RESET pages read as zeros already. */
+            int e = r->zero ? 0 : ux_write((void *)p, data + (p - t->va), (SIZE_T)(end - p));
             if (e || !VirtualProtect((void *)p, (SIZE_T)(end - p), PAGE_READWRITE, &old)) {
                 vs_log("d3d12_xs: reclaim: restore of private %p+%#llx failed (%d, err %lu)", (void *)p,
                        (unsigned long long)(end - p), e, GetLastError());
@@ -1632,6 +1637,17 @@ static void rc_restore(rc_rec *r, int why, uintptr_t written) {
     if (!r->discarded) {
         hr = rc_unguard(r, NULL);
         rc_canceled++;
+    } else if (r->zero) {
+        hr = rc_unguard(r, NULL);
+        if (FAILED(hr)) {
+            ++rc_restore_failures;
+            vs_log("d3d12_xs: reclaim: ERROR reopening zero pages %p+%#llx failed %#lx", (void *)t->va,
+                   (unsigned long long)t->size, (unsigned long)hr);
+        }
+        rc_discarded_bytes -= t->size;
+        rc_zero_bytes -= t->size;
+        rc_restored_total += t->size;
+        rc_restores[why]++;
     } else {
         ID3D12Device *dev = t->device;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp = HeapAlloc(GetProcessHeap(), 0, t->count * sizeof *fp);
@@ -1922,6 +1938,30 @@ static void rc_finish_batch(void) {
     rc_nbatch = 0;
 }
 
+/* Report: why live textures are not candidates (first failing condition). */
+enum { RC_NOT_RECLAIMED, RC_NOT_INACTIVE, RC_NOT_UPLOADED, RC_NOT_TARGET, RC_NOT_VIDEO, RC_NOT_PINNED,
+       RC_NOT_STAGED, RC_NOT_UNBACKED, RC_NOT_SMALL, RC_NOT_RETRY, RC_NOT_CHANGING, RC_NOT_DIRTY, RC_NOT_OK,
+       RC_NOT_COUNT };
+static const char *const rc_not_name[RC_NOT_COUNT] = {"reclaimed", "released", "never uploaded", "GPU target",
+    "video plane", "GPU-written", "upload/unbind in flight", "unbacked", "small", "backing off", "changed recently",
+    "dirty/split", "candidate"};
+static int rc_why_not(const placed_texture *t, uint64_t quiet, uint64_t min_size) {
+    if (t->rc) return RC_NOT_RECLAIMED;
+    if (t->inactive) return RC_NOT_INACTIVE;
+    if (!t->uploaded) return RC_NOT_UPLOADED;
+    if (t->gpu_target) return RC_NOT_TARGET;
+    if (t->video_plane) return RC_NOT_VIDEO;
+    if (t->pinned) return RC_NOT_PINNED;
+    if (t->stage_refs || t->unbind_value) return RC_NOT_STAGED;
+    if (t->reserved && !t->resident) return RC_NOT_UNBACKED;
+    if (t->size < min_size) return RC_NOT_SMALL;
+    if (submissions < t->rc_retry) return RC_NOT_RETRY;
+    if (submissions - t->last_change < quiet) return RC_NOT_CHANGING;
+    for (UINT i = 0; i < t->count; ++i)
+        if (t->sub[i].dirty || t->sub[i].force || t->sub[i].split) return RC_NOT_DIRTY;
+    return RC_NOT_OK;
+}
+
 /* A candidate's cheap conditions. Caller holds upload_lock. */
 static BOOL rc_candidate(const placed_texture *t, ID3D12Device *dev, uint64_t quiet, uint64_t min_size) {
     if (t->rc || t->inactive || !t->uploaded || t->gpu_target || t->video_plane || t->pinned || t->device != dev ||
@@ -1930,6 +1970,100 @@ static BOOL rc_candidate(const placed_texture *t, ID3D12Device *dev, uint64_t qu
         return FALSE;
     for (UINT i = 0; i < t->count; ++i)
         if (t->sub[i].dirty || t->sub[i].force || t->sub[i].split) return FALSE;
+    return TRUE;
+}
+
+/* Guards r's pages read-only and enters its span. On failure the texture is
+ * rejected and r freed. Caller holds upload_lock. */
+static BOOL rc_guard(rc_rec *r, uint64_t quiet) {
+    placed_texture *t = r->t;
+    HRESULT hr = S_OK;
+    if (r->physical) {
+        r->pages = t->size >> 16;
+        r->pfns = HeapAlloc(GetProcessHeap(), 0, r->pages * sizeof *r->pfns);
+        r->views = HeapAlloc(GetProcessHeap(), 0, r->pages * sizeof *r->views);
+        hr = r->pfns && r->views ? xm_guard((void *)t->va, r->pages, r->id, r->pfns, r->views) : E_OUTOFMEMORY;
+        /* Imports of the same pages through their chunk views. */
+        for (uint64_t k = 0; SUCCEEDED(hr) && k < r->pages; k++)
+            if (rc_imported((uintptr_t)r->views[k], (uintptr_t)r->views[k] + 0x10000)) {
+                xm_release(r->pfns, r->pages, NULL);
+                hr = HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION);
+            }
+    } else {
+        DWORD old;
+        hr = rc_private_rw(t->va, t->size, &r->alloc_base) &&
+             VirtualProtect((void *)t->va, (SIZE_T)t->size, PAGE_READONLY, &old) ? S_OK : E_FAIL;
+    }
+    if (FAILED(hr)) RC_TRACE("guard %p+%#llx failed %#lx", (void *)t->va, (unsigned long long)t->size, (unsigned long)hr);
+    if (FAILED(hr) || !rc_span_add(t->va, t->va + t->size, r->id)) {
+        if (SUCCEEDED(hr)) rc_unguard(r, NULL);
+        rc_reject(t, hr == HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION) ? RC_REJ_IMPORTED : RC_REJ_GUARD,
+                  hr == HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION) ? 1u << 30 : quiet * 4);
+        rc_free(r);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* Zero records: a texture whose title bytes are all zero needs no image to
+ * be rebuilt (discarded shmem and MEM_RESET pages read as zeros). Most title
+ * texture memory in story loading is allocated, zeroed and not yet streamed
+ * (rc2: 3.85 GB of textures never uploaded). Returns 1 if reclaimed, 0 if
+ * the bytes are not all zero (unchanged), -1 if it could not be guarded.
+ * Caller holds upload_lock. */
+static int rc_try_zero(placed_texture *t, BOOL physical, uint64_t quiet) {
+    rc_rec *r = rc_new(t);
+    if (!r) return -1;
+    r->physical = physical;
+    if (!rc_guard(r, quiet)) return -1;
+    /* Read-only now: the bytes cannot change while they are checked. */
+    const uint64_t *w = (const uint64_t *)t->va;
+    uint64_t acc = 0;
+    for (uint64_t i = 0, n = t->size / 8; i < n && !acc; i += 512)
+        for (uint64_t j = 0; j < 512 && i + j < n; j++) acc |= w[i + j];
+    if (acc) {
+        rc_unguard(r, NULL);
+        rc_span_del(t->va, r->id);
+        rc_free(r);
+        return 0;
+    }
+    HRESULT hr;
+    if (physical) hr = xm_discard(r->pfns, r->pages);
+    else {
+        DWORD old;
+        hr = VirtualProtect((void *)t->va, (SIZE_T)t->size, PAGE_NOACCESS, &old) &&
+             VirtualAlloc((void *)t->va, (SIZE_T)t->size, MEM_RESET, PAGE_NOACCESS) ? S_OK : E_FAIL;
+    }
+    r->zero = r->discarded = TRUE; /* even after a partial discard, every page reads as zero */
+    if (FAILED(hr)) {
+        if (FAILED(rc_unguard(r, NULL)))
+            vs_log("d3d12_xs: reclaim: ERROR reopening %p+%#llx", (void *)t->va, (unsigned long long)t->size);
+        rc_span_del(t->va, r->id);
+        rc_reject(t, RC_REJ_DISCARD, 4096);
+        rc_free(r);
+        return -1;
+    }
+    RC_TRACE("zero %p+%#llx discarded", (void *)t->va, (unsigned long long)t->size);
+    ID3D12Resource_AddRef(t->image);
+    ++t->stage_refs;
+    t->rc = r;
+    InterlockedIncrement(&rc_live);
+    rc_zero_reclaims++;
+    rc_reclaims++;
+    rc_reclaimed_total += t->size;
+    rc_discarded_bytes += t->size;
+    rc_zero_bytes += t->size;
+    return 1;
+}
+
+/* Zero-path conditions: no image needed, so unbacked or never-uploaded
+ * textures qualify; every subresource's last digest must be zero. */
+static BOOL rc_zero_candidate(const placed_texture *t, uint64_t quiet, uint64_t min_size) {
+    if (t->rc || t->inactive || t->gpu_target || t->video_plane || t->pinned || t->stage_refs || t->unbind_value ||
+        t->size < min_size || submissions < t->rc_retry || submissions - t->last_change < quiet)
+        return FALSE;
+    for (UINT i = 0; i < t->count; ++i)
+        if (t->sub[i].dirty || t->sub[i].force || t->sub[i].split || t->sub[i].digest) return FALSE;
     return TRUE;
 }
 
@@ -1944,10 +2078,12 @@ static void rc_start_batch(ID3D12Device *dev) {
         if (!budget) budget = 1;
     }
     if (FAILED(rz_queues(dev))) return;
-    uint64_t used = 0;
+    uint64_t used = 0, checked = 0; /* ring bytes; zero-checked bytes */
     BOOL recording = FALSE;
-    for (placed_texture *t = textures; t && used < budget; t = t->next) {
-        if (!rc_candidate(t, dev, quiet, min_size)) continue;
+    for (placed_texture *t = textures; t && used < budget && checked < 4 * budget; t = t->next) {
+        BOOL image_ok = rc_candidate(t, dev, quiet, min_size);
+        BOOL zero_ok = rc_zero_candidate(t, quiet, min_size);
+        if (!image_ok && !zero_ok) continue;
         AcquireSRWLockShared(&rz_lock);
         BOOL pinned = t->pinned;
         ReleaseSRWLockShared(&rz_lock);
@@ -1963,6 +2099,12 @@ static void rc_start_batch(ID3D12Device *dev) {
         for (placed_texture *u = textures; u && !overlap; u = u->next)
             overlap = u != t && !u->inactive && u->va < t->va + t->size && t->va < u->va + u->size;
         if (overlap) { rc_reject(t, RC_REJ_OVERLAP, quiet * 4); continue; }
+        if (zero_ok) {
+            int z = rc_try_zero(t, physical, quiet);
+            checked += t->size;
+            if (z) continue;
+            if (!image_ok) { rc_reject(t, RC_REJ_NONZERO, quiet * 4); continue; }
+        }
         /* Readback space for its subresources in the ring. */
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT *fp = HeapAlloc(GetProcessHeap(), 0, t->count * sizeof *fp);
         UINT *rows = HeapAlloc(GetProcessHeap(), 0, t->count * sizeof *rows);
@@ -1990,31 +2132,7 @@ static void rc_start_batch(ID3D12Device *dev) {
         r->fp = fp;
         r->rows = rows;
         r->row_bytes = row_bytes;
-        HRESULT hr = S_OK;
-        if (physical) {
-            r->pages = t->size >> 16;
-            r->pfns = HeapAlloc(GetProcessHeap(), 0, r->pages * sizeof *r->pfns);
-            r->views = HeapAlloc(GetProcessHeap(), 0, r->pages * sizeof *r->views);
-            hr = r->pfns && r->views ? xm_guard((void *)t->va, r->pages, r->id, r->pfns, r->views) : E_OUTOFMEMORY;
-            /* Imports of the same pages through their chunk views. */
-            for (uint64_t k = 0; SUCCEEDED(hr) && k < r->pages; k++)
-                if (rc_imported((uintptr_t)r->views[k], (uintptr_t)r->views[k] + 0x10000)) {
-                    xm_release(r->pfns, r->pages, NULL);
-                    hr = HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION);
-                }
-        } else {
-            DWORD old;
-            hr = rc_private_rw(t->va, t->size, &r->alloc_base) &&
-                 VirtualProtect((void *)t->va, (SIZE_T)t->size, PAGE_READONLY, &old) ? S_OK : E_FAIL;
-        }
-        if (FAILED(hr)) RC_TRACE("guard %p+%#llx failed %#lx", (void *)t->va, (unsigned long long)t->size, (unsigned long)hr);
-        if (FAILED(hr) || !rc_span_add(t->va, t->va + t->size, r->id)) {
-            if (SUCCEEDED(hr)) rc_unguard(r, NULL);
-            rc_reject(t, hr == HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION) ? RC_REJ_IMPORTED : RC_REJ_GUARD,
-                      hr == HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION) ? 1u << 30 : quiet * 4);
-            rc_free(r);
-            continue;
-        }
+        if (!rc_guard(r, quiet)) continue;
         if (!recording) {
             HRESULT lr = S_OK;
             if (!rc_alloc)
@@ -2126,16 +2244,64 @@ static void rc_report(void) {
         if (rc_rejects[i]) o += snprintf(rej + o, sizeof rej - o, "%s%s %llu (%.0f MiB)", o ? ", " : "",
                                          rc_rej_name[i], (unsigned long long)rc_rejects[i],
                                          rc_reject_bytes[i] / 1048576.0);
-    vs_log("d3d12_xs: reclaim: %ld textures = %.0f MiB title memory discarded now (residual %.1f MiB); reclaims %llu "
+    vs_log("d3d12_xs: reclaim: %ld textures = %.0f MiB title memory discarded now (all-zero %.0f MiB, residual %.1f MiB); reclaims %llu "
            "(%.0f MiB), restores %llu (%.0f MiB: %s), canceled %llu; restore mean %.2f ms max %.2f ms; "
            "pass %.1f ms (interval); digest mismatches %llu, restore failures %llu; rejected: %s",
-           (long)rc_live, rc_discarded_bytes / 1048576.0, rc_resid_total / 1048576.0,
+           (long)rc_live, rc_discarded_bytes / 1048576.0, rc_zero_bytes / 1048576.0, rc_resid_total / 1048576.0,
            (unsigned long long)rc_reclaims, rc_reclaimed_total / 1048576.0, (unsigned long long)restores,
            rc_restored_total / 1048576.0, why[0] ? why : "none", (unsigned long long)rc_canceled,
            restores ? 1000.0 * rc_restore_ticks / f.QuadPart / restores : 0.0, 1000.0 * rc_restore_max / f.QuadPart,
            1000.0 * (rc_pass_ticks - rc_pass_reported) / f.QuadPart, (unsigned long long)rc_digest_mismatch,
            (unsigned long long)rc_restore_failures, rej[0] ? rej : "none");
     rc_pass_reported = rc_pass_ticks;
+    uint64_t nb[RC_NOT_COUNT] = {0}, nn[RC_NOT_COUNT] = {0};
+    uint64_t min_size = rc_param("VISPOT_TEX_RECLAIM_MIN_KIB", 256) << 10;
+    for (placed_texture *t = textures; t; t = t->next) {
+        int k = rc_why_not(t, rc_quiet, min_size);
+        nb[k] += t->size;
+        nn[k]++;
+    }
+    char why_not[512] = "";
+    for (int i = 0, o = 0; i < RC_NOT_COUNT; i++)
+        if (nn[i]) o += snprintf(why_not + o, sizeof why_not - o, "%s%s %llu = %.0f MiB", o ? ", " : "",
+                                 rc_not_name[i], (unsigned long long)nn[i], nb[i] / 1048576.0);
+    vs_log("d3d12_xs: reclaim: live textures by state: %s", why_not);
+    /* Real RAM per class: distinct mapped physical pages (aliases and
+     * unmapped sparse slots count once / not at all) and private span bytes. */
+    static uint64_t (WINAPI *distinct)(const void *const *, const uint64_t *, SIZE_T, uint64_t *);
+    if (!distinct) {
+        HMODULE xm = GetModuleHandleA("xmem.dll");
+        distinct = xm ? (void *)GetProcAddress(xm, "VispotXMemDistinctPages") : NULL;
+    }
+    size_t cap = 0;
+    for (int k = 0; k < RC_NOT_COUNT; k++) cap += (size_t)nn[k];
+    const void **vas = distinct && cap ? HeapAlloc(GetProcessHeap(), 0, cap * sizeof *vas) : NULL;
+    uint64_t *sizes = vas ? HeapAlloc(GetProcessHeap(), 0, cap * sizeof *sizes) : NULL;
+    if (sizes) {
+        char ram[640] = "";
+        uint64_t st[3] = {0}, all = 0;
+        int o = 0;
+        for (int k = 0; k < RC_NOT_COUNT; k++) {
+            if (!nn[k]) continue;
+            size_t n = 0;
+            uint64_t priv = 0;
+            for (placed_texture *t = textures; t && n < cap; t = t->next) {
+                if (rc_why_not(t, rc_quiet, min_size) != k) continue;
+                MEMORY_BASIC_INFORMATION mbi;
+                if (VirtualQuery((void *)t->va, &mbi, sizeof mbi) && mbi.Type == MEM_PRIVATE) priv += t->size;
+                else vas[n] = (void *)t->va, sizes[n++] = t->size;
+            }
+            uint64_t d = distinct(vas, sizes, n, st);
+            all += d;
+            o += snprintf(ram + o, sizeof ram - o, "%s%s phys %.0f + private %.0f", o ? ", " : "", rc_not_name[k],
+                          d / 16.0, priv / 1048576.0);
+        }
+        vs_log("d3d12_xs: reclaim: texture RAM by state (MiB): %s; physical pages in use %.0f MiB, discarded %.0f MiB",
+               ram, st[0] / 16.0, st[2] / 16.0);
+        (void)all;
+    }
+    free_heap(vas);
+    free_heap(sizes);
     tex_unlock();
 }
 
