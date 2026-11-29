@@ -109,6 +109,10 @@ fn berr<E: fmt::Debug>(e: E) -> EmitError {
 }
 
 const EXIT: u32 = u32::MAX;
+/// Iteration bound of a mesh program's dispatch loop (unreachable in practice).
+const MESH_TRIP_LIMIT: u32 = 1 << 31;
+/// Dispatch pc of an invocation waiting at a phase barrier.
+const PHASE: u32 = u32::MAX - 1;
 
 struct Ty {
     bool_: Word,
@@ -194,6 +198,66 @@ struct E<'a> {
     mesh_sgid: Word,
     mesh_wg: Word,
     skip_barriers: HashSet<u32>,
+    /// Dispatch phase being emitted: it resumes after the barrier at
+    /// (block, instruction) `phase_start` and ends at `phase_end`.
+    phase_start: Option<(usize, usize)>,
+    phase_end: Option<(usize, usize)>,
+}
+
+/// Workgroup barriers that every path from entry to exit executes exactly
+/// once, in program order: an `s_barrier` (not dropped) in a block outside
+/// every natural loop that post-dominates the entry block. They become
+/// dispatch phase boundaries (see the dispatch loops in `emit_impl`).
+fn phase_barriers(
+    cfg: &crate::cfg::Cfg,
+    insts: &[Instruction],
+    skip: &HashSet<u32>,
+) -> Vec<(usize, usize)> {
+    let n = cfg.blocks.len();
+    if n == 0 {
+        return vec![];
+    }
+    let in_loop: HashSet<usize> = cfg
+        .natural_loops()
+        .iter()
+        .flat_map(|l| l.body.iter().copied())
+        .collect();
+    let ipdom = cfg.post_dominators();
+    let mut out = vec![];
+    let mut b = 0;
+    let mut seen = HashSet::new();
+    while b < n && seen.insert(b) {
+        if !in_loop.contains(&b) {
+            let blk = &cfg.blocks[b];
+            out.extend(
+                (blk.first..=blk.last)
+                    .filter(|&k| insts[k].name == "s_barrier" && !skip.contains(&insts[k].offset))
+                    .map(|k| (b, k)),
+            );
+        }
+        b = ipdom[b];
+    }
+    out
+}
+
+/// Blocks a dispatch phase can run: reachable from `start` without leaving
+/// through `end` (the block holding the closing barrier, included).
+fn phase_blocks(cfg: &crate::cfg::Cfg, start: usize, end: Option<usize>) -> Vec<usize> {
+    let mut seen = vec![false; cfg.blocks.len()];
+    let mut stack = vec![start];
+    seen[start] = true;
+    while let Some(b) = stack.pop() {
+        if Some(b) == end {
+            continue;
+        }
+        for &(s, _) in &cfg.blocks[b].succs {
+            if !seen[s] {
+                seen[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    (0..cfg.blocks.len()).filter(|&b| seen[b]).collect()
 }
 
 fn unsup<T>(i: &Instruction, what: &str) -> R<T> {
@@ -955,10 +1019,19 @@ impl<'a> E<'a> {
     // ------------------------------------------------------------ dispatch
     fn emit_block(&mut self, b: usize) -> R<()> {
         let blk = self.fe.cfg.blocks[b].clone();
-        for k in blk.first..=blk.last {
+        let first = match self.phase_start {
+            Some((sb, k)) if sb == b => k + 1,
+            _ => blk.first,
+        };
+        let end = self.phase_end.filter(|e| e.0 == b).map(|e| e.1);
+        for k in first..=end.map_or(blk.last, |e| e - 1) {
             let i = &self.fe.insts[k];
             self.cur = i.offset;
             self.inst(i, k)?;
+        }
+        if end.is_some() {
+            let ph = self.u(PHASE);
+            return self.st(self.pc, ph);
         }
         // Next pc.
         let li = &self.fe.insts[blk.last];
@@ -1700,7 +1773,7 @@ impl<'a> E<'a> {
                     let ok = self.bin(Op::ULessThanEqual, end, limit)?;
                     vals.push(
                         self.if_load(ok, 1, |e| {
-                            let addr = e.bin(Op::IAdd, window, at)?;
+                            let addr = e.op(Op::IAdd, e.t.u64, &[window, at])?;
                             Ok(vec![e.psb_load(addr)?])
                         })?[0],
                     );
@@ -4598,6 +4671,8 @@ fn emit_impl<'a>(
             .collect();
     }
     let pcvar = b.variable(t.ptr_fn_u32, None, StorageClass::Function, None);
+    // Mesh dispatch loops also count their iterations; see the loop exit.
+    let trips = mesh.then(|| b.variable(t.ptr_fn_u32, None, StorageClass::Function, None));
 
     let mut uses: HashMap<usize, Vec<ResourceUse>> = HashMap::new();
     for u in &fe.resources.uses {
@@ -4669,6 +4744,8 @@ fn emit_impl<'a>(
         mesh_sgid: 0,
         mesh_wg: 0,
         skip_barriers,
+        phase_start: None,
+        phase_end: None,
     };
 
     // Entry: load built-ins / push constants, initialise registers.
@@ -4838,45 +4915,106 @@ fn emit_impl<'a>(
     }
     let c0u = e.u(0);
     e.st(e.pc, c0u)?;
-
-    // Dispatch loop.
-    let (header, body, cont, merge, sw_merge) =
-        (e.label(), e.label(), e.label(), e.label(), e.label());
-    e.b.branch(header).map_err(berr)?;
-    e.block(header)?;
-    e.b.loop_merge(merge, cont, LoopControl::NONE, vec![])
-        .map_err(berr)?;
-    e.b.branch(body).map_err(berr)?;
-    e.block(body)?;
-    let pcv_now = e.ld(e.pc)?;
-    let nblocks = fe.cfg.blocks.len();
-    let labels: Vec<Word> = (0..nblocks).map(|_| e.label()).collect();
-    e.b.selection_merge(sw_merge, SelectionControl::NONE)
-        .map_err(berr)?;
-    e.b.switch(
-        pcv_now,
-        sw_merge,
-        labels
-            .iter()
-            .enumerate()
-            .map(|(k, &l)| (SOp::LiteralBit32(k as u32), l)),
-    )
-    .map_err(berr)?;
-    for (k, &l) in labels.iter().enumerate() {
-        e.block(l)?;
-        e.pc_block = l;
-        e.emit_block(k)?;
-        e.b.branch(sw_merge).map_err(berr)?;
+    if let Some(t) = trips {
+        e.st(t, c0u)?;
     }
-    e.block(sw_merge)?;
-    e.b.branch(cont).map_err(berr)?;
-    e.block(cont)?;
-    let p = e.ld(e.pc)?;
-    let ex = e.u(EXIT);
-    let go = e.bin(Op::INotEqual, p, ex)?;
-    e.b.branch_conditional(go, header, merge, vec![])
+
+    // Dispatch loops. A workgroup barrier that every path reaches exactly
+    // once (`phase_barriers`) ends a phase: each invocation leaves the phase's
+    // dispatch loop there, and the barrier runs between the loops, in
+    // workgroup-uniform control flow as SPIR-V requires. Inside a loop the
+    // console waves would reach it on different iterations (e.g. only wave 0
+    // runs the GS_ALLOC_REQ blocks before it), which hangs NVIDIA GPUs.
+    // Mesh only: compute barriers inside the dispatch loop are verified on
+    // GPUs (tests/gpu.rs), and splitting one large FidelityFX compute program
+    // there (pass5) changed its GPU results; that is still unexplained.
+    let phases = if mesh {
+        phase_barriers(&e.fe.cfg, &e.fe.insts, &e.skip_barriers)
+    } else {
+        vec![]
+    };
+    for p in 0..=phases.len() {
+        e.phase_start = p.checked_sub(1).map(|q| phases[q]);
+        e.phase_end = phases.get(p).copied();
+        let reach = phase_blocks(
+            &e.fe.cfg,
+            e.phase_start.map_or(0, |s| s.0),
+            e.phase_end.map(|s| s.0),
+        );
+        let (header, body, cont, merge, sw_merge) =
+            (e.label(), e.label(), e.label(), e.label(), e.label());
+        e.b.branch(header).map_err(berr)?;
+        e.block(header)?;
+        e.b.loop_merge(merge, cont, LoopControl::NONE, vec![])
+            .map_err(berr)?;
+        e.b.branch(body).map_err(berr)?;
+        e.block(body)?;
+        let pcv_now = e.ld(e.pc)?;
+        let labels: Vec<(usize, Word)> = reach.iter().map(|&k| (k, e.label())).collect();
+        e.b.selection_merge(sw_merge, SelectionControl::NONE)
+            .map_err(berr)?;
+        e.b.switch(
+            pcv_now,
+            sw_merge,
+            labels
+                .iter()
+                .map(|&(k, l)| (SOp::LiteralBit32(k as u32), l)),
+        )
         .map_err(berr)?;
-    e.block(merge)?;
+        for &(k, l) in &labels {
+            e.block(l)?;
+            e.pc_block = l;
+            e.emit_block(k)?;
+            e.b.branch(sw_merge).map_err(berr)?;
+        }
+        e.block(sw_merge)?;
+        e.b.branch(cont).map_err(berr)?;
+        e.block(cont)?;
+        let p_now = e.ld(e.pc)?;
+        let ex = e.u(EXIT);
+        let go = e.bin(Op::INotEqual, p_now, ex)?;
+        // Mesh: the loop also ends after MESH_TRIP_LIMIT iterations. A
+        // program needs far fewer (it would run for seconds and trip the GPU
+        // watchdog first), so this never changes a result. Without a bound
+        // the NVIDIA driver ran a title mesh program's loop without end
+        // (Xid 109), although the title data ends it within ~70 iterations
+        // (a debug record written at a 4,096 bound never fired).
+        let go = if let Some(t) = trips {
+            let n = e.ld(t)?;
+            let one = e.u(1);
+            let n = e.bin(Op::IAdd, n, one)?;
+            e.st(t, n)?;
+            let lim = e.u(MESH_TRIP_LIMIT);
+            let under = e.bin(Op::ULessThan, n, lim)?;
+            e.bin(Op::LogicalAnd, go, under)?
+        } else {
+            go
+        };
+        let go = if e.phase_end.is_some() {
+            let ph = e.u(PHASE);
+            let not_phase = e.bin(Op::INotEqual, p_now, ph)?;
+            e.bin(Op::LogicalAnd, go, not_phase)?
+        } else {
+            go
+        };
+        e.b.branch_conditional(go, header, merge, vec![])
+            .map_err(berr)?;
+        e.block(merge)?;
+        if let Some((blk, k)) = e.phase_end {
+            // Every invocation is here exactly once: the barrier is uniform.
+            let i = e.fe.insts[k].clone();
+            e.cur = i.offset;
+            e.sopp(&i)?;
+            // Resume after the barrier (an exited invocation stays exited).
+            let p_now = e.ld(e.pc)?;
+            let ph = e.u(PHASE);
+            let at = e.bin(Op::IEqual, p_now, ph)?;
+            let resume = e.u(blk as u32);
+            let ex = e.u(EXIT);
+            let next = e.sel(e.t.u32, at, resume, ex)?;
+            e.st(e.pc, next)?;
+        }
+    }
     e.b.ret().map_err(berr)?;
     e.b.end_function().map_err(berr)?;
 
@@ -5052,6 +5190,63 @@ mod tests {
             assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hybrid_table_fetch_address_is_64_bit() {
+        // s_mov_b32 s15, 0 ; s_mov_b32 s14, s0 ; s_load_dwordx4 s[16:19], s[14:15], 0x20
+        // s_waitcnt lgkmcnt(0) ; s_buffer_load_dword s20, s[16:19], 0x0
+        // s_waitcnt lgkmcnt(0) ; s_endpgm
+        // The descriptor fetch reads table_window + table pointer + offset:
+        // that address add was typed u32 with u64 operands (invalid SPIR-V).
+        let prog = [
+            0xbe8f_0380,
+            0xbe8e_0300,
+            0xf408_0407,
+            0xfa00_0020,
+            0xbf8c_c07f,
+            0xf420_0508,
+            0xfa00_0000,
+            0xbf8c_c07f,
+            0xbf81_0000,
+        ];
+        let fspx = build_fspx(&[3; 16], &prog, true);
+        let blob = build(&[(b"ACCC", &fspx)]);
+        let c = Container::parse(&blob).unwrap();
+        let fe = crate::translator::frontend(&c).unwrap();
+        assert_eq!(fe.resources.fetches.len(), 1, "one table fetch");
+        let (m, _) = emit_hybrid(&fe, EmitOptions::default()).unwrap();
+        let module = rspirv::dr::load_words(&m.words).unwrap();
+        let types: HashMap<Word, u32> = module
+            .types_global_values
+            .iter()
+            .filter(|i| i.class.opcode == Op::TypeInt)
+            .map(|i| (i.result_id.unwrap(), i.operands[0].unwrap_literal_bit32()))
+            .collect();
+        let mut width: HashMap<Word, u32> = HashMap::new();
+        let mut checked = 0;
+        for i in module
+            .functions
+            .iter()
+            .flat_map(|f| f.blocks.iter())
+            .flat_map(|b| &b.instructions)
+        {
+            if let (Some(r), Some(t)) = (i.result_id, i.result_type) {
+                if let Some(&w) = types.get(&t) {
+                    width.insert(r, w);
+                }
+            }
+            if i.class.opcode == Op::IAdd {
+                let w = types[&i.result_type.unwrap()];
+                for o in &i.operands {
+                    if let Some(x) = width.get(&o.unwrap_id_ref()) {
+                        assert_eq!(*x, w, "IAdd %{} mixes widths", i.result_id.unwrap());
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
     }
 
     #[test]

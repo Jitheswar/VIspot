@@ -69,6 +69,19 @@ const NGG: [u32; 58] = [
     0x88fe0c0a, 0xf8000941, 0x00000008, 0xbf810000,
 ];
 
+/// `NGG` with a wave-divergent region before a whole-group barrier, inserted
+/// after the thread index (same assembler):
+/// ```text
+/// s_cmp_lg_u32 s3, 0        ; wave index != 0 ?
+/// s_cbranch_scc1 1          ; waves 1+ skip the next instruction
+/// v_mov_b32 v11, 0          ; wave 0 only
+/// s_barrier                 ; every wave, once
+/// ```
+/// Title mesh programs have this shape around GS_ALLOC_REQ. Inside the
+/// dispatch loop the waves reach the barrier on different iterations, which
+/// is not uniform control flow and hung NVIDIA GPUs (Xid 109).
+const DIVERGENT_BARRIER: [u32; 4] = [0xbf078003, 0xbf850001, 0x7e160280, 0xbf8a0000];
+
 fn element(name: &str, sv_: u32, register: u32) -> Element {
     Element {
         name: name.into(),
@@ -115,6 +128,79 @@ fn synthetic_program() -> GraphicsProgram {
         },
         hash: None,
     }
+}
+
+fn barrier_program() -> GraphicsProgram {
+    let mut words = NGG.to_vec();
+    words.splice(8..8, DIVERGENT_BARRIER);
+    let mut p = synthetic_program();
+    p.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    p
+}
+
+/// Indices (in function layout order) of the blocks of every structured loop
+/// (header up to its merge block) and of the blocks holding a barrier.
+fn loops_and_barriers(words: &[u32]) -> (Vec<std::ops::Range<usize>>, Vec<usize>) {
+    use rspirv::spirv::Op;
+    let m = rspirv::dr::load_words(words).unwrap();
+    let f = &m.functions[0];
+    let index = |label: u32| {
+        f.blocks
+            .iter()
+            .position(|b| b.label.as_ref().and_then(|l| l.result_id) == Some(label))
+            .unwrap()
+    };
+    let (mut loops, mut barriers) = (vec![], vec![]);
+    for (k, b) in f.blocks.iter().enumerate() {
+        for i in &b.instructions {
+            match i.class.opcode {
+                Op::LoopMerge => loops.push(k..index(i.operands[0].unwrap_id_ref())),
+                Op::ControlBarrier => barriers.push(k),
+                _ => {}
+            }
+        }
+    }
+    (loops, barriers)
+}
+
+#[test]
+fn divergent_barrier_runs_in_uniform_control_flow() {
+    let p = barrier_program();
+    let fe = graphics_frontend(&p).unwrap();
+    let m = emit(&fe, EmitOptions::default()).unwrap();
+    let (loops, barriers) = loops_and_barriers(&m.words);
+    assert_eq!(barriers.len(), 1, "one workgroup barrier");
+    assert_eq!(loops.len(), 2, "one dispatch loop per barrier phase");
+    for l in &loops {
+        assert!(
+            !l.contains(&barriers[0]),
+            "barrier block {} inside dispatch loop {l:?}",
+            barriers[0]
+        );
+    }
+    let ok = std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("SKIP spirv-val: not installed");
+        return;
+    }
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("ngg-barrier-{}.spv", std::process::id()));
+    let bytes: Vec<u8> = m.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::write(&path, bytes).unwrap();
+    let out = std::process::Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// Fragment shader: `out[0] = in[location]` (or constant white with no input).
@@ -612,11 +698,21 @@ fn synthetic_ngg_module_validates() {
 #[test]
 #[ignore = "local: needs a Vulkan 1.3 GPU with VK_EXT_mesh_shader"]
 fn synthetic_ngg_program_renders_exact_quads() {
+    renders_exact_quads(synthetic_program(), "synthetic NGG program");
+}
+
+/// The divergent-barrier program completes (no GPU hang) and draws the same.
+#[test]
+#[ignore = "local: needs a Vulkan 1.3 GPU with VK_EXT_mesh_shader"]
+fn divergent_barrier_program_renders_exact_quads() {
+    renders_exact_quads(barrier_program(), "divergent-barrier NGG program");
+}
+
+fn renders_exact_quads(p: GraphicsProgram, what: &str) {
     let Some(g) = Gpu::new() else {
         eprintln!("SKIP: no Vulkan 1.3 mesh-shader device");
         return;
     };
-    let p = synthetic_program();
     let fe = graphics_frontend(&p).unwrap();
     let m = emit(&fe, EmitOptions::default()).unwrap();
     let fs = fragment(Some(1));
@@ -634,7 +730,7 @@ fn synthetic_ngg_program_renders_exact_quads() {
         }
     }
     println!(
-        "{}: synthetic NGG program, {} of {} pixels wrong",
+        "{}: {what}, {} of {} pixels wrong",
         g.name,
         bad.len(),
         W * H
