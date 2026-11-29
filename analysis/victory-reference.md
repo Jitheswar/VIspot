@@ -1958,6 +1958,299 @@ marks their own guesses.
 
 ---
 
+## Q. VIctory-Lite (read 2026-11-29)
+
+`didgori-1121/VIctory-Lite` @ `d8d83288` [Q]. **License: GPL-3.0-or-later**
+(the LICENSE file is GPL-3.0; the README says "or later", as VIctory does).
+Facts only. No code, tables or binaries were taken.
+
+### Q1. What it is
+
+- **Lineage.** It is not a GitHub fork, but its history is
+  `trustno1-coder/VIctory-NVIDIA` (section F) on that repo's 2026-11-28
+  base (`4ace48e8`). It ports in parts of readmet3xt-lab/foxhound
+  0.2.0-pre.5 (`e8e46693`) and v0.8 (`0f34af7c`), Belobug's AMD fork's
+  output-size patch (`1a1247a3`), and only VIctory-NVIDIA's shader
+  translator from `e1f2eb6` (`27e9771e`). The author took the translator
+  alone because upstream's whole update "held about 2.3 GB more shared GPU
+  memory and lost the device in 3 of 4 runs" on 16 GB.
+- **Goal.** To make VIctory run on 16 GB of RAM with a 6 GB NVIDIA card.
+  It is a set of measured switches plus four small code changes, not a
+  redesign.
+- **Activity.** Repo created 2026-11-28. There are 23 author commits from
+  2026-11-27 to 2026-11-29, one release `v2026.11.28` ("work in
+  progress"), 9 stars and no issues. The commits are co-authored by
+  Claude Code.
+- **Hardware.** One laptop only: i7-10750H (6 cores), RTX 2060 Mobile
+  6 GB (Optimus), 16 GB RAM, NVMe, Windows 11. It uses the Series S
+  profile at 720p output with DLSS Quality (853x480 render).
+- **Claimed results.** The README status table, 2026-11-29:
+  - It reaches the menu, the opening cutscenes, the prison scene and the
+    open world, including the Gone Fishing mission on video.
+  - Prison scene: **10-12 fps** (85-105 ms a frame), and 3-9 fps in a new
+    scene's first 2-4 minutes.
+  - Open world: **5-11 fps**, mostly 8-10, and 5 while an area streams.
+  - **53 minutes** of open world without a crash, played by hand.
+  - Upstream settings on the same laptop: about 3 fps, black walls, and a
+    crash after 2-16 minutes.
+  - Same scripted route against VIctory-NVIDIA as shipped: 10.2 fps with
+    76-97 % of the picture drawn, against 7.6 fps with 4-17 % drawn.
+
+### Q2. Memory and VRAM on weak hardware
+
+- **The binding limit on 16 GB is Windows' shared GPU memory, not RAM.**
+  Shared GPU memory is the system RAM the card may use, half of RAM
+  (budget 7,423 MB here). The layer keeps its *copies of title memory*
+  ("windows") there, and when the shared budget fills, the **device is
+  lost**. Their main finding: anything that shrinks those copies helps
+  more than anything that saves CPU or GPU time.
+  - Card memory peaked at 4.75 GB of a 5,187 MB budget.
+  - Shared memory averaged 4.1 GB in the prison and 3.5-4.7 GB in the open
+    world, with a 7.0 GB peak while an area loads (7.7 GB and a lost device
+    on the older grid).
+- **Window grid** (`VICTORY_WINDOW_KB=64`, `VICTORY_WINDOW_TAILS=1`;
+  lossless).
+  - A window is a whole host buffer of the 4 MiB cell, however little of
+    it is read. They measured 803 windows holding 3.3 GB where everything
+    ever asked for lay in 1.6 GB.
+  - Cutting windows on a finer grid, for asks that have a length, gave
+    these shared-memory averages: 4 MiB→512 KB cut window copies from 3.1
+    to 2.2 GB, and 512→256→128→64 KB gave 4.79→4.50→4.24→4.08 GB. Frame
+    rate stayed the same. **This is what stopped the open-world crash**
+    (`a7915544`).
+  - Root views have no length, so their windows keep the 4 MiB grid.
+  - "Tails" start such a window at the ask's 256 KiB step instead of the
+    cell base. In one run 513 of 782 windows (2,052 MB) were length-less,
+    and only 1,988 of 3,236 MB were ever copied.
+  - [Q:`crates/victory-gpu/src/shadow.rs` doc on `window`/`reach`/tails]
+- **Window reach** (`VICTORY_WINDOW_REACH_KB`; a correctness fix that
+  costs memory).
+  - The title binds each mesh's vertex block as a **length-less root
+    view**, and its streams lie megabytes apart: positions, then normals,
+    UVs and part numbers. The longest stream offset seen was 2.4 MB.
+  - A window that ended at its cell read zeros past it. The result was
+    stretched triangles, missing panels on vehicles and missing decals.
+    One frame had 3,613 such views, 4 of which crossed the line.
+  - Upstream reads 2 MiB past the cell (`182a4dda`). Lite uses 512 KB,
+    which costs about 0.5 GB. The full 2 MiB ran the shared memory out on
+    16 GB.
+- **Window eviction** (`VICTORY_WINDOW_EVICT=1`, Lite's own, `cfeba40c`;
+  lossless).
+  - Above 85 % of the shared budget, it puts idle windows' descriptor
+    slots back to null if a draw re-creates those slots by itself. It
+    works down to 75 %, at most 256 MB a pass.
+  - In the open world it frees only 0-3 MB a pass, because the heap's
+    per-frame pass over buffer views keeps nearly every window alive. It
+    is kept as a last guard.
+- **Render-target reserve** (`VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024`;
+  lossless).
+  - Upstream keeps 3,072 MB of VRAM free for targets not yet made. It
+    releases that only after the targets reach half the reserve and stop
+    growing for 20 s.
+  - At 720p the targets never reach 1.5 GB, so the reserve is never
+    released. Textures then wait forever with 1 GB of card free: **black
+    walls**.
+  - With 1,024 MB, textures on the card went from 1.3 to 1.9 GB and the
+    walls were textured. This is a sizing bug: the reserve should scale
+    with the measured target peak, not be a constant.
+- **Texture pool off** (`VICTORY_TEXTURE_POOL=0`; lossless). Upstream's
+  64 MB pooled blocks held about 1 GB of shared memory and 700 MB of VRAM
+  in partly used blocks.
+- **Texture room** `VICTORY_TEXTURE_ROOM_PERCENT=90` lets textures use the
+  room the steps above freed.
+- **Upstream's memory stack on** (`VICTORY_SLOT_EVICT`,
+  `VICTORY_ALLOCATOR_TRIM`, `VICTORY_BUDGET_PACK`). This means slot
+  eviction (F2), renewing old command allocators, and packing small
+  buffers. Process memory fell from 19.3 to 17.5 GB, and the shared peak
+  from 6.35 to 6.1 GB.
+- **RAM footprint: no, it does not fit in 16 GB.** The process holds
+  **17.5-23 GB**. Windows pages to the SSD, and new areas load slowly for
+  minutes. The README says 32 GB helps most. It gives no pagefile figure
+  beyond relying on Windows paging (compare F3: the 3060 Ti needed a
+  pagefile to pass the commit limit).
+- **Changes that lower visual quality** (marked **[Q-loss]**):
+  - **720p output with DLSS Quality** (`VICTORY_OUTPUT=1280x720`, render
+    853x480): card peak 5,154→4,571 MB at the same fps. DLSS alone took
+    5.7→9.5 fps. **[Q-loss]**
+  - **Series S profile**, which has lower title-side settings.
+    **[Q-loss]**
+  - **No ray tracing.** A screen-space ambient stand-in is used, and
+    shaded walls are dark. `VICTORY_AMBIENT=<level>+<floor>` (`5f40f96f`)
+    adds a floor light, which changes the look and is off in the launcher.
+    **[Q-loss]**
+  - **Window reach of 512 KB instead of 2 MiB.** Meshes whose streams lie
+    more than 512 KB past the window can still flash stretched for a
+    frame. **[Q-loss]** (a correctness trade)
+  - Everything else above is lossless memory accounting.
+- **Tried and dropped:**
+  - `VICTORY_LEVELS_ON_DEMAND`: no gain.
+  - Faster texture staging (120 ms): ran out of shared memory.
+  - DLSS Ultra Performance: flicker.
+  - Belobug's renderer ports: less CPU time, but their pinned memory
+    crashed earlier.
+  - `VICTORY_INPLACE=1`: **only 166 windows (147 MB) could be opened in
+    place. The other ~8,900 lie in the title's page pool**, a view of a
+    reserved section, which the host refuses. This is a new count that
+    adds to P5's in-place failure.
+
+### Q3. Performance techniques
+
+- **Pipeline compile priority** (`VICTORY_PIPELINE_LOWEST=0`;
+  `pipeline/make.rs:583`). On 6 cores, compile threads at lowest priority
+  starved, and hundreds of pipelines stayed "being made" (drawn black).
+  Running them at normal priority fixed it.
+- **Pipelines built ahead are mandatory.** `victory.exe warm --jobs 6`
+  takes up to an hour on 6 cores and is resumable. It runs after one play
+  to the first scene, which records the pipeline book. Without it, most of
+  the first world load is drawn black. This matches our `vispot
+  precompile` design.
+- **Fault path without `VirtualQuery`** (foxhound v0.8 port, `0f34af7c`,
+  `watch.rs` ~1040-1150).
+  - A write fault that waits for another thread's unprotect of the same
+    block used to ask `VirtualQuery` whether the page was writable yet. In
+    a cutscene that took 0.3-0.4 ms a call, 35-46 calls a frame, 11-15 ms
+    a frame: the query waits behind the address-space lock that the other
+    fault's `VirtualProtect` holds.
+  - An "opening" bitmap now answers the question. foxhound measured the
+    fault handler's time at 29-30 → 7 ms a frame.
+  - It is lossless, and relevant to our page-protection coherency design.
+- **Plane uploads without the mapping lock** (`texture.rs:1200-1210`).
+  - A texture plane's upload first reads without the runtime's lock on
+    physical mappings, and retries under the lock only if a page is
+    missing.
+  - The submit thread had waited behind the title's
+    `XMemMapPhysicalPages`, 85-375 calls a frame while streaming: 19
+    waits and 4.9 ms a frame.
+- **What limits fps** (their measurement):
+  - The GPU is busy 98 % of a frame, and the title's own commands take
+    about 58 ms of it (timed per command).
+  - The laptop GPU sits at its 84-85 °C thermal limit, running at 1,700
+    instead of 1,965 MHz.
+  - Once a frame the CPU waits for the GPU before reading memory a shader
+    may have written, so they take turns. This is the same settle as P5's
+    130 ms.
+  - Busy scenes have 6,000-12,000 draws a frame and run at 5-9 fps.
+  - A release build without diagnostics showed no gain.
+- **Wave64 on 32-lane NVIDIA.** On the 2060, no pipeline is refused since
+  upstream (2026-11-28) runs the title's 64-lane compute on 32-lane waves.
+  The translator port also widened the trees' instance culling on 32-lane
+  hosts; before that, trees and bushes showed only up close (`27e9771e`).
+- **Streaming.** No new mechanism. The open-world stalls (3-5 fps for a
+  minute or two) coincide with shared memory reaching 7.0/7.4 GB.
+
+### Q4. Title addresses not in our notes
+
+Source: `crates/victory-loader/src/resolution.rs` (Belobug's, carried by
+`1a1247a3`). These are image offsets for v1.0.2.1. The five byte-checked
+patch sites were **compared in memory with our dump: 5/5 match** (nothing
+was kept).
+
+- **The settings apply function is `+0x22434a0`.** It is already in D as
+  the frame-rate path. At `+0x224352b` it passes the settings'
+  width/height (live settings object `+0x204`/`+0x208`; the 1920x1080
+  defaults sit at `+0x5b37a20`) to the **only screen-size writer
+  `+0x2478130`**. The screen width/height globals are `+0xa9438cc` and
+  `+0xa9438d0`. When the height changes, it calls `+0xd8c3a0`.
+- **Back buffers** are made at `+0x247ad10` (callers `+0x501f4a0`,
+  `+0xcc2780`), through the copy `+0x5eb24f0` makes (`+0x75e6fe0`).
+  - Their pool is 64 MB on Series X and 82 MB on Series S.
+  - At `+0x247af25`, an `int3` fires unless less than 2 MB of the pool is
+    left over. The pool is sized for 3840x2160, so any other output size
+    trips this check. Our launcher must not change output size by
+    settings alone, or it will hit this.
+- **The display-mode list is the title's own** (`+0x5a38910`, table
+  `+0x615c0c0`): 1280x720, 1664x936, 1920x1080, 2560x1440 and 3840x2160 at
+  60 Hz. It is not DXGI's, so the output modes we report do not change it.
+- **Readers of the settings after apply:** device parameters `+0x1e0fb30`
+  (already in D) and render size `+0x7b4e10`.
+- **Upscaler picker `+0x7e93f0`.** It returns 6 (the title's own upscaler)
+  or 7 (FidelityFX; Series S with a flag).
+  - Render size: `+0x7e92f0` calls the upscaler's `+0x50` method.
+  - The title's own scale is applied at `+0x7e9440`, from an object
+    field `+0x90` set to 2/3 at `+0x28f1e78`.
+  - FidelityFX's scale is at `+0x28ef680`: 1.0 on Series X and 2/3 on
+    Series S.
+- **Trap.** Forcing the FidelityFX scale to 0.5 on Series S made the
+  jitter phase count 0. The title divides by it at `+0x28f03e8` and dies
+  49 s in.
+- **Shipping FSR4 refuses a 720p output.** On Series S without DLSS, the
+  title then exits.
+- These sites are not in rhi-map.md or section P, which cover allocators,
+  rings and descriptors, not presentation size.
+
+### Q5. Known problems and measured numbers
+
+- RAM: 17.5-23 GB held on a 16 GB PC, with paging and slow loads.
+- Shared memory reaches 7.0/7.4 GB for a minute or two on area loads, and
+  fps drops to 3-5 then. With the 512 KB grid, the open world crashed after
+  10-13 minutes (device lost).
+- Dark shaded walls (no RT, stand-in ambient). Occasional one-frame
+  stretched meshes beyond the 512 KB reach.
+- Busy areas: 5-9 fps. The thermally limited GPU is the open-world ceiling.
+- Translator-only update: 6.8→6.9 fps, +0.5 GB shared memory, and 21
+  minutes without a crash, peaking at 6.1/7.4 GB.
+- Pipeline warm: up to about 1 hour on 6 cores.
+
+### Q6. Applicable to VIspot (ranked; RTX 3050 6 GB laptop, 15.6 GB RAM, no default quality loss)
+
+1. **Budget the system-RAM side of the GPU, not just VRAM.**
+   - Their crash class on 16 GB is the *shared* (system) GPU memory
+     filling, not VRAM. Our analogue is host-visible/aliased system memory
+     on a 15.6 GB machine. NVIDIA on Linux does not demote (F2), so
+     overflow is worse for us.
+   - Track `VK_EXT_memory_budget`'s host heap alongside the device-local
+     heap. Budget our imported/aliased runs and staging against it, and
+     test the open-world streaming peaks (their +3 GB transient) as a
+     gate. Lossless.
+2. **Never size copies or imports at a coarse granule.** Their 4 MiB→64 KB
+   change saved about 0.7 GB average and ended the crash. Whenever we must
+   copy rather than alias (textures, detile staging, anything not
+   importable), size it to the bytes asked for plus a known reach. Where we
+   import, the import granule is our equivalent, so check that our
+   `VispotXMemMappedRun` imports do not pin more than the touched runs.
+   Lossless.
+3. **Length-less root views read up to about 2.4 MB past their start**
+   (mesh vertex blocks with distant streams). Our VA translation
+   (`mem_translate_va`) and any bounds we give root/raw views must cover
+   the whole mapped run, never a cell or page cut. Otherwise we get the
+   same stretched-triangle bug. Correctness, no loss.
+4. **The fault path must not call `VirtualQuery`/`VirtualProtect`-adjacent
+   queries under contention.** For our page-protection coherency design,
+   keep per-block state in our own atomic bitmaps. Wine's `virtual_mutex`
+   serialises these calls just as Windows' address-space lock does. Their
+   measure was 11-15 ms a frame removed. Also read pages for uploads
+   optimistically, without holding our mapping lock against the title's
+   `XMemMapPhysicalPages` (4.9 ms a frame). Lossless.
+5. **Scale any VRAM reserve to the measured render-target peak.** A
+   constant reserve sized for 12-24 GB cards starves textures on 6 GB
+   (black walls). For `d3d12_xs`, derive reserves from budget and observed
+   target peaks, never constants (this is also an AGENTS.md rule).
+   Lossless.
+6. **Avoid big pooled blocks on small budgets.** Their 64 MB texture blocks
+   wasted about 1 GB of shared memory and 0.7 GB of VRAM. Prefer exact or
+   small sub-allocation when the budget is under about 8 GB. Lossless.
+7. **Pipeline compile threads must not run at lowest priority on few
+   cores.** Run `vispot precompile` before launch, resumable, as they
+   require. Runtime-miss compiles need normal priority with a bounded
+   thread count from `available_parallelism()`. Lossless.
+8. **Output-size facts for later (opt-in only).** The settings/screen-size
+   path, the back-buffer pool `int3` at `+0x247af25`, the own display-mode
+   table, and the FSR4 720p refusal are verified on our dump. Any
+   resolution option we add must handle the pool check and must not touch
+   the FidelityFX jitter scale (`+0x28f03e8` divide-by-zero). Lower
+   resolution is a **[Q-loss]** and stays opt-in. The default stays the
+   title's 1080p path.
+9. **Do not expect 16 GB to hold the title** under a copying design
+   (17.5-23 GB here, 13.5 GB title floor per F3). Our aliasing design is
+   the lossless way under 15.6 GB. Keep counting the process's private and
+   commit memory in every gameplay test.
+10. **Low priority / not applicable:** DLSS, Series S profile, ambient
+    floor, mouse-as-stick input (`538656c6`: average over about 60 ms and
+    push past the dead zone, because the title polls the pad every
+    100-120 ms at low fps). Note that idea only for `GameInput`, later.
+
+---
+
 ## Sources
 
 Reference HEADs read on 2026-11-27, with depth-1 clones and full history for
@@ -2049,6 +2342,17 @@ Reference HEADs read on 2026-11-27, with depth-1 clones and full history for
   `crates/victory-loader/src/prepare.rs`,
   `apps/victory/src/native_1440p.rs`. The hook sites' expected bytes were
   compared in memory with our dump (29/29 match) and not kept.
+
+- **[Q]** `didgori-1121/VIctory-Lite` @ `d8d83288` (2026-11-29). GPL-3.0
+  (LICENSE), "GPL-3.0-or-later" per README. History based on
+  VIctory-NVIDIA's 2026-11-28 tree. Author commits read: `7bed3f41`,
+  `1a1247a3`, `5f40f96f`, `2ae37e8d`, `4ace48e8`, `cfeba40c`, `f1ab73e9`,
+  `a7915544`, `8513da3d`, `e8e46693`, `538656c6`, `27e9771e`, `0f34af7c`,
+  `d8d83288`; upstream `182a4dda`. Paths: `README.md`, `Play-Lite.cmd`,
+  `crates/victory-gpu/src/{shadow.rs, watch.rs, texture.rs, resource.rs,
+  pool.rs, inplace.rs, descriptor.rs, pipeline/make.rs}`,
+  `crates/victory-loader/src/resolution.rs` (its five byte-checked sites
+  were compared in memory with our dump, 5/5 match, and not kept).
 
 Nothing was copied from these repositories. The clones were removed after
 reading.
