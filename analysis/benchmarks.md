@@ -35,3 +35,15 @@ Verdict: traps drop about 40x, but frame pacing and CPU use do not measurably
 change, so trap overhead is **not** the cause of the intro lag. The fast paths
 stay opt-in (off by default). Next intro-lag suspects: video decode / upload
 path and first-use pipeline compiles in the first windows.
+
+## Intro lag: what the slow windows contain (logs of amd0/amd1)
+
+Slow 120-present windows spend only ~23 ms/frame in WaitFrameEventX against
+55-66 ms per frame, so ~30-40 ms/frame goes to CPU work on the title's frame
+path. The two worst windows coincide with resource-streaming bursts: 924 / 472
+CreatePlacedResourceX calls and 131 / 73 host imports of title memory
+(vkAllocateMemory with host-pointer import pins pages, which is slow). Other
+slow windows (42-45 ms) show few or none, so this is a lead, not a proof.
+Next: per-call timers on the title-thread paths (CreatePlacedResourceX, host
+import, ExecuteCommandListsX, PresentX) reported per window, then move the
+costly part off the title's thread or pre-import losslessly.
