@@ -605,7 +605,49 @@ static HRESULT translate_stages(ID3D12Device *device, D3D12_GRAPHICS_PIPELINE_ST
                                 BOOL mesh, BOOL use_hybrid, uint32_t rt_uint, uint32_t rt_sint,
                                 void *bytecode[2], size_t size[2], gfx_hybrid *hybrid, const char **why);
 
+/* Host-memory admission for backend compiles: each one (translation plus the
+ * driver compiler) holds native heap while it runs, and thousands queue in
+ * story loading on ncpu/2 workers; in run g2 that took the game's anonymous
+ * RSS from 5.3 to 7.3 GB in 30 s with 2.3 GB left on the host. A worker starts
+ * only while host available memory stays above a reserve, unless no compile
+ * runs at all (so compiling never stops). Reserve: VISPOT_COMPILE_RESERVE_PCT
+ * (default 20) % of host memory; 0 disables. */
+static volatile LONG compiles_running;
+static volatile LONG64 compile_waits;
+static void compile_admit(void) {
+    static int pct = -1;
+    static uint64_t reserve;
+    if (pct < 0) {
+        char e[8];
+        DWORD n = GetEnvironmentVariableA("VISPOT_COMPILE_RESERVE_PCT", e, sizeof e);
+        int v = n && n < sizeof e ? atoi(e) : 20;
+        MEMORYSTATUSEX m = {.dwLength = sizeof m};
+        if (GlobalMemoryStatusEx(&m)) reserve = m.ullTotalPhys / 100 * (uint64_t)(v > 0 ? v : 0);
+        pct = v;
+    }
+    BOOL waited = FALSE;
+    for (;;) {
+        LONG c = compiles_running;
+        MEMORYSTATUSEX m = {.dwLength = sizeof m};
+        BOOL room = !pct || !reserve || c == 0 || (GlobalMemoryStatusEx(&m) && m.ullAvailPhys > reserve);
+        if (room) {
+            if (InterlockedCompareExchange(&compiles_running, c + 1, c) == c) break;
+            continue;
+        }
+        if (!waited) {
+            waited = TRUE;
+            LONG64 k = InterlockedIncrement64(&compile_waits);
+            if (vs_should_log((LONG)k))
+                vs_log("d3d12_xs: compile #%lld waits for host memory (%.0f MiB available, reserve %.0f MiB, %ld "
+                       "compiling)", (long long)k, m.ullAvailPhys / 1048576.0, reserve / 1048576.0, (long)c);
+        }
+        Sleep(20);
+    }
+}
+static void compile_done(void) { InterlockedDecrement(&compiles_running); }
+
 static void mesh_job_run(mesh_job *j) {
+    compile_admit();
     ID3D12PipelineState *pso = NULL;
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     InitOnceExecuteOnce(&once, giant_init, NULL, NULL);
@@ -623,6 +665,7 @@ static void mesh_job_run(mesh_job *j) {
             VS_LOG_ONCE_PER_POW2(failed, "d3d12_xs: async mesh PSO not translated #%ld: %s (%#lx)", failed,
                                  why ? why : "?", (unsigned long)hr);
             ID3D12Device_Release(j->device);
+            compile_done();
             j->ready(j->ctx, NULL);
             HeapFree(GetProcessHeap(), 0, j);
             return;
@@ -649,6 +692,7 @@ static void mesh_job_run(mesh_job *j) {
     free_vspv(j->bytecode[0], j->size[0]);
     free_vspv(j->bytecode[1], j->size[1]);
     ID3D12Device_Release(j->device);
+    compile_done();
     j->ready(j->ctx, pso);
     HeapFree(GetProcessHeap(), 0, j);
 }
