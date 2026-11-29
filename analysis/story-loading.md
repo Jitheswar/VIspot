@@ -185,7 +185,7 @@ follow:
   vkd3d-proton reports `VK_ERROR_DEVICE_LOST`. The title's 30 s GPU watchdog
   then writes NULL at `game+0x23cf683`. This is deterministic: 4 of 4 runs.
   `VISPOT_MESH_DRAW=0` (diagnostics only) still compiles mesh pipelines but
-  skips the draws, and it removes the hang.
+  skips the draws, and it removes the hang. **Fixed; see §8.**
 - **Texture working set.** In the world the title keeps 22,000-27,000
   textures live (5.5-6.1 GB in title layout, ~4 GB distinct memory) and
   releases about 60. VRAM fills and 2-3 GB spill into pinned system memory.
@@ -196,3 +196,76 @@ follow:
   backend images created at first use.
 
 `VISPOT_ALLOC_TRACE=1` (xmem) attributes live virtual memory to call stacks.
+
+## 8. Mesh-draw GPU hang (fixed, commit 5ba136c)
+
+**Symptom.** Xid 109 (`CTX SWITCH TIMEOUT`) and device loss right after the
+title's first `DispatchMesh` calls, in every run that reached the world.
+
+**The program.** All early mesh draws use one PSO (shader id
+`aa2a2ee0d26579bf`): a 128-lane wave64 NGG MS (128 vertices / 128
+primitives) and its PS. `VISPOT_PSO_DUMP=<id>` dumps the native stages to
+`.cache/pso-dump/`; `examples/stage_dump.rs` disassembles them and writes the
+translated SPIR-V. Only wave 0 runs the `GS_ALLOC_REQ` blocks
+(`v_cmpx_eq_u32 0, v0` + `s_cbranch_execz`); then every wave meets at one
+whole-group `s_barrier` (`+0x7ac`). The only title loop iterates over a
+light list (count 4 in the traced constant data, `VISPOT_MESH_TRACE=<id>`).
+
+**Bisection** (temporary translator builds; ~80-150 s in the world counts as
+clean, the runs then end in the separate VRAM exhaustion):
+
+| barrier | dispatch-loop bound | other | result |
+|---|---|---|---|
+| in loop | none | | Xid 109 (4/4 + 1) |
+| in loop | 4,096 (MS+PS) | | Xid 109 |
+| dropped | 4,096 (MS+PS) | | clean |
+| top level (phases) | none | | Xid 109 (3 runs) |
+| top level | 4,096 (PS only) | | Xid 109 |
+| top level | 4,096 (MS) | | clean (2 runs) |
+| top level | 4,096 (MS) | debug record at the bound | clean, record never written |
+| top level | 16 (MS) | debug record | records written (check) |
+| in loop | none | registers zero-initialised | Xid 109 |
+| top level | none | registers zero-initialised | Xid 109 |
+| in loop | 2^31 (MS) | | Xid 109 |
+| top level | 2^31 (MS) | | clean |
+
+**Root cause.** Two things in the emitted mesh SPIR-V, both needed:
+1. The waves reach the workgroup barrier on different iterations of the
+   translator's `pc` dispatch loop: the barrier is not in uniform control
+   flow, which SPIR-V requires.
+2. The NVIDIA driver runs the unbounded dispatch loop of this program
+   without end, although the title data ends it within ~70 iterations (the
+   debug record written when a 4,096 bound is hit never appeared). A bound
+   that is never reached makes it terminate.
+
+**Fix (vispot-rdna2, mesh stage only).**
+- A barrier that every path executes exactly once (its block post-dominates
+  the entry and is in no loop) splits the dispatch loop into phases. Each
+  invocation leaves the phase loop at the barrier, the barrier runs between
+  the loops at function level, and the next loop resumes after it.
+- Mesh dispatch loops also end after 2^31 iterations. A program that needs
+  that many would run for seconds and trip the GPU watchdog first, so no
+  result changes and no draw is skipped.
+- Tests: `tests/gpu_mesh.rs` `divergent_barrier_runs_in_uniform_control_flow`
+  (synthetic llvm-mc NGG snippet) and, on a GPU,
+  `divergent_barrier_program_renders_exact_quads`.
+
+**Also fixed.** Hybrid descriptor-table fetches added the 64-bit table
+window and offset with a `u32` result type (invalid SPIR-V in every hybrid
+graphics module; NVIDIA tolerated it). Unit test
+`spirv::tests::hybrid_table_fetch_address_is_64_bit`.
+
+**Validation.** Final build: 83 s after the first mesh draws without Xid
+(run `mhfinal`); the title still showed its loading spinner and the run
+ended in the separate VRAM exhaustion (`vkAllocateMemory` fault), so the
+in-world picture and frame rate are not verified yet.
+
+**Open.**
+- Why the driver needs the bound is not understood; no other title mesh
+  program has been checked in-world yet.
+- Splitting compute programs the same way changed the GPU result of one
+  FidelityFX shader (pass5, #7 in `tests/gpu.rs`: its stores after the
+  barrier did not land). That holds with the barrier kept inside the second
+  loop, after `spirv-opt -O`, and with zero-initialised registers, while the
+  per-block code is identical. Compute keeps the single loop (59/59 on the
+  GPU).
