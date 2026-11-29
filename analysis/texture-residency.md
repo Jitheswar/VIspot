@@ -338,3 +338,32 @@ to defer a bind (0 deferrals in every run).
   (RssShmem) plus 3.3-4.7 GB anonymous; MemAvailable drops to ~1.4 GB on this
   15.6 GB machine. Title-memory reclaim (opt-in) and physical-page RT
   aliasing are the next levers.
+
+### After the memory fixes: what stopped the runs (stall monitor), and results
+
+The `stall:` thread stacks showed, in order:
+1. **FidelityFX compiles at world entry** (s1-s3): the title creates FFX compute
+   PSOs synchronously; module `8b7992b25efa21d7` (41.5 KB native, 2,644,157
+   SPIR-V words) takes the NVIDIA compiler 41.3 s cold (`examples/pipeline_time`
+   on the dumped module; 60 s in-game). Fixed by the persistent vkexec
+   VkPipelineCache (`.cache/pipelines/vkexec.pcache`, 49 MiB) and by holding the
+   title's 1 s watchdog tick (`game+0x2215b01`, `Sleep(0x3e8)`, 30 ticks) while
+   one runtime call has held the title for over 1 s (title_hooks.c).
+2. **Driver allocation stalls** (g5): the main thread spent 20+ s inside
+   CreatePlacedResourceX -> vkd3d CreateCommittedResource while host RAM
+   thrashed (MemAvailable 1.2-2.1 GB, swap in use). Placement and creation
+   now hold the tick too.
+3. **Xid 109 GPU hang** (g4, g6, also n1 with mesh draws off): the GPU stops
+   once the story starts. Not memory; translator/GPU work, still open.
+
+| Run | Code | NVRM OOM | VRAM peak | RSS peak | Crash | Picture |
+|---|---|---|---|---|---|---|
+| g3 | memory fixes | 0 | 5,044 | 10.9 GB | watchdog ~405 s | loading spinner |
+| g4 | + pipeline cache, held compiles | 0 | 4,952 | 9.1 GB | none (1200 s) | black after Xid ~300 s |
+| g5 | + 1 s tick only | 0 | 4,918 | 10.7 GB | watchdog ~400 s (allocation stall) | loading spinner |
+| g6 | + placement holds, per-thread holds | 0 | 5,164 | 10.8 GB | none (1200 s), leaks 0.0 MiB/min | "Vice City, two years ago" story card from 360 s, frozen by Xid 109 |
+
+Host imports pin ~3.2 GB (1,247 imports at the 2 MiB granule) of the 3.45 GB
+GPU-visible system heap: the next host-RAM lever (VIctory-Lite fixed its
+16 GB crash by a 64 KiB import grid; mesh vertex streams run ~2.4 MB past
+their start, so bounds must still cover the whole mapped run).
