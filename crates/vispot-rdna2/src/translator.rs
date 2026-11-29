@@ -9,7 +9,7 @@ use crate::ParseError;
 use crate::accc::Accc;
 use crate::cfg::{Cfg, CfgError, Structure};
 use crate::dxbc::{Container, FourCC};
-use crate::isa::{DecodeError, Instruction, Operand, decode_all};
+use crate::isa::{DecodeError, Instruction, Operand};
 use crate::psv0::Psv0;
 use crate::resources::{self, Report};
 use crate::rts0::RootSignature;
@@ -159,7 +159,8 @@ pub struct GraphicsStage {
 /// An owned, translation-ready title graphics program (from an FSSM package).
 #[derive(Debug, Clone)]
 pub struct GraphicsProgram {
-    /// Code with the prologue removed and PS export sites patched.
+    /// Code image: prologue removed, PS export sites patched, trailing inline
+    /// data kept (decoding follows reachability).
     pub code: Vec<u8>,
     pub user_sgprs: u8,
     pub bindings: Vec<crate::accc::HwBinding>,
@@ -500,7 +501,7 @@ pub fn graphics_frontend(p: &GraphicsProgram) -> Result<Frontend<'_>, ShaderErro
         code_section: &p.code,
         prologue: None,
         program_start: 0,
-        program_end: p.code.len(),
+        program_end: crate::fssm::reachable_end(&p.code, 0, !g.wave32)?,
         trailer: None,
         bindings: Bindings {
             version: 0x403,
@@ -509,7 +510,7 @@ pub fn graphics_frontend(p: &GraphicsProgram) -> Result<Frontend<'_>, ShaderErro
             records: p.bindings.iter().map(|b| BindingRecord::Hw(*b)).collect(),
         },
     };
-    let mut insts = decode_all(&p.code, !g.wave32)?;
+    let mut insts = crate::fssm::reachable_insts(&p.code, 0, !g.wave32)?;
     if g.vs.as_ref().is_some_and(|v| v.fetch_shader) {
         let fetch = Operand::Sreg { idx: 4, count: 2 };
         if let Some(i) = insts
@@ -545,7 +546,7 @@ pub fn frontend<'a>(container: &Container<'a>) -> Result<Frontend<'a>, ShaderErr
 
 /// [`frontend`] for an already-assembled package (e.g. [`Accc::from_parts`]).
 pub fn frontend_from_accc(accc: Accc<'_>) -> Result<Frontend<'_>, ShaderError> {
-    let insts = decode_all(accc.program(), !accc.hw.wave32())?;
+    let insts = crate::fssm::reachable_insts(accc.program(), 0, !accc.hw.wave32())?;
     let cfg = Cfg::build(&insts)?;
     let structure = cfg.structure();
     let resources = resources::analyze(&accc, &insts, &cfg);

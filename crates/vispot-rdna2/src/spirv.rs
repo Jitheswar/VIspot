@@ -235,7 +235,15 @@ struct E<'a> {
     /// (block, instruction) `phase_start` and ends at `phase_end`.
     phase_start: Option<(usize, usize)>,
     phase_end: Option<(usize, usize)>,
+    /// Byte offset of instruction offset 0 within the embedded code image.
+    code_pc0: u32,
+    /// Code image for code-relative loads (`s_getpc_b64` programs):
+    /// (Private u32 array variable, pointer-to-element type, bytes).
+    code_table: Option<(Vec<Word>, Word, u64)>,
 }
+
+/// Words per code-image constant array (SPIR-V instructions hold < 65,536 words).
+const CODE_CHUNK_WORDS: usize = 60_000;
 
 /// Workgroup barriers that become dispatch phase boundaries (see the
 /// dispatch loops in `emit_impl`), in program order. From the current phase
@@ -807,6 +815,20 @@ impl<'a> E<'a> {
         self.ext(self.t.u32, GLOp::PackHalf2x16, &[v])
     }
 
+    /// Output modifier and clamp on an f32 value (before f16 rounding).
+    fn f16_omod_clamp(&mut self, f: Word, omod: u8, clamp: bool) -> R<Word> {
+        let mut f = f;
+        if omod != 0 {
+            let m = self.fc([1.0, 2.0, 4.0, 0.5][omod as usize]);
+            f = self.bin(Op::FMul, f, m)?;
+        }
+        if clamp {
+            let (z, o) = (self.fc(0.0), self.fc(1.0));
+            f = self.ext(self.t.f32, GLOp::NClamp, &[f, z, o])?;
+        }
+        Ok(f)
+    }
+
     fn fout(&mut self, i: &Instruction, f: Word) -> R<Word> {
         let (clamp, omod) = match i.extra {
             Extra::Valu { clamp, omod, .. } => (clamp, omod),
@@ -1049,6 +1071,92 @@ impl<'a> E<'a> {
 
     // -------------------------------------------------------------- memory
     fn psb_load(&mut self, addr: Word) -> R<Word> {
+        let Some((vars, elem, len)) = self.code_table.clone() else {
+            return self.psb_load_raw(addr);
+        };
+        // Code-relative address: read the embedded code image.
+        let base = self.c(self.t.u64, crate::abi::CODE_VA_BASE);
+        let rel = self.op(Op::ISub, self.t.u64, &[addr, base])?;
+        // Anywhere in the 4 GiB code window: the image, or 0 past its end
+        // (never memory: nothing is mapped there).
+        let win = self.c(self.t.u64, 1 << 32);
+        let near = self.op(Op::ULessThan, self.t.bool_, &[rel, win])?;
+        self.if_else(
+            near,
+            |e| {
+                let r = e.op(Op::UConvert, e.t.u32, &[rel])?;
+                let lim = e.u(len.saturating_sub(3) as u32);
+                let inside = e.bin(Op::ULessThan, r, lim)?;
+                let last = e.u(len.saturating_sub(4) as u32);
+                let r = e.ext(e.t.u32, GLOp::UMin, &[r, last])?;
+                let c2 = e.u(2);
+                let k = e.bin(Op::ShiftRightLogical, r, c2)?;
+                let w = e.code_word(&vars, elem, k)?;
+                let z = e.u(0);
+                e.sel(e.t.u32, inside, w, z)
+            },
+            |e| e.psb_load_raw(addr),
+        )
+    }
+
+    /// Dword `k` of the chunked code image.
+    fn code_word(&mut self, vars: &[Word], elem: Word, k: Word) -> R<Word> {
+        if vars.len() == 1 {
+            let p = self
+                .b
+                .access_chain(elem, None, vars[0], [k])
+                .map_err(berr)?;
+            return self.ld(p);
+        }
+        let ch = self.u(CODE_CHUNK_WORDS as u32);
+        let lim = self.bin(Op::ULessThan, k, ch)?;
+        let rest = self.bin(Op::ISub, k, ch)?;
+        let v0 = vars[0];
+        self.if_else(
+            lim,
+            |e| {
+                let p = e.b.access_chain(elem, None, v0, [k]).map_err(berr)?;
+                e.ld(p)
+            },
+            |e| e.code_word(&vars[1..], elem, rest),
+        )
+    }
+
+    /// `if (c) { then() } else { els() }` -> u32 value.
+    fn if_else(
+        &mut self,
+        c: Word,
+        then: impl FnOnce(&mut Self) -> R<Word>,
+        els: impl FnOnce(&mut Self) -> R<Word>,
+    ) -> R<Word> {
+        let (t, f, m) = (self.label(), self.label(), self.label());
+        self.b
+            .selection_merge(m, SelectionControl::NONE)
+            .map_err(berr)?;
+        self.b.branch_conditional(c, t, f, vec![]).map_err(berr)?;
+        self.block(t)?;
+        let a = then(self)?;
+        let ta = self.cur_label();
+        self.b.branch(m).map_err(berr)?;
+        self.block(f)?;
+        let b = els(self)?;
+        let fb = self.cur_label();
+        self.b.branch(m).map_err(berr)?;
+        self.block(m)?;
+        let id = self.b.id();
+        let inst = SInst::new(
+            Op::Phi,
+            Some(self.t.u32),
+            Some(id),
+            vec![SOp::IdRef(a), SOp::IdRef(ta), SOp::IdRef(b), SOp::IdRef(fb)],
+        );
+        self.b
+            .insert_into_block(InsertPoint::End, inst)
+            .map_err(berr)?;
+        Ok(id)
+    }
+
+    fn psb_load_raw(&mut self, addr: Word) -> R<Word> {
         let p = self.op(Op::ConvertUToPtr, self.t.ptr_psb_u32, &[addr])?;
         self.b
             .load(
@@ -1229,6 +1337,7 @@ impl<'a> E<'a> {
             Encoding::Sopp => self.sopp(i),
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => self.salu(i),
             Encoding::Smem => self.smem(i, k),
+            Encoding::Ds if matches!(i.name, "ds_append" | "ds_consume") => self.ds_append(i),
             Encoding::Ds => self.halves(|e| e.ds(i)),
             Encoding::Mubuf | Encoding::Mtbuf => self.halves(|e| e.mubuf(i, k)),
             Encoding::Mimg
@@ -1247,7 +1356,13 @@ impl<'a> E<'a> {
             }
             Encoding::Vintrp => self.vintrp(i),
             Encoding::Exp => self.export(i),
-            _ => unsup(i, "encoding"),
+            Encoding::Flat => {
+                self.halves(|e| e.flat(i))?;
+                if i.name.contains("store") || i.name.contains("atomic") {
+                    self.subgroup_barrier()?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1432,6 +1547,92 @@ impl<'a> E<'a> {
             let c = self.bin(Op::IEqual, bit, want)?;
             return self.set_scc(c);
         }
+        if n == "s_getpc_b64" {
+            // PC of the next instruction in the code image the module embeds
+            // (code-relative loads read it, see `code_word`); long branches
+            // (`s_setpc_b64`) are resolved statically by the CFG.
+            let pc = crate::abi::CODE_VA_BASE + self.code_pc0 as u64 + i.offset as u64 + 4;
+            let (lo, hi) = (self.u(pc as u32), self.u((pc >> 32) as u32));
+            return self.wr_sdst(i, &[lo, hi]);
+        }
+        if n == "s_setpc_b64" {
+            if self
+                .fe
+                .cfg
+                .resolved_indirect
+                .iter()
+                .any(|&(at, _)| at == i.offset)
+            {
+                return Ok(());
+            }
+            return unsup(i, "unresolved s_setpc_b64");
+        }
+        if n == "s_bfm_b64" {
+            // D.u64 = ((1 << S0[5:0]) - 1) << S1[5:0]
+            let (a, b) = (self.s_src(i, 0, 0)?, self.s_src(i, 1, 0)?);
+            let m = self.u(63);
+            let w = self.bin(Op::BitwiseAnd, a, m)?;
+            let o = self.bin(Op::BitwiseAnd, b, m)?;
+            let one = self.c(self.t.u64, 1);
+            let x = self.op(Op::ShiftLeftLogical, self.t.u64, &[one, w])?;
+            let x = self.op(Op::ISub, self.t.u64, &[x, one])?;
+            let x = self.op(Op::ShiftLeftLogical, self.t.u64, &[x, o])?;
+            let lo = self.op(Op::UConvert, self.t.u32, &[x])?;
+            let c32 = self.c(self.t.u64, 32);
+            let hi = self.op(Op::ShiftRightLogical, self.t.u64, &[x, c32])?;
+            let hi = self.op(Op::UConvert, self.t.u32, &[hi])?;
+            return self.wr_sdst(i, &[lo, hi]);
+        }
+        if n == "s_bitreplicate_b64_b32" {
+            // D[2k] = D[2k+1] = S0[k]
+            let a = self.s_src(i, 0, 0)?;
+            let mut out = vec![];
+            for half in 0..2u32 {
+                let (o, w) = (self.u(16 * half), self.u(16));
+                let mut x = self.op(Op::BitFieldUExtract, self.t.u32, &[a, o, w])?;
+                for (sh, mask) in [
+                    (8, 0x00ff_00ffu32),
+                    (4, 0x0f0f_0f0f),
+                    (2, 0x3333_3333),
+                    (1, 0x5555_5555),
+                ] {
+                    let c = self.u(sh);
+                    let t = self.bin(Op::ShiftLeftLogical, x, c)?;
+                    let t = self.bin(Op::BitwiseOr, x, t)?;
+                    let m = self.u(mask);
+                    x = self.bin(Op::BitwiseAnd, t, m)?;
+                }
+                let one = self.u(1);
+                let t = self.bin(Op::ShiftLeftLogical, x, one)?;
+                out.push(self.bin(Op::BitwiseOr, x, t)?);
+            }
+            return self.wr_sdst(i, &out);
+        }
+        if matches!(n, "s_flbit_i32_b64" | "s_flbit_i32_i64") {
+            // Leading zeros (b64) / leading sign copies (i64) from bit 63; -1 if none.
+            let (lo, hi) = (self.s_src(i, 0, 0)?, self.s_src(i, 0, 1)?);
+            let (lo, hi) = if n == "s_flbit_i32_i64" {
+                let c31 = self.u(31);
+                let sgn = self.bin(Op::ShiftRightArithmetic, hi, c31)?;
+                (
+                    self.bin(Op::BitwiseXor, lo, sgn)?,
+                    self.bin(Op::BitwiseXor, hi, sgn)?,
+                )
+            } else {
+                (lo, hi)
+            };
+            let mh = self.ext(self.t.u32, GLOp::FindUMsb, &[hi])?;
+            let ml = self.ext(self.t.u32, GLOp::FindUMsb, &[lo])?;
+            let neg = self.u(u32::MAX);
+            let (c31, c63) = (self.u(31), self.u(63));
+            let ph = self.bin(Op::ISub, c31, mh)?;
+            let pl = self.bin(Op::ISub, c63, ml)?;
+            let hn = self.bin(Op::IEqual, mh, neg)?;
+            let ln = self.bin(Op::IEqual, ml, neg)?;
+            let pl = self.sel(self.t.u32, ln, neg, pl)?;
+            let r = self.sel(self.t.u32, hn, pl, ph)?;
+            return self.wr_sdst(i, &[r]);
+        }
         if matches!(n, "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64") {
             let (lo, hi) = (self.s_src(i, 0, 0)?, self.s_src(i, 0, 1)?);
             let lo64 = self.op(Op::UConvert, self.t.u64, &[lo])?;
@@ -1490,6 +1691,13 @@ impl<'a> E<'a> {
             let imm_u = self.u(simm as u32);
             return match n {
                 "s_movk_i32" => self.wr_s(idx, imm_s),
+                "s_cmovk_i32" => {
+                    let sc = self.ld(self.scc)?;
+                    let c = self.nz(sc)?;
+                    let old = self.rd_s(idx)?;
+                    let v = self.sel(self.t.u32, c, imm_s, old)?;
+                    self.wr_s(idx, v)
+                }
                 "s_addk_i32" => {
                     let a = self.rd_s(idx)?;
                     let r = self.bin(Op::IAdd, a, imm_s)?;
@@ -1623,6 +1831,31 @@ impl<'a> E<'a> {
                 r
             }
             "s_brev_b32" => self.op(Op::BitReverse, self.t.u32, &[a])?,
+            "s_sext_i32_i8" | "s_sext_i32_i16" => {
+                let (z, w) = (self.u(0), self.u(if n == "s_sext_i32_i8" { 8 } else { 16 }));
+                self.op(Op::BitFieldSExtract, self.t.u32, &[a, z, w])?
+            }
+            "s_absdiff_i32" => {
+                // D = |S0 - S1| (32-bit wrap); SCC = D != 0.
+                let d = self.bin(Op::ISub, a, b)?;
+                let di = self.op(Op::Bitcast, self.t.i32, &[d])?;
+                let r = self.ext(self.t.i32, GLOp::SAbs, &[di])?;
+                let r = self.bc_u(r)?;
+                let c = self.nz(r)?;
+                self.set_scc(c)?;
+                r
+            }
+            "s_flbit_i32" => {
+                // Leading sign-bit copies from bit 31; -1 for 0 / -1.
+                let c31 = self.u(31);
+                let sgn = self.bin(Op::ShiftRightArithmetic, a, c31)?;
+                let x = self.bin(Op::BitwiseXor, a, sgn)?;
+                let m = self.ext(self.t.u32, GLOp::FindUMsb, &[x])?;
+                let neg = self.u(u32::MAX);
+                let none = self.bin(Op::IEqual, m, neg)?;
+                let p = self.bin(Op::ISub, c31, m)?;
+                self.sel(self.t.u32, none, neg, p)?
+            }
             "s_ff1_i32_b32" => self.ext(self.t.u32, GLOp::FindILsb, &[a])?,
             "s_ff1_i32_b64" => {
                 let hi = self.s_src(i, 0, 1)?;
@@ -2021,6 +2254,68 @@ impl<'a> E<'a> {
         self.wr_v_pred(d as u32, r, act)
     }
 
+    /// `ds_append` / `ds_consume`: one LDS atomic per wave at
+    /// `M0[15:0] + offset` adding (subtracting) the number of active lanes;
+    /// every active lane receives the value before the operation.
+    fn ds_append(&mut self, i: &Instruction) -> R<()> {
+        let Extra::Ds {
+            offset0,
+            offset1,
+            gds,
+        } = i.extra
+        else {
+            return unsup(i, "DS");
+        };
+        if gds {
+            return unsup(i, "GDS append/consume");
+        }
+        if self.lds == 0 {
+            return unsup(i, "LDS access in a graphics stage");
+        }
+        let Some(&Operand::Vreg { idx: vd, .. }) = i.dst.first() else {
+            return unsup(i, "append dst");
+        };
+        let mut cnt = {
+            let e = self.rd_s(sreg::EXEC_LO)?;
+            self.op(Op::BitCount, self.t.u32, &[e])?
+        };
+        if self.wave64 {
+            let e = self.rd_s(sreg::EXEC_HI)?;
+            let c = self.op(Op::BitCount, self.t.u32, &[e])?;
+            cnt = self.bin(Op::IAdd, cnt, c)?;
+        }
+        let m0 = self.rd_s(sreg::M0)?;
+        let m16 = self.u(0xffff);
+        let base = self.bin(Op::BitwiseAnd, m0, m16)?;
+        let off = self.u((offset1 as u32) << 8 | offset0 as u32);
+        let a = self.bin(Op::IAdd, base, off)?;
+        let z = self.u(0);
+        let first = self.bin(Op::IEqual, self.sid, z)?;
+        let ok = self.lds_in_range(a, 0, first)?;
+        let old = self.if_load(ok, 1, |e| {
+            let c2 = e.u(2);
+            let dw = e.bin(Op::ShiftRightLogical, a, c2)?;
+            let p = e.lds_ptr(dw)?;
+            let sc = e.u(spirv::Scope::Workgroup as u32);
+            let sem = e.u(0);
+            let op = if i.name == "ds_append" {
+                Op::AtomicIAdd
+            } else {
+                Op::AtomicISub
+            };
+            Ok(vec![e.op(op, e.t.u32, &[p, sc, sem, cnt])?])
+        })?[0];
+        let old = self.broadcast(old, z)?;
+        let n = self.halves;
+        for h in 0..n {
+            self.set_half(h)?;
+            let act = self.active()?;
+            self.wr_v_pred(vd as u32, old, act)?;
+        }
+        self.set_half(0)?;
+        self.subgroup_barrier()
+    }
+
     fn ds(&mut self, i: &Instruction) -> R<()> {
         let Extra::Ds {
             offset0, offset1, ..
@@ -2036,7 +2331,9 @@ impl<'a> E<'a> {
         if self.lds == 0 {
             return unsup(i, "LDS access in a graphics stage");
         }
-        let addr_op = i.src[0];
+        let Some(&addr_op) = i.src.first() else {
+            return unsup(i, "DS op");
+        };
         let addr = self.cval(&addr_op, 0, false)?;
         let two = n.contains("2_") || n.contains("2st64");
         let unit: u32 =
@@ -2114,6 +2411,8 @@ impl<'a> E<'a> {
                     | "and_b32"
                     | "or_b32"
                     | "xor_b32"
+                    | "wrxchg_b32"
+                    | "cmpst_b32"
             )
         {
             let rtn = n.contains("_rtn");
@@ -2121,6 +2420,15 @@ impl<'a> E<'a> {
             let ad = self.bin(Op::IAdd, addr, oc)?;
             let ok = self.lds_in_range(ad, 0, act)?;
             let val = self.cval(&i.src[1], 0, false)?;
+            // ds_cmpst: DATA0 = compare value, DATA1 = value stored on match.
+            let cmpst = if base == "cmpst_b32" {
+                let Some(d1) = i.src.get(2).copied() else {
+                    return unsup(i, "ds_cmpst data");
+                };
+                Some(self.cval(&d1, 0, false)?)
+            } else {
+                None
+            };
             let r = self.if_load(ok, 1, |e| {
                 let two_ = e.u(2);
                 let dw = e.bin(Op::ShiftRightLogical, ad, two_)?;
@@ -2137,6 +2445,11 @@ impl<'a> E<'a> {
                     "max_i32" => e.b.atomic_s_max(u, None, p, sc, sem, val),
                     "and_b32" => e.b.atomic_and(u, None, p, sc, sem, val),
                     "or_b32" => e.b.atomic_or(u, None, p, sc, sem, val),
+                    "wrxchg_b32" => e.b.atomic_exchange(u, None, p, sc, sem, val),
+                    "cmpst_b32" => {
+                        let src = cmpst.unwrap();
+                        e.b.atomic_compare_exchange(u, None, p, sc, sem, sem, src, val)
+                    }
                     _ => e.b.atomic_xor(u, None, p, sc, sem, val),
                 }
                 .map_err(berr)?;
@@ -2154,6 +2467,186 @@ impl<'a> E<'a> {
     }
 
     // --------------------------------------------------------------- MUBUF
+    /// FLAT / GLOBAL memory (64-bit device addresses; the FLAT segment is
+    /// treated as global: no LDS or scratch aperture is mapped). Address =
+    /// saddr + zext(vaddr32) + offset, or vaddr64 + offset without saddr.
+    fn flat(&mut self, i: &Instruction) -> R<()> {
+        let Extra::Flat {
+            offset, seg, glc, ..
+        } = i.extra
+        else {
+            return unsup(i, "FLAT");
+        };
+        if seg == crate::isa::FlatSeg::Scratch {
+            return unsup(i, "scratch memory");
+        }
+        let n = i.name;
+        let op = n.split_once('_').map_or(n, |x| x.1);
+        if op.contains("addtid") {
+            return unsup(i, "FLAT addtid");
+        }
+        let store = op.starts_with("store");
+        let atomic = op.starts_with("atomic");
+        let Some(&Operand::Vreg {
+            idx: va,
+            count: vac,
+        }) = i.src.first()
+        else {
+            return unsup(i, "FLAT vaddr");
+        };
+        let saddr = match i.src.last() {
+            Some(&Operand::Sreg { idx, .. }) if i.src.len() > 1 => Some(idx),
+            _ => None,
+        };
+        let act = self.active()?;
+        let lo = self.rd_v(va as u32)?;
+        let base = match saddr {
+            Some(sa) => {
+                let (b0, b1) = (self.rd_s(sa)?, self.rd_s(sa + 1)?);
+                let b = self.u64_of(b0, b1)?;
+                self.add64(b, lo)?
+            }
+            None if vac >= 2 => {
+                let hi = self.rd_v(va as u32 + 1)?;
+                self.u64_of(lo, hi)?
+            }
+            None => return unsup(i, "FLAT 32-bit vaddr"),
+        };
+        let o = self.c(self.t.u64, offset as i64 as u64);
+        let addr = self.op(Op::IAdd, self.t.u64, &[base, o])?;
+        let sub = |e: &mut Self, a: Word| -> R<(Word, Word)> {
+            // (dword-aligned address, bit shift of byte a within it)
+            let m = e.c(e.t.u64, !3u64);
+            let al = e.op(Op::BitwiseAnd, e.t.u64, &[a, m])?;
+            let lo = e.op(Op::UConvert, e.t.u32, &[a])?;
+            let (c3, c8) = (e.u(3), e.u(8));
+            let b = e.bin(Op::BitwiseAnd, lo, c3)?;
+            Ok((al, e.bin(Op::IMul, b, c8)?))
+        };
+        if atomic {
+            let Some(&Operand::Vreg { idx: vd, .. }) = i.src.get(1) else {
+                return unsup(i, "FLAT atomic data");
+            };
+            let a = op.trim_start_matches("atomic_");
+            if a.ends_with("x2") {
+                return unsup(i, "64-bit FLAT atomic");
+            }
+            let val = self.rd_v(vd as u32)?;
+            let cmp = if a == "cmpswap" {
+                Some(self.rd_v(vd as u32 + 1)?)
+            } else {
+                None
+            };
+            let aop = match a {
+                "add" => Op::AtomicIAdd,
+                "sub" => Op::AtomicISub,
+                "umax" => Op::AtomicUMax,
+                "umin" => Op::AtomicUMin,
+                "smax" => Op::AtomicSMax,
+                "smin" => Op::AtomicSMin,
+                "or" => Op::AtomicOr,
+                "and" => Op::AtomicAnd,
+                "xor" => Op::AtomicXor,
+                "swap" => Op::AtomicExchange,
+                "cmpswap" => Op::AtomicCompareExchange,
+                _ => return unsup(i, "FLAT atomic"),
+            };
+            let r = self.if_load(act, 1, |e| {
+                let p = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[addr])?;
+                let sc = e.u(spirv::Scope::Device as u32);
+                let sem = e.u(0);
+                let v = match cmp {
+                    Some(c) => e.op(aop, e.t.u32, &[p, sc, sem, sem, val, c])?,
+                    None => e.op(aop, e.t.u32, &[p, sc, sem, val])?,
+                };
+                Ok(vec![v])
+            })?;
+            if glc && let Some(&Operand::Vreg { idx: d, .. }) = i.dst.first() {
+                self.wr_v_pred(d as u32, r[0], act)?;
+            }
+            return Ok(());
+        }
+        if store {
+            let Some(&Operand::Vreg { idx: vd, .. }) = i.src.get(1) else {
+                return unsup(i, "FLAT store data");
+            };
+            let bits = match op {
+                "store_byte" => 8,
+                "store_short" => 16,
+                "store_byte_d16_hi" | "store_short_d16_hi" => {
+                    return unsup(i, "FLAT d16_hi store");
+                }
+                _ => 32,
+            };
+            let nd = crate::isa::mem_dwords(n) as u32;
+            let mut vals = vec![];
+            for d in 0..nd {
+                vals.push(self.rd_v(vd as u32 + d)?);
+            }
+            return self.if_then(act, |e| {
+                if bits < 32 {
+                    let (al, sh) = sub(e, addr)?;
+                    let m = e.u(((1u64 << bits) - 1) as u32);
+                    let v = e.bin(Op::BitwiseAnd, vals[0], m)?;
+                    let v = e.bin(Op::ShiftLeftLogical, v, sh)?;
+                    let mk = e.bin(Op::ShiftLeftLogical, m, sh)?;
+                    let keep = e.not(mk)?;
+                    let p = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[al])?;
+                    let sc = e.u(spirv::Scope::Device as u32);
+                    let sem = e.u(0);
+                    e.op(Op::AtomicAnd, e.t.u32, &[p, sc, sem, keep])?;
+                    e.op(Op::AtomicOr, e.t.u32, &[p, sc, sem, v])?;
+                    return Ok(());
+                }
+                for (d, &v) in vals.iter().enumerate() {
+                    let c = e.u(4 * d as u32);
+                    let a = e.add64(addr, c)?;
+                    e.psb_store(a, v)?;
+                }
+                Ok(())
+            });
+        }
+        let Some(&Operand::Vreg { idx: vd, count }) = i.dst.first() else {
+            return unsup(i, "FLAT load dst");
+        };
+        let small = match op {
+            "load_ubyte" => Some((8, false)),
+            "load_sbyte" => Some((8, true)),
+            "load_ushort" => Some((16, false)),
+            "load_sshort" => Some((16, true)),
+            _ if op.contains("d16") => return unsup(i, "FLAT d16 load"),
+            _ => None,
+        };
+        if let Some((bits, signed)) = small {
+            let v = self.if_load(act, 1, |e| {
+                let (al, sh) = sub(e, addr)?;
+                let w = e.psb_load(al)?;
+                let wd = e.u(bits);
+                let r = if signed {
+                    e.op(Op::BitFieldSExtract, e.t.u32, &[w, sh, wd])?
+                } else {
+                    e.op(Op::BitFieldUExtract, e.t.u32, &[w, sh, wd])?
+                };
+                Ok(vec![r])
+            })?;
+            return self.wr_v_pred(vd as u32, v[0], act);
+        }
+        let nd = (crate::isa::mem_dwords(n) as u32).min(count as u32);
+        let vals = self.if_load(act, nd as usize, |e| {
+            let mut v = vec![];
+            for d in 0..nd {
+                let c = e.u(4 * d);
+                let a = e.add64(addr, c)?;
+                v.push(e.psb_load(a)?);
+            }
+            Ok(v)
+        })?;
+        for (d, v) in vals.into_iter().enumerate() {
+            self.wr_v_pred(vd as u32 + d as u32, v, act)?;
+        }
+        Ok(())
+    }
+
     fn mubuf(&mut self, i: &Instruction, k: usize) -> R<()> {
         let Extra::Mubuf {
             offset,
@@ -2315,17 +2808,27 @@ impl<'a> E<'a> {
                 "buffer_atomic_and" => Op::AtomicAnd,
                 "buffer_atomic_xor" => Op::AtomicXor,
                 "buffer_atomic_swap" => Op::AtomicExchange,
+                // DATA[0] = new value, DATA[1] = compare value.
+                "buffer_atomic_cmpswap" => Op::AtomicCompareExchange,
                 _ => return unsup(i, "buffer atomic"),
             };
             let ok = self.vs_in_range(off, index, stride, num, oob)?;
             let ok = self.bin(Op::LogicalAnd, ok, act)?;
             let val = self.rd_v(vd as u32)?;
+            let cmp = if aop == Op::AtomicCompareExchange {
+                Some(self.rd_v(vd as u32 + 1)?)
+            } else {
+                None
+            };
             let r = self.if_load(ok, 1, |e| {
                 let ad = e.add64(base, off)?;
                 let p = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[ad])?;
                 let sc = e.u(spirv::Scope::Device as u32);
                 let sem = e.u(0);
-                Ok(vec![e.op(aop, e.t.u32, &[p, sc, sem, val])?])
+                Ok(vec![match cmp {
+                    Some(c) => e.op(aop, e.t.u32, &[p, sc, sem, sem, val, c])?,
+                    None => e.op(aop, e.t.u32, &[p, sc, sem, val])?,
+                }])
             })?;
             if glc {
                 self.wr_v_pred(vd as u32, r[0], act)?;
@@ -2983,7 +3486,12 @@ impl<'a> E<'a> {
         let cmp = n.starts_with("v_cmp");
         let carry_out = matches!(
             n,
-            "v_add_co_ci_u32" | "v_add_co_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32"
+            "v_add_co_ci_u32"
+                | "v_add_co_u32"
+                | "v_sub_co_ci_u32"
+                | "v_subrev_co_ci_u32"
+                | "v_sub_co_u32"
+                | "v_subrev_co_u32"
         );
         let mut conds = vec![];
         let n_halves = self.halves;
@@ -3191,6 +3699,26 @@ impl<'a> E<'a> {
             };
             return self.bin(op, fa, fb);
         }
+        if ty == "i16" || ty == "u16" {
+            // 16-bit integer compares: low halves (VOP3 op_sel picks a high
+            // half), sign/zero extended, compared as 32-bit.
+            let opsel = match i.extra {
+                Extra::Valu { op_sel, .. } => op_sel,
+                _ => 0,
+            };
+            let mut v = [0; 2];
+            for (k, slot) in v.iter_mut().enumerate() {
+                let x = self.src(i, k, 0)?;
+                let (o, w) = (self.u(if opsel >> k & 1 != 0 { 16 } else { 0 }), self.u(16));
+                *slot = if ty == "i16" {
+                    self.op(Op::BitFieldSExtract, self.t.u32, &[x, o, w])?
+                } else {
+                    self.op(Op::BitFieldUExtract, self.t.u32, &[x, o, w])?
+                };
+            }
+            let body32 = body.replace("16", "32");
+            return self.cmp_int(&body32, v[0], v[1]);
+        }
         unsup(i, "compare type")
     }
 
@@ -3297,10 +3825,10 @@ impl<'a> E<'a> {
                 let x = self.bin(Op::ISub, x, one)?;
                 wr!(self.bin(Op::ShiftLeftLogical, x, o)?)
             }
+            // SDWA forms: `src` applies the source selects and `wr_dst` the
+            // destination select / unused-bits rule to the 16-bit result.
             "v_mul_f16" | "v_sub_f16" | "v_subrev_f16" | "v_add_f16" | "v_min_f16"
-            | "v_max_f16"
-                if !matches!(i.extra, Extra::Valu { sdwa: Some(_), .. }) =>
-            {
+            | "v_max_f16" => {
                 let (x, y) = (s(self, 0)?, s(self, 1)?);
                 let opsel = if let Extra::Valu { op_sel, .. } = i.extra {
                     op_sel
@@ -3318,6 +3846,13 @@ impl<'a> E<'a> {
                     "v_add_f16" => self.bin(Op::FAdd, a, b)?,
                     "v_min_f16" => self.ext(self.t.f32, GLOp::NMin, &[a, b])?,
                     _ => self.ext(self.t.f32, GLOp::NMax, &[a, b])?,
+                };
+                let r = match i.extra {
+                    Extra::Valu { omod, .. } if omod != 0 => {
+                        let m = self.fc([1.0, 2.0, 4.0, 0.5][omod as usize]);
+                        self.bin(Op::FMul, r, m)?
+                    }
+                    _ => r,
                 };
                 let r = if matches!(i.extra, Extra::Valu { clamp: true, .. }) {
                     let (z, o) = (self.fc(0.0), self.fc(1.0));
@@ -3341,6 +3876,172 @@ impl<'a> E<'a> {
                     self.bin(Op::BitwiseAnd, h, m)?
                 };
                 wr!(r)
+            }
+            // f16 unary maths and 16-bit conversions: the f16 source is the low
+            // half (VOP3 op_sel[0]: high half; SDWA: the selected word), the
+            // 16-bit result goes to the low half with the high half cleared
+            // (VOP3 op_sel[3]: into the high half, low half kept).
+            "v_exp_f16" | "v_log_f16" | "v_sin_f16" | "v_cos_f16" | "v_floor_f16"
+            | "v_ceil_f16" | "v_trunc_f16" | "v_rndne_f16" | "v_fract_f16" | "v_cvt_u16_f16"
+            | "v_cvt_i16_f16" | "v_cvt_f16_u16" | "v_cvt_f16_i16" => {
+                let (opsel, clamp, omod) = match i.extra {
+                    Extra::Valu {
+                        op_sel,
+                        clamp,
+                        omod,
+                        ..
+                    } => (op_sel, clamp, omod),
+                    _ => (0, false, 0),
+                };
+                let a = s(self, 0)?;
+                let m16 = self.u(0xffff);
+                let bits = if matches!(n, "v_cvt_f16_u16" | "v_cvt_f16_i16") {
+                    let (o, w) = (self.u(if opsel & 1 != 0 { 16 } else { 0 }), self.u(16));
+                    let f = if n == "v_cvt_f16_u16" {
+                        let x = self.op(Op::BitFieldUExtract, self.t.u32, &[a, o, w])?;
+                        self.op(Op::ConvertUToF, self.t.f32, &[x])?
+                    } else {
+                        let x = self.op(Op::BitFieldSExtract, self.t.u32, &[a, o, w])?;
+                        let xi = self.op(Op::Bitcast, self.t.i32, &[x])?;
+                        self.op(Op::ConvertSToF, self.t.f32, &[xi])?
+                    };
+                    let f = self.f16_omod_clamp(f, omod, clamp)?;
+                    let h = self.f2h(f)?;
+                    self.bin(Op::BitwiseAnd, h, m16)?
+                } else {
+                    let x = self.h2f(a, opsel & 1 != 0)?;
+                    let x = self.fmods(x, i.mods[0])?;
+                    if matches!(n, "v_cvt_u16_f16" | "v_cvt_i16_f16") {
+                        // Truncate toward zero, saturate; NaN -> 0.
+                        let (lo, hi) = if n == "v_cvt_u16_f16" {
+                            (0.0, 65535.0)
+                        } else {
+                            (-32768.0, 32767.0)
+                        };
+                        let t = self.ext(self.t.f32, GLOp::Trunc, &[x])?;
+                        let (l, h) = (self.fc(lo), self.fc(hi));
+                        let c = self.ext(self.t.f32, GLOp::NClamp, &[t, l, h])?;
+                        let nan = self.op(Op::IsNan, self.t.bool_, &[x])?;
+                        let z = self.fc(0.0);
+                        let c = self.sel(self.t.f32, nan, z, c)?;
+                        let v = self.op(Op::ConvertFToS, self.t.i32, &[c])?;
+                        let v = self.bc_u(v)?;
+                        self.bin(Op::BitwiseAnd, v, m16)?
+                    } else {
+                        let r = match n {
+                            "v_exp_f16" => self.ext(self.t.f32, GLOp::Exp2, &[x])?,
+                            "v_log_f16" => self.ext(self.t.f32, GLOp::Log2, &[x])?,
+                            "v_sin_f16" | "v_cos_f16" => {
+                                // Input in revolutions.
+                                let tp = self.fc(std::f32::consts::TAU);
+                                let y = self.bin(Op::FMul, x, tp)?;
+                                let g = if n == "v_sin_f16" {
+                                    GLOp::Sin
+                                } else {
+                                    GLOp::Cos
+                                };
+                                self.ext(self.t.f32, g, &[y])?
+                            }
+                            "v_floor_f16" => self.ext(self.t.f32, GLOp::Floor, &[x])?,
+                            "v_ceil_f16" => self.ext(self.t.f32, GLOp::Ceil, &[x])?,
+                            "v_trunc_f16" => self.ext(self.t.f32, GLOp::Trunc, &[x])?,
+                            "v_rndne_f16" => self.ext(self.t.f32, GLOp::RoundEven, &[x])?,
+                            _ => {
+                                // fract: x - floor(x), below 1.0 (largest f16 < 1).
+                                let fl = self.ext(self.t.f32, GLOp::Floor, &[x])?;
+                                let d = self.bin(Op::FSub, x, fl)?;
+                                let mx = self.fc(f32::from_bits(0x3f7f_e000));
+                                self.ext(self.t.f32, GLOp::NMin, &[d, mx])?
+                            }
+                        };
+                        let r = self.f16_omod_clamp(r, omod, clamp)?;
+                        let h = self.f2h(r)?;
+                        self.bin(Op::BitwiseAnd, h, m16)?
+                    }
+                };
+                let r = if i.enc == Encoding::Vop3 && opsel & 8 != 0 {
+                    let Operand::Vreg { idx, .. } = i.dst[0] else {
+                        return unsup(i, "f16 dst");
+                    };
+                    let old = self.rd_v(idx as u32)?;
+                    let (c16, w) = (self.u(16), self.u(16));
+                    self.op(Op::BitFieldInsert, self.t.u32, &[old, bits, c16, w])?
+                } else {
+                    bits
+                };
+                wr!(r)
+            }
+            "v_pk_lshrrev_b16" | "v_pk_lshlrev_b16" | "v_pk_ashrrev_i16" => {
+                // Per half: D.h = S1.h shifted by S0.h[3:0].
+                let a = self.p_src(i, 0)?;
+                let b = self.p_src(i, 1)?;
+                let mut parts = vec![];
+                for hh in 0..2u32 {
+                    let (o, w, m4) = (self.u(16 * hh), self.u(16), self.u(15));
+                    let sh = self.op(Op::BitFieldUExtract, self.t.u32, &[a, o, w])?;
+                    let sh = self.bin(Op::BitwiseAnd, sh, m4)?;
+                    let r = match n {
+                        "v_pk_lshrrev_b16" => {
+                            let x = self.op(Op::BitFieldUExtract, self.t.u32, &[b, o, w])?;
+                            self.bin(Op::ShiftRightLogical, x, sh)?
+                        }
+                        "v_pk_lshlrev_b16" => {
+                            let x = self.op(Op::BitFieldUExtract, self.t.u32, &[b, o, w])?;
+                            self.bin(Op::ShiftLeftLogical, x, sh)?
+                        }
+                        _ => {
+                            let x = self.op(Op::BitFieldSExtract, self.t.u32, &[b, o, w])?;
+                            self.bin(Op::ShiftRightArithmetic, x, sh)?
+                        }
+                    };
+                    let m16 = self.u(0xffff);
+                    parts.push(self.bin(Op::BitwiseAnd, r, m16)?);
+                }
+                let c16 = self.u(16);
+                let r = self.op(
+                    Op::BitFieldInsert,
+                    self.t.u32,
+                    &[parts[0], parts[1], c16, c16],
+                )?;
+                wr!(r)
+            }
+            // Relative VGPR moves (index M0, uniform): movrels reads
+            // v[src + M0], movreld writes v[dst + M0], movrelsd does both.
+            // Indices past the register file read 0 / drop the write.
+            "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32" => {
+                let (Operand::Vreg { idx: d, .. }, Some(&src0)) = (i.dst[0], i.src.first()) else {
+                    return unsup(i, "movrel operands");
+                };
+                let m0 = self.rd_s(sreg::M0)?;
+                let nv = self.v[self.h].len() as u32;
+                let val = match src0 {
+                    Operand::Vreg { idx: sv, .. } if n != "v_movreld_b32" => {
+                        let at = self.u(sv as u32);
+                        let at = self.bin(Op::IAdd, at, m0)?;
+                        let mut v = self.u(0);
+                        for r in sv as u32..nv {
+                            let x = self.rd_v(r)?;
+                            let k = self.u(r);
+                            let is = self.bin(Op::IEqual, at, k)?;
+                            v = self.sel(self.t.u32, is, x, v)?;
+                        }
+                        v
+                    }
+                    _ if n == "v_movreld_b32" => s(self, 0)?,
+                    _ => return unsup(i, "movrels source"),
+                };
+                if n == "v_movrels_b32" {
+                    wr!(val)
+                }
+                let at = self.u(d as u32);
+                let at = self.bin(Op::IAdd, at, m0)?;
+                for r in d as u32..nv {
+                    let k = self.u(r);
+                    let is = self.bin(Op::IEqual, at, k)?;
+                    let w = self.bin(Op::LogicalAnd, is, en)?;
+                    self.wr_v_pred(r, val, w)?;
+                }
+                Ok(None)
             }
             "v_perm_b32" => {
                 // D.byte[k] = byte S2.byte[k] of {S0, S1} (S1 = bytes 0..3).
@@ -3727,6 +4428,56 @@ impl<'a> E<'a> {
                 let r = self.fout(i, r)?;
                 wr!(r)
             }
+            #[allow(clippy::needless_range_loop)]
+            "v_med3_f16" | "v_max3_f16" | "v_min3_f16" => {
+                let (opsel, clamp, omod) = match i.extra {
+                    Extra::Valu {
+                        op_sel,
+                        clamp,
+                        omod,
+                        ..
+                    } => (op_sel, clamp, omod),
+                    _ => (0, false, 0),
+                };
+                let mut v = vec![];
+                for k in 0..3 {
+                    let x = s(self, k)?;
+                    let h = self.h2f(x, opsel >> k & 1 != 0)?;
+                    v.push(self.fmods(h, i.mods[k])?);
+                }
+                let (a, b, c) = (v[0], v[1], v[2]);
+                let r = match n {
+                    "v_max3_f16" => {
+                        let m = self.ext(self.t.f32, GLOp::NMax, &[a, b])?;
+                        self.ext(self.t.f32, GLOp::NMax, &[m, c])?
+                    }
+                    "v_min3_f16" => {
+                        let m = self.ext(self.t.f32, GLOp::NMin, &[a, b])?;
+                        self.ext(self.t.f32, GLOp::NMin, &[m, c])?
+                    }
+                    _ => {
+                        let lo = self.ext(self.t.f32, GLOp::NMin, &[a, b])?;
+                        let hi = self.ext(self.t.f32, GLOp::NMax, &[a, b])?;
+                        let m = self.ext(self.t.f32, GLOp::NMin, &[hi, c])?;
+                        self.ext(self.t.f32, GLOp::NMax, &[lo, m])?
+                    }
+                };
+                let r = self.f16_omod_clamp(r, omod, clamp)?;
+                let h = self.f2h(r)?;
+                let m16 = self.u(0xffff);
+                let h = self.bin(Op::BitwiseAnd, h, m16)?;
+                let r = if opsel & 8 != 0 {
+                    let Operand::Vreg { idx, .. } = i.dst[0] else {
+                        return unsup(i, "f16 dst");
+                    };
+                    let old = self.rd_v(idx as u32)?;
+                    let (c16, w) = (self.u(16), self.u(16));
+                    self.op(Op::BitFieldInsert, self.t.u32, &[old, h, c16, w])?
+                } else {
+                    h
+                };
+                wr!(r)
+            }
             "v_med3_f32" | "v_max3_f32" => {
                 let a = f(self, 0)?;
                 let b = f(self, 1)?;
@@ -4100,13 +4851,14 @@ impl<'a> E<'a> {
                 let c = self.rd_mask_bit(&i.src[2])?;
                 wr!(self.sel(self.t.u32, c, b, a)?)
             }
-            "v_add_co_ci_u32" | "v_add_co_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => {
+            "v_add_co_ci_u32" | "v_add_co_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32"
+            | "v_sub_co_u32" | "v_subrev_co_u32" => {
                 let mut a = s(self, 0)?;
                 let mut b = s(self, 1)?;
-                if n == "v_subrev_co_ci_u32" {
+                if n.starts_with("v_subrev") {
                     std::mem::swap(&mut a, &mut b);
                 }
-                let ci = if n == "v_add_co_u32" {
+                let ci = if matches!(n, "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32") {
                     self.u(0)
                 } else {
                     let bit = self.rd_mask_bit(&i.src[2])?;
@@ -4157,7 +4909,12 @@ impl<'a> E<'a> {
                 self.wr_dst(i, 0, v, me)?;
                 Ok(None)
             }
-            "v_permlanex16_b32" => {
+            // Lane j of each 16-lane row reads lane sel[j] of the same row
+            // (permlane16) or of the other row of its 32-lane half
+            // (permlanex16); sel = nibble j of {S2, S1}. op_sel[0] = FI
+            // (read inactive lanes), op_sel[1] = BOUND_CTRL (an inactive
+            // source reads 0 instead of disabling the write).
+            "v_permlanex16_b32" | "v_permlane16_b32" => {
                 let Extra::Valu { op_sel, .. } = i.extra else {
                     return unsup(i, "permlane");
                 };
@@ -4176,7 +4933,11 @@ impl<'a> E<'a> {
                 let nib = self.bin(Op::ShiftRightLogical, sel, sh)?;
                 let nib = self.bin(Op::BitwiseAnd, nib, m15)?;
                 let row = self.bin(Op::BitwiseAnd, self.sid, c16)?;
-                let other = self.bin(Op::BitwiseXor, row, c16)?;
+                let other = if n == "v_permlanex16_b32" {
+                    self.bin(Op::BitwiseXor, row, c16)?
+                } else {
+                    row
+                };
                 let src_lane = self.bin(Op::IAdd, other, nib)?;
                 let v = self.rd_v(idx as u32)?;
                 let x = self.shuffle(v, src_lane)?;
@@ -4863,6 +5624,49 @@ fn emit_impl<'a>(
         (HashSet::new(), vec![])
     };
 
+    // Programs that take their PC read constant tables embedded in their
+    // code (`s_getpc_b64; s_add_u32; s_addc_u32` -> s_load / buffer loads):
+    // the module carries the code image as a Private array that loads in
+    // [CODE_VA_BASE, +len) read instead of memory.
+    let code_table = if fe.insts.iter().any(|i| i.name == "s_getpc_b64") {
+        let bytes = fe.accc.code_section;
+        let mut cache: HashMap<u32, Word> = HashMap::new();
+        let words: Vec<Word> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| {
+                let w = u32::from_le_bytes(*c);
+                *cache.entry(w).or_insert_with(|| b.constant_bit32(t.u32, w))
+            })
+            .collect();
+        let words = if words.is_empty() {
+            vec![b.constant_bit32(t.u32, 0)]
+        } else {
+            words
+        };
+        // One OpConstantComposite holds at most 65,535 words: chunk the image.
+        let elem = b.type_pointer(None, StorageClass::Private, t.u32);
+        let mut vars = vec![];
+        for chunk in words.chunks(CODE_CHUNK_WORDS) {
+            let len = b.constant_bit32(t.u32, chunk.len() as u32);
+            let arr = b.type_array(t.u32, len);
+            let init = b.constant_composite(arr, chunk.iter().copied());
+            let ptr = b.type_pointer(None, StorageClass::Private, arr);
+            // Module scope (the builder is inside the function here).
+            let var = b.id();
+            b.module_mut().types_global_values.push(SInst::new(
+                Op::Variable,
+                Some(ptr),
+                Some(var),
+                vec![SOp::StorageClass(StorageClass::Private), SOp::IdRef(init)],
+            ));
+            vars.push(var);
+        }
+        Some((vars, elem, 4 * (bytes.len() as u64 / 4)))
+    } else {
+        None
+    };
     let mut e = E {
         b,
         fe,
@@ -4912,6 +5716,8 @@ fn emit_impl<'a>(
         skip_barriers,
         phase_start: None,
         phase_end: None,
+        code_pc0: fe.accc.program_start as u32,
+        code_table,
     };
 
     // Entry: load built-ins / push constants, initialise registers.
@@ -5209,6 +6015,9 @@ fn emit_impl<'a>(
         group_threads / if wave64 { 2 } else { 1 }
     };
     let mut iface = vec![pcv, bi_sid];
+    if let Some((vars, _, _)) = &e.code_table {
+        iface.extend(vars.iter().copied());
+    }
     if e.vkd3d.is_none() && !hybrid {
         iface.push(samplers_var);
         iface.extend(imgs);
@@ -5434,8 +6243,9 @@ mod tests {
 
     #[test]
     fn unsupported_is_reported_not_skipped() {
-        // v_movrels_b32 v0, v1 (not implemented by the emitter) ; s_endpgm
-        let fspx = build_fspx(&[1; 16], &[0x7e00_8701, 0xbf81_0000], true);
+        // scratch_load_dword v0, v1, off (no scratch memory in the
+        // translation) ; s_endpgm
+        let fspx = build_fspx(&[1; 16], &[0xdc30_4000, 0x007d_0001, 0xbf81_0000], true);
         let blob = build(&[(b"ACCC", &fspx)]);
         let c = Container::parse(&blob).unwrap();
         let fe = crate::translator::frontend(&c).unwrap();

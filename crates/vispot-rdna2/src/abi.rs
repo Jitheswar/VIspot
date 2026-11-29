@@ -40,6 +40,12 @@
 
 pub const TRANSLATOR_ABI: u32 = 3;
 
+/// Device address `s_getpc_b64` reports for byte 0 of a program's code image
+/// (within the 48-bit V# base range, far from any real allocation). Loads
+/// from `[CODE_VA_BASE, CODE_VA_BASE + code bytes)` read the code image the
+/// module embeds, never memory.
+pub const CODE_VA_BASE: u64 = 0xc0de_0000_0000;
+
 pub const PC_USER_SGPRS: u32 = 0;
 pub const MAX_USER_SGPRS: usize = 16;
 pub const PC_TABLE_WINDOW: u32 = 64;

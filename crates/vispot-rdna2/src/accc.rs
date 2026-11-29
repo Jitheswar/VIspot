@@ -521,7 +521,13 @@ impl<'a> Accc<'a> {
                 what: "FSPX code without s_endpgm",
                 value: 0,
             })?;
-        let program_end = 4 * (last_end + 1);
+        // The last `s_endpgm` word can lie in inline constant data after the
+        // program (code-relative tables read via `s_getpc_b64`): end the
+        // program where the code reachable from the start ends instead.
+        let program_end = crate::fssm::reachable_end(code_section, program_start, !hw.wave32())
+            .ok()
+            .filter(|&e| e > program_start && e <= 4 * (last_end + 1))
+            .unwrap_or(4 * (last_end + 1));
         let run = words[last_end + 1..]
             .iter()
             .take_while(|&&w| w == S_CODE_END)

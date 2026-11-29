@@ -249,7 +249,7 @@ fn title_vs_ps_translate_and_validate() {
         &a.invalid[..a.invalid.len().min(5)]
     );
     // Coverage floors (raise as coverage grows; regressions fail).
-    assert!(pct(0) >= 96.0 && pct(1) >= 80.0, "coverage regression");
+    assert!(pct(0) >= 99.0 && pct(1) >= 90.0, "coverage regression");
 }
 
 /// Title compute shaders (DXIL kind 5, FSSM CS record): the same programs the
@@ -376,7 +376,7 @@ fn title_cs_translate_and_validate() {
         &a.invalid[..a.invalid.len().min(5)]
     );
     // Coverage floor (raise as coverage grows; regressions fail).
-    assert!(pct >= 38.0, "coverage regression");
+    assert!(pct >= 46.0, "coverage regression");
 }
 
 /// The digest index (`title::build_index`) covers the archive and every
@@ -557,5 +557,5 @@ fn title_ms_translate_and_validate() {
         "spirv-val failures: {:?}",
         &a.invalid[..a.invalid.len().min(5)]
     );
-    assert!(pct >= 95.0, "coverage regression");
+    assert!(pct >= 99.0, "coverage regression");
 }

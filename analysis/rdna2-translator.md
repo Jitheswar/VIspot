@@ -618,9 +618,8 @@ checked over the whole archive (`tests/title_corpus.rs`, liveness over all progr
 ### Open (graphics)
 - Mesh draws in the world (blocked on world loading); the `ExecuteIndirect` record stride for mesh
   signatures with more than one command.
-- ES/GS pipelines and the 2,689 FSSM compute shaders are not translated yet. Mesh programs with
-  `s_getpc_b64` inline constants (268) are not translated.
-- `s_getpc_b64`-addressed inline constants are unsupported.
+- ES/GS pipelines are not translated yet. FSSM compute: 1,268/2,689 (47.2%, see §11); mesh
+  programs: all 4,756 (§11).
 - Not handled yet:
   - the misc-vector position export (RT index, viewport, point size);
   - stencil/coverage `mrtz`;
@@ -630,3 +629,76 @@ checked over the whole archive (`tests/title_corpus.rs`, liveness over all progr
 - Graphics descriptors need the host to write `{index, class}` words into image and sampler slots;
   `vkexec.c` writes zeros for images today.
 - Xbox-native PSOs (device +0x218 compute, +0x1c8 graphics): see [native-pso.md](native-pso.md).
+
+## 11. Title-compute ops, code-image tables, reachability decoding (2026-11-30)
+
+**Why.** The Xid 109 hunt (story-loading.md §9) found title compute bound as placeholders; the
+untranslated-instruction histogram of in-game runs was led by `s_bfm_b64`, `s_getpc_b64`,
+`s_bitreplicate_b64_b32`, `v_permlane16_b32`, SDWA f16 ops and `global_load_dword`, plus a
+translator panic and decode failures.
+
+**Decode failures (fixed).** `Accc::from_parts` (in-game native PSOs) ended the program at the
+*last* `s_endpgm` word of the code section; in 1,009 of the 2,689 title CS programs that word lies in
+inline constant data after the program, so the data was decoded as code ("unknown VOP2 opcode").
+Both front ends now decode by **reachability** (`fssm::reachable_insts`): runs from the entry,
+following branches and `s_getpc_b64`-resolved long branches (`s_setpc_b64`), skipping data before,
+between and after code runs. `from_parts` and graphics programs end at the reachable end.
+
+**Panic (fixed).** `ds()` indexed `i.src[0]` for DS ops with no address operand (`ds_append`,
+`ds_consume`): "index out of bounds", reported by the capi as "panic in translator" (16 per run).
+Those two are implemented; other address-less DS ops are reported as unsupported.
+
+**`s_getpc_b64`.** Two uses in title code: long branches (`s_getpc; s_sub_u32; s_subb_u32;
+s_setpc`, resolved statically by the CFG, now emitted as no-ops) and **constant tables embedded in
+the code** (`s_getpc; s_add_u32 K; s_addc_u32 0` -> `s_load`, MUBUF V# base, GLOBAL saddr).
+`s_getpc_b64` returns `abi::CODE_VA_BASE (0xc0de_0000_0000) + code-image offset + 4`. A module
+using it embeds its whole code image (FSSM code after the prologue, or the native code section) as
+`Private` u32 constant arrays (chunks of 60,000 words: one SPIR-V instruction holds < 65,536).
+Every memory load (`psb_load`) whose address lies in the 4 GiB window above `CODE_VA_BASE` reads
+the image (0 past its end), never memory; other addresses load as before. Graphics programs keep
+their trailing data (`translation_code` no longer cuts at the reachable end). The interpreter maps
+the image at the same address and follows `s_setpc_b64` targets.
+
+**New ops** (emitter `spirv.rs` and interpreter `interp.rs`, written independently from the ISA):
+- SALU: `s_bfm_b64` (`((1 << S0[5:0]) - 1) << S1[5:0]`, 64-bit), `s_bitreplicate_b64_b32`,
+  `s_absdiff_i32` (SCC = result != 0), `s_cmovk_i32`, `s_sext_i32_i8/i16`,
+  `s_flbit_i32_b64/i64`, `s_flbit_i32`.
+- `v_permlane16_b32` (same row) beside `v_permlanex16_b32` (other row): lane j reads nibble j of
+  {S2,S1}; `op_sel[0]` = FI, `op_sel[1]` = BOUND_CTRL (inactive source -> 0 instead of no write).
+  Rows never cross a 32-lane half, so wave64 emulation stays one subgroup shuffle per half.
+- SDWA f16: the f16 binary ops take SDWA (source word selects, dst_sel / dst_unused through the
+  existing SDWA helpers, omod and clamp); f16 unary maths `v_exp/log/sin/cos/floor/ceil/trunc/
+  rndne/fract_f16`, `v_cvt_u16/i16_f16` (truncate, saturate, NaN -> 0), `v_cvt_f16_u16/i16`,
+  `v_med3/min3/max3_f16`, in VOP1/VOP3/SDWA forms.
+- GLOBAL/FLAT (FLAT treated as global): dword..x4, ubyte/sbyte/ushort/sshort loads, dword..x4,
+  byte, short stores, 32-bit atomics incl. cmpswap; saddr + vaddr32 or vaddr64 addressing.
+- `v_movrels/movreld/movrelsd_b32` (M0-relative VGPR index; outside the register file reads 0 /
+  drops the write), `v_sub_co_u32`, `v_subrev_co_u32`, `v_pk_lshrrev/lshlrev_b16`,
+  `v_pk_ashrrev_i16`, 16-bit integer compares (`v_cmp_*_i16/u16`).
+- `ds_append`/`ds_consume` (one LDS atomic per wave at `M0[15:0] + offset` by the active-lane
+  count, old value to every active lane), `ds_wrxchg_rtn_b32`, `ds_cmpst_rtn_b32` (DATA0 = compare,
+  DATA1 = new), `buffer_atomic_cmpswap` (DATA0 = new, DATA1 = compare). The interpreter gained the
+  LDS atomics the emitter already had.
+- `EMITTER_REVISION` 2 (cached SPIR-V from revision 1 is a miss).
+
+**Tests.** `tests/gpu_ops.rs`: 16 snippet cases assembled at test time by `llvm-mc -mcpu=gfx1030`
+(+ `llvm-objcopy`), run in wave32 and wave64 with three seeds; checked against a Rust reference
+from the ISA text (24,164 dwords), the interpreter vs the GPU (36,864 dwords, RTX 3050), and
+`spirv-val`. Covers code tables via `s_load`, MUBUF and GLOBAL, a backward `s_setpc` loop,
+permlane with partial EXEC and every FI/BC combination, SDWA preserve/pad/sext, and LDS atomics
+under partial EXEC. Transcendental f16 results compare within 1 ulp (or both below 2^-12).
+
+**Coverage (offline, `shaders.rpf` in memory; before -> after).**
+
+| Corpus | Before | After |
+|---|---|---|
+| CS (FSSM, 2,689) | 1,073 (39.9%) | 1,268 (47.2%) |
+| MS containers (3,094) | 3,005 (97.1%) | 3,094 (100%) |
+| MS distinct programs (`mesh_audit`, 4,756) | 4,498 | 4,756 |
+| PS (1,345) | 1,329 (98.8%) | 1,340 (99.6%) |
+| VS (266) | 237 (89.1%) | 241 (90.6%) |
+| CS decodable as the in-game native path | 1,680 | 2,689 |
+
+All emitted modules pass `spirv-val --target-env vulkan1.3`. Remaining CS failures are dominated
+by non-immediate samplers (~1,100), non-2D compute image ops (3D, `image_load_mip`,
+`image_sample_c_lz`, `image_get_resinfo`) and `image_bvh_intersect_ray`.

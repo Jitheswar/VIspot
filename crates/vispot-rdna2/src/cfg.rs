@@ -103,7 +103,7 @@ fn cond_of(name: &str) -> Option<BranchCond> {
 /// Resolves `s_getpc_b64 s[a:b]; s_add_u32 sa, sa, K; s_addc_u32 sb, sb, 0;
 /// s_setpc_b64 s[a:b]` (instructions may be interleaved with unrelated ones
 /// that do not write s[a:b]) to an absolute byte target.
-fn resolve_setpc(insts: &[Instruction], k: usize) -> Option<u32> {
+pub(crate) fn resolve_setpc(insts: &[Instruction], k: usize) -> Option<u32> {
     let Operand::Sreg { idx, count: 2 } = insts[k].src[0] else {
         return None;
     };

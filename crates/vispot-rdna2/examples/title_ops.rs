@@ -19,7 +19,7 @@ fn main() {
         let Ok(p) = GraphicsProgram::from_container(&c) else {
             continue;
         };
-        let Ok(insts) = vispot_rdna2::isa::decode_all(&p.code, !p.interface.wave32) else {
+        let Ok(insts) = vispot_rdna2::fssm::reachable_insts(&p.code, 0, !p.interface.wave32) else {
             continue;
         };
         let mut seen = std::collections::BTreeSet::new();

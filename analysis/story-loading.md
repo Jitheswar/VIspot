@@ -466,3 +466,43 @@ buffer handed to list `+0x468`. Verification: `VISPOT_CB_PEEK=57a131cef0ee524b`
 should log non-zero `cb[0x50]`/`cb[0x54]` (about 480/270, 32-aligned
 derivation) at the *backend* address. The peek must read the vkd3d mapping,
 not `cbv_title`.
+
+### 9.1 Untranslated compute ops landed; 57a131 still reads zeros (2026-11-30)
+
+**Hypothesis tested.** The zero root CBV of `57a131cef0ee524b` (grid-stride step) is written on
+the GPU by a slot-67 compute pass that was bound as a placeholder. The ops that blocked most title
+compute were implemented (rdna2-translator.md §11): `s_bfm_b64`, `s_getpc_b64` code tables and
+long branches, `s_bitreplicate`, `v_permlane16`, SDWA f16, GLOBAL memory, `v_movrel*`,
+`ds_append`, and others. The translator panic (`ds_append` without an address operand) and the
+"unknown VOP2 opcode" decode failures (inline data after the last reachable instruction) are fixed.
+
+**Runs** x109a / x109b (600 s, `auto.txt`, private DLLs = HEAD shims + new translator;
+`VISPOT_CB_PEEK=57a131cef0ee524b`), against h14 (HEAD):
+
+| | h14 | x109a | x109b (+ CopyTextureRegionX) |
+|---|---|---|---|
+| Compute PSOs translated / not translated | 923 / 1,805 | 1,146 / 1,582 | 1,146 / 1,582 |
+| Translator panics / decode failures | 16 / 21 | 0 / 0 | 0 / 0 |
+| Slot-67 placeholder bind log lines | 425 | 349 | 333 |
+| 57a131 root CBV (+0x40.., 0-2 s after record) | zeros | zeros | zeros |
+| Xid 109 (CTX SWITCH TIMEOUT) | yes | 8.5 min in | yes (~8 min in) |
+| Cutscene picture | n/a | no (spinner, then black) | no (spinner, then black) |
+
+Every remaining slot-67 placeholder is a non-immediate sampler, a non-2D compute image op
+(`image_load_mip`, `image_sample_c_lz`, 3D), BVH intersection, an image atomic, or "too many binding
+records": none of the newly implemented ops. So either the constant writer is one of those, or it is
+not a slot-67 compute pass at all.
+
+**Ruled out.** List slot 85 is `CopyTextureRegionX` (official GDKX order; it was traced as
+unimplemented and dropped). It now forwards to the desktop copy. The title uses it for
+texture-to-texture subresource copies on its boot thread, not for the 57a131 constants, so the
+CB stays zero.
+
+**Next leads.**
+- Compute lists call slot 80 `DispatchX(x, y, z, flags)` and slot 148
+  `AllocateFromCommandAllocatorX(size, align, out)`. Both are still unimplemented, so those
+  dispatches are dropped. Their caller is the module at `0x6FFFF93xxxxx` whose PSOs are the
+  untranslated DXIL placeholders (BVH-builder style). That makes them unlikely to be the 57a131
+  writer, but they are work silently lost.
+- `VISPOT_GPU_CRUMBS=1` plus a watch on the CB's physical pages (aliases through another VA) remains
+  the way to find who should write `cb[0x50]`/`cb[0x54]`.

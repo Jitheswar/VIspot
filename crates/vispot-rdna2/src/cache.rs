@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 /// same input changes (the binding contract, `TRANSLATOR_ABI`, may not).
 /// 1: exact LDS ranges, 64-bit scalar buffer ranges, mesh output counts,
 /// phase barriers and dispatch-scaled loop bound.
-pub const EMITTER_REVISION: u32 = 1;
+/// 2: code-image tables (`s_getpc_b64`), reachability decoding, GLOBAL
+/// memory, SDWA f16, permlane16 and the other title-compute ops.
+pub const EMITTER_REVISION: u32 = 2;
 
 pub struct ShaderCache {
     dir: PathBuf,

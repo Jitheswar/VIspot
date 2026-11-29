@@ -523,33 +523,58 @@ pub fn reachable_end(
     start: usize,
     wave64: bool,
 ) -> Result<usize, crate::isa::DecodeError> {
+    Ok(reachable_insts(code, start, wave64)?
+        .iter()
+        .map(|i| i.offset as usize + i.size as usize)
+        .max()
+        .unwrap_or(start)
+        .max(start))
+}
+
+/// The instructions reachable from `start` (following branches and
+/// `s_getpc_b64`-resolved long branches), in address order. Inline data
+/// between code runs (e.g. constant tables read code-relative) is skipped.
+/// Offsets are relative to `code`.
+pub fn reachable_insts(
+    code: &[u8],
+    start: usize,
+    wave64: bool,
+) -> Result<Vec<crate::isa::Instruction>, crate::isa::DecodeError> {
     let d = Decoder { wave64 };
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeMap::new();
     let mut work = vec![start];
-    let mut end = start;
     while let Some(mut at) = work.pop() {
-        while at < code.len() && seen.insert(at) {
+        // Straight-line run decoded so far: resolves `s_getpc_b64` + add +
+        // `s_setpc_b64` long branches to their constant target.
+        let mut run: Vec<crate::isa::Instruction> = vec![];
+        while at < code.len() && !seen.contains_key(&at) {
             let i = d.decode(code, at)?;
             let next = at + i.size as usize;
-            end = end.max(next);
+            let mut stop = i.is_terminator() || i.name == "s_code_end";
             if let Some(t) = i.branch_target() {
                 work.push(t as usize);
-                if i.name == "s_branch" {
-                    break;
-                }
+                stop |= i.name == "s_branch";
             }
-            if i.is_terminator() || i.name == "s_setpc_b64" || i.name == "s_code_end" {
+            let setpc = i.name == "s_setpc_b64";
+            stop |= setpc;
+            seen.insert(at, i.clone());
+            run.push(i);
+            if setpc && let Some(t) = crate::cfg::resolve_setpc(&run, run.len() - 1) {
+                work.push(t as usize);
+            }
+            if stop {
                 break;
             }
             at = next;
         }
     }
-    Ok(end)
+    Ok(seen.into_values().collect())
 }
 
 impl StageProgram<'_> {
-    /// Executable code for translation: PS export sites patched with the
-    /// `32_ABGR` variant, the hash prologue removed and trailing padding cut.
+    /// Code image for translation: PS export sites patched with the
+    /// `32_ABGR` variant and the hash prologue removed (trailing inline data
+    /// and padding kept).
     /// Branch offsets are PC-relative, so stripping the prologue is
     /// position-safe for the remaining program.
     pub fn translation_code(&self) -> Result<Vec<u8>, ParseError> {
@@ -569,11 +594,14 @@ impl StageProgram<'_> {
             }
         }
         let p = prologue_len(&code);
-        let end = reachable_end(&code, p, !self.wave32).map_err(|_| ParseError::Invalid {
+        // Decoded by reachability (inline data after or between code runs is
+        // skipped); the bytes after the reachable end stay: they hold the
+        // constant tables code-relative (`s_getpc_b64`) loads read.
+        reachable_end(&code, p, !self.wave32).map_err(|_| ParseError::Invalid {
             what: "FSSM code decode",
             value: 0,
         })?;
-        Ok(code[p..end].to_vec())
+        Ok(code[p..].to_vec())
     }
 
     /// True when the stored export site holds one of the variants (sanity check).
