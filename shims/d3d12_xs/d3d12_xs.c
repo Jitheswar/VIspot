@@ -686,6 +686,28 @@ static void WINAPI list_copy_texture_region(void *obj, const D3D12_TEXTURE_COPY_
     if (s.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) s.PlacedFootprint.Offset += mem_buffer_delta(s.pResource, NULL);
     ID3D12GraphicsCommandList_CopyTextureRegion((ID3D12GraphicsCommandList *)vs_real(obj), &d, x, y, z, &s, box);
 }
+/* Slot 85 = CopyTextureRegionX(dst, x, y, z, src, box, D3D12XBOX_COPY_FLAGS)
+ * (official GDKX order): the desktop copy; the flags select Xbox copy-engine
+ * behaviour with no Vulkan counterpart. It used to fall through to the
+ * unimplemented trace, so the copy never happened (e.g. constants a title
+ * compute pass reads; analysis/story-loading.md section 9). */
+static void WINAPI list_copy_texture_region_x(void *obj, const D3D12_TEXTURE_COPY_LOCATION *dst, UINT x, UINT y,
+                                              UINT z, const D3D12_TEXTURE_COPY_LOCATION *src, const D3D12_BOX *box,
+                                              UINT flags) {
+    static volatile LONG n;
+    if (InterlockedIncrement(&n) <= 16) {
+        D3D12_GPU_VIRTUAL_ADDRESS dva = 0, sva = 0;
+        if (dst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
+            dva = ID3D12Resource_GetGPUVirtualAddress(dst->pResource) + dst->PlacedFootprint.Offset;
+        if (src->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
+            sva = ID3D12Resource_GetGPUVirtualAddress(src->pResource) + src->PlacedFootprint.Offset;
+        vs_log("d3d12_xs: CopyTextureRegionX #%ld dst %s %p va 0x%llx (%u,%u,%u) <- src %s %p va 0x%llx box %s flags 0x%x",
+               (long)n, dst->Type ? "footprint" : "subresource", (void *)dst->pResource, (unsigned long long)dva, x, y,
+               z, src->Type ? "footprint" : "subresource", (void *)src->pResource, (unsigned long long)sva,
+               box ? "yes" : "no", flags);
+    }
+    list_copy_texture_region(obj, dst, x, y, z, src, box);
+}
 static void WINAPI list_copy_resource(void *obj, ID3D12Resource *dst, ID3D12Resource *src) {
     uint64_t dw = 0, sw = 0, dd = mem_buffer_delta(dst, &dw), sd = mem_buffer_delta(src, &sw);
     ID3D12GraphicsCommandList *l = (ID3D12GraphicsCommandList *)vs_real(obj);
@@ -774,6 +796,7 @@ static void *wrap_list(void *real, int type) {
         m->slots[71] = (void *)list_write32_bop;
         m->slots[72] = (void *)list_write64_bop;
         m->slots[73] = (void *)list_wait32;
+        m->slots[85] = (void *)list_copy_texture_region_x;
         m->slots[74] = (void *)list_wait64;
         m->slots[126] = vs_fwd_table[77]; /* RSSetShadingRate */
         m->slots[129] = (void *)list_dispatch_mesh;
