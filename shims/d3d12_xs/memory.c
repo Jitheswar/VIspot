@@ -1107,10 +1107,12 @@ int mem_device_demand(uint64_t *demand, uint64_t *budget) {
         FAILED(IDXGIAdapter3_QueryVideoMemoryInfo(adapter, 0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal)) ||
         !local.Budget)
         return 0;
+    /* Callers hold upload_lock, which ranks below `lock` (memory.c lock ->
+     * upload_lock): read the import table without it. It is a fixed static
+     * array, so a racing append only makes the sum momentarily stale. */
     uint64_t pinned = 0;
-    AcquireSRWLockShared(&lock);
-    for (unsigned i = 0; i < nheaps; i++) pinned += heaps[i].size;
-    ReleaseSRWLockShared(&lock);
+    unsigned n = *(volatile unsigned *)&nheaps;
+    for (unsigned i = 0; i < n && i < MAX_HEAPS; i++) pinned += *(volatile uint64_t *)&heaps[i].size;
     uint64_t host = (uint64_t)ledger_bytes[MEM_TITLE_HOST] + (uint64_t)ledger_bytes[MEM_STAGING];
     uint64_t spill = nonlocal.CurrentUsage > pinned + host ? nonlocal.CurrentUsage - pinned - host : 0;
     *demand = local.CurrentUsage + spill;
