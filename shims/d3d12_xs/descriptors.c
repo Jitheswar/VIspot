@@ -47,6 +47,7 @@ typedef struct dheap {
     uint64_t shadow_cpu, shadow_gpu;
     uint32_t shadow_n;
     uint32_t *slot_view; /* view id currently in shadow slot (0 = none) */
+    uint32_t *slot_ser;  /* residency serial of the reserved texture that slot references (0 = none) */
     void *wrapper;
     vkx_heap *vkx; /* RDNA2 executor's AMD-slot mirror (vkexec.c), CBV_SRV_UAV only */
 } dheap_t;
@@ -62,6 +63,8 @@ static volatile LONG next_id = 1;
 static uint32_t *id_stage, *id_type, id_cap;
 static void **id_res;   /* resource each RTV/UAV/SRV view was made for (diagnostics) */
 static uint32_t id_res_cap;
+typedef enum { V_CBV, V_SRV, V_UAV, V_RTV, V_DSV, V_SAMPLER } view_kind;
+static uint8_t *id_kind, *id_fmt; /* id_fmt: DXGI format of RTV/DSV views */
 
 static int shader_visible(const D3D12_DESCRIPTOR_HEAP_DESC *d) {
     return (d->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
@@ -158,6 +161,12 @@ static void shadow_update(dheap_t *h, uint32_t index, uint32_t id) {
     if (!src.ptr || (int)id_type[id] != (int)h->desc.Type) return;
     ID3D12Device_CopyDescriptorsSimple(dev, 1, dst, src, h->desc.Type);
     h->slot_view[index] = id;
+    if (h->slot_ser) { /* texture residency: what this slot lets shaders reach */
+        uint32_t old = h->slot_ser[index];
+        void *res = id < id_res_cap && (id_kind[id] == V_SRV || id_kind[id] == V_UAV) ? id_res[id] : NULL;
+        h->slot_ser[index] = res ? tex_slot_ref(res) : 0;
+        if (old) tex_slot_unref(old);
+    }
     if (h->vkx) vkx_heap_slot(h->vkx, index, id);
 }
 
@@ -232,6 +241,11 @@ HRESULT desc_create_heap(const D3D12_DESCRIPTOR_HEAP_DESC *desc, void **out) {
                                     PAGE_READWRITE);
         if (!h->slot_view) { hr = E_OUTOFMEMORY; goto fail; }
         h->vkx = vkx_heap_create(h->shadow_gpu, h->shadow_n, desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && tex_residency_on()) {
+            h->slot_ser = VirtualAlloc(NULL, (SIZE_T)h->shadow_n * sizeof(uint32_t), MEM_RESERVE | MEM_COMMIT,
+                                       PAGE_READWRITE);
+            if (!h->slot_ser) { hr = E_OUTOFMEMORY; goto fail; }
+        }
     }
     h->wrapper = vs_xobj_new("d3d12_xs.dll", "ID3D12DescriptorHeapX", h->shadow, 8, 0x100);
     if (!h->wrapper) { hr = E_OUTOFMEMORY; goto fail; }
@@ -257,12 +271,10 @@ fail:
 
 /* ---- view creation ------------------------------------------------------ */
 
-typedef enum { V_CBV, V_SRV, V_UAV, V_RTV, V_DSV, V_SAMPLER } view_kind;
 
 static const int kind_type[] = {0, 0, 0, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
                                 D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER};
 
-static uint8_t *id_kind, *id_fmt; /* id_fmt: DXGI format of RTV/DSV views */
 static void note_view_resource(uint32_t id, view_kind k, void *res, uint32_t fmt) {
     AcquireSRWLockExclusive(&lock);
     if (id >= id_res_cap) {
@@ -314,10 +326,12 @@ void *desc_resource_of_cpu(uint64_t h) {
  * DESC_RAW_SLOTS slots of the shader-visible CBV/SRV/UAV shadow heap starting
  * at `gpu_start`, once per view / resource. Returns UINT32_MAX if unavailable. */
 #define DESC_RAW_SLOTS 4096u
+static struct { uint64_t key; uint32_t index; } raw_map[DESC_RAW_SLOTS * 2];
+static SRWLOCK raw_lk = SRWLOCK_INIT;
 static uint32_t raw_slot(uint64_t gpu_start, uint64_t key, ID3D12Resource *res, uint32_t id) {
-    static struct { uint64_t key; uint32_t index; } map[DESC_RAW_SLOTS * 2];
+#define map raw_map
+#define lk raw_lk
     static uint32_t used;
-    static SRWLOCK lk = SRWLOCK_INIT;
     dheap_t *h = NULL;
     AcquireSRWLockShared(&lock);
     for (uint32_t i = 0; i < nheaps && !h; i++)
@@ -336,6 +350,13 @@ static uint32_t raw_slot(uint64_t gpu_start, uint64_t key, ID3D12Resource *res, 
         if (id) ID3D12Device_CopyDescriptorsSimple(dev, 1, dst, (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)src},
                                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         else ID3D12Device_CreateShaderResourceView(dev, res, NULL, dst);
+        /* Raw-table slots are never reassigned: the texture stays reachable. */
+        if (tex_residency_on()) {
+            AcquireSRWLockShared(&lock);
+            void *r = id ? (id < id_res_cap ? id_res[id] : NULL) : res;
+            ReleaseSRWLockShared(&lock);
+            if (r) tex_slot_ref(r);
+        }
         AcquireSRWLockExclusive(&lock);
         h->slot_view[index] = UINT32_MAX; /* not a title view */
         ReleaseSRWLockExclusive(&lock);
@@ -349,6 +370,39 @@ static uint32_t raw_slot(uint64_t gpu_start, uint64_t key, ID3D12Resource *res, 
     }
     ReleaseSRWLockExclusive(&lk);
     return out;
+#undef map
+#undef lk
+}
+
+/* Calls fn for every SRV/UAV resource a shader can reach right now: views in
+ * shader-visible CBV/SRV/UAV slots and raw-table slots (residency, texture
+ * working-set telemetry). fn runs under the descriptor lock: it must not call
+ * back into descriptors.c. */
+void desc_for_each_bindable(void (*fn)(void *res, void *ctx), void *ctx) {
+    AcquireSRWLockShared(&raw_lk);
+    for (uint32_t k = 0; k < DESC_RAW_SLOTS * 2; k++) {
+        uint64_t key = raw_map[k].key;
+        if (!key) continue;
+        if (key >> 63) {
+            uint32_t id = (uint32_t)key;
+            AcquireSRWLockShared(&lock);
+            void *r = id < id_res_cap ? id_res[id] : NULL;
+            ReleaseSRWLockShared(&lock);
+            if (r) fn(r, ctx);
+        } else fn((void *)(uintptr_t)key, ctx);
+    }
+    ReleaseSRWLockShared(&raw_lk);
+    AcquireSRWLockShared(&lock);
+    for (uint32_t i = 0; i < nheaps; i++) {
+        const dheap_t *h = heaps[i];
+        if (!h->slot_view || h->desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) continue;
+        for (uint32_t j = 0; j < h->shadow_n; j++) {
+            uint32_t id = h->slot_view[j];
+            if (!id || id == UINT32_MAX || id >= id_res_cap || !id_res[id]) continue;
+            if (id_kind[id] == V_SRV || id_kind[id] == V_UAV) fn(id_res[id], ctx);
+        }
+    }
+    ReleaseSRWLockShared(&lock);
 }
 uint32_t desc_raw_texture_index(uint64_t gpu_start, ID3D12Resource *res) {
     return res ? raw_slot(gpu_start, (uint64_t)(uintptr_t)res, res, 0) : UINT32_MAX;

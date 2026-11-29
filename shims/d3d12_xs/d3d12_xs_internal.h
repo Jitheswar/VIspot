@@ -29,7 +29,7 @@ uint64_t mem_buffer_delta(void *res, uint64_t *width);
 #ifdef __d3d12_h__
 #include "../xg_xs/xg_xs.h"
 HRESULT xg_texture_computer(const D3D12_RESOURCE_DESC *desc, VispotXGComputer **out);
-void tex_register(ID3D12Device *dev, ID3D12Resource *res, uint64_t va, const D3D12_RESOURCE_DESC *desc);
+BOOL tex_register(ID3D12Device *dev, ID3D12Resource *res, uint64_t va, const D3D12_RESOURCE_DESC *desc, BOOL reserved);
 void tex_lock(void);
 void tex_unlock(void);
 BOOL tex_release_placement(ID3D12Resource *res, ULONG refs, BOOL staging);
@@ -40,6 +40,7 @@ void tex_reset_journal(void **journal);
 void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT count,
                  ID3D12CommandList *const *lists, void *const *journals);
 void tex_report(void);
+void tex_note_copy(void *res, BOOL written);
 void tex_collect(void);
 ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base);
 void mem_desc_to_desktop(D3D12_RESOURCE_DESC *d);
@@ -55,6 +56,11 @@ HRESULT WINAPI dev_create_committed_resource(void *obj, const D3D12_HEAP_PROPERT
 void WINAPI dev_get_copyable_footprints(void *obj, const D3D12_RESOURCE_DESC *desc, UINT first, UINT num, UINT64 base,
                                         D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts, UINT *rows, UINT64 *row_sizes,
                                         UINT64 *total);
+/* texture_upload.c residency (see residency.h) */
+int tex_residency_on(void);
+uint64_t tex_reserved_min(void);
+uint32_t tex_slot_ref(void *res);
+void tex_slot_unref(uint32_t serial);
 /* descriptors.c */
 void desc_init(void *real_device);
 HRESULT desc_create_heap(const D3D12_DESCRIPTOR_HEAP_DESC *desc, void **out);
@@ -70,6 +76,7 @@ void desc_create_sampler(const D3D12_SAMPLER_DESC *d, uint64_t h);
 uint64_t desc_resolve_cpu(uint64_t h);
 void *desc_resource_of_cpu(uint64_t h);
 void *desc_view_resource(uint32_t id);
+void desc_for_each_bindable(void (*fn)(void *res, void *ctx), void *ctx);
 /* VA span touched by queue page-mapping updates (d3d12_xs.c); not imported as backend heaps. */
 extern volatile uint64_t page_view_lo, page_view_hi;
 uint32_t desc_format_of_cpu(uint64_t h);

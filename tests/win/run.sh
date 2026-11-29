@@ -25,6 +25,10 @@ run d3d12_smoke 'PASS d3d12 smoke' $R "$t/d3d12_smoke.exe"
 run d3d12_smoke_xbox 'PASS title-ABI' $R "$t/d3d12_smoke.exe" --xbox
 # Next-submission upload semantics; the default rescan rotation (8) would defer it.
 run d3d12_texture_upload 'PASS D3D12.X tiled BC3 upload' env VISPOT_TEX_SCAN_PERIOD=1 $R "$t/d3d12_texture_upload.exe"
+run residency_policy 'PASS residency policy' $R "$t/residency_policy.exe"
+# Forced VRAM pressure: any texture no slot references is unbound.
+run d3d12_residency 'PASS d3d12 residency \(lazy' env VISPOT_TEX_SCAN_PERIOD=1 VISPOT_TEX_VRAM_HEADROOM_MIB=1000000 \
+  $R "$t/d3d12_residency.exe"
 run d3d12_import_placement 'PASS d3d12 import placement' $R "$t/d3d12_import_placement.exe"
 run xcrdapi_pages 'PASS XCRDAPI destination pages' $R "$t/xcrdapi_pages.exe"
 run xapu_opus 'PASS xapu opus' $R "$t/xapu_opus.exe"

@@ -680,6 +680,8 @@ static void WINAPI list_copy_texture_region(void *obj, const D3D12_TEXTURE_COPY_
         static volatile LONG k;
         VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: present target written by CopyTextureRegion from %p", s.pResource);
     }
+    if (d.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) tex_note_copy(d.pResource, TRUE);
+    if (s.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) tex_note_copy(s.pResource, FALSE);
     if (d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) d.PlacedFootprint.Offset += mem_buffer_delta(d.pResource, NULL);
     if (s.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) s.PlacedFootprint.Offset += mem_buffer_delta(s.pResource, NULL);
     ID3D12GraphicsCommandList_CopyTextureRegion((ID3D12GraphicsCommandList *)vs_real(obj), &d, x, y, z, &s, box);
@@ -691,6 +693,8 @@ static void WINAPI list_copy_resource(void *obj, ID3D12Resource *dst, ID3D12Reso
         static volatile LONG k;
         VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: present target written by CopyResource from %p", src);
     }
+    tex_note_copy(dst, TRUE);
+    tex_note_copy(src, FALSE);
     if (dd || sd) /* never touch the shifted prefix */
         ID3D12GraphicsCommandList_CopyBufferRegion(l, dst, dd, src, sd, dw ? dw : sw);
     else

@@ -687,7 +687,32 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
         D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_DEFAULT};
         d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         d.Alignment = 0;
-        hr = ID3D12Device_CreateCommittedResource(real, &hp, D3D12_HEAP_FLAG_NONE, &d,
+        /* CPU-sourced 2D textures: a reserved image that texture_upload.c backs
+         * while shaders can reach it (residency). Everything else, and any
+         * texture the backend cannot reserve, gets a committed image. */
+        BOOL reserved = FALSE;
+        if (tex_residency_on() && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count == 1 &&
+            !(d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)) &&
+            va) {
+            VispotXGComputer *computer = NULL;
+            D3D12_RESOURCE_ALLOCATION_INFO info;
+            real->lpVtbl->GetResourceAllocationInfo(real, &info, 0, 1, &d);
+            if (info.SizeInBytes != UINT64_MAX && info.SizeInBytes >= tex_reserved_min() &&
+                SUCCEEDED(xg_texture_computer(desc, &computer)) && computer) {
+                ((ULONG (WINAPI *)(void *))(*(void ***)computer)[1])(computer); /* Release */
+                D3D12_RESOURCE_DESC rd = d;
+                rd.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+                reserved = SUCCEEDED(ID3D12Device_CreateReservedResource(real, &rd, D3D12_RESOURCE_STATE_COMMON, NULL,
+                                                                         &IID_ID3D12Resource, (void **)&res));
+                if (!reserved) {
+                    static volatile LONG nres;
+                    VS_LOG_ONCE_PER_POW2(nres, "d3d12_xs: reserved texture %llux%u mips %u fmt %d unavailable: committed",
+                                         (unsigned long long)d.Width, d.Height, d.MipLevels, d.Format);
+                }
+            }
+        }
+        hr = reserved ? S_OK : ID3D12Device_CreateCommittedResource(real, &hp, D3D12_HEAP_FLAG_NONE, &d,
                                                   D3D12_RESOURCE_STATE_COMMON, clear,
                                                   &IID_ID3D12Resource, (void **)&res);
         /* Xbox allows usage combinations some desktop format/GPU pairs reject (e.g.
@@ -708,7 +733,17 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
                 vs_log("d3d12_xs: texture fmt %d %llux%u: flags %#x unsupported by backend, retried with %#x -> %#lx",
                        d.Format, (unsigned long long)d.Width, d.Height, was, d.Flags, (unsigned long)hr);
         }
-        if (SUCCEEDED(hr) && record_tex_va(res, va, desc)) tex_register(real, res, va, desc);
+        if (SUCCEEDED(hr) && record_tex_va(res, va, desc) && !tex_register(real, res, va, desc, reserved) &&
+            reserved) {
+            /* Untracked: nothing would ever back it. Replace it with a committed
+             * image (original Release: `lock` is held). */
+            LONG hi = texture_hook_index(res);
+            if (hi >= 0) texture_hooks[hi].release(res);
+            res = NULL;
+            hr = ID3D12Device_CreateCommittedResource(real, &hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON,
+                                                      clear, &IID_ID3D12Resource, (void **)&res);
+            if (SUCCEEDED(hr) && record_tex_va(res, va, desc)) tex_register(real, res, va, desc, FALSE);
+        }
     }
     if (SUCCEEDED(hr)) {
         uint64_t size = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? d.Width : 0;
@@ -985,11 +1020,12 @@ D3D12_RESOURCE_ALLOCATION_INFO *WINAPI dev_get_alloc_info1(D3D12_RESOURCE_ALLOCA
 
 /* Video/system memory use against the driver budget (DXVK dxgi reports
  * VK_EXT_memory_budget), plus pinned host imports, for the periodic stats. */
-void mem_log_budget(void) {
+static IDXGIAdapter3 *budget_adapter(void) {
     static IDXGIAdapter3 *adapter;
-    static int tried;
-    if (!tried) {
-        tried = 1;
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    BOOL pending = FALSE;
+    if (!InitOnceBeginInitialize(&once, 0, &pending, NULL) || !pending) return adapter;
+    {
         HMODULE dxgi = LoadLibraryA("dxgi.dll");
         HRESULT(WINAPI *create)(REFIID, void **) =
             dxgi ? (void *)GetProcAddress(dxgi, "CreateDXGIFactory1") : NULL;
@@ -1001,6 +1037,22 @@ void mem_log_budget(void) {
             IDXGIFactory4_Release(f);
         }
     }
+    InitOnceComplete(&once, 0, NULL);
+    return adapter;
+}
+/* Local (VRAM) usage and budget; 0 if unavailable. */
+int mem_vram(uint64_t *usage, uint64_t *budget) {
+    IDXGIAdapter3 *adapter = budget_adapter();
+    DXGI_QUERY_VIDEO_MEMORY_INFO local = {0};
+    if (!adapter || FAILED(IDXGIAdapter3_QueryVideoMemoryInfo(adapter, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)))
+        return 0;
+    *usage = local.CurrentUsage;
+    *budget = local.Budget;
+    return 1;
+}
+
+void mem_log_budget(void) {
+    IDXGIAdapter3 *adapter = budget_adapter();
     uint64_t pinned = 0;
     AcquireSRWLockShared(&lock);
     for (unsigned i = 0; i < nheaps; i++) pinned += heaps[i].size;
