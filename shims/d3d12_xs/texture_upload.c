@@ -1292,11 +1292,15 @@ static int span_cmp(const void *a, const void *b) {
 }
 /* Working-set telemetry: which live textures a shader can reach now (a view in
  * a shader-visible or raw-table slot). */
-typedef struct { void *image; uintptr_t va; uint64_t size, gpu_bytes; BOOL gpu_target, bindable; } bind_ent;
+typedef struct { void *image; uintptr_t va; uint64_t size, gpu_bytes; BOOL gpu_target, bindable, resident_reserved; size_t age; } bind_ent;
 typedef struct { bind_ent *v; size_t n; } bind_set;
 static int bind_cmp(const void *a, const void *b) {
     uintptr_t x = (uintptr_t)((const bind_ent *)a)->image, y = (uintptr_t)((const bind_ent *)b)->image;
     return x < y ? -1 : x > y;
+}
+static int bind_by_va(const void *a, const void *b) {
+    const bind_ent *x = a, *y = b;
+    return x->va < y->va ? -1 : x->va > y->va;
 }
 static void mark_bindable(void *res, void *ctx) {
     bind_set *set = ctx;
@@ -1310,8 +1314,9 @@ static void report_bindable(void) {
     for (placed_texture *t = textures; t; t = t->next) n++;
     bind_set set = {n ? HeapAlloc(GetProcessHeap(), 0, n * sizeof(bind_ent)) : NULL, 0};
     if (set.v)
-        for (placed_texture *t = textures; t; t = t->next)
-            set.v[set.n++] = (bind_ent){t->image, t->va, t->size, t->gpu_bytes, t->gpu_target, FALSE};
+        for (placed_texture *t = textures; t; t = t->next, set.n++) /* list order: newest first */
+            set.v[set.n] = (bind_ent){t->image, t->va, t->size, t->gpu_bytes, t->gpu_target, FALSE,
+                                      t->reserved && t->resident, set.n};
     tex_unlock();
     if (!set.v) return;
     qsort(set.v, set.n, sizeof *set.v, bind_cmp);
@@ -1354,6 +1359,33 @@ static void report_bindable(void) {
         HeapFree(GetProcessHeap(), 0, v);
         vs_log("d3d12_xs: texture title memory (%s): %zu textures, summed %.0f MiB, distinct %.0f MiB",
                target ? "GPU targets" : "CPU-sourced", m, sum / 1048576.0, uni / 1048576.0);
+    }
+    /* Backed reserved textures whose title memory a newer live texture
+     * overlaps (what an "overwritten texture" rule could still drop). */
+    {
+        bind_ent *v = HeapAlloc(GetProcessHeap(), 0, set.n * sizeof *v);
+        if (v) {
+            memcpy(v, set.v, set.n * sizeof *v);
+            qsort(v, set.n, sizeof *v, bind_by_va);
+            BYTE *hit = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, set.n);
+            if (hit) {
+                for (size_t i = 0; i < set.n; i++)
+                    for (size_t j = i + 1; j < set.n && v[j].va < v[i].va + v[i].size; j++) {
+                        size_t older = v[i].age > v[j].age ? i : j; /* larger age = older */
+                        hit[older] = 1;
+                    }
+                uint64_t n = 0, bytes = 0, nb = 0, bb = 0;
+                for (size_t i = 0; i < set.n; i++)
+                    if (hit[i] && v[i].resident_reserved) {
+                        n++, bytes += v[i].gpu_bytes;
+                        if (v[i].bindable) nb++, bb += v[i].gpu_bytes;
+                    }
+                vs_log("d3d12_xs: residency: backed textures overlapped by newer ones: %llu = %.0f MiB (bindable %llu = %.0f MiB)",
+                       (unsigned long long)n, bytes / 1048576.0, (unsigned long long)nb, bb / 1048576.0);
+                HeapFree(GetProcessHeap(), 0, hit);
+            }
+            HeapFree(GetProcessHeap(), 0, v);
+        }
     }
     vs_log("d3d12_xs: texture staging live %.0f MiB (peak %.0f MiB)", staging_live / 1048576.0,
            staging_peak / 1048576.0);
