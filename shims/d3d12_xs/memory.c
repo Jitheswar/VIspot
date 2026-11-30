@@ -1109,7 +1109,12 @@ static ULONG release_texture_resource(void *res, BOOL staging) {
          * re-placement go with it (the range used to outlive the buffer, so
          * later lookups at that VA handed out the destroyed resource). */
         int placed = 0;
-        if (pcap) {
+        /* Lock order is `lock` then the texture lock: a thread that holds the
+         * texture lock (texture_upload.c releasing its own staging buffers,
+         * never title-placed) must not take `lock` here. Taking it deadlocked
+         * against CreatePlacedResourceX (holds `lock`, wants the texture
+         * lock) during story loading (run all13, stall watchdog). */
+        if (pcap && !tex_lock_is_held()) {
             AcquireSRWLockShared(&lock);
             placed = placed_find(res) != NULL;
             ReleaseSRWLockShared(&lock);

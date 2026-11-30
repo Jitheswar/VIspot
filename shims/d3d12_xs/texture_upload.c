@@ -155,6 +155,7 @@ static void free_heap(void *ptr) {
 static _Thread_local int tex_lock_held;
 void tex_lock(void) { AcquireSRWLockExclusive(&upload_lock); tex_lock_held = 1; }
 void tex_unlock(void) { tex_lock_held = 0; ReleaseSRWLockExclusive(&upload_lock); }
+int tex_lock_is_held(void) { return tex_lock_held; }
 int tex_lock_unless_held(void) {
     if (tex_lock_held) return 0;
     tex_lock();

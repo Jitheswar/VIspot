@@ -44,6 +44,7 @@ BOOL tex_register(ID3D12Device *dev, ID3D12Resource *res, uint64_t va, const D3D
 void tex_lock(void);
 void tex_unlock(void);
 int tex_lock_unless_held(void); /* 1: acquired (release with tex_unlock) */
+int tex_lock_is_held(void);      /* this thread holds the texture lock */
 BOOL tex_release_placement(ID3D12Resource *res, ULONG refs, BOOL staging);
 void mem_release_staged_texture(ID3D12Resource *res);
 void tex_watch_mapped(ID3D12Resource *res);
