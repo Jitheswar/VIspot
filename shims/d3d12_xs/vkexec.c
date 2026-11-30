@@ -1144,6 +1144,15 @@ static void raw_vsharp(uint32_t *w) {
     }
     w[0] = (uint32_t)t;
     w[1] = (w[1] & 0xffff0000u) | (uint32_t)(t >> 32 & 0xffff);
+    /* Bound the view to the backend memory behind it: reads past the end of
+     * the backing range return 0 (buffer range checking) instead of reaching
+     * an unmapped device address, which stalls NVIDIA for good (Xid 109;
+     * compute 4e7588021fe867a8 at the first story cutscene). Exact for any
+     * view that stays inside its buffer. */
+    uint64_t avail = mem_backing_bytes(raw_cpu_of(base, 1) ? raw_cpu_of(base, 1) : base);
+    uint32_t stride = (w[1] >> 16) & 0x3fff;
+    uint64_t cap = stride ? avail / stride : avail;
+    if (avail && cap < w[2]) w[2] = (uint32_t)cap; /* 0: range unknown (backend VA), left as is */
 }
 static volatile uint64_t raw_trace_va;
 
@@ -2336,7 +2345,10 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
             if (!va) return skip("root descriptor not set", p, b->root_param);
             pc[b->user_sgpr] = (uint32_t)va;
             pc[b->user_sgpr + 1] = (uint32_t)(va >> 32) & 0xffff;
-            pc[b->user_sgpr + 2] = 0xffffffffu;
+            { /* bounded by the backend memory behind it (see raw_vsharp) */
+                uint64_t avail = mem_backing_bytes(s->cbv_title[b->root_param]);
+                pc[b->user_sgpr + 2] = avail && avail < 0xffffffffu ? (uint32_t)avail : 0xffffffffu;
+            }
             pc[b->user_sgpr + 3] = 0x31016facu; /* abi.rs RAW_VSHARP_WORD3 */
             continue;
         }

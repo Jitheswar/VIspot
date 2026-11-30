@@ -644,6 +644,14 @@ static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t
  * Backend buffers the title created never reach this miss path: their
  * GetGPUVirtualAddress is a title-space VA that is always in the range map
  * (see "Title-space GPU VAs of backend buffers" below). */
+uint64_t mem_backing_bytes(uint64_t va) {
+    AcquireSRWLockShared(&lock);
+    const range_ent *r = buffer_range_for(va, 1);
+    uint64_t n = r && va >= r->va && va - r->va < r->size ? r->size - (va - r->va) : 0;
+    ReleaseSRWLockShared(&lock);
+    return n;
+}
+
 uint64_t mem_translate_va(uint64_t va) {
     uint64_t gpu = translate_buffer_range(va, 1);
     if (gpu != va || !va || !mem_device) return gpu;
