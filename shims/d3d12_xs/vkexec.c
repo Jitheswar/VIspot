@@ -2283,6 +2283,20 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     /* abi.rs ABI 4: the bound sampler heap behind sampler tables / the bindless sampler heap. */
     vkx_heap *sheap = p->sampler_heap ? s->gfx_heaps[1] : NULL;
     if (p->sampler_heap && (!sheap || !materialize(sheap))) return skip("no sampler heap bound", p, 0);
+    { /* VISPOT_CS_SKIP=<id>[,<id>...] (diagnostics only): skip these programs' dispatches */
+        static char list[256];
+        static int init;
+        if (!init) {
+            DWORD n = GetEnvironmentVariableA("VISPOT_CS_SKIP", list, sizeof list);
+            if (!n || n >= sizeof list) list[0] = 0;
+            init = 1;
+        }
+        if (list[0]) {
+            char id[20];
+            snprintf(id, sizeof id, "%016llx", (unsigned long long)p->code_id);
+            if (strstr(list, id)) return skip("skipped by VISPOT_CS_SKIP (diagnostics)", p, 0);
+        }
+    }
     /* Heap of the dispatch: that of its heap tables, else (raw tables only)
      * the first shader-visible CBV/SRV/UAV heap. */
     for (uint32_t i = 0; i < p->nb && !heap; i++) {
