@@ -36,6 +36,8 @@ typedef struct {
     uint64_t dirty[CHUNK_PAGES / 64]; /* page has been handed out before */
     uint32_t nfree;
     uint8_t **mapped_at;         /* VISPOT_XMEM_ALIAS_LOG: last VA each page was mapped at */
+    uint16_t *maps;              /* per page: VA slots currently mapping it (lazy) */
+    uint64_t free_pending[CHUNK_PAGES / 64]; /* freed by the title while still mapped */
     /* Reclaim guards (see "Reclaim guards" below). */
     uint64_t guard[CHUNK_PAGES / 64]; /* every alias and the chunk view are protected */
     uint64_t gone[CHUNK_PAGES / 64];  /* ...and the backing was discarded */
@@ -100,7 +102,13 @@ static size_t span_owners(region_t *r, uint64_t i, uint32_t *owners, size_t no) 
 /* Diagnostics: VISPOT_XMEM_ALIAS_LOG=1 logs pages mapped at a second VA while
  * still mapped at the first (legal on Xbox, but a sign of overlapping pools). */
 static int alias_log = -1;
+static uint64_t pending_frees, deferred_frees;
 static void note_mapped(uint64_t pfn, uint8_t *va, void *caller) {
+    {
+        chunk_t *c = chunks[pfn / CHUNK_PAGES];
+        if (!c->maps) c->maps = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CHUNK_PAGES * sizeof *c->maps);
+        if (c->maps && c->maps[pfn % CHUNK_PAGES] < 0xffff) c->maps[pfn % CHUNK_PAGES]++;
+    }
     if (alias_log < 0) {
         char v[4];
         DWORD n = GetEnvironmentVariableA("VISPOT_XMEM_ALIAS_LOG", v, sizeof v);
@@ -121,8 +129,17 @@ static void note_mapped(uint64_t pfn, uint8_t *va, void *caller) {
     *slot = va;
 }
 static void note_unmapped(uint64_t pfn, uint8_t *va) {
-    if (alias_log <= 0 || pfn / CHUNK_PAGES >= nchunks) return;
+    if (pfn / CHUNK_PAGES >= nchunks) return;
     chunk_t *c = chunks[pfn / CHUNK_PAGES];
+    uint32_t i = (uint32_t)(pfn % CHUNK_PAGES);
+    if (c->maps && c->maps[i] && !--c->maps[i] && (c->free_pending[i / 64] & (1ull << (i % 64)))) {
+        /* Last mapping of a page the title freed while mapped: free it now. */
+        c->free_pending[i / 64] &= ~(1ull << (i % 64));
+        c->used[i / 64] &= ~(1ull << (i % 64));
+        c->nfree++;
+        pending_frees--;
+    }
+    if (alias_log <= 0) return;
     if (c->mapped_at && c->mapped_at[pfn % CHUNK_PAGES] == va) c->mapped_at[pfn % CHUNK_PAGES] = NULL;
 }
 
@@ -268,15 +285,32 @@ int phys_free_pages(uint64_t *count, const uint64_t *pfns) {
         ReleaseSRWLockExclusive(&lock);
         run_guard_hook(owners, no);
     }
-    uint64_t freed = 0;
+    uint64_t freed = 0, before = deferred_frees;
     for (uint64_t k = 0; k < *count; k++) {
         if (!page_valid(pfns[k])) continue;
         chunk_t *c = chunks[pfns[k] / CHUNK_PAGES];
         uint32_t i = (uint32_t)(pfns[k] % CHUNK_PAGES);
+        freed++;
+        if (c->maps && c->maps[i]) {
+            /* Still mapped at some VA: the console never hands out (and zeroes)
+             * a page that is still mapped. Handing it out again here zeroed
+             * live title objects through the old mapping (story-loading CPU
+             * crashes, analysis/story-loading.md section 11). It returns to
+             * the free pool when its last mapping goes. */
+            if (!(c->free_pending[i / 64] & (1ull << (i % 64)))) {
+                c->free_pending[i / 64] |= 1ull << (i % 64);
+                pending_frees++;
+                deferred_frees++;
+            }
+            continue;
+        }
         c->used[i / 64] &= ~(1ull << (i % 64));
         c->nfree++;
-        freed++;
     }
+    static LONG deferring_calls;
+    if (deferred_frees != before && (++deferring_calls <= 8 || vs_should_log(deferring_calls)))
+        vs_log("xmem: %llu pages freed while still mapped (deferred until unmapped; %llu pending)",
+               (unsigned long long)deferred_frees, (unsigned long long)pending_frees);
     int ok = freed == *count;
     *count = freed;
     ReleaseSRWLockExclusive(&lock);
