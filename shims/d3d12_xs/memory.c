@@ -419,13 +419,14 @@ static void update_buffer_ends(unsigned first) {
     }
 }
 
-static void add_range(uint64_t va, uint64_t size, uint64_t gpu, ID3D12Resource *res, int buffer) {
-    if (nranges >= MAX_RANGES) return;
+static int add_range(uint64_t va, uint64_t size, uint64_t gpu, ID3D12Resource *res, int buffer) {
+    if (nranges >= MAX_RANGES) return 0;
     unsigned i = nranges;
     while (i > 0 && ranges[i - 1].va > va) { ranges[i] = ranges[i - 1]; i--; }
     ranges[i] = (range_ent){.va = va, .size = size, .gpu = gpu, .res = res, .buffer = buffer};
     nranges++;
     update_buffer_ends(i);
+    return 1;
 }
 
 /* Caller holds lock. */
@@ -500,7 +501,10 @@ static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t
  * import it here (as IA views do), never hand the CPU address itself to the
  * GPU. On NVIDIA a shader access to an unmapped device address does not
  * fault cleanly: the context stalls until NVRM reports Xid 109 (CTX SWITCH
- * TIMEOUT) and the device is lost (analysis/story-loading.md section 9). */
+ * TIMEOUT) and the device is lost (analysis/story-loading.md section 9).
+ * Backend buffers the title created never reach this miss path: their
+ * GetGPUVirtualAddress is a title-space VA that is always in the range map
+ * (see "Title-space GPU VAs of backend buffers" below). */
 uint64_t mem_translate_va(uint64_t va) {
     uint64_t gpu = translate_buffer_range(va, 1);
     if (gpu != va || !va || !mem_device) return gpu;
@@ -549,10 +553,14 @@ static LONG texture_hook_index(void *res) {
     return -1;
 }
 
+static uint64_t title_buffer_va(void *res, LONG hook, uint64_t backend);
+static int backend_caller(const void *ret, LONG hook);
 static uint64_t WINAPI res_gpu_va(void *res) {
     LONG i = texture_hook_index(res);
     uint64_t va = i >= 0 ? texture_hooks[i].gpu_va(res) : 0;
-    if (!va) va = get_texture_placement(res).va;
+    if (va) /* a buffer */
+        return backend_caller(__builtin_return_address(0), i) ? va : title_buffer_va(res, i, va);
+    va = get_texture_placement(res).va;
     if (!va) { /* a texture with no title memory: Xbox callers treat this as a CPU address */
         static volatile LONG n;
         LONG k = InterlockedIncrement(&n);
@@ -657,6 +665,37 @@ void mem_release_staged_texture(ID3D12Resource *res) {
     release_texture_resource(res, TRUE);
 }
 
+/* Installs the Map/Unmap/GetGPUVirtualAddress/Release hooks on the backend
+ * vtable of `res` (shared by all of the backend's resources). Returns the hook
+ * index or -1. */
+static LONG hook_resource_vtbl(void *res) {
+    static SRWLOCK hook_lock = SRWLOCK_INIT;
+    LONG i = texture_hook_index(res);
+    if (i >= 0) return i;
+    AcquireSRWLockExclusive(&hook_lock);
+    i = texture_hook_index(res);
+    if (i < 0 && ntexture_hooks < (LONG)ARRAYSIZE(texture_hooks)) {
+        void **vt = *(void ***)res;
+        DWORD old;
+        if (VirtualProtect(&vt[2], 10 * sizeof(void *), PAGE_READWRITE, &old)) {
+            i = ntexture_hooks;
+            texture_hooks[i].vtbl = vt;
+            texture_hooks[i].map = (PFN_Map)vt[8];
+            texture_hooks[i].unmap = (PFN_Unmap)vt[9];
+            texture_hooks[i].gpu_va = (PFN_GpuVa)vt[11];
+            texture_hooks[i].release = (PFN_ReleaseResource)vt[2];
+            InterlockedIncrement(&ntexture_hooks);
+            InterlockedExchangePointer(&vt[8], (void *)res_map);
+            InterlockedExchangePointer(&vt[9], (void *)res_unmap);
+            InterlockedExchangePointer(&vt[11], (void *)res_gpu_va);
+            InterlockedExchangePointer(&vt[2], (void *)res_release);
+            VirtualProtect(&vt[2], 10 * sizeof(void *), old, &old);
+        }
+    }
+    ReleaseSRWLockExclusive(&hook_lock);
+    return i;
+}
+
 /* Caller holds lock. */
 static BOOL record_tex_va(ID3D12Resource *res, uint64_t va, const D3D12_RESOURCE_DESC *desc) {
     /* Only expose the base of single-subresource linear placements. Other
@@ -666,25 +705,7 @@ static BOOL record_tex_va(ID3D12Resource *res, uint64_t va, const D3D12_RESOURCE
         (desc->Layout == xbox_linear || desc->Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR) &&
         desc->MipLevels == 1 && desc->DepthOrArraySize == 1 &&
         !(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)};
-    if (texture_hook_index(res) >= 0)
-        return SUCCEEDED(ID3D12Resource_SetPrivateData(res, &texture_placement_id, sizeof placement, &placement));
-    if (ntexture_hooks >= (LONG)ARRAYSIZE(texture_hooks)) return FALSE;
-
-    void **vt = *(void ***)res;
-    DWORD old;
-    if (!VirtualProtect(&vt[2], 10 * sizeof(void *), PAGE_READWRITE, &old)) return FALSE;
-    LONG i = ntexture_hooks;
-    texture_hooks[i].vtbl = vt;
-    texture_hooks[i].map = (PFN_Map)vt[8];
-    texture_hooks[i].unmap = (PFN_Unmap)vt[9];
-    texture_hooks[i].gpu_va = (PFN_GpuVa)vt[11];
-    texture_hooks[i].release = (PFN_ReleaseResource)vt[2];
-    InterlockedIncrement(&ntexture_hooks);
-    InterlockedExchangePointer(&vt[8], (void *)res_map);
-    InterlockedExchangePointer(&vt[9], (void *)res_unmap);
-    InterlockedExchangePointer(&vt[11], (void *)res_gpu_va);
-    InterlockedExchangePointer(&vt[2], (void *)res_release);
-    VirtualProtect(&vt[2], 10 * sizeof(void *), old, &old);
+    if (hook_resource_vtbl(res) < 0) return FALSE;
     return SUCCEEDED(ID3D12Resource_SetPrivateData(res, &texture_placement_id, sizeof placement, &placement));
 }
 
@@ -698,6 +719,189 @@ static ID3D12Resource *texture_at_locked(uint64_t va) {
     }
     return NULL;
 }
+/* ---- Title-space GPU VAs of backend buffers -------------------------------
+ * Buffers the title or its middleware create through the backend (committed
+ * slots 27/127/CreateCommittedResourceX, reserved, desktop-placed) have
+ * Vulkan buffer device addresses. On NVIDIA these lie in the same low numeric
+ * range as the title's committed memory (0x00cf0000-0x65af0000 and up), so a
+ * device address handed to the title is indistinguishable from a title VA
+ * once the title passes it back (root CBV/SRV/UAV, views, BOP writes):
+ * mem_translate_va saw "committed title memory", imported it and the GPU read
+ * unrelated title pages (FidelityFX's constant ring: FSR pass 57a131cef0ee524b
+ * looped forever on a zero stride, Xid 109; analysis/story-loading.md
+ * section 10). No test on the number itself can be exact, because the same
+ * value is a valid title VA too.
+ *
+ * So, as on Xbox (one address space; Map == GetGPUVirtualAddress), the title
+ * never sees a device address. Its GetGPUVirtualAddress of a buffer returns
+ * an address in the title's own process address space that no title
+ * allocation can occupy, registered in the range map like title memory:
+ *  - CPU-visible buffers (UPLOAD, READBACK, CPU-visible CUSTOM): the backend's
+ *    persistent Map pointer, i.e. exactly what Map returns (the driver owns
+ *    that mapping, so it is never title memory);
+ *  - other buffers: a PAGE_NOACCESS reservation of the buffer's size, held
+ *    until the buffer is destroyed (nothing else can be mapped there).
+ * Buffers placed at a title VA (CreatePlacedResourceX) return that VA.
+ * Every title VA that reaches the shim therefore has one meaning; a genuine
+ * title VA numerically inside some backend buffer's device range is still
+ * title memory (it is not in the range map, so the miss import applies).
+ * The shim's own calls (and the backend's) keep the device address. */
+static const GUID title_va_id = {0x3c7b9e41, 0x5d2a, 0x4f8e, {0x9b, 0x07, 0x61, 0xa4, 0xe2, 0x3f, 0x8c, 0x15}};
+static const GUID title_va_token_id = {0x3c7b9e42, 0x5d2a, 0x4f8e, {0x9b, 0x07, 0x61, 0xa4, 0xe2, 0x3f, 0x8c, 0x15}};
+static SRWLOCK title_va_lock = SRWLOCK_INIT;
+static volatile LONG title_vas[2]; /* live: mapped, reserved */
+
+static void image_range(const void *addr, uintptr_t *lo, uintptr_t *hi) {
+    HMODULE m = NULL;
+    *lo = *hi = 0;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)addr, &m) || !m)
+        return;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)m;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const uint8_t *)m + dos->e_lfanew);
+    *lo = (uintptr_t)m;
+    *hi = *lo + nt->OptionalHeader.SizeOfImage;
+}
+/* Calls from this DLL or from the backend module that owns the hooked vtable. */
+static int backend_caller(const void *ret, LONG hook) {
+    static uintptr_t self_lo, self_hi, be_lo[ARRAYSIZE(texture_hooks)], be_hi[ARRAYSIZE(texture_hooks)];
+    if (!self_hi) image_range((const void *)backend_caller, &self_lo, &self_hi);
+    uintptr_t r = (uintptr_t)ret;
+    if (r >= self_lo && r < self_hi) return 1;
+    if (hook < 0 || hook >= (LONG)ARRAYSIZE(texture_hooks)) return 0;
+    if (!be_hi[hook]) image_range((const void *)texture_hooks[hook].gpu_va, &be_lo[hook], &be_hi[hook]);
+    return r >= be_lo[hook] && r < be_hi[hook];
+}
+
+typedef struct { IUnknownVtbl *vt; LONG refs; uint64_t va; int reserved; } title_va_token;
+static HRESULT WINAPI tv_qi(IUnknown *u, REFIID iid, void **out) {
+    if (IsEqualGUID(iid, &IID_IUnknown)) { *out = u; u->lpVtbl->AddRef(u); return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI tv_addref(IUnknown *u) { return InterlockedIncrement(&((title_va_token *)u)->refs); }
+/* The backend releases the token when the buffer is destroyed: drop its range
+ * before the address can be reused (by the driver or, for reservations, by
+ * anyone). */
+static ULONG WINAPI tv_release(IUnknown *u) {
+    title_va_token *t = (title_va_token *)u;
+    LONG r = InterlockedDecrement(&t->refs);
+    if (r) return r;
+    AcquireSRWLockExclusive(&lock);
+    for (unsigned j = 0; j < nranges; ++j)
+        if (ranges[j].va == t->va && ranges[j].buffer) {
+            --nranges;
+            memmove(ranges + j, ranges + j + 1, (nranges - j) * sizeof(*ranges));
+            update_buffer_ends(j);
+            break;
+        }
+    ReleaseSRWLockExclusive(&lock);
+    if (t->reserved) VirtualFree((void *)(uintptr_t)t->va, 0, MEM_RELEASE);
+    InterlockedDecrement(&title_vas[t->reserved]);
+    HeapFree(GetProcessHeap(), 0, t);
+    return 0;
+}
+static IUnknownVtbl tv_vtbl = {tv_qi, tv_addref, tv_release};
+
+static uint64_t stored_title_va(void *res) {
+    uint64_t va = 0;
+    UINT n = sizeof va;
+    if (FAILED(ID3D12Resource_GetPrivateData((ID3D12Resource *)res, &title_va_id, &n, &va)) || n != sizeof va) return 0;
+    return va;
+}
+
+static uint64_t title_buffer_va(void *res, LONG hook, uint64_t backend) {
+    uint64_t va = stored_title_va(res);
+    if (va) {
+        static volatile LONG calls;
+        LONG k = InterlockedIncrement(&calls);
+        if (k <= 8 || vs_should_log(k))
+            vs_log("d3d12_xs: title GetGPUVirtualAddress of buffer %p -> %#llx (device %#llx) #%ld", res,
+                   (unsigned long long)va, (unsigned long long)backend, (long)k);
+        return va;
+    }
+    AcquireSRWLockExclusive(&title_va_lock);
+    va = stored_title_va(res);
+    if (va) goto done;
+    va = backend;
+    D3D12_RESOURCE_DESC d;
+    void **vt = *(void ***)res;
+    void *fn = abi_original(vt, 10);
+    ((D3D12_RESOURCE_DESC * (WINAPI *)(void *, D3D12_RESOURCE_DESC *))(fn ? fn : vt[10]))(res, &d);
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !d.Width) goto done;
+    D3D12_HEAP_PROPERTIES hp;
+    D3D12_HEAP_FLAGS hf;
+    int cpu = SUCCEEDED(ID3D12Resource_GetHeapProperties((ID3D12Resource *)res, &hp, &hf)) &&
+              (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_READBACK ||
+               (hp.Type == D3D12_HEAP_TYPE_CUSTOM && hp.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE &&
+                hp.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_UNKNOWN));
+    void *p = NULL;
+    const D3D12_RANGE none = {0, 0};
+    if (cpu && FAILED(texture_hooks[hook].map(res, 0, &none, &p))) p = NULL;
+    int reserved = !p;
+    if (reserved) p = VirtualAlloc(NULL, (SIZE_T)((d.Width + 0xffff) & ~(uint64_t)0xffff), MEM_RESERVE, PAGE_NOACCESS);
+    title_va_token *t = p ? HeapAlloc(GetProcessHeap(), 0, sizeof *t) : NULL;
+    if (!t) {
+        if (p && reserved) VirtualFree(p, 0, MEM_RELEASE);
+        static volatile LONG fails;
+        LONG k = InterlockedIncrement(&fails);
+        if (vs_should_log(k))
+            vs_log("d3d12_xs: no title-space GPU VA for buffer %p (%#llx B): the title gets device address %#llx #%ld",
+                   res, (unsigned long long)d.Width, (unsigned long long)backend, (long)k);
+        goto done;
+    }
+    AcquireSRWLockExclusive(&lock);
+    int added = add_range((uint64_t)(uintptr_t)p, d.Width, backend, (ID3D12Resource *)res, 1);
+    ReleaseSRWLockExclusive(&lock);
+    if (!added) {
+        HeapFree(GetProcessHeap(), 0, t);
+        if (reserved) VirtualFree(p, 0, MEM_RELEASE);
+        vs_log("d3d12_xs: range map full: buffer %p keeps device address %#llx", res, (unsigned long long)backend);
+        goto done;
+    }
+    va = (uint64_t)(uintptr_t)p;
+    *t = (title_va_token){&tv_vtbl, 1, va, reserved};
+    InterlockedIncrement(&title_vas[reserved]);
+    ID3D12Resource_SetPrivateData((ID3D12Resource *)res, &title_va_id, sizeof va, &va);
+    ((ID3D12Object *)res)->lpVtbl->SetPrivateDataInterface((ID3D12Object *)res, &title_va_token_id, (const IUnknown *)t);
+    tv_release((IUnknown *)t); /* the buffer holds it now */
+    static volatile LONG made;
+    LONG k = InterlockedIncrement(&made);
+    if (k <= 8 || vs_should_log(k))
+        vs_log("d3d12_xs: buffer %p (%#llx B, heap type %d) title GPU VA %#llx (%s) -> device %#llx #%ld [live %ld mapped, "
+               "%ld reserved]", res, (unsigned long long)d.Width, cpu ? (int)hp.Type : 0, (unsigned long long)va,
+               reserved ? "reserved" : "= Map pointer", (unsigned long long)backend, (long)k, (long)title_vas[0],
+               (long)title_vas[1]);
+done:
+    ReleaseSRWLockExclusive(&title_va_lock);
+    return va;
+}
+
+/* Diagnostics: a CPU pointer to `n` bytes at title VA `va`. A backend
+ * buffer's title VA reads through the backend mapping (the Map pointer of a
+ * CPU-visible buffer is a host mapping Wine's VirtualQuery does not report);
+ * other title VAs read as is when committed. NULL when not CPU-readable. */
+const void *mem_cpu_view(uint64_t va, size_t n) {
+    AcquireSRWLockShared(&lock);
+    const range_ent *r = buffer_range_for(va, n);
+    ID3D12Resource *res = r ? r->res : NULL;
+    uint64_t base = r ? r->va : 0;
+    ReleaseSRWLockShared(&lock);
+    if (res && stored_title_va(res) == base) {
+        LONG i = texture_hook_index(res);
+        void *p = NULL;
+        const D3D12_RANGE none = {0, 0};
+        if (i >= 0 && SUCCEEDED(texture_hooks[i].map(res, 0, &none, &p)) && p) return (uint8_t *)p + (va - base);
+        return NULL;
+    }
+    MEMORY_BASIC_INFORMATION mbi;
+    for (const uint8_t *a = (const uint8_t *)(uintptr_t)va, *end = a + n; a < end;
+         a = (const uint8_t *)mbi.BaseAddress + mbi.RegionSize)
+        if (!VirtualQuery(a, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+            return NULL;
+    return (const void *)(uintptr_t)va;
+}
+
 static volatile LONG materialized_views; /* VA-only SRV textures created by mem_materialize_texture */
 
 /* Device +0x428 (slot 133). */
@@ -743,6 +947,8 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
         if (SUCCEEDED(hr)) {
             uint64_t gpu = ID3D12Resource_GetGPUVirtualAddress(res) + delta;
             add_range(va, width, gpu, res, 1);
+            /* GetGPUVirtualAddress returns the title VA, as on Xbox. */
+            if (hook_resource_vtbl(res) >= 0) ID3D12Resource_SetPrivateData(res, &title_va_id, sizeof va, &va);
             if (h->chunk) verify_alias(res, delta, (const uint8_t *)(uintptr_t)va, width, "chunk placed buffer");
             if (delta) {
                 LONG i = InterlockedIncrement(&ndeltas) - 1;
@@ -1177,6 +1383,7 @@ void mem_ledger_committed(void *obj_or_null, const D3D12_HEAP_PROPERTIES *hp, vo
     int kind = hp && (hp->Type == D3D12_HEAP_TYPE_UPLOAD || hp->Type == D3D12_HEAP_TYPE_READBACK ||
                       hp->Type == D3D12_HEAP_TYPE_CUSTOM) ? MEM_TITLE_HOST : MEM_TITLE_COMMITTED;
     mem_ledger_add(res, kind, mem_resource_bytes(mem_device, res));
+    hook_resource_vtbl(res); /* its GetGPUVirtualAddress is a title-space VA */
     ID3D12Resource_Release(res);
 }
 /* Device-local demand: VRAM in use plus device allocations the driver placed
@@ -1283,4 +1490,11 @@ uint64_t mem_buffer_delta(void *res, uint64_t *width) {
     for (LONG i = n - 1; i >= 0; i--)
         if (deltas[i].res == res) { if (width) *width = deltas[i].width; return deltas[i].delta; }
     return 0;
+}
+
+/* Diagnostics/tests: the backend device address of a buffer (what the title's
+ * GetGPUVirtualAddress returned before title-space VAs). */
+__declspec(dllexport) uint64_t WINAPI VispotD3D12DeviceAddress(void *res) {
+    LONG i = res ? texture_hook_index(res) : -1;
+    return i >= 0 ? texture_hooks[i].gpu_va(res) : res ? ID3D12Resource_GetGPUVirtualAddress((ID3D12Resource *)res) : 0;
 }

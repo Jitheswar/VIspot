@@ -2007,12 +2007,12 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
                 const vr2_binding *b = &p->b[i];
                 if (b->kind != VR2_BIND_ROOT_CBV && b->kind != VR2_BIND_ROOT_VSHARP) continue;
                 uint64_t t = s->cbv_title[b->root_param];
-                const uint32_t *c = raw_readable((const void *)(uintptr_t)t, 128) ? (const uint32_t *)(uintptr_t)t : NULL;
+                const uint32_t *c = mem_cpu_view(t, 128); /* backend mapping of a ring */
                 vs_log("d3d12_xs: CB peek PSO %016llx (%ux%ux%u) root %u title %#llx -> %#llx: %s", (unsigned long long)p->code_id,
                        x, y, z, b->root_param, (unsigned long long)t, (unsigned long long)s->cbv[b->root_param],
                        c ? "" : "unreadable");
                 if (c) {
-                    HANDLE th = CreateThread(NULL, 0, cb_peek_later, (void *)(uintptr_t)t, 0, NULL);
+                    HANDLE th = CreateThread(NULL, 0, cb_peek_later, (void *)c, 0, NULL);
                     if (th) CloseHandle(th);
                 }
                 for (int r = 0; c && r < 32; r += 8)

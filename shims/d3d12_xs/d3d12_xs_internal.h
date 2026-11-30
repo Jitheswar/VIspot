@@ -32,6 +32,7 @@ void cpuw_submit(void *backend_queue, UINT n, void *const *lists);
 void mem_init(void *real_device);
 uint64_t mem_translate_va(uint64_t va);
 uint64_t mem_translate_vertex_va(uint64_t va, UINT size);
+const void *mem_cpu_view(uint64_t va, size_t n); /* diagnostics: title VA -> CPU bytes, or NULL */
 uint64_t mem_buffer_delta(void *res, uint64_t *width);
 #ifdef __d3d12_h__
 #include "../xg_xs/xg_xs.h"

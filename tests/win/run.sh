@@ -42,6 +42,8 @@ run d3d12_residency_gate 'PASS d3d12 residency gate' env VISPOT_TEX_RECHECK_EVER
 run d3d12_reclaim 'PASS d3d12 reclaim' env VISPOT_TEX_RECLAIM=1 VISPOT_TEX_SCAN_PERIOD=1 VISPOT_TEX_RECLAIM_QUIET=4 \
   $R "$t/d3d12_reclaim.exe"
 run d3d12_import_placement 'PASS d3d12 import placement' $R "$t/d3d12_import_placement.exe"
+# Backend buffer device address colliding with committed title memory (FSR ring, story-loading section 10).
+run d3d12_backend_va 'PASS d3d12 backend VA' $R "$t/d3d12_backend_va.exe"
 run xcrdapi_pages 'PASS XCRDAPI destination pages' $R "$t/xcrdapi_pages.exe"
 run xapu_opus 'PASS xapu opus' $R "$t/xapu_opus.exe"
 run d3d12_frame_events 'PASS D3D12.X frame events' $R "$t/d3d12_present.exe" --timing-only
