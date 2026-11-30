@@ -628,3 +628,150 @@ allocation; the title aborts buffer creation on a 0 allocation).
   (`mapped_at`), with caller and VA. Log in `alloc_page` when a zeroed page is still mapped.
 - **xcrdapi:** at execution, re-read the request's page list and log any frame that differs from
   the captured one, or that is no longer allocated (`page_valid`).
+
+### 11.1 Crash 2 again with page reuse ruled out: what really gates the no-slot index (2026-11-30, static analysis)
+
+New run `.cache/logs/q-all8.log`: xmem never reuses a mapped page (no such frees were logged).
+The crash was `AV read 0x81b561348 at 0x144DBD74D`, about 4 min after boot, with
+`rax=0x4e0d360 rbx=0 rcx=0xf6b rsi=0 rdi=0xffffffff r9=0x11c`. It ran on thread 0168, which created
+the D3D12 device and runs the render loop.
+
+Sources: REA/Ghidra decompilation and small `scripts/dis.sh` windows. Writers were found by
+streaming `llvm-objdump` of `.text` through `grep` for `0x1220c(`, `0x12300(`, `0x12190(` and
+`0x12194(`; nothing was stored. The game was not run.
+
+**Correction to §11 crash 2: the per-pass flag is not the anomaly.**
+
+- `ctx+0x1220c == 1` is the default state of every context, including the main one:
+  - The base constructor `0x141b4d880` → `0x141b4d8f0` stores `1` at `0x141b4d910`.
+  - The main context is built by the same chain: `0x145cabc90` → `0x145861bc0` → `0x141b4d880`.
+- **Writers of `ctx+0x1220c`:**
+  1. The base constructor (`1`).
+  2. Two virtual setters, `this->ctx->flag = dl`, at slot 9 of the per-context
+     state-tracking interfaces:
+     - `0x142492270`, vtable `0x1461ecfc0`, context type 0.
+     - `0x1455acf30`, vtable `0x1461ed2c0`, context types 1 and 2.
+     - `0x144e6b090` creates these interfaces lazily per tracking index and stores them in
+       `0x1475e7ec0[idx]`. Their callers are indirect and were not resolved.
+  3. About 14 render-pass functions that clear the flag on the thread's current context (TLS `+0x12a8`)
+     around one call and then store `1` again (not a save/restore). Examples: `0x1401028ab`/`0x1401028e0`,
+     `0x1401239cd`/`0x1401239f3`, `0x1404d58f6`/`0x1404d5926`, `0x1415b594a`/`0x1415b59e3`, the
+     `0x14356b702`…`0x143597c88` family, and `0x1415cceb4`/`0x1415cd674`(`bpl`)/`0x1415cd8c9`.
+- **Readers:** about 60 `cmpb $1, 0x1220c(ctx)` sites. Each one gates a call to the "first touch in
+  this epoch" recorder `0x144dbd700` (66 call sites).
+- So the flag means "record state-tracking first touches on this context". It is 1 on the main
+  context almost all the time, on the console too. **Confidence: high.**
+
+**Writers of `ctx+0x12300` (pending-list slot):**
+
+- The only writer is `0x14583648d` in `0x145836440`. It takes a slot from the 5-bit mask
+  `0x1475ddb7c`, or stores `-1` when the no-slot flag is passed.
+- The main context is built with the no-slot flag (`0x14247b249`: `0x141b4d9f0(ctx, 1)`) and is
+  published as `DAT_1475defe8` (`0x145eb2550`, called at `0x14247b4bc`).
+- The five slots belong to the five "Subrender:%02u" worker contexts that `0x1443c38a0` creates.
+- `0x142483ab0` releases a slot. `0x144dbd700` and `0x144dbe4d8` read it.
+- There is no other store (the other `0x12300` hits are this-adjust thunks of a sub-object).
+  **Confidence: high.**
+
+**What actually decides whether the main context reaches `0x144dbd700`:**
+
+- Every context has a tracking index `ctx+0x12190` and an epoch `ctx+0x12194`.
+  - The index is allocated from the 16-bit mask `0x1475e7eb8` at `0x145eb21b0`, with at most 12
+    live columns (`0x1475e7ec0[12]`). It is released at `0x1424751c0`, which sets `0x80808080`.
+  - Each per-resource tracking entry (`[0x14a943ac0][id-1]`) has:
+    - `+0x00`: 5 per-slot pending-node pointers.
+    - `+0x50`: 12 per-index epochs.
+    - `+0x80`: the subresource count.
+    - `+0x84`: one `[state, stamp]` column per tracking index.
+- **Epoch writers:**
+  - `0x14247b4b2` sets the main context's epoch to 0.
+  - The subrender job `0x1443c4370` increments its own graphics context's epoch at `0x1443c4466`.
+  - `0x144e89c50` increments the epoch of that job's compute context.
+  - Nothing increments the main context's epoch, so **the main epoch is always 0**.
+- **The crash path** (backtrace `0x1443c3d6e` → `0x1402a438e` → `0x142474fb9` → `0x144e3b11f` →
+  `0x144dbd6f6` → `0x144dbde22` → `0x144dbe2e9` → `0x144dbfe22`):
+  1. The render loop finished a subrender job. It waited on that job's event with
+     `WaitForSingleObject` (`0x1401784d0`).
+  2. It merges the job's pending list on the main context with `0x1402a42d0` → `0x142474f80`.
+  3. One pending resource's current state in the main column is `0x1c` (aliased out). Activating
+     it makes `0x144dbf3c0` walk the resource's alias list (`res+0x30`, type-2 nodes) and deactivate
+     each alias.
+  4. For an alias whose stamp in the context's column differs from the context's epoch, the title
+     records a first touch through `0x144dbd700`.
+  5. The crash is at the call `0x144dbfe1d`. That is the multi-subresource branch where some
+     subresources match and some do not.
+- **The invariant the title relies on:** the main context never records first touches, because
+  every stamp in the main column equals 0. Main-context code writes only epoch 0 (`0x144dbf3c0`
+  stamps, and `0x144da9960` → `0x144da9b00`, which uses the main context's index and epoch).
+- **So the anomaly is a non-zero stamp in the main context's column of an alias entry, not the flag.**
+  The fault registers agree: `esi` = main epoch = 0, and `ebx` = `entry+0x50[idx_main]` = 0.
+- **Consequence: crash 2 is not the zeroing event behind crashes 1 and 3.**
+  - Zeroed tracking memory gives stamp 0, which matches, and state 0, which is not `0x1c`. Neither
+    takes this path.
+  - Crash 2 needs non-zero data in a column the main context owns. **Confidence: high** for the
+    mechanism.
+
+The candidates, which the code cannot tell apart, are:
+
+- **(a) Tracking-index collision.** Another live context holds the main context's index. That needs
+  a free of the main index or a double allocation.
+- **(b) Column spill.** The context at `idx_main - 1` writes `[state, stamp]` for a subresource
+  index `>= count` (`+0x80`), which lands in the main column. This is possible only if main's index
+  is not 0.
+- **(c) Stale or foreign entry.** The alias's entry was reused for a resource with a different
+  subresource count, or overwritten.
+
+**Questions 2 and 3: do our shims or threading feed this predicate?**
+
+- **No D3D12.X return value is an input.**
+  - The slot, index, epoch, flag, alias list and stamps are all title CPU bookkeeping.
+  - The D3D12 calls on the path are void-style:
+    - `0x140036bc0` opens the main list.
+    - Barriers are recorded through the list vtable.
+    - `0x140060780` closes the list.
+  - Calls logged as unimplemented next to the crash cannot steer it, because each discards its
+    result:
+    - List slots 75 (`SetPixelShaderDepthForceZOrderX`, from `0x140032820`) and 142
+      (`OMSetSampleMaskX`, from `0x1400329e9`), on subrender thread 01f0.
+    - `ID3D12DeviceX[71]` from `0x14511f261`. It is a descriptor-writing device call whose result
+      is ignored. A skipped descriptor is a GPU-side issue, not this one.
+  - Not inputs either: fence values and `GetCompletedValue`, `WaitFrameEventX` / `PresentX` /
+    `SetFrameIntervalX`, and XMem calls.
+  - The only indirect influence is the alias list. Aliasing comes from the title's own placement
+    in its heaps, using resource sizes and alignments. Those come from XG / GetResourceAllocationInfo,
+    and xg_xs uses the official GDKX layouts. **Confidence: medium-high.**
+- **No cross-thread use of the main context.**
+  - The merge runs on the render thread that owns the main context, the same thread as usual.
+  - It switches TLS `+0x12a8` to `DAT_1475defe8` only inside `0x142474f80`.
+  - It runs only after `WaitForSingleObject` on the job's event, which is set at the end of the
+    worker loop `0x1443c4140`.
+  - Workers may keep recording later jobs during a merge. They write only their own slot and index
+    columns, so this is a race only if (a) or (b) holds.
+  - None of our calls sits between a job's completion and that event. Its creation (`0x1419ecd00`),
+    set and wait are kernel32/ntsync. **Confidence: medium-high.**
+
+**Recommended runtime change (diagnostic, not a title patch).** Extend `fault_report` in
+`shims/xmem/xmem.c`:
+
+1. Print all general-purpose registers (`rbp` and `r10`–`r15` are missing). At this site
+   `r14` = context, `r13` = tracking entry, `r15` = alias resource and `ebp` = tracking index.
+2. When `Rip == game+0x4dbd74d`, dump with `readable_qword` guards:
+   - Context: `+0xc`, `+0x12190`, `+0x12194`, `+0x1220c`, `+0x12295`, `+0x12300`.
+   - Entry: `+0x50`, the 12 epochs, `+0x80` count, and the `[state, stamp]` pairs of every
+     column, capped at a few hundred pairs.
+   - The alias resource: `+0x10`, `+0x12`, `+0x30`.
+   - The globals `0x1475e7eb8` (index mask) and `0x1475ddb7c` (slot mask).
+   - For each `0x1475e7ec0[i]` interface: its context (`[iface+8]`), and that context's
+     `+0x12190`, `+0x12194`, `+0x12295` and `+0x12300`.
+
+   One crash with this dump decides between (a), (b) and (c):
+   - (a): two live contexts share an index.
+   - (b): the non-zero main-column stamps equal the epoch of the context at `idx_main - 1`.
+   - (c): the stamps match no context's epoch.
+
+   The existing `VISPOT_FAULT_PEEK` can already read the globals, for example
+   `1475defe8>12190,1475e7eb8,1475ddb7c`. It cannot read the register-relative entry.
+
+No shim behaviour change is indicated by the static evidence. Do not try to recover from this fault
+in the vectored exception handler: skipping the record leaves the main list without the alias
+barrier.
