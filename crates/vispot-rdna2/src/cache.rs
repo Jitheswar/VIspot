@@ -24,7 +24,9 @@ use std::path::{Path, PathBuf};
 /// 3: per-invocation dispatch-loop bounds for compute and vertex/pixel
 /// (mesh keeps its dispatch-scaled bound).
 /// 4: compute bindless image indices clamped to `abi::BINDLESS_IMAGE_CAP`.
-pub const EMITTER_REVISION: u32 = 4;
+/// 5: dispatch-loop bounds 2^22 (compute) and 2^16 (vertex/pixel) trips per
+/// invocation (Xid 109: one workgroup or draw past ~4.3 s).
+pub const EMITTER_REVISION: u32 = 5;
 
 pub struct ShaderCache {
     dir: PathBuf,

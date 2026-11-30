@@ -133,10 +133,20 @@ const MESH_TRIP_BUDGET: u64 = 1 << 38;
 /// Vertex/pixel dispatch-loop bound per invocation. A vertex or pixel shader
 /// invocation that runs 2^22 basic blocks, times the invocations of even a
 /// small draw, is far past any GPU watchdog: the bound changes no result.
-const GFX_TRIP_MAX: u64 = 1 << 22;
-/// Compute dispatch-loop bound per invocation: 2^26 basic blocks is seconds
-/// of work for one invocation, past any GPU watchdog.
-const CS_TRIP_MAX: u64 = 1 << 26;
+/// Lowered from 2^22: a runaway loop per pixel across a full-screen draw
+/// held one draw past the ~4.3 s context-switch limit (Xid 109, run all11,
+/// draw b62ea1fb3b6cff9c). 2^16 blocks per invocation is far beyond any
+/// vertex or pixel shader that ends by itself.
+const GFX_TRIP_MAX: u64 = 1 << 16;
+/// Compute dispatch-loop bound per invocation. This driver switches GPU
+/// contexts only between workgroups, and one workgroup running past ~4.3 s
+/// while another context waits is exactly NVIDIA Xid 109 (CTX SWITCH TIMEOUT;
+/// measured with a spin probe, analysis/rdna2-translator.md section 14). At
+/// 2^26 a runaway FidelityFX workgroup fed zero constants ran 7.4 s (about
+/// 110 ns per trip). 2^22 trips is about 0.5 s there: far beyond any
+/// workgroup that ends by itself, so a runaway loop (garbage inputs) ends
+/// before the driver kills the context.
+const CS_TRIP_MAX: u64 = 1 << 22;
 const MESH_TRIP_MIN: u64 = 1 << 16;
 const MESH_TRIP_MAX: u64 = 1 << 30;
 
