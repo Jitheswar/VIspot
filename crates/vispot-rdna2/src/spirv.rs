@@ -123,7 +123,20 @@ const EXIT: u32 = u32::MAX;
 /// mesh program's loop without end (Xid 109), although the title data ends
 /// it within ~70 iterations; a per-invocation bound alone let a large
 /// dispatch run for minutes.
+///
+/// Compute and vertex/pixel programs use fixed per-invocation bounds
+/// ([`CS_TRIP_MAX`], [`GFX_TRIP_MAX`]): title compute programs hit the same
+/// endless loops on NVIDIA (Xid 109 at the first story cutscene, a different
+/// program each run; analysis/story-loading.md). The dispatch-scaled form
+/// (64-bit math) made NVVM fail on a large FidelityFX compute program.
 const MESH_TRIP_BUDGET: u64 = 1 << 38;
+/// Vertex/pixel dispatch-loop bound per invocation. A vertex or pixel shader
+/// invocation that runs 2^22 basic blocks, times the invocations of even a
+/// small draw, is far past any GPU watchdog: the bound changes no result.
+const GFX_TRIP_MAX: u64 = 1 << 22;
+/// Compute dispatch-loop bound per invocation: 2^26 basic blocks is seconds
+/// of work for one invocation, past any GPU watchdog.
+const CS_TRIP_MAX: u64 = 1 << 26;
 const MESH_TRIP_MIN: u64 = 1 << 16;
 const MESH_TRIP_MAX: u64 = 1 << 30;
 
@@ -5590,8 +5603,8 @@ fn emit_impl<'a>(
             .collect();
     }
     let pcvar = b.variable(t.ptr_fn_u32, None, StorageClass::Function, None);
-    // Mesh dispatch loops also count their iterations; see the loop exit.
-    let trips = mesh.then(|| b.variable(t.ptr_fn_u32, None, StorageClass::Function, None));
+    // Dispatch loops count their iterations; see the loop exit.
+    let trips = Some(b.variable(t.ptr_fn_u32, None, StorageClass::Function, None));
 
     let mut uses: HashMap<usize, Vec<ResourceUse>> = HashMap::new();
     for u in &fe.resources.uses {
@@ -5888,7 +5901,10 @@ fn emit_impl<'a>(
     let c0u = e.u(0);
     e.st(e.pc, c0u)?;
     let mut trip_limit = 0;
-    if let Some(t) = trips {
+    if let Some(t) = trips.filter(|_| bi_nwg == 0) {
+        e.st(t, c0u)?;
+        trip_limit = e.u(if graphics { GFX_TRIP_MAX } else { CS_TRIP_MAX } as u32);
+    } else if let Some(t) = trips {
         e.st(t, c0u)?;
         // MESH_TRIP_BUDGET / (groups in the dispatch), clamped (u64: the
         // group count can exceed 32 bits).
@@ -5964,7 +5980,7 @@ fn emit_impl<'a>(
         let p_now = e.ld(e.pc)?;
         let ex = e.u(EXIT);
         let go = e.bin(Op::INotEqual, p_now, ex)?;
-        // Mesh: the loop also ends at the dispatch-scaled bound (see
+        // The loop also ends at the dispatch-loop bound (see
         // MESH_TRIP_BUDGET; never reached by a program that completes
         // inside the GPU watchdog). It is part of the back-edge test, not a
         // separate return out of the loop.

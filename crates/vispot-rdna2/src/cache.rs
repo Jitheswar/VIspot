@@ -21,7 +21,9 @@ use std::path::{Path, PathBuf};
 /// phase barriers and dispatch-scaled loop bound.
 /// 2: code-image tables (`s_getpc_b64`), reachability decoding, GLOBAL
 /// memory, SDWA f16, permlane16 and the other title-compute ops.
-pub const EMITTER_REVISION: u32 = 2;
+/// 3: per-invocation dispatch-loop bounds for compute and vertex/pixel
+/// (mesh keeps its dispatch-scaled bound).
+pub const EMITTER_REVISION: u32 = 3;
 
 pub struct ShaderCache {
     dir: PathBuf,
