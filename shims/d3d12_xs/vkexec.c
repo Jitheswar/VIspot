@@ -959,8 +959,26 @@ void vkx_raw_trace_submit(void) {
         vs_log("d3d12_xs:   @%#x %08x %08x %08x %08x %08x %08x %08x %08x", k * SLOT, src[8 * k], src[8 * k + 1],
                src[8 * k + 2], src[8 * k + 3], src[8 * k + 4], src[8 * k + 5], src[8 * k + 6], src[8 * k + 7]);
 }
+/* Diagnostics: log each wrap of a per-heap descriptor ring with the time since
+ * the previous wrap. A wrap faster than the GPU's frame latency overwrites
+ * descriptors that in-flight work has not read yet. */
+static void ring_wrap_note(const char *which, void *h, uint32_t at, uint32_t slots) {
+    if (at % slots >= GFX_RAW_TABLE_SLOTS) return;
+    static volatile LONG64 last[2];
+    LARGE_INTEGER f, t;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t);
+    int k = which[0] == 'c';
+    LONG64 prev = InterlockedExchange64(&last[k], t.QuadPart);
+    static volatile LONG n;
+    LONG c = InterlockedIncrement(&n);
+    if (c <= 400)
+        vs_log("d3d12_xs: %s ring of heap %p wrapped (%u slots) %.1f ms after the previous wrap #%ld", which, h, slots,
+               prev ? (double)(t.QuadPart - prev) * 1000.0 / (double)f.QuadPart : -1.0, (long)c);
+}
 static uint64_t reserve_graphics_data(vkx_heap *h) {
     uint32_t at = (uint32_t)InterlockedAdd(&h->gfx_ring_next, GFX_RAW_TABLE_SLOTS) - GFX_RAW_TABLE_SLOTS;
+    ring_wrap_note("graphics", h, at, GFX_RING_SLOTS);
     return ((uint64_t)h->n + at % GFX_RING_SLOTS) * SLOT;
 }
 
@@ -1186,14 +1204,30 @@ static uint32_t cs_raw_image(vkx_heap *h, uint32_t id, const vview *v) {
  * VA `va` into the ring after the compute mirror slots, in compute-ABI form
  * (buffer views: V# with device address; images: {index, class}; raw V#
  * bases translated). Returns the mirror byte offset or UINT64_MAX. */
+/* A compute shader reads its raw table at any byte offset its code chooses
+ * (descriptor fetches past 256 bytes are common: 55ab169b915b1436 takes its
+ * loop counts from the V# at +0x180). Copy CS_RAW_TABLE_SLOTS slots, or the
+ * readable prefix of at least GFX_RAW_TABLE_SLOTS; a short copy left the tail
+ * reading stale ring data, i.e. garbage loop bounds and addresses: the GPU
+ * spun until NVRM reported Xid 109. */
+#define CS_RAW_TABLE_SLOTS 32u
+_Static_assert(CS_RING_SLOTS % CS_RAW_TABLE_SLOTS == 0, "compute raw table ring alignment");
 static uint64_t cs_raw_table(vkx_heap *h, uint64_t va) {
-    va = raw_cpu_of(va, GFX_RAW_TABLE_SLOTS * SLOT);
+    uint64_t title = va;
+    uint32_t nslots = CS_RAW_TABLE_SLOTS;
+    va = raw_cpu_of(title, nslots * SLOT);
+    while (!va && nslots > GFX_RAW_TABLE_SLOTS) {
+        nslots /= 2;
+        va = raw_cpu_of(title, nslots * SLOT);
+    }
     if (!va || va % 16 || !h->map) return UINT64_MAX;
     const uint32_t *src = (const uint32_t *)(uintptr_t)va;
-    uint32_t at = (uint32_t)InterlockedAdd(&h->ring_next, GFX_RAW_TABLE_SLOTS) - GFX_RAW_TABLE_SLOTS;
-    at %= CS_RING_SLOTS - GFX_RAW_TABLE_SLOTS;
+    uint32_t at = (uint32_t)InterlockedAdd(&h->ring_next, CS_RAW_TABLE_SLOTS) - CS_RAW_TABLE_SLOTS;
+    at %= CS_RING_SLOTS - CS_RAW_TABLE_SLOTS;
+    ring_wrap_note("compute", h, at, CS_RING_SLOTS - CS_RAW_TABLE_SLOTS);
     uint32_t *dst = (uint32_t *)(h->map + ((uint64_t)h->n + at) * SLOT);
-    for (uint32_t k = 0; k < GFX_RAW_TABLE_SLOTS; k++) {
+    if (nslots < CS_RAW_TABLE_SLOTS) memset(dst + 8 * nslots, 0, (CS_RAW_TABLE_SLOTS - nslots) * SLOT);
+    for (uint32_t k = 0; k < nslots; k++) {
         uint32_t w[8], id;
         memcpy(w, src + 8 * k, sizeof w);
         if (desc_rec_id(w, &id)) {
@@ -2002,10 +2036,43 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
         char v[24];
         DWORD n = GetEnvironmentVariableA("VISPOT_CB_PEEK", v, sizeof v);
         static volatile LONG peeks;
-        if (n && n < sizeof v && strtoull(v, NULL, 16) == p->code_id && InterlockedIncrement(&peeks) <= 16)
+        LONG pk = 0;
+        if (n && n < sizeof v && strtoull(v, NULL, 16) == p->code_id && (pk = InterlockedIncrement(&peeks)) <= 1000000)
             for (uint32_t i = 0; i < p->nb; i++) {
                 const vr2_binding *b = &p->b[i];
-                if (b->kind != VR2_BIND_ROOT_CBV && b->kind != VR2_BIND_ROOT_VSHARP) continue;
+                if (b->kind != VR2_BIND_ROOT_CBV && b->kind != VR2_BIND_ROOT_VSHARP) {
+                    /* Raw descriptor table in title memory: each 16-byte V#
+                     * (base, records) and the first dwords it points at. */
+                    uint64_t t = s->table[b->root_param];
+                    if (!t || heap_for(t)) continue;
+                    uint64_t tc = raw_cpu_of(t, 512);
+                    const uint32_t *d = tc ? (const uint32_t *)(uintptr_t)tc : NULL;
+                    if (pk > 4) { /* compact: V# at table +VISPOT_CB_PEEK_OFF (hex, default 0x180), dwords from +VISPOT_CB_PEEK_DW */
+                        char o[24];
+                        DWORD on = GetEnvironmentVariableA("VISPOT_CB_PEEK_OFF", o, sizeof o);
+                        uint32_t off = on && on < sizeof o ? (uint32_t)strtoul(o, NULL, 16) : 0x180;
+                        on = GetEnvironmentVariableA("VISPOT_CB_PEEK_DW", o, sizeof o);
+                        uint32_t dw = on && on < sizeof o ? (uint32_t)strtoul(o, NULL, 16) : 0;
+                        const uint32_t *vd = d && off + 16 <= 512 ? d + off / 4 : NULL;
+                        uint64_t base = vd ? vd[0] | ((uint64_t)(vd[1] & 0xffff) << 32) : 0;
+                        const uint32_t *c = base ? mem_cpu_view(base + dw * 4, 16) : NULL;
+                        vs_log("d3d12_xs: CB peek #%ld (%ux%ux%u) table %#llx +%#x base %#llx records %#x +%#x: %08x %08x %08x %08x",
+                               (long)pk, x, y, z, (unsigned long long)t, off, (unsigned long long)base, vd ? vd[2] : 0, dw * 4,
+                               c ? c[0] : 0xdeadbeef, c ? c[1] : 0, c ? c[2] : 0, c ? c[3] : 0);
+                        continue;
+                    }
+                    vs_log("d3d12_xs: CB peek PSO %016llx (%ux%ux%u) root %u raw table %#llx%s", (unsigned long long)p->code_id,
+                           x, y, z, b->root_param, (unsigned long long)t, d ? "" : " unreadable");
+                    for (int k = 0; d && k < 32; k++) {
+                        uint64_t base = d[k * 4] | ((uint64_t)(d[k * 4 + 1] & 0xffff) << 32);
+                        if (!base) continue;
+                        const uint32_t *c = mem_cpu_view(base, 32);
+                        vs_log("d3d12_xs:   V# +%#05x base %#llx -> %#llx records %#x w3 %08x: %08x %08x %08x %08x %08x %08x", k * 16,
+                               (unsigned long long)base, (unsigned long long)mem_translate_va(base), d[k * 4 + 2], d[k * 4 + 3],
+                               c ? c[0] : 0xdeadbeef, c ? c[1] : 0, c ? c[2] : 0, c ? c[3] : 0, c ? c[4] : 0, c ? c[5] : 0);
+                    }
+                    continue;
+                }
                 uint64_t t = s->cbv_title[b->root_param];
                 const uint32_t *c = mem_cpu_view(t, 128); /* backend mapping of a ring */
                 vs_log("d3d12_xs: CB peek PSO %016llx (%ux%ux%u) root %u title %#llx -> %#llx: %s", (unsigned long long)p->code_id,

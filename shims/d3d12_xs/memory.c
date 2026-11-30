@@ -510,8 +510,24 @@ uint64_t mem_translate_va(uint64_t va) {
     if (gpu != va || !va || !mem_device) return gpu;
     MEMORY_BASIC_INFORMATION mbi;
     if (!VirtualQuery((const void *)(uintptr_t)va, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
-        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
-        return gpu; /* not CPU memory: a backend GPU VA */
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+        /* Not CPU memory: expected to be a backend GPU VA. Diagnostics: log
+         * each new 64 KiB page passed through, so a stale or garbage address
+         * reaching the GPU (a stall: Xid 109) is visible. */
+        static volatile LONG64 seen[256];
+        static volatile LONG n;
+        uint64_t key = va >> 16;
+        int known = 0;
+        for (int i = 0; i < 256 && !known; i++) known = (uint64_t)seen[i] == key;
+        if (!known) {
+            LONG k = InterlockedIncrement(&n);
+            seen[(k - 1) & 255] = (LONG64)key;
+            if (k <= 512)
+                vs_log("d3d12_xs: passthrough va %#llx (state %#lx protect %#lx) caller %p #%ld", (unsigned long long)va,
+                       (unsigned long)mbi.State, (unsigned long)mbi.Protect, __builtin_return_address(0), (long)k);
+        }
+        return gpu;
+    }
     uint64_t base;
     ID3D12Resource *res = implicit_buffer(mem_device, va, 1, &base);
     if (res) return ID3D12Resource_GetGPUVirtualAddress(res) + (va - base);
