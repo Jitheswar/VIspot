@@ -3,7 +3,7 @@
  * Runs native RDNA2 (ACCC/FSPX) compute shaders translated by vispot-rdna2
  * (vispot_rdna2.dll, C ABI in crates/vispot-rdna2-capi) inside vkd3d-proton
  * command lists, through vkd3d-proton's DXVK interop interfaces. Binding
- * contract: crates/vispot-rdna2/src/abi.rs (TRANSLATOR_ABI 1). Design and
+ * contract: crates/vispot-rdna2/src/abi.rs (TRANSLATOR_ABI 4). Design and
  * state interplay: analysis/rdna2-translator.md ("In-title execution").
  */
 #ifndef D3D12_XS_VKEXEC_H
@@ -27,7 +27,7 @@ int vkx_graphics_has_hybrid(void *list);
 void vkx_graphics_reset(void *list);
 int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real);
 void vkx_graphics_end(void *list, ID3D12GraphicsCommandList *real);
-/* View `id` created: kind 0 CBV, 1 SRV, 2 UAV; (a, b, c) as desc_create_* got them. */
+/* View `id` created: kind 0 CBV, 1 SRV, 2 UAV, 3 sampler; (a, b, c) as desc_create_* got them. */
 void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const void *c);
 /* Shadow slot `index` of `h` now holds view `id`. */
 void vkx_heap_slot(vkx_heap *h, uint32_t index, uint32_t id);

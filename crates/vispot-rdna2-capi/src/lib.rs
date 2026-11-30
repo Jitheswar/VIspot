@@ -29,6 +29,10 @@
 //! uint32_t vr2_stage(const vr2_module *);     /* 0 compute, 1 vertex, 2 fragment, 3 mesh */
 //! int vr2_io(const vr2_module *, uint32_t i, vr2_io *); /* interface variables */
 //! ```
+//! Compute modules (ABI 4) may also carry `VR2_BIND_SAMPLER_TABLE` (a `0x301`
+//! sampler table: the host writes `slot * 16`, a sampler-window offset) and
+//! `VR2_BIND_SAMPLER_HEAP` (the bindless sampler heap the code reads with no
+//! binding record: the host writes 0); see `abi.rs`.
 //! Graphics binding records use the same `vr2_binding` with the extra kinds
 //! `VR2_BIND_CBV_TABLE` (CBV in a descriptor table) and `VR2_BIND_ROOT_VSHARP`
 //! (root CBV/SRV whose 4-dword V# the host writes into user SGPRs).
@@ -56,6 +60,10 @@ pub const VR2_BIND_OTHER: u32 = 4;
 pub const VR2_BIND_CBV_TABLE: u32 = 5;
 pub const VR2_BIND_ROOT_VSHARP: u32 = 6;
 pub const VR2_BIND_SAMPLER_TABLE: u32 = 7;
+/// Compute (ABI 4): a user SGPR the code uses as the base of S# fetches with
+/// no binding record (the title's bindless sampler heap, `s11` in title CS).
+/// The host writes 0 (the sampler window base); `root_param` is `u32::MAX`.
+pub const VR2_BIND_SAMPLER_HEAP: u32 = 8;
 
 /// One graphics interface variable (`spirv::IoVar`).
 #[repr(C)]
@@ -346,7 +354,23 @@ fn finish(
             e
         }
     };
-    let bindings: Vec<Vr2Binding> = fe.accc.bindings.hw().map(binding_of).collect();
+    let mut bindings: Vec<Vr2Binding> = fe.accc.bindings.hw().map(binding_of).collect();
+    // ABI 4: sampler tables read without a binding record (the emitter has
+    // already rejected a table shared with resources).
+    for sgpr in fe.resources.sampler_tables().unwrap_or_default() {
+        let sgpr = sgpr as u32;
+        if !bindings
+            .iter()
+            .any(|b| b.kind == VR2_BIND_SAMPLER_TABLE && b.user_sgpr == sgpr)
+        {
+            bindings.push(Vr2Binding {
+                kind: VR2_BIND_SAMPLER_HEAP,
+                user_sgpr: sgpr,
+                root_param: u32::MAX,
+                ..Default::default()
+            });
+        }
+    }
     if let Some(b) = bindings.iter().find(|b| b.kind == VR2_BIND_OTHER) {
         return Err((
             VR2_UNSUPPORTED,

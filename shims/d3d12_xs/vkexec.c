@@ -33,10 +33,15 @@
 #define MAX_BINDINGS 32u
 
 /* ---- vispot_rdna2.dll C ABI (crates/vispot-rdna2-capi) ------------------ */
-#define VR2_ABI 3u
+#define VR2_ABI 4u
+/* abi.rs ABI 4: push constants, compute sampler heap (set 2), sampler window. */
+#define PC_BYTES 96u
+#define PC_WORDS (PC_BYTES / 4)
+#define SAMPLER_SLOT 16u
+#define SAMPLER_HEAP_SLOTS 2048u
 enum { VR2_OK = 0, VR2_NOT_ACCC = 1, VR2_PARSE_ERROR = 2, VR2_UNSUPPORTED = 3 };
 enum { VR2_BIND_SRV_TABLE, VR2_BIND_UAV_TABLE, VR2_BIND_ROOT_CBV, VR2_BIND_STATIC_SAMPLER, VR2_BIND_OTHER,
-       VR2_BIND_CBV_TABLE, VR2_BIND_ROOT_VSHARP, VR2_BIND_SAMPLER_TABLE };
+       VR2_BIND_CBV_TABLE, VR2_BIND_ROOT_VSHARP, VR2_BIND_SAMPLER_TABLE, VR2_BIND_SAMPLER_HEAP };
 typedef struct vr2_module vr2_module;
 typedef struct {
     uint32_t local_size[3], subgroup_size, wave_size, lanes_per_invocation, lds_bytes, user_sgprs, nbindings,
@@ -94,6 +99,11 @@ static struct {
     UINT inc;
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
+    /* abi.rs ABI 4: sampler heap set 2 (sdsl), an empty set 1 and
+     * {dsl, empty, sdsl} for pipelines without static samplers. */
+    VkDescriptorSetLayout sdsl, empty_dsl;
+    VkPipelineLayout layout_sh;
+    VkSampler default_sampler;
     VkPipelineCache pcache;
     char cache_dir[1024];
     vkx_heap *null_heap;
@@ -108,6 +118,7 @@ typedef struct {
     VkImageView view[3];         /* abi.rs bindings 0 sampled, 1 storage, 2 storage r32ui */
     VkImageLayout layout[3];
     uint32_t image_class, image, structured_stride;
+    VkSampler sampler; /* sampler views (compute sampler heap, ABI 4) */
 } vview;
 #define VCHUNK 65536u
 static vview *vchunk[65536];
@@ -476,12 +487,45 @@ void vkx_init(void *real_device) {
                                            .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
                                            .bindingCount = 3,
                                            .pBindings = b};
-    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 80 /* abi.rs PC_SIZE */};
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, PC_BYTES /* abi.rs PC_SIZE */};
     VkResult r = g.vkCreateDescriptorSetLayout(g.vk, &dci, NULL, &g.dsl);
     if (r == VK_SUCCESS) {
         VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                           .pSetLayouts = &g.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
         r = g.vkCreatePipelineLayout(g.vk, &pli, NULL, &g.layout);
+    }
+    if (r == VK_SUCCESS) {
+        /* abi.rs ABI 4: set 2 = sampler[SAMPLER_HEAP_SLOTS] of the bound sampler
+         * heap. Not fatal: without it only sampler-heap pipelines are rejected. */
+        VkResult r = VK_SUCCESS;
+        VkDescriptorSetLayoutBinding sb = {0, VK_DESCRIPTOR_TYPE_SAMPLER, SAMPLER_HEAP_SLOTS, VK_SHADER_STAGE_COMPUTE_BIT,
+                                           NULL};
+        VkDescriptorBindingFlags sf = img;
+        VkDescriptorSetLayoutBindingFlagsCreateInfo sfi = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, .bindingCount = 1,
+            .pBindingFlags = &sf};
+        VkDescriptorSetLayoutCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                               .pNext = &sfi,
+                                               .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+                                               .bindingCount = 1, .pBindings = &sb};
+        VkDescriptorSetLayoutCreateInfo eci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        r = g.vkCreateDescriptorSetLayout(g.vk, &sci, NULL, &g.sdsl);
+        if (r == VK_SUCCESS) r = g.vkCreateDescriptorSetLayout(g.vk, &eci, NULL, &g.empty_dsl);
+        VkDescriptorSetLayout sets[3] = {g.dsl, g.empty_dsl, g.sdsl};
+        VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 3,
+                                          .pSetLayouts = sets, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
+        if (r == VK_SUCCESS) r = g.vkCreatePipelineLayout(g.vk, &pli, NULL, &g.layout_sh);
+        VkSamplerCreateInfo dsi = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                                   .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                   .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                   .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                   .maxLod = VK_LOD_CLAMP_NONE};
+        if (r == VK_SUCCESS) r = g.vkCreateSampler(g.vk, &dsi, NULL, &g.default_sampler);
+        if (r != VK_SUCCESS) {
+            vs_log("d3d12_xs: RDNA2 executor: sampler heap layout unavailable (%d); sampler-heap shaders stay placeholders", r);
+            g.layout_sh = VK_NULL_HANDLE;
+            g.sdsl = VK_NULL_HANDLE;
+        }
     }
     VkPipelineCacheCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     /* Persistent pipeline cache: the title creates FidelityFX's translated
@@ -704,11 +748,78 @@ static int default_image(vview *v, ID3D12Resource *res, int storage) {
     return 1;
 }
 
+/* VkSampler for a D3D12 sampler view (compute sampler heap, abi.rs ABI 4),
+ * shared by identical descs (drivers cap live samplers; a D3D12 sampler heap
+ * holds at most 2048). NULL when the cache is full: the slot keeps the
+ * default sampler. */
+static VkSamplerAddressMode d3d_address(D3D12_TEXTURE_ADDRESS_MODE m) {
+    switch (m) {
+    case D3D12_TEXTURE_ADDRESS_MODE_MIRROR: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+    case D3D12_TEXTURE_ADDRESS_MODE_CLAMP: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    case D3D12_TEXTURE_ADDRESS_MODE_BORDER: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    case D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE: return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+    default: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    }
+}
+static VkSampler d3d12_sampler(const D3D12_SAMPLER_DESC *d) {
+    static struct { D3D12_SAMPLER_DESC d; VkSampler s; } cache[4096];
+    static uint32_t n;
+    static SRWLOCK lk = SRWLOCK_INIT;
+    if (!d) return VK_NULL_HANDLE;
+    VkSampler found = VK_NULL_HANDLE;
+    AcquireSRWLockExclusive(&lk);
+    for (uint32_t i = 0; i < n && !found; i++)
+        if (!memcmp(&cache[i].d, d, sizeof *d)) found = cache[i].s;
+    if (!found && n < sizeof cache / sizeof *cache) {
+        UINT f = (UINT)d->Filter, reduction = f >> 7 & 3, aniso = !!(f & 0x40);
+        const float *bc = d->BorderColor;
+        VkBorderColor border = bc[3] == 0.0f ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
+                               : bc[0] >= 0.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
+                                               : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+        VkSamplerReductionModeCreateInfo red = {.sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO,
+                                                .reductionMode = reduction == 2 ? VK_SAMPLER_REDUCTION_MODE_MIN
+                                                                                : VK_SAMPLER_REDUCTION_MODE_MAX};
+        float bias = d->MipLODBias < -15.99f ? -15.99f : d->MipLODBias > 15.99f ? 15.99f : d->MipLODBias;
+        VkSamplerCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .pNext = reduction >= 2 ? &red : NULL,
+            .magFilter = (aniso || (f >> 2 & 1)) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+            .minFilter = (aniso || (f >> 4 & 1)) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+            .mipmapMode = (aniso || (f & 1)) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU = d3d_address(d->AddressU),
+            .addressModeV = d3d_address(d->AddressV),
+            .addressModeW = d3d_address(d->AddressW),
+            .mipLodBias = bias,
+            .anisotropyEnable = aniso && d->MaxAnisotropy > 1,
+            .maxAnisotropy = (float)(d->MaxAnisotropy < 1 ? 1 : d->MaxAnisotropy > 16 ? 16 : d->MaxAnisotropy),
+            .compareEnable = reduction == 1 && d->ComparisonFunc >= D3D12_COMPARISON_FUNC_NEVER,
+            .compareOp = reduction == 1 && d->ComparisonFunc >= D3D12_COMPARISON_FUNC_NEVER
+                             ? (VkCompareOp)(d->ComparisonFunc - D3D12_COMPARISON_FUNC_NEVER)
+                             : VK_COMPARE_OP_NEVER,
+            .minLod = d->MinLOD < 0 ? 0 : d->MinLOD,
+            .maxLod = d->MaxLOD < d->MinLOD ? (d->MinLOD < 0 ? 0 : d->MinLOD) : d->MaxLOD,
+            .borderColor = border,
+        };
+        if (g.vkCreateSampler(g.vk, &ci, NULL, &found) == VK_SUCCESS) {
+            cache[n].d = *d;
+            cache[n++].s = found;
+        } else {
+            found = VK_NULL_HANDLE;
+        }
+    }
+    ReleaseSRWLockExclusive(&lk);
+    return found;
+}
+
 void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const void *c) {
     if (!g.ok) return;
     vview *v = view_get(id, 1);
     if (!v) return;
     memset(v, 0, sizeof *v);
+    if (kind == 3) { /* sampler: a = D3D12_SAMPLER_DESC */
+        v->sampler = d3d12_sampler(a);
+        return;
+    }
     ID3D12Resource *res = (ID3D12Resource *)a;
     if (kind == 0) { /* CBV: BufferLocation already translated to a backend VA */
         const D3D12_CONSTANT_BUFFER_VIEW_DESC *d = a;
@@ -839,6 +950,16 @@ static void write_slot(vkx_heap *h, uint32_t index, uint32_t id) {
     static const vview zero;
     const vview *v = id ? view_get(id, 0) : NULL;
     if (!v) v = &zero;
+    if (h->sampler) { /* abi.rs ABI 4: set 2 element = the slot's sampler (mirror words are static) */
+        if (index >= SAMPLER_HEAP_SLOTS) return;
+        VkDescriptorImageInfo ii = {v->sampler ? v->sampler : g.default_sampler, VK_NULL_HANDLE,
+                                    VK_IMAGE_LAYOUT_UNDEFINED};
+        VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = h->set, .dstBinding = 0,
+                                  .dstArrayElement = index, .descriptorCount = 1,
+                                  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &ii};
+        g.vkUpdateDescriptorSets(g.vk, 1, &w, 0, NULL);
+        return;
+    }
     memcpy(h->map + (uint64_t)index * SLOT, v->w, SLOT);
     if (v->image) { /* abi.rs ABI 3: image slots carry {slot index, class} */
         uint32_t *w = (uint32_t *)(h->map + (uint64_t)index * SLOT);
@@ -1247,9 +1368,63 @@ static uint64_t cs_raw_table(vkx_heap *h, uint64_t va) {
     }
     return ((uint64_t)h->n + at) * SLOT;
 }
+/* Compute sampler heap (abi.rs ABI 4): a 16 B/slot window whose dword 0 is
+ * the slot index (static), and a set-2 descriptor set holding each slot's
+ * VkSampler (the default sampler where the slot has none). Caller holds h->lk. */
+static void materialize_samplers(vkx_heap *h) {
+    uint32_t n = umin(h->n, SAMPLER_HEAP_SLOTS);
+    D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_UPLOAD};
+    D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = (UINT64)n * SAMPLER_SLOT,
+                              .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+                              .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    HRESULT hr = ID3D12Device_CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                      D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource,
+                                                      (void **)&h->mirror);
+    if (SUCCEEDED(hr)) hr = ID3D12Resource_Map(h->mirror, 0, NULL, (void **)&h->map);
+    if (SUCCEEDED(hr)) {
+        h->mirror_va = ID3D12Resource_GetGPUVirtualAddress(h->mirror);
+        if (!g.va_checked) g.va_checked = check_va_is_bda(h->mirror, h->mirror_va) ? 1 : -1;
+        if (g.va_checked < 0) hr = E_FAIL;
+    }
+    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_SAMPLER, SAMPLER_HEAP_SLOTS};
+    VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                     .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, .maxSets = 1,
+                                     .poolSizeCount = 1, .pPoolSizes = &ps};
+    VkResult r = SUCCEEDED(hr) && g.sdsl ? g.vkCreateDescriptorPool(g.vk, &pi, NULL, &h->pool) : VK_ERROR_UNKNOWN;
+    if (r == VK_SUCCESS) {
+        VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                          .descriptorPool = h->pool, .descriptorSetCount = 1, .pSetLayouts = &g.sdsl};
+        r = g.vkAllocateDescriptorSets(g.vk, &ai, &h->set);
+    }
+    if (r != VK_SUCCESS) {
+        vs_log("d3d12_xs: RDNA2 executor: sampler mirror for heap gpu %#llx failed (hr %#lx, vk %d)",
+               (unsigned long long)h->gpu_start, (unsigned long)hr, r);
+        return;
+    }
+    memset(h->map, 0, (size_t)n * SAMPLER_SLOT);
+    for (uint32_t i = 0; i < n; i++) ((uint32_t *)h->map)[i * (SAMPLER_SLOT / 4)] = i;
+    for (uint32_t i = n; i < SAMPLER_HEAP_SLOTS; i++) write_slot(h, i, 0); /* never read: clamped indices */
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        write_slot(h, i, h->slot_id[i]);
+        used += h->slot_id[i] != 0;
+    }
+    h->live = 1;
+    h->failed = 0;
+    vs_log("d3d12_xs: RDNA2 executor: sampler mirror for heap gpu %#llx (%u slots, %u bound) at %#llx",
+           (unsigned long long)h->gpu_start, n, used, (unsigned long long)h->mirror_va);
+}
 static int materialize(vkx_heap *h) {
     if (h->live) return 1;
     AcquireSRWLockExclusive(&h->lk);
+    if (h->sampler) {
+        if (!h->live && !h->failed) {
+            h->failed = 1;
+            materialize_samplers(h);
+        }
+        ReleaseSRWLockExclusive(&h->lk);
+        return h->live;
+    }
     if (!h->live && !h->failed) {
         h->failed = 1;
         D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_UPLOAD};
@@ -1303,8 +1478,9 @@ static int materialize(vkx_heap *h) {
 /* ---- pipelines ------------------------------------------------------------ */
 typedef struct {
     VkPipeline pipe;
-    VkPipelineLayout layout; /* g.layout, or g.dsl + a static-sampler set 1 */
+    VkPipelineLayout layout; /* g.layout, or g.dsl + a static-sampler set 1 (+ sampler heap set 2) */
     VkDescriptorSet sampler_set;
+    int sampler_heap; /* abi.rs ABI 4: reads S# through the sampler window (set 2) */
     vr2_info info;
     uint32_t nb, serial;
     uint64_t code_id; /* FNV-1a 64 of the native ISA bytes (run-stable) */
@@ -1396,7 +1572,8 @@ static VkSampler static_sampler(const uint32_t w[4]) {
 }
 
 /* Set 1 (abi.rs SAMPLER_SET) with the module's static samplers as immutable
- * samplers, and the pipeline layout {g.dsl, that set}. */
+ * samplers, and the pipeline layout {g.dsl, that set} (+ the sampler heap
+ * set 2 when the module reads one). */
 static const char *make_sampler_set(vr2_module *m, uint32_t count, vpso *p) {
     VkSampler smp[64];
     if (count > sizeof smp / sizeof *smp) return "more than 64 static samplers";
@@ -1407,10 +1584,11 @@ static const char *make_sampler_set(vr2_module *m, uint32_t count, vpso *p) {
     VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_SAMPLER, count, VK_SHADER_STAGE_COMPUTE_BIT, smp};
     VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                            .bindingCount = 1, .pBindings = &b};
-    VkDescriptorSetLayout sets[2] = {g.dsl, VK_NULL_HANDLE};
+    VkDescriptorSetLayout sets[3] = {g.dsl, VK_NULL_HANDLE, g.sdsl};
     if (g.vkCreateDescriptorSetLayout(g.vk, &dci, NULL, &sets[1]) != VK_SUCCESS) return "sampler set layout";
-    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 80 /* abi.rs PC_SIZE */};
-    VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2,
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, PC_BYTES /* abi.rs PC_SIZE */};
+    VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                      .setLayoutCount = p->sampler_heap ? 3 : 2,
                                       .pSetLayouts = sets, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
     if (g.vkCreatePipelineLayout(g.vk, &pli, NULL, &p->layout) != VK_SUCCESS) return "sampler pipeline layout";
     VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_SAMPLER, count};
@@ -1475,6 +1653,14 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
         vr2.binding(m, i, &p->b[i]);
         uint32_t k = p->b[i].kind;
         if (k == VR2_BIND_STATIC_SAMPLER) continue;
+        if (k == VR2_BIND_SAMPLER_HEAP || k == VR2_BIND_SAMPLER_TABLE) {
+            p->sampler_heap = 1;
+            if (p->b[i].user_sgpr >= 16) why = "user SGPR out of range";
+            else if (k == VR2_BIND_SAMPLER_TABLE && p->b[i].root_param >= MAX_ROOT)
+                why = "root parameter index out of range";
+            else if (!g.layout_sh) why = "no sampler heap layout";
+            continue;
+        }
         if (k != VR2_BIND_SRV_TABLE && k != VR2_BIND_UAV_TABLE && k != VR2_BIND_CBV_TABLE && k != VR2_BIND_ROOT_CBV &&
             k != VR2_BIND_ROOT_VSHARP) {
             snprintf(buf, sizeof buf, "binding kind %u (user SGPR %u) not supported for compute", k, p->b[i].user_sgpr);
@@ -1485,7 +1671,7 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
             why = "user SGPR out of range";
     }
     if (!why) {
-        p->layout = g.layout;
+        p->layout = p->sampler_heap ? g.layout_sh : g.layout;
         if (info.nsamplers) why = make_sampler_set(m, info.nsamplers, p);
     }
     if (why) { vr2.free(m); HeapFree(GetProcessHeap(), 0, p); return reject(why, len, &info, 0); }
@@ -1966,8 +2152,11 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     lstate *s = list_state(list, 0);
     if (!s || !vkx_is_pso(s->pso)) return skip("no translated PSO state", NULL, 0);
     const vpso *p = (const vpso *)(uintptr_t)vs_meta(s->pso)->flags;
-    uint32_t pc[20] = {0};
+    uint32_t pc[PC_WORDS] = {0};
     vkx_heap *heap = NULL;
+    /* abi.rs ABI 4: the bound sampler heap behind sampler tables / the bindless sampler heap. */
+    vkx_heap *sheap = p->sampler_heap ? s->gfx_heaps[1] : NULL;
+    if (p->sampler_heap && (!sheap || !materialize(sheap))) return skip("no sampler heap bound", p, 0);
     /* Heap of the dispatch: that of its heap tables, else (raw tables only)
      * the first shader-visible CBV/SRV/UAV heap. */
     for (uint32_t i = 0; i < p->nb && !heap; i++) {
@@ -1988,6 +2177,14 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     for (uint32_t i = 0; i < p->nb; i++) {
         const vr2_binding *b = &p->b[i];
         if (b->kind == VR2_BIND_STATIC_SAMPLER) continue; /* immutable, set 1 */
+        if (b->kind == VR2_BIND_SAMPLER_HEAP) { pc[b->user_sgpr] = 0; continue; } /* window base */
+        if (b->kind == VR2_BIND_SAMPLER_TABLE) {
+            uint64_t t = s->table[b->root_param];
+            if (!t || t < sheap->gpu_start || t >= sheap->gpu_start + (uint64_t)sheap->n * SLOT || (t - sheap->gpu_start) % SLOT)
+                return skip("sampler table outside the bound sampler heap", p, b->root_param);
+            pc[b->user_sgpr] = (uint32_t)((t - sheap->gpu_start) / SLOT * SAMPLER_SLOT);
+            continue;
+        }
         if (b->kind == VR2_BIND_ROOT_VSHARP) {
             /* Root descriptor whose raw V# the shader reads from 4 user SGPRs
              * (abi.rs raw_vsharp; the size is not known: no bound). */
@@ -2026,6 +2223,11 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     if (!heap || !materialize(heap)) return skip("descriptor mirror unavailable", p, 0);
     pc[16] = (uint32_t)heap->mirror_va; /* abi.rs PC_TABLE_WINDOW */
     pc[17] = (uint32_t)(heap->mirror_va >> 32);
+    if (sheap) { /* abi.rs PC_SAMPLER_WINDOW / PC_SAMPLER_BYTES */
+        pc[20] = (uint32_t)sheap->mirror_va;
+        pc[21] = (uint32_t)(sheap->mirror_va >> 32);
+        pc[22] = umin(sheap->n, SAMPLER_HEAP_SLOTS) * SAMPLER_SLOT;
+    }
     { /* VISPOT_CB_PEEK=<code id> (diagnostics): root descriptor bytes at record time */
         char v[24];
         DWORD n = GetEnvironmentVariableA("VISPOT_CB_PEEK", v, sizeof v);
@@ -2066,6 +2268,7 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     g.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &heap->set, 0, NULL);
     if (p->sampler_set)
         g.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 1, 1, &p->sampler_set, 0, NULL);
+    if (sheap) g.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 2, 1, &sheap->set, 0, NULL);
     g.vkCmdPushConstants(cb, p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
     g.vkCmdDispatch(cb, x, y, z);
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;

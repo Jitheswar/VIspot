@@ -485,6 +485,7 @@ static void create_view(view_kind k, const void *a, const void *b, const void *c
     case V_SAMPLER: ID3D12Device_CreateSampler(dev, a, s); break;
     }
     if (k <= V_UAV) vkx_view_created(id, (int)k, a, b, c);
+    if (k == V_SAMPLER) vkx_view_created(id, 3, a, NULL, NULL); /* compute sampler heap (abi.rs ABI 4) */
     if (k == V_SRV || k == V_UAV || k == V_RTV || k == V_DSV) {
         /* RTV/DSV: the view format (or the resource's), for draw-time pipelines. */
         uint32_t fmt = 0;

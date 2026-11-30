@@ -32,13 +32,26 @@
 //!   arrays of those types that alias bindings [`BINDING_SAMPLED`] /
 //!   [`BINDING_STORAGE`] (descriptor aliasing), indexed by T# dword 0. The
 //!   host writes each slot's view with its real view type.
+//! * **Sampler tables / bindless sampler heap** (ABI 4, compute): a user
+//!   SGPR that is the table base of a sampling instruction's S# (a `0x301`
+//!   sampler-table binding, or, with no binding record, the title's bindless
+//!   sampler heap; title CS keep it in `s11`, S# 16 bytes apart) holds a byte
+//!   offset into the **sampler window** (`sampler_window` u64 at
+//!   [`PC_SAMPLER_WINDOW`], its size in bytes at [`PC_SAMPLER_BYTES`]):
+//!   [`SAMPLER_SLOT_BYTES`]-byte slots whose dword 0 is the slot index (the
+//!   other dwords 0). Heap base = 0; a table = `slot * 16`. The shader reads
+//!   the S# through that window (0 past its end) and samples with
+//!   `sampler[dword0]` of set [`COMPUTE_SAMPLER_HEAP_SET`] binding 0
+//!   (`sampler[SAMPLER_HEAP_SLOTS]`, one VkSampler per heap slot). The host
+//!   learns those SGPRs from binding records `VR2_BIND_SAMPLER_HEAP` /
+//!   `VR2_BIND_SAMPLER_TABLE`.
 //! * **Address translation hook**: addresses read from title memory (not from
 //!   user SGPRs or V# words) would still be title VAs. None occur in the
 //!   FidelityFX corpus; the emitter rejects nothing on that basis, but the
 //!   contract reserves push-constant bytes 72..80 for a future
 //!   translation-table BDA (`va_map`, sorted `{title_va, size, device_addr}`).
 
-pub const TRANSLATOR_ABI: u32 = 3;
+pub const TRANSLATOR_ABI: u32 = 4;
 
 /// Device address `s_getpc_b64` reports for byte 0 of a program's code image
 /// (within the 48-bit V# base range, far from any real allocation). Loads
@@ -50,7 +63,17 @@ pub const PC_USER_SGPRS: u32 = 0;
 pub const MAX_USER_SGPRS: usize = 16;
 pub const PC_TABLE_WINDOW: u32 = 64;
 pub const PC_VA_MAP: u32 = 72;
-pub const PC_SIZE: u32 = 80;
+/// Compute sampler window (ABI 4): u64 device address, then its byte size.
+pub const PC_SAMPLER_WINDOW: u32 = 80;
+pub const PC_SAMPLER_BYTES: u32 = 88;
+pub const PC_SIZE: u32 = 96;
+/// Sampler-window slot size: the console S# stride the title's ISA uses.
+pub const SAMPLER_SLOT_BYTES: u32 = 16;
+/// Compute sampler heap: set 2 binding 0 `sampler[SAMPLER_HEAP_SLOTS]`
+/// (the D3D12 shader-visible sampler heap maximum); indices are clamped.
+pub const COMPUTE_SAMPLER_HEAP_SET: u32 = 2;
+pub const COMPUTE_SAMPLER_HEAP_BINDING: u32 = 0;
+pub const SAMPLER_HEAP_SLOTS: u32 = 2048;
 
 /// Graphics stages (title VS/PS, same set 0 bindings): one push-constant
 /// block shared by both stages of a pipeline:

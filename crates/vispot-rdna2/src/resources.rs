@@ -55,7 +55,18 @@ pub enum Sv {
 }
 
 fn join(a: Sv, b: Sv) -> Sv {
-    if a == b { a } else { Sv::Unknown }
+    match (a, b) {
+        _ if a == b => a,
+        // Descriptors fetched from the same table at different offsets (e.g.
+        // a sampler chosen per branch): still that table, at a run-time slot.
+        (Sv::Desc { user: u, .. } | Sv::DynDesc { user: u }, Sv::Desc { user: v, .. })
+        | (Sv::Desc { user: u, .. }, Sv::DynDesc { user: v })
+            if u == v =>
+        {
+            Sv::DynDesc { user: u }
+        }
+        _ => Sv::Unknown,
+    }
 }
 
 /// Where a consumed descriptor came from.
@@ -133,6 +144,34 @@ pub struct Report {
 }
 
 impl Report {
+    /// User SGPRs whose descriptor table holds the S# of sampling
+    /// instructions (sampler tables, or the title's bindless sampler heap):
+    /// the table base of every table-origin (constant or dynamic offset)
+    /// sampler. `Err(sgpr)` when such a table also provides a T#/V#
+    /// (resource and sampler descriptors live in different host heaps).
+    pub fn sampler_tables(&self) -> Result<BTreeSet<u8>, u8> {
+        let table = |o: &Origin| match *o {
+            Origin::Table { user_sgpr, .. } | Origin::DynamicTable { user_sgpr } => Some(user_sgpr),
+            _ => None,
+        };
+        let samplers: BTreeSet<u8> = self
+            .uses
+            .iter()
+            .filter(|u| u.role == Role::Sampler)
+            .filter_map(|u| table(&u.origin))
+            .collect();
+        match self
+            .uses
+            .iter()
+            .filter(|u| u.role == Role::Resource)
+            .filter_map(|u| table(&u.origin))
+            .find(|s| samplers.contains(s))
+        {
+            Some(s) => Err(s),
+            None => Ok(samplers),
+        }
+    }
+
     pub fn resolved(&self) -> usize {
         self.uses
             .iter()
@@ -353,6 +392,17 @@ fn transfer(
             if let crate::isa::Extra::Simm16(imm) = i.extra {
                 write(st, &i.dst[0], &[Sv::Const(imm as i16 as i32 as u32)]);
             }
+        }
+        // Unary constant folds seen building immediate S# words (e.g.
+        // `s_brev_b32 s42, 40` = 0x1400_0000).
+        (Encoding::Sop1, "s_brev_b32" | "s_not_b32") if matches!(src(0), Sv::Const(_)) => {
+            let Sv::Const(c) = src(0) else { unreachable!() };
+            let v = if i.name == "s_brev_b32" {
+                c.reverse_bits()
+            } else {
+                !c
+            };
+            write(st, &i.dst[0], &[Sv::Const(v)]);
         }
         (Encoding::Sop2, "s_add_u32" | "s_add_i32" | "s_sub_u32" | "s_sub_i32") => {
             let sub = i.name.starts_with("s_sub");
@@ -773,6 +823,18 @@ mod tests {
     fn join_and_immediates() {
         assert_eq!(join(Sv::Const(1), Sv::Const(1)), Sv::Const(1));
         assert_eq!(join(Sv::Const(1), Sv::User(1)), Sv::Unknown);
+        let d = |user, byte| Sv::Desc {
+            user,
+            byte,
+            modified: false,
+        };
+        // Same table, different slots: a run-time slot of that table.
+        assert_eq!(join(d(11, 0x400), d(11, 0x430)), Sv::DynDesc { user: 11 });
+        assert_eq!(
+            join(Sv::DynDesc { user: 11 }, d(11, 0x400)),
+            Sv::DynDesc { user: 11 }
+        );
+        assert_eq!(join(d(4, 0), d(11, 0)), Sv::Unknown);
         let (o, m) = origin_of(&[Sv::Const(1), Sv::Const(2), Sv::Const(3), Sv::Const(4)]);
         assert_eq!(o, Origin::Immediate(vec![1, 2, 3, 4]));
         assert!(!m);

@@ -178,6 +178,9 @@ impl<'a> E<'a> {
         if self.vkd3d.is_some() {
             return self.vkd3d_sampler(i, k);
         }
+        if self.gfx.is_none() && !self.hybrid {
+            return self.compute_sampler(i, k);
+        }
         let uses = self.uses.get(&k).cloned().unwrap_or_default();
         let su = uses.iter().find(|u| u.role == Role::Sampler);
         if let Some(su) = su
@@ -624,13 +627,18 @@ impl<'a> E<'a> {
             .and_then(|u| u.binding)
             .is_some_and(|b| b.kind == 0x303);
         if n == "image_get_resinfo" {
+            // A UAV (resolved binding) has only a storage view: query that
+            // (one level); other views are sampled.
+            if resolved_uav && idim == ImageDim::Cube {
+                return unsup(i, "image_get_resinfo of a cube UAV");
+            }
             let kind = ImageKind {
                 dim: idim,
                 class: 0,
                 depth: false,
-                storage: false,
+                storage: resolved_uav,
             };
-            let (img, _) = self.load_image(kind, index, descriptor)?;
+            let (img, it) = self.load_image(kind, index, descriptor)?;
             let nsz = match idim {
                 ImageDim::D1 => 1,
                 ImageDim::D2 | ImageDim::D1Array | ImageDim::Cube => 2,
@@ -641,8 +649,15 @@ impl<'a> E<'a> {
             } else {
                 self.b.type_vector(u32t, nsz)
             };
-            let sz = self.op(Op::ImageQuerySizeLod, st, &[img, mip.unwrap()])?;
-            let lv = self.op(Op::ImageQueryLevels, u32t, &[img])?;
+            let (sz, lv) = if resolved_uav {
+                let img = self.b.load(it, None, img, None, vec![]).map_err(berr)?;
+                (self.op(Op::ImageQuerySize, st, &[img])?, self.u(1))
+            } else {
+                (
+                    self.op(Op::ImageQuerySizeLod, st, &[img, mip.unwrap()])?,
+                    self.op(Op::ImageQueryLevels, u32t, &[img])?,
+                )
+            };
             let z = self.u(0);
             let mut out = vec![];
             for c in 0..nsz {
