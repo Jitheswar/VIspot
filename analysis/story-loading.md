@@ -628,3 +628,56 @@ allocation; the title aborts buffer creation on a 0 allocation).
   (`mapped_at`), with caller and VA. Log in `alloc_page` when a zeroed page is still mapped.
 - **xcrdapi:** at execution, re-read the request's page list and log any frame that differs from
   the captured one, or that is no longer allocated (`page_valid`).
+
+### 11.2 Candidate 3 (stale placements): fixed, but not the crash (2026-12-01, one game run)
+
+**The bug was real.** d3d12_xs placed title buffers, and VA-only lookups ("implicit" ranges), at
+physical-chunk offsets or VA imports fixed at creation. The range map kept translating the VA
+there after the title mapped other pages at it (implicit ranges were never dropped, and ranges of
+released placed buffers outlived them). On the console the GPU follows the page tables.
+`tests/win/d3d12_stale_placement --detect-only` reproduces the consequence: a GPU copy into a
+placed buffer after a remap wrote 8,160 bytes into the old pages, which the test had mapped
+elsewhere as "other title data".
+
+**Fix (memory.c "Stale placements", xmem `VispotXMemPagesOf` / `MapGeneration` / `GpuRef` /
+`PageState`).**
+
+- Placed and implicit ranges, and VA-import heaps over physical memory, record their pages.
+- The xmem map-change log is drained before every lookup, placement and submission.
+- A range whose pages changed is logged and dropped, so the next lookup places over the current
+  pages.
+- Resource-relative uses of a title placed buffer get a buffer re-placed over the current pages
+  (`mem_buffer_backing`). These uses are copies, ExecuteIndirect arguments/counts, desktop buffer
+  SRV/UAV, ClearUAV and SRV-X.
+- `VISPOT_STALE_PLACEMENTS=0` detects without fixing.
+- xmem logs any page freed or handed out again while live GPU placements address it.
+- Also fixed on the way:
+  - The placed-buffer start-shift table was capped at 4,096 entries and never pruned. Later
+    shifted placements silently got delta 0, and a recycled resource pointer could inherit a
+    stale delta. It is now a hash table pruned on release.
+  - Desktop buffer views and ExecuteIndirect ignored the shift.
+- Views created before a remap still keep the old placement. The log counts lookups through each
+  stale range; there were 889 in total in this run.
+
+**Run `stale1`** (`VISPOT_GPU_CRUMBS=1 scripts/quality-run.sh stale1 720 120`, commit e43fa1e):
+
+- **128 stale ranges were detected, all implicit VA lookups.**
+  - Size: 53 MiB in total.
+  - VAs: `0x7f84..0x7f86'xxxx'xxxx`.
+  - Every one was found because the title *unmapped* the VA (page → none).
+  - In every case the old page was still allocated and mapped at exactly one other VA.
+  - Before the fix, GPU writes through them would have landed in those live pages.
+- None were placed buffers. Re-placements: 0. VA-import heaps remapped: 0.
+- xmem never logged a page freed or reused while a GPU placement addressed it.
+- **The title still crashed before 360 s** (AV in `d3d12core.dll+0xc613d`).
+  - The caller is title code `game+0x50a62d8`: `call [vtbl+0x1a0]`. That is Xbox list slot 52,
+    desktop slot 48, `ClearRenderTargetView`.
+  - The RTV handle was garbage: `0x420c000142146c80`.
+  - It was read from `[[ctx+0x12640+i*8]+0x20]`. That is the per-context state-tracking family of
+    crash 2 (table `0x14a943ac0`, §11.1), so title CPU data is still corrupted.
+
+**Conclusion.** Stale placements existed and are now handled to console semantics. They are not
+the corruption source in this run: no stale range addressed a page that had been freed or
+reused, and the crash recurred at the usual time. Remaining candidates are 1 (page free and
+reuse, which xmem already defers while a page is mapped) and 2 (XCRDAPI destination pages
+captured at enqueue), or a title-side invariant (§11.1).
