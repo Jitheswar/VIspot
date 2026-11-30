@@ -1,0 +1,129 @@
+# Mesh pipeline warming: store, corpus, `vispot precompile` (2026-11-30)
+
+**Problem.** In the first story cutscene the world was not drawn: thousands of
+indirect mesh draws were skipped because their mesh PSOs were still compiling
+on the deferred compile workers (`pso_stream.c`, 2ce912c).
+
+All runs: Series S, `scripts/inputs/auto.txt`, a private DLL set (fixed
+translator build) via `VISPOT_DLL_DIR`, and a private vkd3d-proton build via
+`VISPOT_VKD3D_DIR`. Every run that reaches the cutscene still ends in the
+separate Xid 109 hang (story-loading.md section 9), so numbers stop there.
+
+## 1. Measurements before (run pc-base, HEAD behaviour + telemetry)
+
+New telemetry: `mesh jobs (...) at T s:` lines (every 512 jobs and when the
+queue drains): queue wait, translation and backend-create times, a create-time
+histogram, merged duplicates and pipeline-store counters. `stats draws` lines
+gained `compiling-PSO skips: draws, indirect, binds | t=`. Bind lines give the
+uptime.
+
+- About 14,250 deferred mesh requests in story loading, starting at ~176 s
+  (1,536 done + 12,718 queued at 180 s). They are 13,756 distinct requests
+  (corpus) and 8,006 distinct backend pipelines (store keys).
+- The NVIDIA driver cache (`__GL_SHADER_DISK_CACHE_PATH=.cache/driver`, 734 MB)
+  keeps most of them: ~90 % of creates took < 10 ms, the rest < 100 ms. It
+  does **not** reliably keep giant ones. The same translated module took
+  30-60 s again in consecutive boots (for example `eba76276b396180f` in w6/w7
+  and `cf2618d66658e3bc` in m2/m3; 19 creates of 5-62 s in pc-base alone).
+- Throughput collapsed at ~190 s. Host available memory fell under the 20 %
+  compile reserve (3.1 of 15.6 GB), so `compile_admit` admitted one compile at
+  a time. Giants also queued behind the 2-slot giant semaphore. Workers took
+  ~500 jobs in the next 400 s, and ~11,700 stayed queued.
+- The cutscene bound still-compiling PSOs from 358 s on; all their draws were
+  skipped until the run ended (Xid 109).
+- `vkexec.pcache` (1a29362) covers only vkexec compute pipelines, not mesh
+  PSOs. vkd3d-proton's shader cache keeps only SPIR-V/identifiers here and
+  forces its global-pipeline-cache mode, so its D3D12 cached blobs carry no
+  driver binaries.
+
+## 2. Key stability
+
+The store key hashes the translated stages and the desktop desc with pointers
+cleared (`gfx_key`). In runs pc-s1/pc-s2 only ~45 % of keys matched between
+boots, although the translated SPIR-V was identical. Byte dumps of the desc
+(`VISPOT_PSTORE_TRACE=1`, runs pc-t3/pc-t4) showed the cause: the 3 padding
+bytes after each render target's UINT8 `RenderTargetWriteMask` in BlendState
+carry title garbage. After zeroing those and the 2 bytes after the stencil
+masks, 283 of 283 boot keys matched (pc-t5/pc-t6), with 713 hits and 0 misses.
+Creation order and object addresses do not enter the key.
+
+## 3. Fixes
+
+- **Per-pipeline store** (`pipeline_cache.c` "per-pipeline store", default on,
+  `VISPOT_PSTORE=0` off). Every mesh pipeline, and any graphics pipeline with
+  at least `VISPOT_PSTORE_MIN_KIB` (256) of translated stages, compiles into
+  its own VkPipelineCache. Initial data comes from
+  `.cache/pipelines/store/<key>.vkpc`. vkd3d-proton gets the cache for that
+  one creation through a 16-byte CachedPSO marker (`VSPC`, version 1); the
+  patch is in `third_party/vkd3d-proton/spirv-injection.patch` (state.c,
+  `vkd3d_vispot_cache_marker_version` export). After a miss, the cache data is
+  written atomically. A hit that still takes `VISPOT_PSTORE_STALE_MS` (250) or
+  longer is rewritten, so driver or vkd3d changes heal themselves; the driver
+  validates the header. A failed create through the store is retried once
+  without it. Without the patched backend the store stays off.
+- **Admission only for cold heavy compiles.** Host-memory admission and the
+  giant limit now apply only to translated stages of at least 256 KiB with no
+  stored blob. Store hits run on every worker.
+- **Duplicate requests join** a queued or compiling identical job (native
+  programs + state), and all requesters get the result: 505 joins per boot.
+- **Corpus** (`.cache/pipelines/corpus/<dkey>.mjob`, `VISPOT_CORPUS=0` off).
+  Each distinct deferred request is recorded when it is made: header, the
+  pointer-free desc, and the native MS/PS (5-20 KB). That is 13,756 records,
+  183 MB, captured runtime data under `.cache` like the existing shader caches.
+- **`vispot precompile`** (`scripts/precompile.sh` -> `run.sh --headless` ->
+  `target/win64-dlls/tools/vispot_precompile.exe` -> d3d12_xs
+  `VispotPrecompileMesh`). It creates a backend device without the title and
+  translates every corpus record on all logical CPUs. Records already in the
+  store are skipped; the rest compile through the store, with cold heavy
+  compiles under the same host-memory admission. Resumable and incremental:
+  stored pipelines are skipped, and writes are atomic. It reports progress,
+  store counters and failures.
+- Failed deferred jobs mark their wrapper, so their binds count as
+  untranslated, not as "still compiling".
+- Bound-first (c) checked: the first bind of a pending PSO moves its job, or the
+  job it joined, to the queue front (`bound pending mesh PSO moved to the queue
+  front`). It cannot help while every worker holds a minute-long cold compile;
+  the store removes those.
+
+## 4. Results
+
+| run | store state | mesh creates < 10 ms / < 100 ms / < 1 s / >= 1 s | store hits / misses | queue drained | cutscene binds of compiling PSOs |
+|---|---|---|---|---|---|
+| pc-base | off (driver cache only) | 2296 / 264 / 0 / 19+ slow (5-62 s) | - | never (~11,700 left) | from 358 s, all skipped |
+| pc-s3 | empty (cold) | ... | 890 / 2,355 at 300 s | never | from 433 s |
+| precompile | 2,324 -> 8,006 keys | 5,685 compiled, 2.8 s mean, 0 failed, 409 untranslatable | - | 1,087 s, 16 workers | - |
+| pc-s4 | full | 8,987 / 4,508 / 254 / 0 | 13,540 / 0 (8 stale) | 295 s | binds at 383 s were the 409 untranslatable PSOs (counted wrongly; fixed) |
+| pc-s5 | full | 9,695 / 3,996 / 59 / 0 | 13,549 / 0 (0 stale) | 240 s | none (Xid 109 at the first DispatchMesh, before the cutscene) |
+| pc-s6 | full | same class | 13,750 jobs, 409 untranslatable | 236 s | **0 compiling-PSO binds**; 11 mesh ExecuteIndirect calls reached |
+
+pc-base's cold column is the driver cache's own state after many earlier
+boots, which is the old "second launch". pc-s3 shows a first boot with an
+empty store (the slower ordinary compiles are the price of moving them off the
+driver cache).
+
+**Cutscene (pc-s6).** No bound PSO was still compiling: `compiling-PSO skips:
+draws 0, indirect 0, binds 0`, and no `still compiling at bind` line. The
+indirect draws skipped at the cutscene (`indirect skips (untranslated PSO)`,
+8,192+ by the end) all come from the 409 mesh requests the translator rejects
+(`s_getpc_b64` x11 distinct, `image_sample_d_cl` with 8 address dwords x2,
+from `async mesh PSO not translated`). Those are translator coverage, not
+pipeline readiness.
+
+On a warm boot, store hits take 9-13 ms on average (driver binary load), and
+translation (29 ms mean per job, 8 workers) is now the main per-job cost.
+13,749 jobs drain within ~115 s of the start of story loading.
+
+Disk: the store holds 8,006 files, 2.1 GB (`.cache/pipelines/store`).
+
+## 5. Open
+
+- The 409 untranslatable mesh requests (e.g. `image_sample_d_cl` with an
+  8-dword image address) are translator gaps; their draws are skipped as
+  untranslated. They belong to the translator work in `crates/vispot-rdna2`.
+- First boot after a translator change: keys change, so the store misses and
+  ordinary pipelines lose the driver cache's ~2 ms hits (24-50 ms each
+  instead). Run `vispot precompile` (18 min for the full corpus here) before
+  playing.
+- (d) Cutting compile cost (graphics pipeline library, pipeline binaries,
+  splitting giant modules) is not done. With a warm store, no compile cost
+  stays on the critical path.
