@@ -494,6 +494,48 @@ static uint64_t translate_buffer_range(uint64_t va, uint64_t size) {
     return out;
 }
 
+/* Device-address ranges of backend buffers the title created through the
+ * desktop path (committed resources: CreateCommittedResource / slot 27). Their
+ * GetGPUVirtualAddress values are backend device addresses. On NVIDIA those
+ * fall in the same numeric range as committed title memory, so without this
+ * table mem_translate_va mistook them for title VAs and redirected the GPU to
+ * unrelated title pages (FidelityFX's constant ring: zero grid stride in
+ * pass 57a131cef0ee524b, endless loop, Xid 109; analysis/story-loading.md
+ * section 10). Entries leave the table when the resource's last reference
+ * goes (release hook). */
+typedef struct { uint64_t gpu, end; void *res; } dev_range;
+#define MAX_DEV_RANGES 16384
+static dev_range dev_ranges[MAX_DEV_RANGES];
+static unsigned ndev_ranges;
+static SRWLOCK dev_lock = SRWLOCK_INIT;
+
+static void dev_range_add(void *res, uint64_t gpu, uint64_t size) {
+    if (!gpu || !size) return;
+    AcquireSRWLockExclusive(&dev_lock);
+    unsigned w = 0;
+    for (unsigned i = 0; i < ndev_ranges; i++) /* drop stale entries this range reuses */
+        if (dev_ranges[i].res != res && (dev_ranges[i].end <= gpu || dev_ranges[i].gpu >= gpu + size))
+            dev_ranges[w++] = dev_ranges[i];
+    ndev_ranges = w;
+    if (ndev_ranges < MAX_DEV_RANGES) dev_ranges[ndev_ranges++] = (dev_range){gpu, gpu + size, res};
+    ReleaseSRWLockExclusive(&dev_lock);
+}
+
+static void dev_range_remove(void *res) {
+    AcquireSRWLockExclusive(&dev_lock);
+    for (unsigned i = 0; i < ndev_ranges; i++)
+        if (dev_ranges[i].res == res) { dev_ranges[i] = dev_ranges[--ndev_ranges]; break; }
+    ReleaseSRWLockExclusive(&dev_lock);
+}
+
+static int is_backend_device_address(uint64_t va) {
+    int hit = 0;
+    AcquireSRWLockShared(&dev_lock);
+    for (unsigned i = 0; i < ndev_ranges && !hit; i++) hit = va >= dev_ranges[i].gpu && va < dev_ranges[i].end;
+    ReleaseSRWLockShared(&dev_lock);
+    return hit;
+}
+
 static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t size, uint64_t *base);
 /* Root descriptors and views name title memory directly. A VA in committed
  * title memory that no earlier call imported has no backend range yet:
@@ -502,6 +544,7 @@ static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t
  * fault cleanly: the context stalls until NVRM reports Xid 109 (CTX SWITCH
  * TIMEOUT) and the device is lost (analysis/story-loading.md section 9). */
 uint64_t mem_translate_va(uint64_t va) {
+    if (va && is_backend_device_address(va)) return va; /* already a backend device address */
     uint64_t gpu = translate_buffer_range(va, 1);
     if (gpu != va || !va || !mem_device) return gpu;
     MEMORY_BASIC_INFORMATION mbi;
@@ -631,7 +674,11 @@ static void WINAPI res_unmap(void *res, UINT subresource, const D3D12_RANGE *wri
 static ULONG release_texture_resource(void *res, BOOL staging) {
     LONG i = texture_hook_index(res);
     if (i < 0) return 0;
-    if (!get_texture_placement(res).va) return texture_hooks[i].release(res);
+    if (!get_texture_placement(res).va) {
+        ULONG refs = texture_hooks[i].release(res);
+        if (!refs) dev_range_remove(res);
+        return refs;
+    }
     AcquireSRWLockExclusive(&lock);
     tex_lock();
     ULONG refs = texture_hooks[i].release(res);
@@ -1177,6 +1224,10 @@ void mem_ledger_committed(void *obj_or_null, const D3D12_HEAP_PROPERTIES *hp, vo
     int kind = hp && (hp->Type == D3D12_HEAP_TYPE_UPLOAD || hp->Type == D3D12_HEAP_TYPE_READBACK ||
                       hp->Type == D3D12_HEAP_TYPE_CUSTOM) ? MEM_TITLE_HOST : MEM_TITLE_COMMITTED;
     mem_ledger_add(res, kind, mem_resource_bytes(mem_device, res));
+    D3D12_RESOURCE_DESC d;
+    res->lpVtbl->GetDesc(res, &d);
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        dev_range_add(res, ID3D12Resource_GetGPUVirtualAddress(res), d.Width);
     ID3D12Resource_Release(res);
 }
 /* Device-local demand: VRAM in use plus device allocations the driver placed
