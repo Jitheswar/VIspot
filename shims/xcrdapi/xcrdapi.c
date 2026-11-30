@@ -107,6 +107,8 @@ typedef struct {
     uint64_t inline_frame;
     uint64_t *frames;
     BOOL pages_on_stack; /* the page list lived on the enqueuing thread's stack */
+    BOOL pages_final;     /* page list snapshotted at Submit (used as is at execution) */
+    BOOL pages_refreshed; /* the Submit snapshot differed from the enqueue one */
     union {
         ds_request read;
         struct { ds_status *array; UINT32 index; } status;
@@ -646,7 +648,18 @@ static HRESULT execute_paged_read(const ds_command *cmd, unsigned bcpack, vs_tex
          * Source: analysis/xcl-reference.md (re-read page lists at execution). */
         uint64_t local[8], *fresh = NULL;
         BOOL refreshed = FALSE;
-        if (!cmd->pages_on_stack && r->destination_pages) {
+        if (cmd->pages_final) {
+            /* Diagnostics only: the slot changed again after Submit (reused
+             * for a later request); the Submit snapshot stays in use. */
+            uint64_t check[8];
+            if (write.count <= ARRAYSIZE(check) &&
+                ReadProcessMemory(GetCurrentProcess(), r->destination_pages, check, write.count * sizeof(*check), NULL) &&
+                memcmp(check, frames, write.count * sizeof(*check)) != 0) {
+                static volatile LONG reused;
+                VS_LOG_ONCE_PER_POW2(reused, DLL ": paged request list changed after Submit #%ld (Submit snapshot used)",
+                                     reused);
+            }
+        } else if (!cmd->pages_on_stack && r->destination_pages) {
             fresh = write.count <= ARRAYSIZE(local) ? local : alloc(write.count * sizeof(*fresh));
             if (fresh && ReadProcessMemory(GetCurrentProcess(), r->destination_pages, fresh,
                                            write.count * sizeof(*fresh), NULL) &&
@@ -864,9 +877,36 @@ static void dispatch_locked(ds_queue *self) {
     }
 }
 
+/* Re-snapshots a paged request's destination page list when the title
+ * submits it: the title fills its page-list slot after EnqueueRequest and
+ * before Submit, and reuses the slot for later requests after Submit, so the
+ * list read at Submit is the one the console's DMA engine sees (it reads it
+ * promptly). Reading it again when our worker gets to the request (which can
+ * lag far behind) could pick up a later request's pages and write file data
+ * over unrelated title memory. Lists on the enqueuing thread's stack keep
+ * the enqueue snapshot. Caller holds the queue lock. */
+static void snapshot_pages_at_submit(ds_command *cmd) {
+    const ds_request *r = &cmd->read;
+    if (cmd->type != COMMAND_READ || !(r->options & OPT_DEST_PAGES) || cmd->pages_on_stack || !r->destination_pages ||
+        FAILED(cmd->result))
+        return;
+    size_t count = destination_page_count(r);
+    uint64_t *frames = cmd->frames ? cmd->frames : &cmd->inline_frame;
+    uint64_t local[8], *fresh = count <= ARRAYSIZE(local) ? local : alloc(count * sizeof(*fresh));
+    if (!fresh) return;
+    if (ReadProcessMemory(GetCurrentProcess(), r->destination_pages, fresh, count * sizeof(*fresh), NULL) &&
+        memcmp(fresh, frames, count * sizeof(*fresh)) != 0) {
+        memcpy(frames, fresh, count * sizeof(*fresh));
+        cmd->pages_refreshed = TRUE;
+    }
+    if (fresh != local) dealloc(fresh);
+    cmd->pages_final = TRUE;
+}
+
 static void submit_locked(ds_queue *self) {
     for (size_t i = self->submitted; i < self->count; ++i) {
         ds_command *cmd = &self->commands[(self->head + i) % self->desc.capacity];
+        snapshot_pages_at_submit(cmd);
         if (!cmd->file || cmd->cancelled) continue;
         cmd->file_reserved = reserve_file(cmd->file);
         if (!cmd->file_reserved) cmd->result = FILE_CLOSED;
