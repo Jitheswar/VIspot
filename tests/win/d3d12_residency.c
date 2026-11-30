@@ -100,7 +100,17 @@ static int verify(ID3D12Resource *image, ID3D12Resource *readback, const D3D12_P
     return 0;
 }
 
+/* The checks need next-submission CPU-write scans and forced VRAM pressure
+ * (a headroom no budget covers, so unreachable textures are unbound after 8
+ * submissions instead of 120). Set before d3d12_xs reads them; a caller's
+ * value wins. */
+static void default_env(const char *name, const char *value) {
+    if (!GetEnvironmentVariableA(name, NULL, 0)) SetEnvironmentVariableA(name, value);
+}
+
 int main(void) {
+    default_env("VISPOT_TEX_SCAN_PERIOD", "1");
+    default_env("VISPOT_TEX_VRAM_HEADROOM_MIB", "1000000");
     vs_xbox_list = 1;
     HMODULE d3d = LoadLibraryA("d3d12_xs.dll"), xg = LoadLibraryA("xg_xs.dll");
     REQUIRE(d3d && xg);

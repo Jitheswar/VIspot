@@ -237,7 +237,15 @@ static int test_upload(ID3D12Device *dev, BOOL watched) {
     return 0;
 }
 
+/* The checks expect a CPU write to reach the image by the next submission:
+ * scan every placed texture on every submission (the default rotation of 8
+ * defers it by design). Set before d3d12_xs reads it; a caller's value wins. */
+static void default_env(const char *name, const char *value) {
+    if (!GetEnvironmentVariableA(name, NULL, 0)) SetEnvironmentVariableA(name, value);
+}
+
 int main(void) {
+    default_env("VISPOT_TEX_SCAN_PERIOD", "1");
     HMODULE d3d = LoadLibraryA("d3d12_xs.dll");
     REQUIRE(d3d);
     create_device_fn create = (create_device_fn)(void *)GetProcAddress(d3d, "D3D12XboxCreateDevice");
