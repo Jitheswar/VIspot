@@ -94,10 +94,12 @@ fn wave_text(src: &str, wave64: bool) -> String {
     out
 }
 
-fn assemble(mc: &str, objcopy: &str, body: &str, wave64: bool) -> Vec<u8> {
+/// `pre` runs before the frame loads v1..v8 (the 3-D case saves its thread ids there).
+fn assemble(mc: &str, objcopy: &str, pre: &str, body: &str, wave64: bool) -> Vec<u8> {
     let frame = format!(
         "
 .text
+{pre}
   v_lshlrev_b32 v100, 6, v0
   global_load_dwordx4 v[1:4], v100, s[0:1]
   global_load_dwordx4 v[5:8], v100, s[0:1] offset:16
@@ -353,17 +355,18 @@ fn cases() -> Vec<Case> {
         },
         Case {
             // Runs as a 4x4x(wave/16) group with TIDIG_COMP_CNT 2 (see
-            // `TID3D`): v0/v1/v2 = x/y/z of flat thread t; each lane stores
-            // them at t (v100 = 64 * t).
+            // `TID3D`): v0/v1/v2 = x/y/z of flat thread t (v1/v2 saved to
+            // v98/v99 before the frame loads); each lane stores them at t
+            // (v100 = 64 * t).
             name: TID3D,
             body: "
-  v_lshlrev_b32 v100, 2, v1
+  v_lshlrev_b32 v100, 2, v98
   v_add_nc_u32 v100, v100, v0
-  v_lshl_add_u32 v100, v2, 4, v100
+  v_lshl_add_u32 v100, v99, 4, v100
   v_lshlrev_b32 v100, 6, v100
   v_mov_b32 v10, v0
-  v_mov_b32 v11, v1
-  v_mov_b32 v12, v2",
+  v_mov_b32 v11, v98
+  v_mov_b32 v12, v99",
             check: Check::Exact,
             reference: Some(|lv, _, _| {
                 // v13..v17 hold lane x's inputs (the frame loads by v0): unchecked.
@@ -1251,7 +1254,12 @@ fn new_ops_match_reference_interpreter_and_gpu() {
         for wave64 in [false, true] {
             let ws = if wave64 { 64 } else { 32 };
             let tag = format!("{} (wave{ws})", case.name);
-            let code = assemble(&mc, &objcopy, case.body, wave64);
+            let pre = if case.name == TID3D {
+                "  v_mov_b32 v98, v1\n  v_mov_b32 v99, v2"
+            } else {
+                ""
+            };
+            let code = assemble(&mc, &objcopy, pre, case.body, wave64);
             let cp = ComputeProgram {
                 record: 0,
                 code: frontend_bytes(&code),
