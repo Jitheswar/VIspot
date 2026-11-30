@@ -61,4 +61,6 @@ typedef struct {
 } gfx_hybrid;
 HRESULT pso_get_hybrid(ID3D12PipelineState *pso, gfx_hybrid *data);
 extern const GUID pso_root_blob_key;
+/* Offline precompile of the mesh PSO corpus (d3d12_xs VispotPrecompileMesh). */
+int pso_stream_precompile(ID3D12Device *device, int threads);
 #endif

@@ -13,6 +13,10 @@
 /* descriptors.c hooks */
 void vkx_init(void *real_device);
 uint32_t vkx_vspv_flags(void);
+/* Backend-device VkPipelineCache helpers (pipeline_cache.c); 0 = unavailable. */
+int vkx_pipeline_cache_create(const void *data, size_t len, uint64_t *cache);
+void *vkx_pipeline_cache_data(uint64_t cache, size_t *len); /* HeapFree */
+void vkx_pipeline_cache_destroy(uint64_t cache);
 typedef struct vkx_heap vkx_heap;
 /* Shader-visible CBV_SRV_UAV shadow heap (gpu_start = backend GPU handle start). */
 vkx_heap *vkx_heap_create(uint64_t gpu_start, uint32_t n, int sampler);

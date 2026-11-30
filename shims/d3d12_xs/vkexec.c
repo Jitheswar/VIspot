@@ -77,7 +77,7 @@ typedef HRESULT(WINAPI *PFN_IopEnd)(void *, ID3D12CommandList *);
     X(vkCreateComputePipelines) X(vkCreatePipelineCache) X(vkCreateDescriptorPool) X(vkAllocateDescriptorSets) \
     X(vkUpdateDescriptorSets) X(vkCreateImageView) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets)            \
     X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkGetBufferDeviceAddress)              \
-    X(vkCreateSampler) X(vkGetPipelineCacheData)
+    X(vkCreateSampler) X(vkGetPipelineCacheData) X(vkDestroyPipelineCache)
 #define DECL_FN(f) PFN_##f f;
 static struct {
     int ok;
@@ -274,6 +274,34 @@ static void pcache_note_slow(double ms) {
         HANDLE t = CreateThread(NULL, 0, pcache_saver, NULL, 0, NULL);
         if (t) CloseHandle(t);
     }
+}
+
+/* Pipeline caches on the backend's VkDevice for pipeline_cache.c (per-pipeline
+ * store of backend PSOs). Handles travel as uint64_t. */
+int vkx_pipeline_cache_create(const void *data, size_t len, uint64_t *cache) {
+    *cache = 0;
+    if (!g.vk || !g.vkCreatePipelineCache || !g.vkDestroyPipelineCache || !g.vkGetPipelineCacheData) return 0;
+    VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                                    .initialDataSize = data ? len : 0, .pInitialData = data};
+    VkPipelineCache c = VK_NULL_HANDLE;
+    if (g.vkCreatePipelineCache(g.vk, &ci, NULL, &c) != VK_SUCCESS) return 0;
+    *cache = (uint64_t)c;
+    return 1;
+}
+void *vkx_pipeline_cache_data(uint64_t cache, size_t *len) {
+    *len = 0;
+    size_t n = 0;
+    if (!cache || g.vkGetPipelineCacheData(g.vk, (VkPipelineCache)cache, &n, NULL) != VK_SUCCESS || !n) return NULL;
+    void *data = HeapAlloc(GetProcessHeap(), 0, n);
+    if (data && g.vkGetPipelineCacheData(g.vk, (VkPipelineCache)cache, &n, data) == VK_SUCCESS) {
+        *len = n;
+        return data;
+    }
+    if (data) HeapFree(GetProcessHeap(), 0, data);
+    return NULL;
+}
+void vkx_pipeline_cache_destroy(uint64_t cache) {
+    if (cache) g.vkDestroyPipelineCache(g.vk, (VkPipelineCache)cache, NULL);
 }
 
 /* ---- init ---------------------------------------------------------------- */

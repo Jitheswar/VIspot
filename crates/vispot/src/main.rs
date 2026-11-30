@@ -6,8 +6,11 @@ use std::process;
 use vispot::pe::{self, ImportSym};
 use vispot::{resolve_game_dir, verify_pe32plus_x64};
 
-const USAGE: &str = "usage: vispot [check | imports [--missing] | iat [HEXVA...]]
+const USAGE: &str =
+    "usage: vispot [check | imports [--missing] | iat [HEXVA...] | precompile [THREADS]]
   check             verify the game executable (default)
+  precompile        compile the recorded mesh PSO corpus into .cache/pipelines/store
+                    (scripts/precompile.sh; THREADS defaults to the logical CPUs)
   imports           list every DLL import of the exe and shipped DLLs
   imports --missing only DLLs provided neither by the game dir nor by Wine
   iat [HEXVA...]    map IAT slot addresses of the exe to dll!symbol";
@@ -131,6 +134,14 @@ fn main() {
             }
         }
         Some("imports") => cmd_imports(args.iter().any(|a| a == "--missing")),
+        Some("precompile") => {
+            let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/precompile.sh");
+            let status = process::Command::new(script)
+                .args(&args[1..])
+                .status()
+                .unwrap_or_else(|e| die(format!("scripts/precompile.sh: {e}")));
+            process::exit(status.code().unwrap_or(1));
+        }
         _ => die(USAGE),
     }
 }
