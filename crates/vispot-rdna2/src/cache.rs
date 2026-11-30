@@ -23,7 +23,8 @@ use std::path::{Path, PathBuf};
 /// memory, SDWA f16, permlane16 and the other title-compute ops.
 /// 3: per-invocation dispatch-loop bounds for compute and vertex/pixel
 /// (mesh keeps its dispatch-scaled bound).
-pub const EMITTER_REVISION: u32 = 3;
+/// 4: compute bindless image indices clamped to `abi::BINDLESS_IMAGE_CAP`.
+pub const EMITTER_REVISION: u32 = 4;
 
 pub struct ShaderCache {
     dir: PathBuf,

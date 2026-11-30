@@ -158,6 +158,12 @@ impl<'a> E<'a> {
         descriptor: Option<vkd3d::Descriptor>,
     ) -> R<(Word, Word)> {
         let (var, it) = self.image_array(kind, descriptor)?;
+        // Our own (non-vkd3d) arrays: clamp into the host's array size.
+        let index = if descriptor.is_none() && !self.hybrid {
+            self.clamp_image_index(index)?
+        } else {
+            index
+        };
         let p = self.b.type_pointer(None, StorageClass::UniformConstant, it);
         let ip = self.b.access_chain(p, None, var, [index]).map_err(berr)?;
         if kind.storage {

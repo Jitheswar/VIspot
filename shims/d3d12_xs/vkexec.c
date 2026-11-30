@@ -41,6 +41,7 @@
 #define PC_WORDS (PC_BYTES / 4)
 #define SAMPLER_SLOT 16u
 #define SAMPLER_HEAP_SLOTS 2048u
+#define BINDLESS_IMAGE_CAP (1u << 19) /* abi.rs BINDLESS_IMAGE_CAP */
 enum { VR2_OK = 0, VR2_NOT_ACCC = 1, VR2_PARSE_ERROR = 2, VR2_UNSUPPORTED = 3 };
 enum { VR2_BIND_SRV_TABLE, VR2_BIND_UAV_TABLE, VR2_BIND_ROOT_CBV, VR2_BIND_STATIC_SAMPLER, VR2_BIND_OTHER,
        VR2_BIND_CBV_TABLE, VR2_BIND_ROOT_VSHARP, VR2_BIND_SAMPLER_TABLE, VR2_BIND_SAMPLER_HEAP };
@@ -466,6 +467,13 @@ void vkx_init(void *real_device) {
                         umin(umin(p12.maxPerStageDescriptorUpdateAfterBindSampledImages,
                                   p12.maxPerStageDescriptorUpdateAfterBindStorageImages / 2),
                              umin((p12.maxPerStageUpdateAfterBindResources - 1) / 3, 1000000u)));
+    /* abi.rs BINDLESS_IMAGE_CAP: translated code clamps image indices to the
+     * cap, so the arrays must hold exactly that many elements to make every
+     * clamped index valid. */
+    if (g.max_images > BINDLESS_IMAGE_CAP) g.max_images = BINDLESS_IMAGE_CAP;
+    if (g.max_images < BINDLESS_IMAGE_CAP)
+        vs_log("d3d12_xs: RDNA2 executor: device allows %u bindless images, below the translator cap %u: an out-of-range "
+               "index can still reach past the arrays", g.max_images, BINDLESS_IMAGE_CAP);
     vs_log("d3d12_xs: RDNA2 executor: VkDevice %p (%s), subgroup %u (control %d, full %d), ftz32 %d, "
            "update-after-bind %d, BDA %d, bindless images %u, CBV/SRV/UAV increment %u",
            (void *)g.vk, p.properties.deviceName, g.subgroup_size, g.subgroup_ctl, g.full_subgroups, g.ftz32, uab,
@@ -951,6 +959,25 @@ static void write_gfx_slot(vkx_heap *h, uint32_t index, uint32_t id) {
 }
 
 /* Writes slot `index` of a live heap. Caller holds h->lk. */
+/* Every element of a heap's compute image arrays holds a valid or a null
+ * descriptor (VK_EXT_robustness2 nullDescriptor, which vkd3d-proton
+ * requires): a translated shader that reads a garbage T# (a buffer slot or
+ * plain data used as a descriptor) then samples zero instead of touching an
+ * unwritten or destroyed view, which is undefined and hung NVIDIA GPUs
+ * (Xid 109 at the first story cutscene). */
+static void null_fill_images(VkDescriptorSet set) {
+    enum { CHUNK = 4096 };
+    static VkDescriptorImageInfo nulls[CHUNK]; /* {VK_NULL_HANDLE, VK_NULL_HANDLE, UNDEFINED}: zero-initialised */
+    for (uint32_t b = 0; b < 3; b++)
+        for (uint32_t at = 0; at < g.max_images; at += CHUNK) {
+            VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = b,
+                                      .dstArrayElement = at, .descriptorCount = umin(CHUNK, g.max_images - at),
+                                      .descriptorType = b ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                      .pImageInfo = nulls};
+            g.vkUpdateDescriptorSets(g.vk, 1, &w, 0, NULL);
+        }
+}
+
 static void write_slot(vkx_heap *h, uint32_t index, uint32_t id) {
     static const vview zero;
     const vview *v = id ? view_get(id, 0) : NULL;
@@ -976,8 +1003,10 @@ static void write_slot(vkx_heap *h, uint32_t index, uint32_t id) {
     VkWriteDescriptorSet w[3];
     uint32_t nw = 0;
     for (uint32_t b = 0; b < 3; b++) {
-        if (!v->view[b]) continue;
-        ii[nw] = (VkDescriptorImageInfo){VK_NULL_HANDLE, v->view[b], v->layout[b]};
+        /* A slot without a view of this kind gets a null descriptor, so an
+         * image the slot held before (perhaps destroyed since) is never
+         * left behind. */
+        ii[nw] = (VkDescriptorImageInfo){VK_NULL_HANDLE, v->view[b], v->view[b] ? v->layout[b] : VK_IMAGE_LAYOUT_UNDEFINED};
         w[nw] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = h->set,
                                        .dstBinding = b, .dstArrayElement = index, .descriptorCount = 1,
                                        .descriptorType = b ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -1515,6 +1544,7 @@ static int materialize(vkx_heap *h) {
             r = g.vkAllocateDescriptorSets(g.vk, &ai, &h->set);
         }
         if (r == VK_SUCCESS) {
+            null_fill_images(h->set);
             h->live = 1;
             h->failed = 0;
             uint32_t used = 0;

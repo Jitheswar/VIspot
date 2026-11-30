@@ -1274,6 +1274,13 @@ impl<'a> E<'a> {
             .map_err(berr)
     }
 
+    /// Clamps a compute bindless image index into the host's arrays (see
+    /// `abi::BINDLESS_IMAGE_CAP`).
+    fn clamp_image_index(&mut self, index: Word) -> R<Word> {
+        let last = self.u(abi::BINDLESS_IMAGE_CAP - 1);
+        self.ext(self.t.u32, GLOp::UMin, &[index, last])
+    }
+
     fn subgroup_barrier(&mut self) -> R<()> {
         let sc = self.u(spirv::Scope::Subgroup as u32);
         let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE
@@ -2982,6 +2989,7 @@ impl<'a> E<'a> {
         };
         let act = self.active()?;
         let index = self.rd_s(rsrc)?;
+        let index = self.clamp_image_index(index)?;
         let (var, ty) = self.compute_image_array(sdim, arrayed, storage)?;
         let pimg = self.b.type_pointer(None, StorageClass::UniformConstant, ty);
         let ip = self
@@ -3308,6 +3316,7 @@ impl<'a> E<'a> {
         let a = self.bin(Op::IAdd, tp, bo)?;
         let c5 = self.u(5);
         let index = self.bin(Op::ShiftRightLogical, a, c5)?;
+        let index = self.clamp_image_index(index)?;
         let store = n.starts_with("image_store");
         let atomic = n.starts_with("image_atomic");
         let regs: Vec<Operand> = if store || atomic {

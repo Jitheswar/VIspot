@@ -87,6 +87,13 @@ pub const SAMPLER_SLOT_BYTES: u32 = 16;
 pub const COMPUTE_SAMPLER_HEAP_SET: u32 = 2;
 pub const COMPUTE_SAMPLER_HEAP_BINDING: u32 = 0;
 pub const SAMPLER_HEAP_SLOTS: u32 = 2048;
+/// Compute bindless image arrays (set 0 bindings 0..2) hold at most this many
+/// elements; the host sizes them `min(device limit, BINDLESS_IMAGE_CAP)` and
+/// fills every element with a valid or null descriptor. Emitted code clamps
+/// every image index into the array: an index taken from a garbage T# (a
+/// buffer slot or data read as a descriptor) must never select an element
+/// outside the array, which is undefined and hung NVIDIA GPUs (Xid 109).
+pub const BINDLESS_IMAGE_CAP: u32 = 1 << 19;
 
 /// Graphics stages (title VS/PS, same set 0 bindings): one push-constant
 /// block shared by both stages of a pipeline:
