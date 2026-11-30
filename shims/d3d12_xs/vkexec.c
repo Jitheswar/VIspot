@@ -2520,6 +2520,50 @@ static DWORD WINAPI crumb_watch(void *arg) {
     return 0;
 }
 
+/* VISPOT_GPU_CRUMBS_SLOW_MS=<ms> (with crumbs): a second watcher polls every
+ * 1 ms for the oldest started-but-not-completed work and logs each item that
+ * stays in flight that long (an estimate of its GPU time, queueing included):
+ * long single dispatches are what keep the GPU from being preempted. */
+static DWORD WINAPI crumb_timer(void *arg) {
+    double slow_ms = (double)(intptr_t)arg;
+    LARGE_INTEGER f, t0, t;
+    QueryPerformanceFrequency(&f);
+    uint32_t cur = 0;
+    unsigned logged = 0;
+    timeBeginPeriod(1);
+    for (;;) {
+        Sleep(1);
+        uint32_t head = (uint32_t)cr.next;
+        uint32_t lo = head > CRUMB_N - 1024 ? head - (CRUMB_N - 1024) : 1;
+        if (cur) {
+            uint32_t k = cur & (CRUMB_N - 1);
+            if (cr.map[2 * k + 1] == cur || cr.map[2 * k] != cur) { /* completed (or recycled) */
+                QueryPerformanceCounter(&t);
+                double ms = (double)(t.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
+                if (ms >= slow_ms && (logged < 400 || vs_should_log((LONG)++logged))) {
+                    const crumb_meta *m = &cr.meta[k];
+                    if (logged < 400) logged++;
+                    vs_log("gpu crumbs: slow %s id %016llx serial %u (%u, %u, %u) in flight %.1f ms frame %lld",
+                           crumb_kind[m->kind % 6], (unsigned long long)m->id, m->serial, m->x, m->y, m->z, ms,
+                           (long long)m->frame);
+                }
+                cur = 0;
+            } else {
+                continue;
+            }
+        }
+        for (uint32_t s = lo; s < head; s++) {
+            uint32_t k = s & (CRUMB_N - 1);
+            if (cr.map[2 * k] == s && cr.map[2 * k + 1] != s) {
+                cur = s;
+                QueryPerformanceCounter(&t0);
+                break;
+            }
+        }
+    }
+    return 0;
+}
+
 static void crumbs_init(void) {
     char v[4];
     if (GetEnvironmentVariableA("VISPOT_GPU_CRUMBS", v, sizeof v) != 1 || v[0] != '1') return;
@@ -2542,6 +2586,12 @@ static void crumbs_init(void) {
     cr.on = 1;
     HANDLE t = CreateThread(NULL, 0, crumb_watch, NULL, 0, NULL);
     if (t) CloseHandle(t);
+    char sv[12];
+    DWORD sn = GetEnvironmentVariableA("VISPOT_GPU_CRUMBS_SLOW_MS", sv, sizeof sv);
+    if (sn && sn < sizeof sv && atoi(sv) > 0) {
+        t = CreateThread(NULL, 0, crumb_timer, (void *)(intptr_t)atoi(sv), 0, NULL);
+        if (t) CloseHandle(t);
+    }
     vs_log("d3d12_xs: GPU crumbs on (%u-entry ring at %#llx)", CRUMB_N, (unsigned long long)cr.va);
 }
 
