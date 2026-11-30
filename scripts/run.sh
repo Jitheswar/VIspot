@@ -153,6 +153,25 @@ elif [ "${VISPOT_INPUT_SCRIPT:-}" = none ]; then
   unset VISPOT_INPUT_SCRIPT
 fi
 if [ "$headless" = 0 ]; then
+  # NVIDIA + Wayland: until a native Vulkan Wayland client has presented once
+  # in the session, every swapchain Wine creates fails (vkCreateSwapchainKHR
+  # VK_ERROR_UNKNOWN, white game window; seen after two boots on 2026-11-30).
+  # Warm the path once per boot with a short native vkcube on the game's
+  # workspace. Skipped without vkcube (vulkan-tools) or with VISPOT_WSI_WARM=0.
+  boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+  warm_mark="$c/run/wsi-warm-$boot_id"
+  if [ "${VISPOT_WSI_WARM:-1}" = 1 ] && [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "$boot_id" ] && [ ! -e "$warm_mark" ] &&
+     command -v vkcube >/dev/null; then
+    rm -f "$c"/run/wsi-warm-* 2>/dev/null || true
+    if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && command -v hyprctl >/dev/null; then
+      hyprctl dispatch "hl.dsp.exec_cmd(\"vkcube --wsi wayland --c 30\", { workspace = \"${VISPOT_HYPR_WS:-5} silent\" })" >/dev/null 2>&1 ||
+        hyprctl dispatch exec "[workspace ${VISPOT_HYPR_WS:-5} silent] vkcube --wsi wayland --c 30" >/dev/null 2>&1 || true
+      sleep 3
+    else
+      timeout 10 vkcube --wsi wayland --c 30 >/dev/null 2>&1 || true
+    fi
+    : > "$warm_mark"
+  fi
   ws=$("$root/scripts/hypr-place.sh" pick || true)
   if [ -n "$ws" ]; then
     echo "run.sh: game window -> Hyprland workspace $ws" >&2
