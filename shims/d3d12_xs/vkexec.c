@@ -1748,6 +1748,14 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
             else if (k == VR2_BIND_SAMPLER_TABLE && p->b[i].root_param >= MAX_ROOT)
                 why = "root parameter index out of range";
             else if (!g.layout_sh) why = "no sampler heap layout";
+            /* Bisect 2026-11-30 (runs bis2/bis3): with the ~131 compute
+             * programs that read S# through the sampler heap enabled, the
+             * title's CPU data was corrupted during story loading (crashes at
+             * varying title sites); with them as placeholders it was not.
+             * They stay placeholders (as before ABI 4) until the cause is
+             * found; VISPOT_CS_SAMPLER_HEAP=1 enables them. */
+            else if (!GetEnvironmentVariableA("VISPOT_CS_SAMPLER_HEAP", NULL, 0))
+                why = "sampler-heap compute disabled (VISPOT_CS_SAMPLER_HEAP=1 enables)";
             continue;
         }
         if (k != VR2_BIND_SRV_TABLE && k != VR2_BIND_UAV_TABLE && k != VR2_BIND_CBV_TABLE && k != VR2_BIND_ROOT_CBV &&

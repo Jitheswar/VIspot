@@ -306,7 +306,31 @@ static int heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
     if (class_of && !(mapped_run && mapped_run(va, &run_base, &run_len))) {
         uint32_t prot = 0;
         uint64_t attrs = 0;
-        if (class_of(va, &prot, &attrs) && !(prot & 0x1f000)) {
+        BOOL classed = class_of(va, &prot, &attrs);
+        /* VISPOT_IMPORT_STRICT=1 (experiment): memory that xmem never
+         * allocated (plain VirtualAlloc/heap: CPU-only on the console) is
+         * never imported for the GPU. A misread descriptor whose base lands in
+         * the title's CPU heap otherwise becomes a GPU-writable buffer. */
+        static int strict = -1;
+        if (strict < 0) {
+            char v[4];
+            DWORD n = GetEnvironmentVariableA("VISPOT_IMPORT_STRICT", v, sizeof v);
+            strict = n == 1 && v[0] == '1';
+        }
+        if (!classed && strict) {
+            heap_why = "memory not allocated through xmem (strict)";
+            static volatile LONG unclassed;
+            LONG k = InterlockedIncrement(&unclassed);
+            if (k <= 64 || vs_should_log(k)) {
+                MEMORY_BASIC_INFORMATION mbi = {0};
+                VirtualQuery(va, &mbi, sizeof mbi);
+                vs_log("d3d12_xs: strict: no GPU import of unclassed memory %p+%#llx (alloc base %p prot %#lx type %#lx) #%ld",
+                       (void *)va, (unsigned long long)size, mbi.AllocationBase, (unsigned long)mbi.AllocationProtect,
+                       (unsigned long)mbi.Type, (long)k);
+            }
+            return 0;
+        }
+        if (classed && !(prot & 0x1f000)) {
             heap_why = "CPU-only memory (no PAGE_GRAPHICS access)";
             static volatile LONG cpu_only;
             LONG k = InterlockedIncrement(&cpu_only);
