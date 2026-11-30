@@ -24,9 +24,11 @@ for c in json.load(sys.stdin):
         continue
     if f"VISPOT_RUN_ID={rid}".encode() in env and c["workspace"]["name"] != ws and str(c["workspace"]["id"]) != ws:
         print(c["pid"])' "$ws" "$id" | while read -r pid; do
-          # Hyprland >= 0.56 Lua dispatchers; float so the window keeps the size
-          # it asked for (tiling would resize it).
-          hyprctl dispatch "hl.dsp.window.float({ window = \"pid:$pid\", action = \"enable\" })" >/dev/null 2>&1 || true
+          # Hyprland >= 0.56 Lua dispatchers. The window is not floated by
+          # default: a floated 1920x1080 game window left vkCreateSwapchainKHR
+          # failing (VK_ERROR_UNKNOWN, white window) on the 2026-11-30 session.
+          # VISPOT_HYPR_FLOAT=1 restores floating.
+          [ "${VISPOT_HYPR_FLOAT:-0}" = 1 ] && hyprctl dispatch "hl.dsp.window.float({ window = \"pid:$pid\", action = \"enable\" })" >/dev/null 2>&1 || true
           hyprctl dispatch "hl.dsp.window.move({ workspace = \"$ws\", window = \"pid:$pid\", follow = false })" >/dev/null 2>&1 ||
             hyprctl dispatch movetoworkspacesilent "$ws,pid:$pid" >/dev/null 2>&1 || true
         done
