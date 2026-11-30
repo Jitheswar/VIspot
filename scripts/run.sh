@@ -164,8 +164,8 @@ if [ "$headless" = 0 ]; then
      command -v vkcube >/dev/null; then
     rm -f "$c"/run/wsi-warm-* 2>/dev/null || true
     if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && command -v hyprctl >/dev/null; then
-      hyprctl dispatch "hl.dsp.exec_cmd(\"vkcube --wsi wayland --c 30\", { workspace = \"${VISPOT_HYPR_WS:-5} silent\" })" >/dev/null 2>&1 ||
-        hyprctl dispatch exec "[workspace ${VISPOT_HYPR_WS:-5} silent] vkcube --wsi wayland --c 30" >/dev/null 2>&1 || true
+      hyprctl dispatch "hl.dsp.exec_cmd(\"timeout 5 vkcube --wsi wayland --c 30\", { workspace = \"${VISPOT_HYPR_WS:-5} silent\" })" >/dev/null 2>&1 ||
+        hyprctl dispatch exec "[workspace ${VISPOT_HYPR_WS:-5} silent] timeout 5 vkcube --wsi wayland --c 30" >/dev/null 2>&1 || true
       sleep 3
     else
       timeout 10 vkcube --wsi wayland --c 30 >/dev/null 2>&1 || true
