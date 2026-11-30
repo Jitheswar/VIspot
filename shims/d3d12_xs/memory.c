@@ -65,6 +65,8 @@ static unsigned nranges;
 static void *dev13;
 static PFN_MappedRun mapped_run;
 static PFN_ContigRun contig_run;
+typedef BOOL(WINAPI *PFN_DistinctPages)(const void *, uint64_t);
+static PFN_DistinctPages distinct_pages;
 typedef BOOL(WINAPI *PFN_ClassOf)(const void *, uint32_t *, uint64_t *);
 static PFN_ClassOf class_of;
 static ID3D12Device *mem_device;
@@ -77,6 +79,7 @@ void mem_init(void *real_device) {
     mapped_run = x ? (PFN_MappedRun)(void *)GetProcAddress(x, "VispotXMemMappedRun") : NULL;
     contig_run = x ? (PFN_ContigRun)(void *)GetProcAddress(x, "VispotXMemContigRun") : NULL;
     class_of = x ? (PFN_ClassOf)(void *)GetProcAddress(x, "VispotXMemClassOf") : NULL;
+    distinct_pages = x ? (PFN_DistinctPages)(void *)GetProcAddress(x, "VispotXMemPagesUnaliased") : NULL;
     ranges = VirtualAlloc(NULL, MAX_RANGES * sizeof(range_ent), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 }
 
@@ -248,6 +251,34 @@ static int heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
      * that whole reservation range had made the title's buffer creation fail
      * and crash in its error path (game+0x6eb3f2) during story loading. */
     heap_why = "inside the queue page-mapping alias range";
+    if ((uint64_t)(uintptr_t)va >= page_view_lo && (uint64_t)(uintptr_t)va < page_view_hi &&
+        distinct_pages && distinct_pages(va, size)) {
+        /* A resource over several physical runs (not placeable through one
+         * chunk view) whose own pages are all distinct: import exactly its
+         * page span, which holds no aliased page. Refusing it made the
+         * title's buffer creation fail and crash at game+0x6eb3f2 (run all5). */
+        uint8_t *lo = (uint8_t *)((uintptr_t)va & ~(uintptr_t)0xffff);
+        uint8_t *hi = (uint8_t *)(((uintptr_t)va + size + 0xffff) & ~(uintptr_t)0xffff);
+        heap_ent *h = NULL;
+        for (unsigned i = 0; i < nheaps && !h; i++)
+            if (!heaps[i].chunk && lo >= heaps[i].base && hi <= heaps[i].base + heaps[i].size) h = &heaps[i];
+        if (!h && nheaps < MAX_HEAPS) {
+            ID3D12Heap *heap = open_heap(lo, (uint64_t)(hi - lo));
+            if (heap) {
+                heaps[nheaps] = (heap_ent){.base = lo, .size = (uint64_t)(hi - lo), .heap = heap};
+                h = &heaps[nheaps++];
+                static volatile LONG exact;
+                LONG k = InterlockedIncrement(&exact);
+                if (vs_should_log(k))
+                    vs_log("d3d12_xs: imported multi-run span %p+%#llx in the alias range (distinct pages) #%ld", lo,
+                           (unsigned long long)(hi - lo), (long)k);
+            }
+        }
+        if (h) {
+            *loc = (heap_loc){h, (uint64_t)(uintptr_t)h->base, (uint64_t)(uintptr_t)h->base, h->size};
+            return 1;
+        }
+    }
     if ((uint64_t)(uintptr_t)va >= page_view_lo && (uint64_t)(uintptr_t)va < page_view_hi) {
         static volatile LONG why_logged;
         if (InterlockedIncrement(&why_logged) <= 16) {

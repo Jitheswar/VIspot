@@ -633,6 +633,31 @@ int phys_contig_run(const void *va, void **chunk_view, uint64_t *chunk_bytes, vo
     return ok;
 }
 
+/* 1 when every 64 KiB page of [va, va+size) is mapped and no two of them are
+ * the same physical page (a VA import of the span then holds no aliased
+ * page, which made the NVIDIA driver fault). */
+int phys_pages_unaliased(const void *va, uint64_t size) {
+    const uint8_t *lo = (const uint8_t *)((uintptr_t)va & ~(uintptr_t)(PG - 1));
+    const uint8_t *hi = (const uint8_t *)(((uintptr_t)va + size + PG - 1) & ~(uintptr_t)(PG - 1));
+    uint64_t n = (uint64_t)(hi - lo) / PG;
+    if (!n || n > 4096) return 0;
+    uint32_t *s = HeapAlloc(GetProcessHeap(), 0, n * sizeof *s);
+    if (!s) return 0;
+    int ok = 1;
+    AcquireSRWLockShared(&lock);
+    for (uint64_t k = 0; k < n && ok; k++) {
+        uint64_t idx;
+        region_t *r = find_region(lo + k * PG, &idx);
+        ok = r && r->slot[idx] != SLOT_UNSPLIT;
+        if (ok) s[k] = r->slot[idx];
+    }
+    ReleaseSRWLockShared(&lock);
+    for (uint64_t a = 0; a < n && ok; a++)
+        for (uint64_t b = a + 1; b < n && ok; b++) ok = s[a] != s[b];
+    HeapFree(GetProcessHeap(), 0, s);
+    return ok;
+}
+
 /* VIspot-internal: maps `count` 64 KiB pages at dst onto the physical pages
  * currently mapped at src (unmapping dst pages whose source page is not
  * mapped). Used for the D3D12.X queue page-mapping update, which points GPU

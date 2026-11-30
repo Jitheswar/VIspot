@@ -342,6 +342,12 @@ __declspec(dllexport) BOOL VispotXMemContigRun(const void *va, void **chunk_view
     return phys_contig_run(va, chunk_view, chunk_bytes, run_va, run_len, run_chunk_off);
 }
 
+/* VIspot-internal export for d3d12_xs: every page of the range mapped, no
+ * physical page twice. */
+__declspec(dllexport) BOOL VispotXMemPagesUnaliased(const void *va, uint64_t size) {
+    return phys_pages_unaliased(va, size);
+}
+
 /* VIspot-internal exports for d3d12_xs title-memory reclaim (physmem.c,
  * "Reclaim guards"). va/pages are 64 KiB title pages; pfns are internal page
  * indices (not title frame numbers) and only round-trip through these calls. */
