@@ -506,3 +506,125 @@ CB stays zero.
   writer, but they are work silently lost.
 - `VISPOT_GPU_CRUMBS=1` plus a watch on the CB's physical pages (aliases through another VA) remains
   the way to find who should write `cb[0x50]`/`cb[0x54]`.
+
+## 11. CPU crashes during story loading, 2026-11-30 (static analysis)
+
+Sources: fault logger lines in `.cache/logs/q-all6.log` (crashes 1 and 3) and `q-pt1.log`
+(crash 2); REA/Ghidra decompilation and small `scripts/dis.sh` windows. The game was not run. In
+these runs `VISPOT_TEX_RECLAIM` was 0, so title-memory reclaim is **ruled out**.
+
+### Crash 1: `AV write 0 at 0x140FF957D` (main thread 0150)
+
+- **`0x144db7900`** is a jump to `0x145121550`, the title's per-frame lock of a multi-buffered
+  constant buffer.
+  - It picks the current copy from the set at `rcx`: index = frame counter mod 2 (or 3).
+  - It stores that buffer object at `out+0x30`.
+  - It tail-calls the lock body `0x145121690`, which writes the CPU pointer into `out[0]`.
+  - The out struct is the zeroed local at `[rsp+0x30]`.
+- **The lock body (`0x145121690`) has three paths:**
+  1. Buffer class `0x980`: `ID3D12Resource::Map` through vtable +0x40.
+  2. Any other class with a resource at `obj+0x20`: `Map`, plus an offset.
+  3. No resource: `out = obj+0x38` (GPU-view VA of the data, translated through the CPU/GPU alias
+     pair `DAT_149e1dac0`/`dad0`), and it **returns true unconditionally**.
+- **`0x148fc7140` is a 44-byte (0x2c) constant buffer with 2 copies.**
+  - It is created at `0x145b34940`, called once from init `0x140cc89c0`:
+    `0x141d20d40` → `0x1415e6800` → `0x1424959d0`, which creates one buffer per copy.
+  - Each copy is built by `0x140ad0ad0`, with flags 8 and class `0x1689 & 0x1f80 = 0x1680`.
+  - Its data comes from the title GPU allocator `0x142474690` (kind 1, heap 2 / garlic, 0x2c
+    bytes, 16-aligned), inside `0x14006dc20`.
+  - Its gate `0x1455ac2b0` returns false (usage `+0xe = 8`, no tracking id at `+0x12`; flag 8
+    also fails `0x144ec5500`). Therefore **no D3D12 resource is created** (`obj+0x20 = 0`) and the
+    lock takes path 3.
+  - The buffer *object* (0x60 B, vtable `0x1461e0360`, embedded view at +0x40) comes from the
+    title's general allocator (`0x144d9c140` → `0x140003a10`, the TLS allocator +0x13a8 /
+    `DAT_14aad45b0`).
+- **Which copy is broken:** the caller reads size fields from copy 0 (`[0x148fc7140]`) without
+  faulting. The out pointer can only be 0 if the selected copy's `+0x38` is 0, and `+0x38` is set
+  only after a successful allocation (a failed one aborts creation). So the copy object read as
+  zeros: class 0, `+0x20` 0, `+0x38` 0.
+- **Our D3D12 code is not involved.** `res_map` and vkd3d `Map` are never called for this buffer,
+  and neither is CreatePlacedResourceX.
+- **Confidence:**
+  - High: the lock semantics and that no resource exists.
+  - Medium: "object memory zeroed", which is inferred and not observed.
+
+### Crash 3: `AV read 0x18 at 0x14261EF4B` (job worker 00ec, same moment as crash 1)
+
+- In `0x14261ee60` (reached from `0x140c70407`), the buffer is the global `[0x149188b10]`. The
+  code reads `buf+8` (element count) and `buf+0x28`, then `[buf+0x28]+0x18`, to build a descriptor
+  index.
+- In the fault, `rax = 0` and `rcx = 0`: the count is 0 and the view pointer is NULL.
+- Buffers created with flag 8 have `+0x28 = obj+0x40`, a self-pointer that is never NULL. This code
+  relies on that.
+- So this is a **second zeroed buffer object**, read in the same milliseconds as crash 1, on
+  another thread. That points to one event that zeroed a block holding several long-lived title
+  heap objects, not to a bad value returned by one call.
+- `0x144E6CFA5` (fault address not in the logs) is `mov esi,[rcx+0x18]` at the start of
+  `0x144e6cf90`. That function is the same copy-index helper as `0x145121550` and is also used on
+  `0x148fc7140` (`0x1450ccf10`, `0x145378dc5`), so it is the same family: a bad or zeroed
+  buffer-set pointer.
+
+### Crash 2: `AV read 0x81fc73518 at 0x144DBD74D` (main thread 0150)
+
+- **Where the address comes from.** The faulting instruction is `r12 = [r13 + rdi*8]` with
+  `r13 = 0x1fc73520`, a valid per-resource tracking table. That table is selected by the
+  resource's `+0x12` id from the table array `0x14a943ac0`. The resource is `r8 = 0x1fb71060`.
+  `rdi = 0xffffffff`, and `0x1fc73520 + 0xffffffff*8 = 0x81fc73518`.
+- **`rdi` is `ctx+0x12300`, the graphics context's slot index:**
+  - Constructor `0x145836440` sets it from the 5-slot free mask `0x1475ddb7c` (initialized to
+    `0x1f` at `0x142470ce4`; slots are returned at `0x142483ab0`).
+  - It sets **-1 when constructed with the "no slot" flag** (or when no slot is free).
+  - The device init creates its main context with that flag (`0x14247b244`: `dl = 1`) and
+    publishes it as `DAT_1475defe8` (`0x14247b4bc`).
+  - The pending-resource flush `0x142474f80` → `0x144e3b090` → … → `0x144dbf3c0` → `0x144dbd700`
+    runs on exactly that context. The `0x144dbd700` call is gated by the per-pass context flag
+    `ctx+0x1220c == 1`, which many render passes toggle (e.g. `0x1401028e0`, `0x1415cd8c9`).
+- **It is not a shim value.** The wild pointer is the title's own "no slot" sentinel used as an
+  index. The resource and its table are in the onion heap `0x00CF0000..0x496F0000`
+  (XMemVirtualAlloc 0x48a00000, prot 0x22004). That heap is plain VirtualAlloc with write-watch,
+  not xmem physical pages.
+- **Likely cause:** a title-internal invariant broke. Either the flush ran while the main context
+  had the per-pass flag set, or the flag or list node was corrupted by the same event as crashes
+  1 and 3. Confidence is high for what the value is, and low for why the path was taken.
+
+### Which VIspot code could zero title heap objects
+
+These are ranked candidates. All of them reuse a physical page while a stale reference to it is
+still live.
+
+1. **xmem `phys_free_pages` / `alloc_page`.**
+   - `XMemFreePhysicalPages` marks pages free without checking whether they are still mapped (or
+     still targeted by a pending DirectStorage write or a GPU placement).
+   - `alloc_page` zero-fills a reused ("dirty") page through the chunk view when it hands it out
+     again. Every VA still mapping that page then reads zeros: exactly the crash 1/3 picture, with
+     several objects zeroed at once.
+   - GDKX `XMemFreePhysicalPages` allows freeing fewer pages than requested (FALSE plus the actual
+     count), and its examples unmap before freeing. The console should therefore never hand out,
+     or zero, a page that is still mapped.
+   - Confidence: medium-low (no runtime proof yet).
+2. **XCRDAPI `capture_destination_pages`** (still open, §7). It captures destination page frames
+   at EnqueueRequest and writes through `phys_access_pages` by PFN when the request runs. If the
+   title has remapped or freed those frames by then, the file bytes land in pages now owned by
+   other objects. xcl-reference §3 reports this symptom; the console reads the page list at
+   execution. Zero-heavy asset data would look like zeros. Confidence: medium-low.
+3. **d3d12_xs chunk-heap placed buffers** (CreatePlacedResourceX buffer path, `chunk_heap_for`).
+   These are placed at a physical-chunk offset fixed at creation. After a remap through
+   `XMemMapPhysicalPagesScatter`, a GPU write through such a buffer hits whatever page now owns
+   that chunk offset. Confidence: low.
+
+**Ruled out:** `ID3D12Resource::Map` (`res_map`, vkd3d) for crash 1, title-memory reclaim (off),
+and XMem allocation failures reported as success (xmem returns NULL or FALSE on a short
+allocation; the title aborts buffer creation on a 0 allocation).
+
+### Next checks (instrumentation, no title patching)
+
+- **Fault logger, for crash 1:** dump `[0x148fc7140..+0x18]`, `[0x149188b10]` and the first 0x60
+  bytes of each object. For every register or object VA, print xmem's view of it: region or
+  VirtualAlloc class (`VispotXMemClassOf`) and, for physical regions, PFN and chunk. This shows
+  whether the objects sit on physical pages.
+  - Also: the logger prints `rax in game_scarlett_master.exe+0xfffffffec0000000` for 0; it
+    should print nothing.
+- **xmem:** with `VISPOT_XMEM_ALIAS_LOG=1`, log in `phys_free_pages` every page still mapped
+  (`mapped_at`), with caller and VA. Log in `alloc_page` when a zeroed page is still mapped.
+- **xcrdapi:** at execution, re-read the request's page list and log any frame that differs from
+  the captured one, or that is no longer allocated (`page_valid`).
