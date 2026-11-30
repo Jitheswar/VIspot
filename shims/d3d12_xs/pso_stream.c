@@ -152,6 +152,7 @@ static uint8_t *(*translate_hybrid)(const void *, size_t, const void *, size_t, 
 static void (*hybrid_info)(const vr2_module *, vr2_info *);
 static int (*hybrid_binding)(const vr2_module *, uint32_t, vr2_binding *);
 static int (*hybrid_sampler)(const vr2_module *, uint32_t, uint32_t *);
+static uint32_t (*hybrid_table_bytes)(const vr2_module *, uint32_t);
 static void (*hybrid_free)(vr2_module *);
 
 HRESULT pso_get_hybrid(ID3D12PipelineState *pso, gfx_hybrid *data) {
@@ -175,6 +176,7 @@ static BOOL CALLBACK load_vspv(PINIT_ONCE once, PVOID param, PVOID *context) {
         hybrid_info = (void *)GetProcAddress(dll, "vr2_info");
         hybrid_binding = (void *)GetProcAddress(dll, "vr2_binding");
         hybrid_sampler = (void *)GetProcAddress(dll, "vr2_sampler");
+        hybrid_table_bytes = (void *)GetProcAddress(dll, "vr2_table_bytes"); /* ABI 5 */
         hybrid_free = (void *)GetProcAddress(dll, "vr2_free");
     }
     return TRUE;
@@ -212,11 +214,23 @@ static HRESULT make_hybrid_root(ID3D12Device *device, vr2_module *const modules[
             vr2_binding b;
             if (!hybrid_binding(modules[stage], i, &b)) return E_INVALIDARG;
             if (b.kind == GFX_STATIC_SAMPLER || b.kind == GFX_OTHER) continue;
+            if (b.kind == GFX_SAMPLER_HEAP) b.param = 0; /* no root parameter (u32::MAX) */
             if (b.sgpr >= GFX_USER_WORDS || b.param >= 64) return E_INVALIDARG;
             gfx_sgpr *slot = &data->stage[stage][b.sgpr];
             if (slot->kind_plus_one && slot->root_param != b.param) return E_NOTIMPL;
             slot->root_param = b.param;
             slot->kind_plus_one = b.kind + 1;
+            if (b.kind == GFX_SRV_TABLE || b.kind == GFX_UAV_TABLE || b.kind == GFX_CBV_TABLE) {
+                uint32_t bytes = hybrid_table_bytes(modules[stage], b.sgpr);
+                uint16_t slots = raw_table_slots(bytes);
+                if (bytes != UINT32_MAX && bytes > RAW_TABLE_MAX_SLOTS * 32u) {
+                    static volatile LONG clipped;
+                    VS_LOG_ONCE_PER_POW2(clipped, "d3d12_xs: hybrid stage %u table s%u reaches %u bytes; raw-table "
+                                         "copies are clipped to %u [%ld]", stage, b.sgpr, bytes,
+                                         RAW_TABLE_MAX_SLOTS * 32u, clipped);
+                }
+                if (slots > data->table_slots[b.param]) data->table_slots[b.param] = slots;
+            }
         }
         for (UINT i = 0; i < info.nsamplers; ++i) {
             uint32_t w[4];
@@ -986,7 +1000,9 @@ static HRESULT translate_stages(ID3D12Device *device, D3D12_GRAPHICS_PIPELINE_ST
         return E_NOTIMPL;
     }
     if (use_hybrid) {
-        if (!translate_hybrid || !hybrid_info || !hybrid_binding || !hybrid_sampler || !hybrid_free) {
+        /* vr2_table_bytes: ABI 5 (a DLL without it lacks the graphics sampler-heap records too). */
+        if (!translate_hybrid || !hybrid_info || !hybrid_binding || !hybrid_sampler || !hybrid_table_bytes ||
+            !hybrid_free) {
             *why = "hybrid translator unavailable";
             return E_NOTIMPL;
         }

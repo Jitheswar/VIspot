@@ -294,6 +294,12 @@ pub struct GraphicsTranslation {
     /// True when the VS calls a fetch shader (vertex attributes come from
     /// `VertexInput` interface variables at `Location = ISG1 register`).
     pub vertex_fetch: bool,
+    /// How far descriptor fetches reach per table user SGPR (numbered like
+    /// `bindings`): the host sizes raw descriptor-table copies by it.
+    pub table_extents: std::collections::BTreeMap<u8, crate::resources::TableExtent>,
+    /// User SGPRs holding the title's bindless sampler heap: the base of S#
+    /// fetches with no binding record (numbered like `bindings`).
+    pub sampler_heaps: Vec<u8>,
 }
 
 /// Translates one title graphics stage from the DXBC container the title
@@ -374,10 +380,12 @@ fn translate_graphics(
         _ => None,
     };
     let mut bindings = p.bindings.clone();
+    // Built on cache hits too: the host metadata below comes from the
+    // resource analysis.
+    let fe = graphics_frontend(&p)?;
     let (emitted, relocations) = match hit {
         Some(e) => (e, vec![]),
         None => {
-            let fe = graphics_frontend(&p)?;
             if hybrid {
                 // FSSM can describe root bindings the stage never reads.
                 // Only require a title argument for a live input SGPR.
@@ -416,12 +424,35 @@ fn translate_graphics(
             (e, relocations)
         }
     };
-    if p.interface.stage == Stage::Mesh {
-        // The host fills push-constant user words by the stored (s8-based) numbers.
-        for b in bindings.iter_mut().filter(|b| b.kind != 0x401) {
-            b.user_sgpr -= MESH_USER_SGPR_BASE;
-        }
+    // The host fills push-constant user words by the stored (s8-based) numbers.
+    let base = if p.interface.stage == Stage::Mesh {
+        MESH_USER_SGPR_BASE
+    } else {
+        0
+    };
+    for b in bindings.iter_mut().filter(|b| b.kind != 0x401) {
+        b.user_sgpr -= base;
     }
+    let table_extents = fe
+        .resources
+        .table_extents()
+        .into_iter()
+        .filter_map(|(sgpr, e)| Some((sgpr.checked_sub(base)?, e)))
+        .collect();
+    // A table that holds both S# and T#/V# (none in the title corpus) gets
+    // no sampler-heap record.
+    let sampler_heaps = fe
+        .resources
+        .sampler_tables()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|sgpr| sgpr.checked_sub(base))
+        .filter(|&sgpr| {
+            !bindings
+                .iter()
+                .any(|b| b.kind == 0x301 && b.user_sgpr == sgpr)
+        })
+        .collect();
     Ok((
         GraphicsTranslation {
             emitted,
@@ -430,6 +461,8 @@ fn translate_graphics(
             bindings,
             hash: p.hash,
             vertex_fetch: p.interface.vs.as_ref().is_some_and(|v| v.fetch_shader),
+            table_extents,
+            sampler_heaps,
         },
         relocations,
     ))

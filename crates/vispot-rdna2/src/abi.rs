@@ -45,13 +45,26 @@
 //!   (`sampler[SAMPLER_HEAP_SLOTS]`, one VkSampler per heap slot). The host
 //!   learns those SGPRs from binding records `VR2_BIND_SAMPLER_HEAP` /
 //!   `VR2_BIND_SAMPLER_TABLE`.
+//! * **Graphics sampler window / table extents** (ABI 5): graphics (VS, PS,
+//!   MS, hybrid layout) read S# the same way through the graphics sampler
+//!   window (push constants: `sampler_window` u64 at byte 8, its byte size
+//!   at byte 212, after the resource window size at 208): a
+//!   table SGPR whose bit 31 is set holds `0x8000_0000 | byte offset` into
+//!   it, with the same [`SAMPLER_SLOT_BYTES`]-byte slots (dword 0 = slot
+//!   index), since the title steps S# by 16 bytes in every stage. The host
+//!   writes `0x8000_0000 | slot * 16` for a `0x301` sampler table and
+//!   `0x8000_0000` for a bindless sampler-heap SGPR (binding record
+//!   `VR2_BIND_SAMPLER_HEAP`, now reported for graphics too). The C API's
+//!   `vr2_table_bytes` reports per table SGPR how far the code's
+//!   descriptor fetches reach, which sizes host copies of raw descriptor
+//!   tables (title memory, not a heap).
 //! * **Address translation hook**: addresses read from title memory (not from
 //!   user SGPRs or V# words) would still be title VAs. None occur in the
 //!   FidelityFX corpus; the emitter rejects nothing on that basis, but the
 //!   contract reserves push-constant bytes 72..80 for a future
 //!   translation-table BDA (`va_map`, sorted `{title_va, size, device_addr}`).
 
-pub const TRANSLATOR_ABI: u32 = 4;
+pub const TRANSLATOR_ABI: u32 = 5;
 
 /// Device address `s_getpc_b64` reports for byte 0 of a program's code image
 /// (within the 48-bit V# base range, far from any real allocation). Loads

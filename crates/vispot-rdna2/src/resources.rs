@@ -135,6 +135,15 @@ pub struct DescFetch {
     pub dwords: u8,
 }
 
+/// Byte extent of the descriptor fetches from one table pointer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TableExtent {
+    /// Max `byte_offset + 4 * dwords` over the constant-offset fetches.
+    pub bytes: u32,
+    /// Some fetch has a run-time (or negative) offset: no static bound.
+    pub dynamic: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
     pub uses: Vec<ResourceUse>,
@@ -170,6 +179,23 @@ impl Report {
             Some(s) => Err(s),
             None => Ok(samplers),
         }
+    }
+
+    /// Per table user SGPR, how far its descriptor fetches reach (see
+    /// [`TableExtent`]). The host sizes copies of raw descriptor tables by it.
+    pub fn table_extents(&self) -> BTreeMap<u8, TableExtent> {
+        let mut out: BTreeMap<u8, TableExtent> = BTreeMap::new();
+        for f in &self.fetches {
+            let e = out.entry(f.user_sgpr).or_default();
+            match f.byte_offset {
+                Some(b) if b >= 0 => {
+                    let end = b as u32 + 4 * f.dwords as u32;
+                    e.bytes = e.bytes.max(end);
+                }
+                _ => e.dynamic = true,
+            }
+        }
+        out
     }
 
     pub fn resolved(&self) -> usize {
@@ -817,6 +843,46 @@ mod tests {
         let b = st.binding.unwrap();
         assert_eq!((b.register, b.class()), (11, BindingClass::UavInTable));
         assert_eq!(st.decl.unwrap().kind, 11);
+    }
+
+    #[test]
+    fn table_extents_cover_the_furthest_fetch() {
+        let f = |user_sgpr, byte_offset, dwords| DescFetch {
+            inst: 0,
+            user_sgpr,
+            byte_offset,
+            dwords,
+        };
+        let r = Report {
+            // s4: a V# at +0x180 and a T# at +0x1e0 (title CS 4e7588021fe867a8
+            // style); s11: S# 16 bytes apart plus a run-time index.
+            fetches: vec![
+                f(4, Some(0x180), 4),
+                f(4, Some(0x1e0), 8),
+                f(4, Some(0), 8),
+                f(11, Some(0x10), 4),
+                f(11, None, 4),
+                f(6, Some(-4), 1),
+            ],
+            ..Default::default()
+        };
+        let e = r.table_extents();
+        assert_eq!(
+            e[&4],
+            TableExtent {
+                bytes: 0x200,
+                dynamic: false
+            }
+        );
+        assert_eq!(
+            e[&11],
+            TableExtent {
+                bytes: 0x20,
+                dynamic: true
+            }
+        );
+        assert!(e[&6].dynamic, "a negative offset has no static bound");
+        assert_eq!(e.len(), 3);
     }
 
     #[test]

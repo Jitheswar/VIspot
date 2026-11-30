@@ -559,3 +559,127 @@ fn title_ms_translate_and_validate() {
     );
     assert!(pct >= 99.0, "coverage regression");
 }
+
+/// Graphics S# (abi.rs ABI 5): the title steps S# by 16 bytes in VS, PS and
+/// MS too, and reads them from a bindless sampler heap with no binding
+/// record. Hybrid translations of a sample of such programs report that
+/// SGPR (`sampler_heaps`, host numbering) and table extents covering every
+/// table descriptor they consume, and pass `spirv-val`.
+#[test]
+fn title_graphics_sampler_heaps_and_table_extents() {
+    use vispot_rdna2::resources::{Origin, Role};
+    use vispot_rdna2::translator::{MESH_USER_SGPR_BASE, Stage, translate_graphics_hybrid};
+    let Some(file) = title::read_archive() else {
+        eprintln!("SKIP: game files not available");
+        return;
+    };
+    let have_val = std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let per_stage = 24;
+    let mut done: BTreeMap<u16, usize> = BTreeMap::new();
+    let (mut s16, mut s32) = (0usize, 0usize);
+    for rec in title::scan(&file).iter() {
+        let dxbc = rec.inflate().unwrap();
+        let c = Container::parse(&dxbc).unwrap();
+        let Some(kind @ (0 | 1 | 13)) = title::shader_kind(&c) else {
+            continue;
+        };
+        if done.get(&kind).copied().unwrap_or(0) >= per_stage {
+            if done.len() == 3 && done.values().all(|&n| n >= per_stage) {
+                break;
+            }
+            continue;
+        }
+        let Ok(p) = GraphicsProgram::from_container(&c) else {
+            continue;
+        };
+        let Ok(fe) = graphics_frontend(&p) else {
+            continue;
+        };
+        let heaps: BTreeSet<u8> = fe
+            .resources
+            .uses
+            .iter()
+            .filter(|u| u.role == Role::Sampler)
+            .filter_map(|u| match u.origin {
+                Origin::Table {
+                    user_sgpr,
+                    byte_offset,
+                } => {
+                    assert_eq!(byte_offset % 16, 0, "S# offsets are 16-byte aligned");
+                    if byte_offset % 32 == 16 {
+                        s16 += 1;
+                    } else {
+                        s32 += 1;
+                    }
+                    Some(user_sgpr)
+                }
+                Origin::DynamicTable { user_sgpr } => Some(user_sgpr),
+                _ => None,
+            })
+            .filter(|s| {
+                !p.bindings
+                    .iter()
+                    .any(|b| b.kind == 0x301 && b.user_sgpr == *s)
+            })
+            .collect();
+        if heaps.is_empty() {
+            continue;
+        }
+        let Ok((t, _)) = translate_graphics_hybrid(&dxbc, None, EmitOptions::default()) else {
+            continue;
+        };
+        let base = if t.stage == Stage::Mesh {
+            MESH_USER_SGPR_BASE
+        } else {
+            0
+        };
+        let want: Vec<u8> = heaps.iter().map(|s| s - base).collect();
+        assert_eq!(t.sampler_heaps, want, "record {:#x}", rec.offset);
+        for u in &fe.resources.uses {
+            if let Origin::Table {
+                user_sgpr,
+                byte_offset,
+            } = u.origin
+            {
+                let e = t.table_extents[&(user_sgpr - base)];
+                assert!(
+                    e.dynamic || e.bytes as i32 >= byte_offset + 16,
+                    "record {:#x}: s{user_sgpr} +{byte_offset:#x} outside extent {e:?}",
+                    rec.offset
+                );
+            }
+        }
+        if have_val {
+            let path = tmp.join(format!("title-smp-{}-{kind}.spv", std::process::id()));
+            let bytes: Vec<u8> = t
+                .emitted
+                .words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            std::fs::write(&path, bytes).unwrap();
+            let out = std::process::Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.3"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                out.status.success(),
+                "record {:#x}: {}",
+                rec.offset,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        *done.entry(kind).or_default() += 1;
+    }
+    println!(
+        "sampler-heap programs checked per kind: {done:?}; S# at 16 mod 32: {s16}, at 0 mod 32: {s32}"
+    );
+    assert!(done.len() == 3, "VS, PS and MS with a sampler heap");
+    assert!(s16 > 0, "S# stride 16");
+}

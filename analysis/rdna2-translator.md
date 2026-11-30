@@ -773,4 +773,62 @@ non-2D image atomics) and one S# from an untracked source.
 by a title run). The CPU interpreter reads sampler-window fetches from the table window (its
 differential tests use immediate samplers only). Graphics sampler tables use 32-byte slot offsets in
 the hybrid mirror while title ISA steps S# by 16 bytes; check whether graphics `0x301` tables need the
-same 16-byte window.
+same 16-byte window (yes: section 13).
+
+## 13. Raw-table copy extents and graphics samplers (ABI 5, 2026-11-30)
+
+Two host-side descriptor bugs in `vkexec.c` graphics (VS/PS/MS), found while chasing an NVIDIA
+hang (Xid 109).
+
+**Raw descriptor tables were copied 256 bytes deep.** `raw_table` (and `cs_raw_table` for compute)
+translated 8 × 32-byte slots of a title raw table into the mirror ring, and shaders read whatever
+followed in the ring past that (stale V#/T# words, i.e. wrong addresses and loop counts). Title CS
+55ab169b915b1436 fetches at +0x180 and 4e7588021fe867a8 a T# at +0x1e0. How far the code reaches,
+per table user SGPR, over the whole corpus (`examples/table_extent_report.rs`: max of `byte offset
++ 4 * dwords` over every `s_load_dword*` from a table pointer; `Report::table_extents`):
+
+| Stage | Programs | Recorded resource tables | > 256 B | > 1 KiB | Max | Dynamic offsets |
+|---|---|---|---|---|---|---|
+| VS | 2,041 | 3,551 | 1,541 | 1,100 | 0x1f10 | 0 |
+| PS | 12,101 | 26,255 | 12,534 | 8,483 | 0x2090 | 0 |
+| MS | 9,282 | 22,494 | 10,834 | 7,100 | 0x2070 | 0 |
+| CS | 2,689 | 4,573 | 3,428 | 1,786 | 0x2030 | 0 |
+
+So a fixed 1 KiB window would still be short for about a third of the tables. The translator
+now reports the extent per SGPR (`GraphicsTranslation::table_extents`; C API `vr2_table_bytes`: 0
+= no fetch, `UINT32_MAX` = run-time offset). The host keeps a per-root-parameter copy size (max over
+the pipeline's stages; `pso_stream.h raw_table_slots`: 8..512 slots, run-time offset → 512, not
+known → 32). It copies that many slots, as many as are readable (the longest readable prefix of at
+least 8 slots, `raw_cpu_prefix`), and zero-fills the rest. Ring reservations are contiguous
+(`at % (RING - 512)`). The rings grew from 2 MiB to 32 MiB per heap mirror (graphics and compute
+each; ~9,000 copies at the corpus mean of ~3.6 KiB of recorded tables per program), and each wrap
+logs the time since the previous one (`raw-table ring wrapped ... ms`). A wrap within a frame or
+two would mean the GPU can still read overwritten copies.
+
+**Graphics S# are 16 bytes apart and mostly come from an unrecorded bindless sampler heap.** The
+corpus has no `0x301` (sampler table) binding records in any stage. Every table-sourced S# is read
+from a user SGPR with no binding record (VS s19, PS s16, MS s24, CS s11: the bindless sampler
+heap; 121 / 6,785 / 1,372 / 993 tables with constant offsets up to 0x440 / 0x530 / 0x440 / 0x550),
+at 16-byte steps (179,114 sampler uses from tables: 124,159 at offset ≡ 16 mod 32, the rest ≡ 0).
+Before this change the host left those SGPRs 0, so graphics read the S# dword 0 (the sampler-heap
+index) from the *resource* mirror: a view's slot index or a V# address taken as a sampler index.
+ABI 5:
+
+- graphics modules report the sampler-heap SGPR as `VR2_BIND_SAMPLER_HEAP`; the host writes
+  `0x8000_0000` (the tagged graphics sampler-window base);
+- the graphics sampler mirror has 16-byte slots (dword 0 = slot index, as the compute window), and
+  a `0x301` sampler table is `0x8000_0000 | slot * 16`; the window size push constant is `n * 16`.
+
+No SPIR-V changes: the hybrid emitter already reads tagged tables through the sampler window. No
+table in the corpus holds both S# and T#/V#.
+
+**Tests.** `resources::table_extents_cover_the_furthest_fetch`; capi `reports_table_extents`
+(native CS fetching a V# at +0x180 → 0x190); `tests/title_corpus.rs
+title_graphics_sampler_heaps_and_table_extents` (24 VS/PS/MS each with a sampler heap: hybrid
+translation reports the heap SGPR in host numbering, extents cover every consumed table
+descriptor, `spirv-val` passes).
+
+**Open.** Not run in the title (the GPU was in use by another run). Watch the log for `raw table
+... slots readable` (copies cut short by unreadable title memory) and for ring wraps. Unrecorded
+tables read only at run-time offsets and not as S# (PS s15, MS s23, VS s18, CS s10) still read the
+resource window from base 0. That is right only if they index the bound shader-visible heap.
