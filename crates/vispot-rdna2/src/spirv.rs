@@ -143,6 +143,20 @@ const MESH_TRIP_MAX: u64 = 1 << 30;
 thread_local! {
     static MESH_TRIP_OVERRIDE: std::cell::Cell<Option<(u64, u64, u64)>> =
         const { std::cell::Cell::new(None) };
+    static CS_TRIP_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Diagnostic hook: runs `f` with the compute dispatch-loop bound set to
+/// `max` iterations per invocation instead of [`CS_TRIP_MAX`], on this thread
+/// only. Lets an offline timing run tell a loop that ends by itself (time
+/// independent of the bound) from one that runs to the bound (time
+/// proportional to it) without ever risking a watchdog-length dispatch.
+#[doc(hidden)]
+pub fn with_cs_trip_bound<T>(max: u64, f: impl FnOnce() -> T) -> T {
+    let old = CS_TRIP_OVERRIDE.with(|c| c.replace(Some(max)));
+    let r = f();
+    CS_TRIP_OVERRIDE.with(|c| c.set(old));
+    r
 }
 
 /// Test hook: runs `f` with the mesh dispatch-loop bound set to
@@ -2159,6 +2173,28 @@ impl<'a> E<'a> {
                 for d in 0..count {
                     let c = self.u(4 * d as u32);
                     let at = self.add64(off, c)?;
+                    let four = self.u(4);
+                    let end = self.add64(at, four)?;
+                    let ok = self.bin(Op::ULessThanEqual, end, limit)?;
+                    vals.push(
+                        self.if_load(ok, 1, |e| {
+                            let addr = e.op(Op::IAdd, e.t.u64, &[window, at])?;
+                            Ok(vec![e.psb_load(addr)?])
+                        })?[0],
+                    );
+                }
+            } else if fetch && !self.hybrid && self.mirror_bytes[0] != 0 {
+                // Compute table window (ABI 6): bounded by its size, 0 past
+                // the end. An offset from stale or garbage data must not
+                // reach an unmapped address: on NVIDIA that load never
+                // completes and the context cannot be switched out (Xid 109).
+                let base = self.op(Op::UConvert, self.t.u64, &[lo])?;
+                let offset = self.add64(base, off)?;
+                let limit = self.op(Op::UConvert, self.t.u64, &[self.mirror_bytes[0]])?;
+                let window = self.window;
+                for d in 0..count {
+                    let c = self.u(4 * d as u32);
+                    let at = self.add64(offset, c)?;
                     let four = self.u(4);
                     let end = self.add64(at, four)?;
                     let ok = self.bin(Op::ULessThanEqual, end, limit)?;
@@ -5551,13 +5587,14 @@ fn emit_impl<'a>(
         let c16 = b.constant_bit32(u32t, abi::MAX_USER_SGPRS as u32);
         let arr16 = b.type_array(u32t, c16);
         b.decorate(arr16, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
-        let st = b.type_struct([arr16, u64t, u64t, u64t, u32t]);
+        let st = b.type_struct([arr16, u64t, u64t, u64t, u32t, u32t]);
         for (m, off) in [
             (0, abi::PC_USER_SGPRS),
             (1, abi::PC_TABLE_WINDOW),
             (2, abi::PC_VA_MAP),
             (3, abi::PC_SAMPLER_WINDOW),
             (4, abi::PC_SAMPLER_BYTES),
+            (5, abi::PC_TABLE_BYTES),
         ] {
             b.member_decorate(st, m, Decoration::Offset, [SOp::LiteralBit32(off)]);
         }
@@ -5943,6 +5980,12 @@ fn emit_impl<'a>(
             e.b.access_chain(e.t.ptr_pc_u64, None, pcv, [c1])
                 .map_err(berr)?;
         e.window = e.b.load(u64t, None, pw, None, vec![]).map_err(berr)?;
+        if !graphics {
+            // Compute table-window size (ABI 6): bounds descriptor fetches.
+            let m5 = e.u(5);
+            let pb = e.b.access_chain(pc_u32, None, pcv, [m5]).map_err(berr)?;
+            e.mirror_bytes[0] = e.b.load(u32t, None, pb, None, vec![]).map_err(berr)?;
+        }
     }
     if !e.sampler_fetch.is_empty() {
         let (m3, m4) = (e.u(3), e.u(4));
@@ -6043,7 +6086,11 @@ fn emit_impl<'a>(
     let mut trip_limit = 0;
     if let Some(t) = trips.filter(|_| bi_nwg == 0) {
         e.st(t, c0u)?;
-        trip_limit = e.u(if graphics { GFX_TRIP_MAX } else { CS_TRIP_MAX } as u32);
+        trip_limit = e.u(if graphics {
+            GFX_TRIP_MAX
+        } else {
+            CS_TRIP_OVERRIDE.with(|c| c.get()).unwrap_or(CS_TRIP_MAX)
+        } as u32);
     } else if let Some(t) = trips {
         e.st(t, c0u)?;
         // MESH_TRIP_BUDGET / (groups in the dispatch), clamped (u64: the

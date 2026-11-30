@@ -58,13 +58,21 @@
 //!   `vr2_table_bytes` reports per table SGPR how far the code's
 //!   descriptor fetches reach, which sizes host copies of raw descriptor
 //!   tables (title memory, not a heap).
+//! * **Compute table-window size** (ABI 6): u32 at [`PC_TABLE_BYTES`], the
+//!   byte size of the table window. Compute descriptor fetches (scalar loads
+//!   from a 32-bit table pointer) read 0 past its end, as sampler-window and
+//!   graphics fetches already did, instead of `table_window + offset` at any
+//!   offset: a table pointer or SGPR offset taken from stale or garbage data
+//!   sent the load to an unmapped device address, which stalls an NVIDIA
+//!   context for good (Xid 109 CTX SWITCH TIMEOUT once another context needs
+//!   the GPU; rdna2-translator.md §14).
 //! * **Address translation hook**: addresses read from title memory (not from
 //!   user SGPRs or V# words) would still be title VAs. None occur in the
 //!   FidelityFX corpus; the emitter rejects nothing on that basis, but the
 //!   contract reserves push-constant bytes 72..80 for a future
 //!   translation-table BDA (`va_map`, sorted `{title_va, size, device_addr}`).
 
-pub const TRANSLATOR_ABI: u32 = 5;
+pub const TRANSLATOR_ABI: u32 = 6;
 
 /// Device address `s_getpc_b64` reports for byte 0 of a program's code image
 /// (within the 48-bit V# base range, far from any real allocation). Loads
@@ -79,6 +87,8 @@ pub const PC_VA_MAP: u32 = 72;
 /// Compute sampler window (ABI 4): u64 device address, then its byte size.
 pub const PC_SAMPLER_WINDOW: u32 = 80;
 pub const PC_SAMPLER_BYTES: u32 = 88;
+/// Compute table window size in bytes (ABI 6); fetches past it read 0.
+pub const PC_TABLE_BYTES: u32 = 92;
 pub const PC_SIZE: u32 = 96;
 /// Sampler-window slot size: the console S# stride the title's ISA uses.
 pub const SAMPLER_SLOT_BYTES: u32 = 16;

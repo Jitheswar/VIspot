@@ -33,10 +33,12 @@
 #define MAX_BINDINGS 32u
 
 /* ---- vispot_rdna2.dll C ABI (crates/vispot-rdna2-capi) ------------------ */
-#define VR2_ABI 5u
+#define VR2_ABI 6u
 /* abi.rs ABI 4: push constants, compute sampler heap (set 2), sampler window.
  * ABI 5: graphics sampler window in 16-byte slots, graphics sampler-heap
- * records, vr2_table_bytes (raw descriptor-table copy sizes). */
+ * records, vr2_table_bytes (raw descriptor-table copy sizes).
+ * ABI 6: compute table-window size (push constant byte 92); compute
+ * descriptor fetches past it read 0 instead of an unmapped address. */
 #define PC_BYTES 96u
 #define PC_WORDS (PC_BYTES / 4)
 #define SAMPLER_SLOT 16u
@@ -2334,6 +2336,10 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     if (!heap || !materialize(heap)) return skip("descriptor mirror unavailable", p, 0);
     pc[16] = (uint32_t)heap->mirror_va; /* abi.rs PC_TABLE_WINDOW */
     pc[17] = (uint32_t)(heap->mirror_va >> 32);
+    /* abi.rs PC_TABLE_BYTES: the mirror's size (heap slots + raw-table ring). */
+    pc[23] = (uint32_t)(((uint64_t)heap->n + RAW_RING_SLOTS) * SLOT > UINT32_MAX
+                            ? UINT32_MAX
+                            : ((uint64_t)heap->n + RAW_RING_SLOTS) * SLOT);
     if (sheap) { /* abi.rs PC_SAMPLER_WINDOW / PC_SAMPLER_BYTES */
         pc[20] = (uint32_t)sheap->mirror_va;
         pc[21] = (uint32_t)(sheap->mirror_va >> 32);
