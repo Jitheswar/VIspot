@@ -239,6 +239,9 @@ struct E<'a> {
     hybrid_samplers: Vec<Word>,
     sampler_window: Word,
     mirror_bytes: [Word; 2],
+    /// Compute (ABI 6): byte size of the table window (`PC_TABLE_BYTES`),
+    /// bounding table-window descriptor fetches (0 = no bound).
+    table_bytes: Option<Word>,
     relocations: Vec<(Word, vkd3d::Descriptor)>,
     vkd3d_buffers: HashMap<vkd3d::Descriptor, Word>,
     sampler_heap_var: Word,
@@ -2206,10 +2209,33 @@ impl<'a> E<'a> {
                     self.u64_of(lo, hi)?
                 };
                 let addr = self.add64(base, off)?;
+                // Compute table window (ABI 6): the fetch must end inside the
+                // window (`PC_TABLE_BYTES`, 0 = unbounded), else it reads 0.
+                // A table pointer the host did not set as expected (a heap
+                // SGPR covered by a root V#: 0xffffffff) or a bindless index
+                // past the mirror must not read arbitrary device memory as
+                // descriptors.
+                let bound = match (fetch, self.table_bytes) {
+                    (true, Some(tb)) => {
+                        let lo64 = self.op(Op::UConvert, self.t.u64, &[lo])?;
+                        let rel = self.add64(lo64, off)?;
+                        let tb64 = self.op(Op::UConvert, self.t.u64, &[tb])?;
+                        let z = self.u(0);
+                        let unbounded = self.bin(Op::IEqual, tb, z)?;
+                        Some((rel, tb64, unbounded))
+                    }
+                    _ => None,
+                };
                 for d in 0..count {
                     let c = self.u(4 * d as u32);
                     let a = self.add64(addr, c)?;
-                    if self.hybrid {
+                    if let Some((rel, tb64, unbounded)) = bound {
+                        let end = self.u(4 * d as u32 + 4);
+                        let end = self.add64(rel, end)?;
+                        let inside = self.bin(Op::ULessThanEqual, end, tb64)?;
+                        let ok = self.bin(Op::LogicalOr, unbounded, inside)?;
+                        vals.push(self.if_load(ok, 1, |e| Ok(vec![e.psb_load(a)?]))?[0]);
+                    } else if self.hybrid {
                         let zero = self.u(0);
                         let zero = self.op(Op::UConvert, self.t.u64, &[zero])?;
                         let valid = self.bin(Op::INotEqual, base, zero)?;
@@ -5551,13 +5577,14 @@ fn emit_impl<'a>(
         let c16 = b.constant_bit32(u32t, abi::MAX_USER_SGPRS as u32);
         let arr16 = b.type_array(u32t, c16);
         b.decorate(arr16, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
-        let st = b.type_struct([arr16, u64t, u64t, u64t, u32t]);
+        let st = b.type_struct([arr16, u64t, u64t, u64t, u32t, u32t]);
         for (m, off) in [
             (0, abi::PC_USER_SGPRS),
             (1, abi::PC_TABLE_WINDOW),
             (2, abi::PC_VA_MAP),
             (3, abi::PC_SAMPLER_WINDOW),
             (4, abi::PC_SAMPLER_BYTES),
+            (5, abi::PC_TABLE_BYTES),
         ] {
             b.member_decorate(st, m, Decoration::Offset, [SOp::LiteralBit32(off)]);
         }
@@ -5853,6 +5880,7 @@ fn emit_impl<'a>(
         hybrid_samplers: vec![],
         sampler_window: 0,
         mirror_bytes: [0; 2],
+        table_bytes: None,
         relocations: vec![],
         vkd3d_buffers: HashMap::new(),
         mesh_sgid: 0,
@@ -5943,6 +5971,11 @@ fn emit_impl<'a>(
             e.b.access_chain(e.t.ptr_pc_u64, None, pcv, [c1])
                 .map_err(berr)?;
         e.window = e.b.load(u64t, None, pw, None, vec![]).map_err(berr)?;
+        if !graphics && !hybrid && !e.window_fetch.is_empty() {
+            let m5 = e.u(5);
+            let pb = e.b.access_chain(pc_u32, None, pcv, [m5]).map_err(berr)?;
+            e.table_bytes = Some(e.b.load(u32t, None, pb, None, vec![]).map_err(berr)?);
+        }
     }
     if !e.sampler_fetch.is_empty() {
         let (m3, m4) = (e.u(3), e.u(4));

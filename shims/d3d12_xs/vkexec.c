@@ -30,11 +30,14 @@
 
 #define SLOT 32u
 #define MAX_ROOT 64u
-#define MAX_BINDINGS 32u
+#define MAX_BINDINGS 32u /* hardware + sampler records per compute PSO */
+#define MAX_HEAP_BINDINGS 8u /* abi.rs ABI 6: VR2_BIND_RESOURCE_HEAP records on top */
 
 /* ---- vispot_rdna2.dll C ABI (crates/vispot-rdna2-capi) ------------------ */
-#define VR2_ABI 5u
-/* abi.rs ABI 4: push constants, compute sampler heap (set 2), sampler window.
+#define VR2_ABI 6u
+/* abi.rs ABI 6: compute table-window size at PC_TABLE_BYTES (pc[23]) and the
+ * bindless resource-heap SGPR reported as VR2_BIND_RESOURCE_HEAP.
+ * abi.rs ABI 4: push constants, compute sampler heap (set 2), sampler window.
  * ABI 5: graphics sampler window in 16-byte slots, graphics sampler-heap
  * records, vr2_table_bytes (raw descriptor-table copy sizes). */
 #define PC_BYTES 96u
@@ -44,7 +47,8 @@
 #define BINDLESS_IMAGE_CAP (1u << 19) /* abi.rs BINDLESS_IMAGE_CAP */
 enum { VR2_OK = 0, VR2_NOT_ACCC = 1, VR2_PARSE_ERROR = 2, VR2_UNSUPPORTED = 3 };
 enum { VR2_BIND_SRV_TABLE, VR2_BIND_UAV_TABLE, VR2_BIND_ROOT_CBV, VR2_BIND_STATIC_SAMPLER, VR2_BIND_OTHER,
-       VR2_BIND_CBV_TABLE, VR2_BIND_ROOT_VSHARP, VR2_BIND_SAMPLER_TABLE, VR2_BIND_SAMPLER_HEAP };
+       VR2_BIND_CBV_TABLE, VR2_BIND_ROOT_VSHARP, VR2_BIND_SAMPLER_TABLE, VR2_BIND_SAMPLER_HEAP,
+       VR2_BIND_RESOURCE_HEAP /* ABI 6 */ };
 typedef struct vr2_module vr2_module;
 typedef struct {
     uint32_t local_size[3], subgroup_size, wave_size, lanes_per_invocation, lds_bytes, user_sgprs, nbindings,
@@ -1572,7 +1576,7 @@ typedef struct {
     vr2_info info;
     uint32_t nb, serial;
     uint64_t code_id; /* FNV-1a 64 of the native ISA bytes (run-stable) */
-    vr2_binding b[MAX_BINDINGS];
+    vr2_binding b[MAX_BINDINGS + MAX_HEAP_BINDINGS];
     uint16_t table_slots[MAX_ROOT]; /* raw-table copy slots per root parameter (pso_stream.h) */
 } vpso;
 
@@ -1732,16 +1736,22 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
     const char *why = NULL;
     char buf[128];
     if (!p) why = "out of memory";
-    else if (info.nbindings > MAX_BINDINGS) why = "too many binding records";
+    else if (info.nbindings > MAX_BINDINGS + MAX_HEAP_BINDINGS) why = "too many binding records";
     else if (info.user_sgprs > 16) why = "more than 16 user SGPRs";
     else if (info.subgroup_size != g.subgroup_size && !g.subgroup_ctl) {
         snprintf(buf, sizeof buf, "needs subgroup size %u (device %u, no size control)", info.subgroup_size, g.subgroup_size);
         why = buf;
     }
+    uint32_t nheap_records = 0;
     for (uint32_t i = 0; !why && i < info.nbindings; i++) {
         vr2.binding(m, i, &p->b[i]);
         uint32_t k = p->b[i].kind;
         if (k == VR2_BIND_STATIC_SAMPLER) continue;
+        if (k == VR2_BIND_RESOURCE_HEAP) { /* abi.rs ABI 6: unrecorded bindless resource heap SGPR */
+            if (p->b[i].user_sgpr >= 16) why = "user SGPR out of range";
+            nheap_records++;
+            continue;
+        }
         if (k == VR2_BIND_SAMPLER_HEAP || k == VR2_BIND_SAMPLER_TABLE) {
             p->sampler_heap = 1;
             if (p->b[i].user_sgpr >= 16) why = "user SGPR out of range";
@@ -1753,7 +1763,11 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
              * title's CPU data was corrupted during story loading (crashes at
              * varying title sites); with them as placeholders it was not.
              * They stay placeholders (as before ABI 4) until the cause is
-             * found; VISPOT_CS_SAMPLER_HEAP=1 enables them. */
+             * found; VISPOT_CS_SAMPLER_HEAP=1 enables them. Offline analysis
+             * (analysis/rdna2-translator.md section 14): they write only
+             * through recorded s4/s5 table descriptors, bounded by those
+             * V#s; ABI 6 fixed two read-side defects (heap SGPR under a root
+             * V# span, unbounded table window) but no stray-write path. */
             else if (!GetEnvironmentVariableA("VISPOT_CS_SAMPLER_HEAP", NULL, 0))
                 why = "sampler-heap compute disabled (VISPOT_CS_SAMPLER_HEAP=1 enables)";
             continue;
@@ -1771,6 +1785,10 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
             if (slots > p->table_slots[p->b[i].root_param]) p->table_slots[p->b[i].root_param] = slots;
         }
     }
+    /* The pre-ABI-6 limit applies to the hardware and sampler records, so
+     * the heap records never turn a translated program into a placeholder. */
+    if (!why && (info.nbindings - nheap_records > MAX_BINDINGS || nheap_records > MAX_HEAP_BINDINGS))
+        why = "too many binding records";
     if (!why) {
         p->layout = p->sampler_heap ? g.layout_sh : g.layout;
         if (info.nsamplers) why = make_sampler_set(m, info.nsamplers, p);
@@ -2285,7 +2303,11 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     for (uint32_t i = 0; i < p->nb; i++) {
         const vr2_binding *b = &p->b[i];
         if (b->kind == VR2_BIND_STATIC_SAMPLER) continue; /* immutable, set 1 */
-        if (b->kind == VR2_BIND_SAMPLER_HEAP) { pc[b->user_sgpr] = 0; continue; } /* window base */
+        /* Window bases (ABI 4/6). The translator reports these after every
+         * hardware record, so a 4-SGPR root V# whose span covers the heap
+         * SGPR (10-user-SGPR title CS: root V# s6..s9, resource heap s8,
+         * sampler heap s9) cannot leave 0xffffffff / 0x31016fac in it. */
+        if (b->kind == VR2_BIND_SAMPLER_HEAP || b->kind == VR2_BIND_RESOURCE_HEAP) { pc[b->user_sgpr] = 0; continue; }
         if (b->kind == VR2_BIND_SAMPLER_TABLE) {
             uint64_t t = s->table[b->root_param];
             if (!t || t < sheap->gpu_start || t >= sheap->gpu_start + (uint64_t)sheap->n * SLOT || (t - sheap->gpu_start) % SLOT)
@@ -2334,6 +2356,9 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     if (!heap || !materialize(heap)) return skip("descriptor mirror unavailable", p, 0);
     pc[16] = (uint32_t)heap->mirror_va; /* abi.rs PC_TABLE_WINDOW */
     pc[17] = (uint32_t)(heap->mirror_va >> 32);
+    /* abi.rs PC_TABLE_BYTES (ABI 6): the whole mirror (heap slots + raw-table
+     * ring); fetches past it read 0 instead of arbitrary device memory. */
+    pc[23] = (uint32_t)(((uint64_t)heap->n + RAW_RING_SLOTS) * SLOT);
     if (sheap) { /* abi.rs PC_SAMPLER_WINDOW / PC_SAMPLER_BYTES */
         pc[20] = (uint32_t)sheap->mirror_va;
         pc[21] = (uint32_t)(sheap->mirror_va >> 32);
@@ -2347,6 +2372,8 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
         if (n && n < sizeof v && strtoull(v, NULL, 16) == p->code_id && (pk = InterlockedIncrement(&peeks)) <= 1000000)
             for (uint32_t i = 0; i < p->nb; i++) {
                 const vr2_binding *b = &p->b[i];
+                if (b->root_param >= MAX_ROOT || b->kind == VR2_BIND_STATIC_SAMPLER || b->kind == VR2_BIND_SAMPLER_TABLE)
+                    continue; /* heaps (root_param ~0) and samplers: no root argument to peek */
                 if (b->kind != VR2_BIND_ROOT_CBV && b->kind != VR2_BIND_ROOT_VSHARP) {
                     /* Raw descriptor table in title memory: each 16-byte V#
                      * (base, records) and the first dwords it points at. */

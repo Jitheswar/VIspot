@@ -832,3 +832,118 @@ descriptor, `spirv-val` passes).
 ... slots readable` (copies cut short by unreadable title memory) and for ring wraps. Unrecorded
 tables read only at run-time offsets and not as S# (PS s15, MS s23, VS s18, CS s10) still read the
 resource window from base 0. That is right only if they index the bound shader-visible heap.
+
+## 14. Sampler-heap compute and the story-loading corruption (ABI 6, 2026-11-30)
+
+**Question.** With the sampler-heap compute programs enabled (ABI 4, section 12), title CPU data
+was corrupted during story loading. Commit aeb5fc2 therefore keeps them as placeholders
+(`VISPOT_CS_SAMPLER_HEAP=1` enables them). Can these programs make the GPU write where it must
+not? Method: offline corpus analysis (`examples/sampler_heap_writes.rs`), the run logs in
+`.cache/logs`, and GPU unit tests. The title was not run.
+
+**What the 993 sampler-heap programs write.** Counts are per translated CS: 993 with a sampler
+heap or sampler table, 1,606 without.
+- **Every write goes through a recorded descriptor table at a constant offset.** 4,842 writes go
+  through `s5` (root param 1) and 52 through `s4` (root param 0). The ops are
+  `buffer_store_format_xyzw` (2,906), `image_store` (1,328), `buffer_atomic_add` (338),
+  `buffer_atomic_umin` (312) and `buffer_store_dword` (10). Every buffer write uses `idxen`.
+- **No other write path exists.** No write goes through `s10`/`s11`, through any unrecorded
+  table, or through a root VA. None of the programs has a FLAT, global, scratch or scalar store.
+  981 of them carry only the `FLAT_SCR` setup `s_setreg`s, which the emitter drops.
+- **Every write is bounded by the V# it uses.** The emitter's range rule matches GFX10. Raw
+  (`OOB_SELECT` 3) checks only the offset, not `index*stride`. Mesa's radv chooses STRUCTURED
+  whenever the stride is non-zero for that reason (`radv_cmd_buffer.c`, "OOB_SELECT chooses the
+  out-of-bounds check: 1 index >= NUM_RECORDS, 3 offset >= NUM_RECORDS").
+- **Conclusion:** a sampler-heap program can only write outside the intended memory if the V# or
+  T# in its `s4`/`s5` table is wrong. That table is filled by the same host paths every other
+  program uses: heap mirror view V#s, and raw-table copies through `cs_raw_table`.
+
+**Register layout of the heaps (ISA).**
+- **12 user SGPRs:** the programs copy `s11` (the sampler heap) and then set `s11 = 0`, so
+  `s[10:11]` = `{s10, 0}`. Both heaps are 32-bit pointers.
+- **10 user SGPRs:** the heaps are `s8`/`s9`.
+- **14 user SGPRs:** the heaps are `s12`/`s13`.
+- **Index form:** bindless offsets are `index << 5` (`s_lshl_b32 s0, s7, 5`), with the index
+  taken from `v_readfirstlane`. That matches the 32-byte mirror slots with `s10 = 0` (the mirror
+  base).
+
+**Defect A (fixed): a root V# fill overwrote the resource-heap SGPR.**
+- The host writes a 4-dword root binding (kind 0x2/0x100, `dwords` 4, `VR2_BIND_ROOT_VSHARP`) as
+  `pc[u..u+3] = {va lo, va hi, 0xffffffff, 0x31016fac}`.
+- In 14 sampler-heap programs and 66 others, that span covers the unrecorded resource-heap SGPR.
+  Example: title CS `0xc12c1a1` has 10 user SGPRs, a root binding at `s6` and the heap at `s8`.
+- The host left `s8 = 0xffffffff`, so every bindless fetch read about 4 GiB past the compute
+  mirror. That region holds other device allocations, including imported title memory, and the
+  shader used those bytes as V#s and T#s.
+- In 4 programs the span also covers the sampler heap. That case was already overwritten back to
+  0, because the `VR2_BIND_SAMPLER_HEAP` record comes after the hardware records.
+- None of these programs writes through a covered heap (0 writes), so this defect gives wrong
+  reads and possible MMU faults, not stray writes.
+- Open question: these programs use `s6`/`s7` as 32-bit values (a bit mask in `0xc12c1a1`, a
+  multiplier in `0xc529792`), not as V# words. What the console loads for a 4-dword kind-2 root
+  binding is still unverified.
+
+**Defect B (fixed): compute table-window fetches had no bound.**
+- The title's shader-visible CBV/SRV/UAV heap has 1,245,184 descriptors. Its backend shadow (and
+  therefore the mirror) is capped at 1,000,000 (`SHADER_VISIBLE_MAX`).
+- A bindless index at or above 1,000,000 read the raw-table ring after the heap slots, or memory
+  past the mirror, as descriptors.
+
+**ABI 6.**
+- **Bounded window:** `PC_TABLE_BYTES` (u32 at byte 92) is the compute table window's size.
+  Table-window fetches that would end past it read 0; a value of 0 means unbounded, as hosts
+  before ABI 6 behave. `vkexec.c` writes `(n + RAW_RING_SLOTS) * 32`.
+- **Resource-heap binding:** an unrecorded user SGPR that is the base of run-time-offset fetches,
+  and is not a sampler table, is reported as `VR2_BIND_RESOURCE_HEAP` (9) after every other
+  binding (`Report::resource_heaps`). The host writes 0 there, so the heap base wins over any
+  root V# span that covers it.
+- **Record limit unchanged:** 30 translated programs would cross the host's 32-record limit with
+  that extra record. The host therefore keeps the 32-record limit for hardware and sampler
+  records and allows up to 8 resource-heap records on top. The set of translated programs does
+  not change.
+- **CB-peek fix:** the `VISPOT_CB_PEEK` diagnostic no longer indexes `s->table[]` with a heap
+  record's `root_param` (`~0`).
+- **Tests:**
+  - capi `reports_resource_heap_after_root_vsharp`: the `0xc12c1a1` layout reports
+    `[(ROOT_VSHARP, s6), (RESOURCE_HEAP, s8)]`.
+  - GPU `table_window_fetches_are_bounded`: a 10-SGPR title-layout CS reads its V# through `s8`.
+    The heap base gives the value, a missing bound gives the old behaviour, and `s8 = 0xffffffff`,
+    an offset past the window, or a V# straddling the window end each read 0.
+
+**Run logs (`.cache/logs`, same title, translator ABI from each log).** "Sampler-heap CS ran" means
+the log has a `sampler mirror for heap` line.
+
+| Run | ABI | Sampler-heap CS ran | Device lost | First CPU fault |
+|---|---|---|---|---|
+| pt1 | 3 | no (not yet translated) | no | `0x144DBD74D`, no-slot context index (crash 2, story-loading.md §11) |
+| bis1, allm1 | 3 | no | allm1 yes | none |
+| all3 | 5 | yes | yes | none |
+| all6, all7, all8 | 5 | yes | no | title data: write 0 / read -1 / crash 2 |
+| str1 | 5 | yes | no | read -1 at `game+0x4a9d16` (`rax=0x7fffffff7fffffff`; objects in the onion heap and at `0x7ff0…`, xmem physical) |
+| bis2 | 4 | yes | yes | ntdll heap code under `xmem.dll`, after the device loss |
+| bis3, all9 | 4 / 5 | no (disabled) | yes | title hang watchdog (`game+0x23cf683`, write 0) |
+
+- **Correlation:** the corruption crashes correlate with the sampler-heap programs running.
+- **Not unique:** pt1, which ran before ABI 4, had the same crash-2 signature without them.
+- **Device losses:** these happen with and without the programs.
+
+The sampler-heap programs add about 4,900 write instructions (into title-placed UAVs) to what runs. That
+points at the memory model, not at the translation: the story-loading.md §11 candidates (stale
+chunk placements after `XMemMapPhysicalPagesScatter`, `XCRDAPI` captured page frames). Any extra
+GPU writer makes those failures more likely.
+
+**Also seen (open).**
+- An older trace (`raw slot … V#0 0x3f800000 -> bda …`) shows `cs_raw_table` / `raw_table`
+  treating float data in a raw table (`0x3f800000` = 1.0f, `0x33fe0000`) as V# bases.
+- They import the title onion-heap memory at those "addresses" (`translate_any_alias` →
+  `mem_resource_at`) and rewrite the data words that the shader then reads as constants.
+
+**Status.** The root cause of the CPU-side corruption is **not** found in the translator or the
+compute binding. Defects A and B are fixed, but neither can cause a stray write. The sampler-heap
+programs therefore stay placeholders by default (`VISPOT_CS_SAMPLER_HEAP=1` enables them).
+
+**Next checks (title run):**
+- run with `VISPOT_CS_SAMPLER_HEAP=1` on ABI 6 together with 2c53a55 (xmem keeps mapped pages);
+- add `VISPOT_XMEM_ALIAS_LOG=1`, to see whether the crashes follow the physical-page reuse rather
+  than the programs;
+- log the V#s that `cs_raw_table` translates for root params 0 and 1 of these programs.

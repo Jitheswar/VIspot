@@ -58,13 +58,21 @@
 //!   `vr2_table_bytes` reports per table SGPR how far the code's
 //!   descriptor fetches reach, which sizes host copies of raw descriptor
 //!   tables (title memory, not a heap).
+//! * **Bounded table window / resource heap** (ABI 6, compute): the u32 at
+//!   [`PC_TABLE_BYTES`] is the table window's byte size; a table-window
+//!   descriptor fetch that would end past it reads 0 (0 = unbounded). A
+//!   user SGPR the code uses as the base of run-time-offset fetches with no
+//!   binding record (the title's bindless resource heap) is reported as
+//!   `VR2_BIND_RESOURCE_HEAP` after every other binding; the host writes 0
+//!   (the window base) there, so a 4-SGPR root V# span covering it cannot
+//!   leave `0xffffffff` in it.
 //! * **Address translation hook**: addresses read from title memory (not from
 //!   user SGPRs or V# words) would still be title VAs. None occur in the
 //!   FidelityFX corpus; the emitter rejects nothing on that basis, but the
 //!   contract reserves push-constant bytes 72..80 for a future
 //!   translation-table BDA (`va_map`, sorted `{title_va, size, device_addr}`).
 
-pub const TRANSLATOR_ABI: u32 = 5;
+pub const TRANSLATOR_ABI: u32 = 6;
 
 /// Device address `s_getpc_b64` reports for byte 0 of a program's code image
 /// (within the 48-bit V# base range, far from any real allocation). Loads
@@ -79,6 +87,9 @@ pub const PC_VA_MAP: u32 = 72;
 /// Compute sampler window (ABI 4): u64 device address, then its byte size.
 pub const PC_SAMPLER_WINDOW: u32 = 80;
 pub const PC_SAMPLER_BYTES: u32 = 88;
+/// Compute table window size in bytes (ABI 6, u32): table-window fetches
+/// that would end past it read 0; 0 = unbounded (hosts before ABI 6).
+pub const PC_TABLE_BYTES: u32 = 92;
 pub const PC_SIZE: u32 = 96;
 /// Sampler-window slot size: the console S# stride the title's ISA uses.
 pub const SAMPLER_SLOT_BYTES: u32 = 16;
