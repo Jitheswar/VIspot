@@ -2557,7 +2557,7 @@ static DWORD WINAPI crumb_timer(void *arg) {
     QueryPerformanceFrequency(&f);
     uint32_t cur = 0;
     unsigned logged = 0;
-    timeBeginPeriod(1);
+    /* Sleep(1): Wine already sleeps about 1 ms (no winmm needed). */
     for (;;) {
         Sleep(1);
         uint32_t head = (uint32_t)cr.next;
