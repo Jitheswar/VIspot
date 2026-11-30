@@ -28,7 +28,15 @@
 //! uint8_t *vr2_title_dxbc(const uint8_t digest[16], size_t *len); /* free: vr2_free_vspv */
 //! uint32_t vr2_stage(const vr2_module *);     /* 0 compute, 1 vertex, 2 fragment, 3 mesh */
 //! int vr2_io(const vr2_module *, uint32_t i, vr2_io *); /* interface variables */
+//! /* ABI 5: bytes the descriptor fetches from the table in user SGPR `sgpr`
+//!    reach (0 none, UINT32_MAX run-time offset); sizes raw-table copies. */
+//! uint32_t vr2_table_bytes(const vr2_module *, uint32_t sgpr);
 //! ```
+//! Compute modules (ABI 4) may also carry `VR2_BIND_SAMPLER_TABLE` (a `0x301`
+//! sampler table: the host writes `slot * 16`, a sampler-window offset) and
+//! `VR2_BIND_SAMPLER_HEAP` (the bindless sampler heap the code reads with no
+//! binding record: the host writes 0); see `abi.rs`. Graphics modules carry
+//! them too (ABI 5), with the graphics sampler-window tag (`0x8000_0000 |`).
 //! Graphics binding records use the same `vr2_binding` with the extra kinds
 //! `VR2_BIND_CBV_TABLE` (CBV in a descriptor table) and `VR2_BIND_ROOT_VSHARP`
 //! (root CBV/SRV whose 4-dword V# the host writes into user SGPRs).
@@ -56,6 +64,11 @@ pub const VR2_BIND_OTHER: u32 = 4;
 pub const VR2_BIND_CBV_TABLE: u32 = 5;
 pub const VR2_BIND_ROOT_VSHARP: u32 = 6;
 pub const VR2_BIND_SAMPLER_TABLE: u32 = 7;
+/// A user SGPR the code uses as the base of S# fetches with no binding
+/// record (the title's bindless sampler heap: `s11` in title CS, `s16` in
+/// most PS). The host writes the sampler window base (compute ABI 4: 0;
+/// graphics ABI 5: `0x8000_0000`); `root_param` is `u32::MAX`.
+pub const VR2_BIND_SAMPLER_HEAP: u32 = 8;
 
 /// One graphics interface variable (`spirv::IoVar`).
 #[repr(C)]
@@ -105,6 +118,33 @@ pub struct Vr2Module {
     emitted: Emitted,
     info: Vr2Info,
     bindings: Vec<Vr2Binding>,
+    /// (user SGPR, [`vr2_table_bytes`] value) per table SGPR the code reads.
+    table_bytes: Vec<(u32, u32)>,
+}
+
+/// [`vr2_table_bytes`] values of a resource analysis' table extents.
+fn table_bytes(
+    extents: &std::collections::BTreeMap<u8, vispot_rdna2::resources::TableExtent>,
+) -> Vec<(u32, u32)> {
+    extents
+        .iter()
+        .map(|(&sgpr, e)| (sgpr as u32, if e.dynamic { u32::MAX } else { e.bytes }))
+        .collect()
+}
+
+/// Binding records of a graphics translation: the FSSM records plus one
+/// `VR2_BIND_SAMPLER_HEAP` per bindless sampler-heap SGPR.
+fn graphics_bindings(t: &vispot_rdna2::translator::GraphicsTranslation) -> Vec<Vr2Binding> {
+    let mut v: Vec<Vr2Binding> = t.bindings.iter().map(binding_of).collect();
+    for &sgpr in &t.sampler_heaps {
+        v.push(Vr2Binding {
+            kind: VR2_BIND_SAMPLER_HEAP,
+            user_sgpr: sgpr as u32,
+            root_param: u32::MAX,
+            ..Default::default()
+        });
+    }
+    v
 }
 
 fn binding_of(b: &vispot_rdna2::accc::HwBinding) -> Vr2Binding {
@@ -154,7 +194,8 @@ pub fn translate_graphics(
         }
         _ => (VR2_UNSUPPORTED, e.to_string()),
     })?;
-    let bindings: Vec<Vr2Binding> = t.bindings.iter().map(binding_of).collect();
+    let bindings = graphics_bindings(&t);
+    let table_bytes = table_bytes(&t.table_extents);
     let e = &t.emitted;
     let info = Vr2Info {
         local_size: e.local_size,
@@ -172,6 +213,7 @@ pub fn translate_graphics(
         emitted: t.emitted,
         info,
         bindings,
+        table_bytes,
     }))
 }
 
@@ -346,7 +388,23 @@ fn finish(
             e
         }
     };
-    let bindings: Vec<Vr2Binding> = fe.accc.bindings.hw().map(binding_of).collect();
+    let mut bindings: Vec<Vr2Binding> = fe.accc.bindings.hw().map(binding_of).collect();
+    // ABI 4: sampler tables read without a binding record (the emitter has
+    // already rejected a table shared with resources).
+    for sgpr in fe.resources.sampler_tables().unwrap_or_default() {
+        let sgpr = sgpr as u32;
+        if !bindings
+            .iter()
+            .any(|b| b.kind == VR2_BIND_SAMPLER_TABLE && b.user_sgpr == sgpr)
+        {
+            bindings.push(Vr2Binding {
+                kind: VR2_BIND_SAMPLER_HEAP,
+                user_sgpr: sgpr,
+                root_param: u32::MAX,
+                ..Default::default()
+            });
+        }
+    }
     if let Some(b) = bindings.iter().find(|b| b.kind == VR2_BIND_OTHER) {
         return Err((
             VR2_UNSUPPORTED,
@@ -369,6 +427,7 @@ fn finish(
         emitted,
         info,
         bindings,
+        table_bytes: table_bytes(&fe.resources.table_extents()),
     }))
 }
 
@@ -542,6 +601,23 @@ pub unsafe extern "C" fn vr2_binding(m: *const Vr2Module, i: u32, out: *mut Vr2B
         }
         None => 0,
     }
+}
+
+/// ABI 5: how far (bytes from the table base) the descriptor fetches from the
+/// table pointer in user SGPR `user_sgpr` reach: the max of `byte offset +
+/// size` over the code's descriptor loads from it; 0 when it reads none;
+/// `u32::MAX` when some load has a run-time offset (no static bound). The
+/// host copies that much of a raw descriptor table.
+///
+/// # Safety
+/// `m` must come from a `vr2_translate*` call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_table_bytes(m: *const Vr2Module, user_sgpr: u32) -> u32 {
+    unsafe { &*m }
+        .table_bytes
+        .iter()
+        .find(|t| t.0 == user_sgpr)
+        .map_or(0, |t| t.1)
 }
 
 /// # Safety
@@ -789,7 +865,8 @@ pub unsafe extern "C" fn vr2_translate_vspv_hybrid(
                 let bytes = pack_vspv(&container, &t.emitted.words, &reloc)
                     .ok_or("hybrid container too large")?;
                 t.emitted.words = vec![]; // this API returns bytecode separately
-                let bindings: Vec<_> = t.bindings.iter().map(binding_of).collect();
+                let bindings = graphics_bindings(&t);
+                let table_bytes = table_bytes(&t.table_extents);
                 let e = &t.emitted;
                 let info = Vr2Info {
                     local_size: e.local_size,
@@ -809,6 +886,7 @@ pub unsafe extern "C" fn vr2_translate_vspv_hybrid(
                         emitted: t.emitted,
                         info,
                         bindings,
+                        table_bytes,
                     },
                 ))
             });
@@ -1038,6 +1116,46 @@ mod tests {
             unsafe { vr2_native_compute_desc(words.as_ptr(), 8, parts.as_mut_ptr()) },
             0
         );
+    }
+
+    #[test]
+    fn reports_table_extents() {
+        // 64x1x1 wave64, 5 user SGPRs. s_mov_b32 s8, s4 ; s_mov_b32 s9, 0 ;
+        // s_load_dwordx4 s[8:11], s[8:9], 0x180 (a V# past the first 256
+        // bytes, as in title CS 55ab169b915b1436) ; s_endpgm.
+        let hw: Vec<u8> = [
+            0x4005_cf00u32,
+            0x6c09_0102,
+            0,
+            0x0001_0040,
+            1,
+            0x402c_0343,
+            5 << 1,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let id: Vec<u8> = [0x1235u32, 3, 0, 0, 0]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let words = [
+            0xbe88_0304u32,
+            0xbe89_0380,
+            0xf408_0204,
+            0xfa00_0180,
+            0xbf81_0000,
+            0xbf9f_0000,
+            0xbf9f_0000,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let bind: Vec<u8> = [0x403u32, 4, words.len() as u32, 0, 0, 0x440]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let m = translate_parts(&hw, &id, &code, &bind, false, None).unwrap();
+        assert_eq!(unsafe { vr2_table_bytes(&*m, 4) }, 0x190);
+        assert_eq!(unsafe { vr2_table_bytes(&*m, 0) }, 0, "no fetch from s0");
     }
 
     #[test]

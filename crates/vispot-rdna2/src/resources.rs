@@ -55,7 +55,18 @@ pub enum Sv {
 }
 
 fn join(a: Sv, b: Sv) -> Sv {
-    if a == b { a } else { Sv::Unknown }
+    match (a, b) {
+        _ if a == b => a,
+        // Descriptors fetched from the same table at different offsets (e.g.
+        // a sampler chosen per branch): still that table, at a run-time slot.
+        (Sv::Desc { user: u, .. } | Sv::DynDesc { user: u }, Sv::Desc { user: v, .. })
+        | (Sv::Desc { user: u, .. }, Sv::DynDesc { user: v })
+            if u == v =>
+        {
+            Sv::DynDesc { user: u }
+        }
+        _ => Sv::Unknown,
+    }
 }
 
 /// Where a consumed descriptor came from.
@@ -124,6 +135,15 @@ pub struct DescFetch {
     pub dwords: u8,
 }
 
+/// Byte extent of the descriptor fetches from one table pointer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TableExtent {
+    /// Max `byte_offset + 4 * dwords` over the constant-offset fetches.
+    pub bytes: u32,
+    /// Some fetch has a run-time (or negative) offset: no static bound.
+    pub dynamic: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
     pub uses: Vec<ResourceUse>,
@@ -133,6 +153,51 @@ pub struct Report {
 }
 
 impl Report {
+    /// User SGPRs whose descriptor table holds the S# of sampling
+    /// instructions (sampler tables, or the title's bindless sampler heap):
+    /// the table base of every table-origin (constant or dynamic offset)
+    /// sampler. `Err(sgpr)` when such a table also provides a T#/V#
+    /// (resource and sampler descriptors live in different host heaps).
+    pub fn sampler_tables(&self) -> Result<BTreeSet<u8>, u8> {
+        let table = |o: &Origin| match *o {
+            Origin::Table { user_sgpr, .. } | Origin::DynamicTable { user_sgpr } => Some(user_sgpr),
+            _ => None,
+        };
+        let samplers: BTreeSet<u8> = self
+            .uses
+            .iter()
+            .filter(|u| u.role == Role::Sampler)
+            .filter_map(|u| table(&u.origin))
+            .collect();
+        match self
+            .uses
+            .iter()
+            .filter(|u| u.role == Role::Resource)
+            .filter_map(|u| table(&u.origin))
+            .find(|s| samplers.contains(s))
+        {
+            Some(s) => Err(s),
+            None => Ok(samplers),
+        }
+    }
+
+    /// Per table user SGPR, how far its descriptor fetches reach (see
+    /// [`TableExtent`]). The host sizes copies of raw descriptor tables by it.
+    pub fn table_extents(&self) -> BTreeMap<u8, TableExtent> {
+        let mut out: BTreeMap<u8, TableExtent> = BTreeMap::new();
+        for f in &self.fetches {
+            let e = out.entry(f.user_sgpr).or_default();
+            match f.byte_offset {
+                Some(b) if b >= 0 => {
+                    let end = b as u32 + 4 * f.dwords as u32;
+                    e.bytes = e.bytes.max(end);
+                }
+                _ => e.dynamic = true,
+            }
+        }
+        out
+    }
+
     pub fn resolved(&self) -> usize {
         self.uses
             .iter()
@@ -353,6 +418,17 @@ fn transfer(
             if let crate::isa::Extra::Simm16(imm) = i.extra {
                 write(st, &i.dst[0], &[Sv::Const(imm as i16 as i32 as u32)]);
             }
+        }
+        // Unary constant folds seen building immediate S# words (e.g.
+        // `s_brev_b32 s42, 40` = 0x1400_0000).
+        (Encoding::Sop1, "s_brev_b32" | "s_not_b32") if matches!(src(0), Sv::Const(_)) => {
+            let Sv::Const(c) = src(0) else { unreachable!() };
+            let v = if i.name == "s_brev_b32" {
+                c.reverse_bits()
+            } else {
+                !c
+            };
+            write(st, &i.dst[0], &[Sv::Const(v)]);
         }
         (Encoding::Sop2, "s_add_u32" | "s_add_i32" | "s_sub_u32" | "s_sub_i32") => {
             let sub = i.name.starts_with("s_sub");
@@ -770,9 +846,61 @@ mod tests {
     }
 
     #[test]
+    fn table_extents_cover_the_furthest_fetch() {
+        let f = |user_sgpr, byte_offset, dwords| DescFetch {
+            inst: 0,
+            user_sgpr,
+            byte_offset,
+            dwords,
+        };
+        let r = Report {
+            // s4: a V# at +0x180 and a T# at +0x1e0 (title CS 4e7588021fe867a8
+            // style); s11: S# 16 bytes apart plus a run-time index.
+            fetches: vec![
+                f(4, Some(0x180), 4),
+                f(4, Some(0x1e0), 8),
+                f(4, Some(0), 8),
+                f(11, Some(0x10), 4),
+                f(11, None, 4),
+                f(6, Some(-4), 1),
+            ],
+            ..Default::default()
+        };
+        let e = r.table_extents();
+        assert_eq!(
+            e[&4],
+            TableExtent {
+                bytes: 0x200,
+                dynamic: false
+            }
+        );
+        assert_eq!(
+            e[&11],
+            TableExtent {
+                bytes: 0x20,
+                dynamic: true
+            }
+        );
+        assert!(e[&6].dynamic, "a negative offset has no static bound");
+        assert_eq!(e.len(), 3);
+    }
+
+    #[test]
     fn join_and_immediates() {
         assert_eq!(join(Sv::Const(1), Sv::Const(1)), Sv::Const(1));
         assert_eq!(join(Sv::Const(1), Sv::User(1)), Sv::Unknown);
+        let d = |user, byte| Sv::Desc {
+            user,
+            byte,
+            modified: false,
+        };
+        // Same table, different slots: a run-time slot of that table.
+        assert_eq!(join(d(11, 0x400), d(11, 0x430)), Sv::DynDesc { user: 11 });
+        assert_eq!(
+            join(Sv::DynDesc { user: 11 }, d(11, 0x400)),
+            Sv::DynDesc { user: 11 }
+        );
+        assert_eq!(join(d(4, 0), d(11, 0)), Sv::Unknown);
         let (o, m) = origin_of(&[Sv::Const(1), Sv::Const(2), Sv::Const(3), Sv::Const(4)]);
         assert_eq!(o, Origin::Immediate(vec![1, 2, 3, 4]));
         assert!(!m);

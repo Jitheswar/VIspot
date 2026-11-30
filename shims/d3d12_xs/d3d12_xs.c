@@ -148,12 +148,13 @@ static void WINAPI list_dispatch_mesh(void *, UINT, UINT, UINT);
 #define LIST_FLAG_PRESENT_RT 8ull /* a render target is a presented image (tracing) */
 #define LIST_FLAG_NATIVE57 16ull  /* a slot-57 native graphics PSO is bound (resolved per draw) */
 #define LIST_FLAG_RDNA2_PSO 2ull /* translated compute PSO (vkexec.c); dispatches run it */
+#define LIST_FLAG_PENDING_PSO 32ull /* bound graphics PSO still compiling on a worker */
 /* Placeholder PSO kinds (low byte of the placeholder's flags; 57/67 = native slots). */
 enum { PH_KIND_GRAPHICS = 1, PH_KIND_COMPUTE = 2, PH_KIND_COMPUTE_X = 62, PH_KIND_STREAM = 86, PH_KIND_MESH = 87 };
 /* Work statistics by kind (d3d12_xs_stats, every 600 presents). */
 enum { ST_DRAW57, ST_DRAW57_SKIP, ST_DRAW86, ST_DRAW86_SKIP, ST_DRAW_BACKEND, ST_DRAW_PH_STREAM, ST_DRAW_PH_MESH,
        ST_DRAW_PH_OTHER, ST_DISP_RDNA2, ST_DISP_RDNA2_SKIP, ST_DISP_BACKEND, ST_DISP_PH67, ST_DISP_PH_OTHER,
-       ST_IND, ST_IND_SKIP, ST_IND_MESH, ST_N };
+       ST_IND, ST_IND_SKIP, ST_IND_MESH, ST_PENDING_DRAW, ST_PENDING_IND, ST_PENDING_BIND, ST_N };
 static volatile LONG st[ST_N];
 static char stream_why[8192][120]; /* slot-86 placeholder reasons by serial */
 static void WINAPI list_set_pso(void *, void *);
@@ -1084,8 +1085,12 @@ typedef struct {
     ID3D12PipelineState *pso;
     volatile LONG arrivals;
 } pending_pso;
+/* aux of a pending wrapper whose deferred job failed (not translated): its
+ * work is skipped as untranslated, not as still compiling. */
+#define PENDING_FAILED ((void *)1)
 static void pending_attach(pending_pso *p) {
     if (p->pso) InterlockedExchangePointer(&vs_meta(p->wrapper)->real, p->pso);
+    else InterlockedExchangePointer(&vs_meta(p->wrapper)->aux, PENDING_FAILED);
     gfx_pso_release(p->wrapper);
     HeapFree(GetProcessHeap(), 0, p);
 }
@@ -1443,7 +1448,7 @@ static HRESULT WINAPI dev_create_graphics_pso(void *obj, const D3D12_GRAPHICS_PI
  * 14 Dispatch, 59 ExecuteIndirect). */
 static void WINAPI list_set_pso(void *obj, void *pso) {
     vs_xmeta *m = vs_meta(obj);
-    m->flags &= ~(LIST_FLAG_GRAPHICS_PSO | LIST_FLAG_NATIVE57);
+    m->flags &= ~(LIST_FLAG_GRAPHICS_PSO | LIST_FLAG_NATIVE57 | LIST_FLAG_PENDING_PSO);
     list_draw_state *state = draw_state(obj);
     state->native_bound = NULL;
     state->native_slot = 0;
@@ -1484,13 +1489,26 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
     if (is_graphics_pso(pso) && !vs_real(pso)) {
         /* Backend compile still running on a worker: skip its work, and
          * compile it next if it is still queued (first bind only). */
-        void *job = InterlockedExchangePointer(&vs_meta(pso)->aux, NULL);
-        if (job) pso_stream_prioritize(job);
         m->flags |= LIST_FLAG_UNTRANSLATED_PSO;
         state->native_slot = PH_KIND_MESH;
-        static volatile LONG pending_binds;
-        VS_LOG_ONCE_PER_POW2(pending_binds, "d3d12_xs: graphics PSO still compiling at bind #%ld: work skipped",
-                             pending_binds);
+        if (vs_meta(pso)->aux == PENDING_FAILED) {
+            static volatile LONG failed_binds;
+            VS_LOG_ONCE_PER_POW2(failed_binds, "d3d12_xs: untranslated deferred graphics PSO bound #%ld: work skipped",
+                                 failed_binds);
+            return;
+        }
+        void *job = InterlockedExchangePointer(&vs_meta(pso)->aux, NULL);
+        if (job == PENDING_FAILED) { /* failed in between: keep the mark */
+            InterlockedExchangePointer(&vs_meta(pso)->aux, PENDING_FAILED);
+            return;
+        }
+        if (job) pso_stream_prioritize(job);
+        m->flags |= LIST_FLAG_PENDING_PSO;
+        LONG pb = InterlockedIncrement(&st[ST_PENDING_BIND]);
+        if (vs_should_log(pb))
+            vs_log("d3d12_xs: graphics PSO still compiling at bind #%ld (%s) at %.0f s: work skipped (so far %ld "
+                   "draws, %ld indirect)", (long)pb, job ? "first bind" : "rebind", vs_uptime_s(),
+                   (long)st[ST_PENDING_DRAW], (long)st[ST_PENDING_IND]);
         return;
     }
     m->flags &= ~LIST_FLAG_UNTRANSLATED_PSO;
@@ -1959,6 +1977,7 @@ static int skip_draw(void *obj) {
           : draw_state(obj)->native_slot == PH_KIND_STREAM ? ST_DRAW_PH_STREAM
           : draw_state(obj)->native_slot == PH_KIND_MESH ? ST_DRAW_PH_MESH : ST_DRAW_PH_OTHER;
     InterlockedIncrement(&st[k]);
+    if (skip && (f & LIST_FLAG_PENDING_PSO)) InterlockedIncrement(&st[ST_PENDING_DRAW]);
     if (vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT) {
         static volatile LONG done, skipped;
         LONG k = InterlockedIncrement(skip ? &skipped : &done);
@@ -2194,10 +2213,11 @@ void d3d12_xs_stats(void) {
     for (int i = 0; i < ST_N; i++) v[i] = st[i];
     vs_log("d3d12_xs: stats draws: slot57 %ld/%ld skip, slot86 %ld/%ld skip, backend %ld, placeholder stream %ld mesh %ld "
            "other %ld | dispatches: rdna2 %ld/%ld skip, backend %ld, placeholder slot67 %ld other %ld | indirect %ld/%ld skip"
-           " (mesh %ld)",
+           " (mesh %ld) | compiling-PSO skips: draws %ld, indirect %ld, binds %ld | t=%.0f s",
            v[ST_DRAW57], v[ST_DRAW57_SKIP], v[ST_DRAW86], v[ST_DRAW86_SKIP], v[ST_DRAW_BACKEND], v[ST_DRAW_PH_STREAM],
            v[ST_DRAW_PH_MESH], v[ST_DRAW_PH_OTHER], v[ST_DISP_RDNA2], v[ST_DISP_RDNA2_SKIP], v[ST_DISP_BACKEND],
-           v[ST_DISP_PH67], v[ST_DISP_PH_OTHER], v[ST_IND], v[ST_IND_SKIP], v[ST_IND_MESH]);
+           v[ST_DISP_PH67], v[ST_DISP_PH_OTHER], v[ST_IND], v[ST_IND_SKIP], v[ST_IND_MESH],
+           v[ST_PENDING_DRAW], v[ST_PENDING_IND], v[ST_PENDING_BIND], vs_uptime_s());
 }
 static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *args, UINT64 off, void *cnt, UINT64 coff) {
     static volatile LONG submitted, skipped;
@@ -2217,6 +2237,7 @@ static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *arg
     const BOOL untranslated = !unsupported && skip_work(obj);
     if (unsupported || untranslated || !vkx_graphics_begin(obj, vs_real(obj))) {
         InterlockedIncrement(&st[ST_IND_SKIP]);
+        if (untranslated && (vs_meta(obj)->flags & LIST_FLAG_PENDING_PSO)) InterlockedIncrement(&st[ST_PENDING_IND]);
         LONG k = InterlockedIncrement(&skipped);
         if (vs_should_log(k) || trace)
             vs_log("d3d12_xs: indirect skips #%ld (%s)", k, unsupported ? "unsupported signature" : untranslated ? "untranslated PSO" : "hybrid root arguments");
@@ -2580,6 +2601,24 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
 /* Observed: titles pass a 32-byte config whose +4 is a page-count-derived value
  * before reserving the GPU VA range with XMemVirtualAlloc. vkd3d-proton manages
  * its own VA space, so the configuration is accepted and logged. */
+/* `vispot precompile` (tools/precompile.c): creates a backend device without
+ * the title and compiles the mesh PSO corpus into the pipeline store.
+ * Returns the number of failed compiles, or -1. */
+__declspec(dllexport) int WINAPI VispotPrecompileMesh(int threads) {
+    if (!load_backend()) return -1;
+    void *real = NULL;
+    HRESULT hr = p_create_device(NULL, 0xc100 /* D3D_FEATURE_LEVEL_12_1 */, &IID_ID3D12Device, &real);
+    if (FAILED(hr) || !real) {
+        vs_log("vispot precompile: backend D3D12CreateDevice failed %#lx", (unsigned long)hr);
+        return -1;
+    }
+    patch_backend_abi(real);
+    desc_init(real); /* RDNA2 executor: translator flags and backend VkDevice */
+    int rc = pso_stream_precompile(real, threads);
+    ID3D12Device_Release((ID3D12Device *)real);
+    return rc;
+}
+
 __declspec(dllexport) HRESULT D3D12ConfigureVirtualMemoryX(const uint32_t *cfg) {
     vs_log("d3d12_xs: D3D12ConfigureVirtualMemoryX(%p) [+0=%#x +4=%#x +8=%#x +c=%#x]",
            (const void *)cfg, cfg ? cfg[0] : 0, cfg ? cfg[1] : 0, cfg ? cfg[2] : 0,

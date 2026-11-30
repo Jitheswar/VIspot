@@ -702,3 +702,133 @@ under partial EXEC. Transcendental f16 results compare within 1 ulp (or both bel
 All emitted modules pass `spirv-val --target-env vulkan1.3`. Remaining CS failures are dominated
 by non-immediate samplers (~1,100), non-2D compute image ops (3D, `image_load_mip`,
 `image_sample_c_lz`, `image_get_resinfo`) and `image_bvh_intersect_ray`.
+
+## 12. Dynamic samplers, non-2D compute image ops (ABI 4, 2026-11-30)
+
+**Why.** 1,421 of the 2,689 title CS programs were untranslated (placeholders: the first cutscene's
+world stayed black). 90.5% of them read a non-immediate S#, 85.1% contain a non-2D image op, 4.5%
+contain BVH intersection (counts over any position, `examples/title_cs_report.rs`).
+
+**Where the S# comes from (title CS).** The programs have 12 user SGPRs; `s10` and `s11` carry **no
+binding record**: `s10` is the bindless resource heap (32-byte slots, dynamic offsets; the host already
+leaves it 0 = heap mirror base) and `s11` the **bindless sampler heap**, read with
+`s_load_dwordx4 S#, s[k:k+1], 0x400 + 16·n` (S# 16 bytes apart, the console sampler stride; heap
+slots 64…84 in practice). 993 programs fetch at a constant offset, 131 at a run-time one (incl. two
+constant slots joined by a branch). The remaining "Unknown" S# (1,219 programs) were immediates built
+with `s_brev_b32` (`0x92, 0xc00000, brev(40) = 0x1400_0000, 0`), which the resource analysis did not
+fold.
+
+**Analysis.** `resources.rs` folds `s_brev_b32`/`s_not_b32` of constants; joining descriptors fetched
+from the same table at different offsets gives a run-time slot of that table (`DynDesc`) instead of
+`Unknown`. `Report::sampler_tables()` = the table SGPRs of every table-origin S# (error if such a
+table also feeds a T#/V#, or a non-sampler binding record names it).
+
+**Binding model (ABI 4, compute; `abi.rs`).**
+- A sampler-table SGPR holds a byte offset into the **sampler window**: push constants
+  `sampler_window` (u64 @80) and its size (u32 @88); `PC_SIZE` 96. Slots are 16 bytes, dword 0 = slot
+  index. The bindless heap SGPR gets 0; a `0x301` table gets `slot × 16`.
+- S# fetches whose base is a sampler table read the window, bounded by its size (0 past the end).
+- Sampling uses `sampler[S# dword 0]` (clamped to 2047, `NonUniform`) at **set 2 binding 0**
+  (`sampler[2048]`), one VkSampler per heap slot. Immediate S# stay static samplers (set 1).
+- The capi reports the heap SGPR as binding kind `VR2_BIND_SAMPLER_HEAP` (8, `root_param` ~0);
+  `0x301` tables are `VR2_BIND_SAMPLER_TABLE` (7).
+
+**Host (`vkexec.c`).** Sampler views get a VkSampler from their `D3D12_SAMPLER_DESC` (shared by
+identical descs; filters, address modes, anisotropy, comparison, min/max reduction, LOD range,
+nearest standard border colour). The shader-visible sampler heap is materialised on first use: a
+16 B/slot upload mirror (static contents) and a set-2 descriptor set (update-after-bind, partially
+bound; empty slots hold a default point/clamp sampler) kept current by `vkx_heap_slot`. Dispatch takes
+the list's bound sampler heap (`SetDescriptorHeaps`), fills the sampler SGPRs and window, binds set 2.
+Pipelines with a sampler heap use `{set 0, empty or static set 1, set 2}`. Pipelines without one are
+unchanged apart from the 96-byte push-constant range.
+
+**Non-2D compute image ops.** Compute sampling/gathers/queries the compute paths did not cover
+(cube, 1D array, depth compare, gradients, bias, gather4, `image_get_resinfo`, `image_load_mip` on a
+sampled view) go through the graphics image path (`mimg_gfx`): compute slots already hold
+`{slot index, class}` (ABI 3), and samplers come from the compute model. Implicit-LOD sampling in
+compute samples level 0 (no derivatives), as in vertex shaders. `image_get_resinfo` of a resolved UAV
+queries the storage view (1 level). Compute 2D image atomics gained sub/or/and/xor/umin/umax/smin/
+smax/swap.
+
+**Tests.** Unit tests: the S# patterns above (heap join, `s_brev` immediate, cube, depth compare,
+resinfo) in wave32/wave64 with `spirv-val`, and the shared-table rejection. `tests/gpu_sampler_heap.rs`:
+a title-layout CS picks its S# per branch from heap slot 1 (point) or 2 (linear) through the sampler
+window and samples a 2×1 texture on the GPU (RTX 3050: point → texel 1, linear → 0.30/0.70).
+
+**Coverage (offline, `shaders.rpf` in memory, every container; before → after).**
+
+| Corpus | Before | After |
+|---|---|---|
+| CS (FSSM, 2,689) | 1,268 (47.2%) | 2,599 (96.7%) |
+| PS (12,101) | 12,057 (99.6%) | 12,057 (99.6%) |
+| VS (2,236) | 2,041 (91.3%) | 2,041 (91.3%) |
+| MS (9,282) | 9,282 (100%) | 9,282 (100%) |
+
+All emitted modules pass `spirv-val --target-env vulkan1.3`. Of the 90 CS left: 64 (71.1%) contain
+`image_bvh(64)_intersect_ray` (55 fail on it first; 53 have no other known blocker), 9 are partial
+waves, the rest are single ops (`ds_bpermute_b32`, `v_add_f64`, `v_xnor_b32`, `v_add_nc_u16`,
+non-2D image atomics) and one S# from an untracked source.
+
+**Open.** The Wine e2e (`shims/d3d12_xs/tests/run.sh`) was not rerun for ABI 4 (the GPU was in use
+by a title run). The CPU interpreter reads sampler-window fetches from the table window (its
+differential tests use immediate samplers only). Graphics sampler tables use 32-byte slot offsets in
+the hybrid mirror while title ISA steps S# by 16 bytes; check whether graphics `0x301` tables need the
+same 16-byte window (yes: section 13).
+
+## 13. Raw-table copy extents and graphics samplers (ABI 5, 2026-11-30)
+
+Two host-side descriptor bugs in `vkexec.c` graphics (VS/PS/MS), found while chasing an NVIDIA
+hang (Xid 109).
+
+**Raw descriptor tables were copied 256 bytes deep.** `raw_table` (and `cs_raw_table` for compute)
+translated 8 × 32-byte slots of a title raw table into the mirror ring, and shaders read whatever
+followed in the ring past that (stale V#/T# words, i.e. wrong addresses and loop counts). Title CS
+55ab169b915b1436 fetches at +0x180 and 4e7588021fe867a8 a T# at +0x1e0. How far the code reaches,
+per table user SGPR, over the whole corpus (`examples/table_extent_report.rs`: max of `byte offset
++ 4 * dwords` over every `s_load_dword*` from a table pointer; `Report::table_extents`):
+
+| Stage | Programs | Recorded resource tables | > 256 B | > 1 KiB | Max | Dynamic offsets |
+|---|---|---|---|---|---|---|
+| VS | 2,041 | 3,551 | 1,541 | 1,100 | 0x1f10 | 0 |
+| PS | 12,101 | 26,255 | 12,534 | 8,483 | 0x2090 | 0 |
+| MS | 9,282 | 22,494 | 10,834 | 7,100 | 0x2070 | 0 |
+| CS | 2,689 | 4,573 | 3,428 | 1,786 | 0x2030 | 0 |
+
+So a fixed 1 KiB window would still be short for about a third of the tables. The translator
+now reports the extent per SGPR (`GraphicsTranslation::table_extents`; C API `vr2_table_bytes`: 0
+= no fetch, `UINT32_MAX` = run-time offset). The host keeps a per-root-parameter copy size (max over
+the pipeline's stages; `pso_stream.h raw_table_slots`: 8..512 slots, run-time offset → 512, not
+known → 32). It copies that many slots, as many as are readable (the longest readable prefix of at
+least 8 slots, `raw_cpu_prefix`), and zero-fills the rest. Ring reservations are contiguous
+(`at % (RING - 512)`). The rings grew from 2 MiB to 32 MiB per heap mirror (graphics and compute
+each; ~9,000 copies at the corpus mean of ~3.6 KiB of recorded tables per program), and each wrap
+logs the time since the previous one (`raw-table ring wrapped ... ms`). A wrap within a frame or
+two would mean the GPU can still read overwritten copies.
+
+**Graphics S# are 16 bytes apart and mostly come from an unrecorded bindless sampler heap.** The
+corpus has no `0x301` (sampler table) binding records in any stage. Every table-sourced S# is read
+from a user SGPR with no binding record (VS s19, PS s16, MS s24, CS s11: the bindless sampler
+heap; 121 / 6,785 / 1,372 / 993 tables with constant offsets up to 0x440 / 0x530 / 0x440 / 0x550),
+at 16-byte steps (179,114 sampler uses from tables: 124,159 at offset ≡ 16 mod 32, the rest ≡ 0).
+Before this change the host left those SGPRs 0, so graphics read the S# dword 0 (the sampler-heap
+index) from the *resource* mirror: a view's slot index or a V# address taken as a sampler index.
+ABI 5:
+
+- graphics modules report the sampler-heap SGPR as `VR2_BIND_SAMPLER_HEAP`; the host writes
+  `0x8000_0000` (the tagged graphics sampler-window base);
+- the graphics sampler mirror has 16-byte slots (dword 0 = slot index, as the compute window), and
+  a `0x301` sampler table is `0x8000_0000 | slot * 16`; the window size push constant is `n * 16`.
+
+No SPIR-V changes: the hybrid emitter already reads tagged tables through the sampler window. No
+table in the corpus holds both S# and T#/V#.
+
+**Tests.** `resources::table_extents_cover_the_furthest_fetch`; capi `reports_table_extents`
+(native CS fetching a V# at +0x180 → 0x190); `tests/title_corpus.rs
+title_graphics_sampler_heaps_and_table_extents` (24 VS/PS/MS each with a sampler heap: hybrid
+translation reports the heap SGPR in host numbering, extents cover every consumed table
+descriptor, `spirv-val` passes).
+
+**Open.** Not run in the title (the GPU was in use by another run). Watch the log for `raw table
+... slots readable` (copies cut short by unreadable title memory) and for ring wraps. Unrecorded
+tables read only at run-time offsets and not as S# (PS s15, MS s23, VS s18, CS s10) still read the
+resource window from base 0. That is right only if they index the bound shader-visible heap.

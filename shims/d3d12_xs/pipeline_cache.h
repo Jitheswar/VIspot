@@ -13,4 +13,32 @@ void *pcache_load(const uint64_t key[2], size_t *len); /* NULL on a miss; pcache
 void pcache_free(void *blob);
 void pcache_reject(const uint64_t key[2], HRESULT hr);
 void pcache_store(const uint64_t key[2], ID3D12PipelineState *pso, ULONGLONG compile_ms);
+
+/* Per-pipeline store (default on): every backend mesh pipeline, and graphics
+ * pipelines with large translated stages, compile into their own
+ * VkPipelineCache, which is lent to vkd3d-proton for that one creation
+ * (CachedPSO marker, third_party/vkd3d-proton patch) and kept as
+ * <VKD3D_SHADER_CACHE_PATH>/store/<key>.vkpc. */
+typedef struct {
+    uint32_t magic, version; /* vkd3d-proton state.c vispot_cache_marker */
+    uint64_t cache;
+} pstore_marker;
+typedef struct {
+    pstore_marker marker;
+    int hit;          /* the file existed and the driver accepted it */
+    size_t file_len;
+} pstore_ticket;
+int pstore_enabled(void);
+int pstore_exists(const uint64_t key[2]); /* a stored blob is on disk */
+/* Returns 1 and fills t when this creation should use the store. */
+int pstore_begin(const uint64_t key[2], pstore_ticket *t);
+/* After the creation: stores new (or stale) blobs, frees the cache, counts. */
+void pstore_end(const uint64_t key[2], pstore_ticket *t, HRESULT hr, ULONGLONG ms);
+void pstore_stats(char *buf, size_t n);
+/* Mesh PSO corpus: one record per distinct deferred mesh request, kept as
+ * <VKD3D_SHADER_CACHE_PATH>/corpus/<dkey>.mjob for `vispot precompile`. */
+const char *corpus_dir(void); /* "" when unavailable */
+void corpus_put(uint64_t dkey, const void *rec, size_t len);
+/* Seconds since process creation (log timestamps). */
+double vs_uptime_s(void);
 #endif

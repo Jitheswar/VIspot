@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <stddef.h>
 #include "pso_stream.h"
 #include "d3d12_xs_internal.h"
 #include "vkexec.h"
@@ -151,6 +152,7 @@ static uint8_t *(*translate_hybrid)(const void *, size_t, const void *, size_t, 
 static void (*hybrid_info)(const vr2_module *, vr2_info *);
 static int (*hybrid_binding)(const vr2_module *, uint32_t, vr2_binding *);
 static int (*hybrid_sampler)(const vr2_module *, uint32_t, uint32_t *);
+static uint32_t (*hybrid_table_bytes)(const vr2_module *, uint32_t);
 static void (*hybrid_free)(vr2_module *);
 
 HRESULT pso_get_hybrid(ID3D12PipelineState *pso, gfx_hybrid *data) {
@@ -174,6 +176,7 @@ static BOOL CALLBACK load_vspv(PINIT_ONCE once, PVOID param, PVOID *context) {
         hybrid_info = (void *)GetProcAddress(dll, "vr2_info");
         hybrid_binding = (void *)GetProcAddress(dll, "vr2_binding");
         hybrid_sampler = (void *)GetProcAddress(dll, "vr2_sampler");
+        hybrid_table_bytes = (void *)GetProcAddress(dll, "vr2_table_bytes"); /* ABI 5 */
         hybrid_free = (void *)GetProcAddress(dll, "vr2_free");
     }
     return TRUE;
@@ -211,11 +214,23 @@ static HRESULT make_hybrid_root(ID3D12Device *device, vr2_module *const modules[
             vr2_binding b;
             if (!hybrid_binding(modules[stage], i, &b)) return E_INVALIDARG;
             if (b.kind == GFX_STATIC_SAMPLER || b.kind == GFX_OTHER) continue;
+            if (b.kind == GFX_SAMPLER_HEAP) b.param = 0; /* no root parameter (u32::MAX) */
             if (b.sgpr >= GFX_USER_WORDS || b.param >= 64) return E_INVALIDARG;
             gfx_sgpr *slot = &data->stage[stage][b.sgpr];
             if (slot->kind_plus_one && slot->root_param != b.param) return E_NOTIMPL;
             slot->root_param = b.param;
             slot->kind_plus_one = b.kind + 1;
+            if (b.kind == GFX_SRV_TABLE || b.kind == GFX_UAV_TABLE || b.kind == GFX_CBV_TABLE) {
+                uint32_t bytes = hybrid_table_bytes(modules[stage], b.sgpr);
+                uint16_t slots = raw_table_slots(bytes);
+                if (bytes != UINT32_MAX && bytes > RAW_TABLE_MAX_SLOTS * 32u) {
+                    static volatile LONG clipped;
+                    VS_LOG_ONCE_PER_POW2(clipped, "d3d12_xs: hybrid stage %u table s%u reaches %u bytes; raw-table "
+                                         "copies are clipped to %u [%ld]", stage, b.sgpr, bytes,
+                                         RAW_TABLE_MAX_SLOTS * 32u, clipped);
+                }
+                if (slots > data->table_slots[b.param]) data->table_slots[b.param] = slots;
+            }
         }
         for (UINT i = 0; i < info.nsamplers; ++i) {
             uint32_t w[4];
@@ -441,14 +456,24 @@ static int format_int_class(DXGI_FORMAT f) {
  * passed as CachedPSO (dropped and recompiled if the backend rejects it);
  * slow compiles are stored for the next boot. */
 static _Thread_local int in_mesh_worker; /* background compile worker (not the title) */
-static HRESULT create_cached(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, BOOL mesh,
-                             ID3D12PipelineState **out) {
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC g = *desc;
-    uint64_t key[2] = {0, 0};
-    void *blob = NULL;
-    size_t len = 0;
-    if (pcache_enabled()) {
-        /* State bytes: the desc with pointers cleared, then the input layout. */
+/* Non-mesh graphics pipelines use the per-pipeline store from this many bytes
+ * of translated stages (VISPOT_PSTORE_MIN_KIB, default 256): smaller ones stay
+ * with the driver's own disk cache, which keeps them. */
+static size_t pstore_min_bytes(void) {
+    static LONG64 v = -1;
+    if (v < 0) {
+        char e[16];
+        DWORD n = GetEnvironmentVariableA("VISPOT_PSTORE_MIN_KIB", e, sizeof e);
+        v = (n && n < sizeof e ? _atoi64(e) : 256) << 10;
+    }
+    return (size_t)v;
+}
+/* Run-stable key of a backend pipeline: its translated stages and the desc
+ * with pointers cleared, then the input layout (creation order and object
+ * addresses do not enter it). */
+static void gfx_key(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, BOOL mesh, uint64_t key[2]) {
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC g = *desc;
+    {
         struct {
             D3D12_GRAPHICS_PIPELINE_STATE_DESC d;
             uint32_t mesh;
@@ -460,9 +485,29 @@ static HRESULT create_cached(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE
         st.d.pRootSignature = NULL;
         st.d.VS.pShaderBytecode = st.d.PS.pShaderBytecode = st.d.DS.pShaderBytecode = NULL;
         st.d.HS.pShaderBytecode = st.d.GS.pShaderBytecode = NULL;
-        st.d.StreamOutput = (D3D12_STREAM_OUTPUT_DESC){0};
-        st.d.InputLayout.pInputElementDescs = NULL;
-        st.d.CachedPSO = (D3D12_CACHED_PIPELINE_STATE){0};
+        /* Pointer members and padding bytes (whatever the caller's copy held)
+         * are zeroed byte-wise: the key must be equal across runs. */
+        memset(&st.d.StreamOutput, 0, sizeof st.d.StreamOutput);
+        memset(&st.d.InputLayout, 0, sizeof st.d.InputLayout);
+        st.d.InputLayout.NumElements = g.InputLayout.NumElements;
+        memset(&st.d.CachedPSO, 0, sizeof st.d.CachedPSO);
+        {
+            char *b = (char *)&st.d;
+            const size_t a = offsetof(D3D12_GRAPHICS_PIPELINE_STATE_DESC, NodeMask) + sizeof st.d.NodeMask;
+            const size_t z = offsetof(D3D12_GRAPHICS_PIPELINE_STATE_DESC, Flags) + sizeof st.d.Flags;
+            memset(b + a, 0, offsetof(D3D12_GRAPHICS_PIPELINE_STATE_DESC, CachedPSO) - a);
+            memset(b + z, 0, sizeof st.d - z);
+            /* Padding inside the state structs: after each UINT8 render
+             * target write mask (3 bytes; run pc-t3/t4 found title garbage
+             * there, so ~40 % of keys changed between boots) and after the
+             * two UINT8 stencil masks (2 bytes). */
+            for (int i = 0; i < 8; i++) {
+                char *m = (char *)&st.d.BlendState.RenderTarget[i].RenderTargetWriteMask + 1;
+                memset(m, 0, (char *)(&st.d.BlendState.RenderTarget[i] + 1) - m);
+            }
+            char *sm = (char *)&st.d.DepthStencilState.StencilWriteMask + 1;
+            memset(sm, 0, (char *)&st.d.DepthStencilState.FrontFace - sm);
+        }
         st.mesh = mesh;
         for (UINT i = 0; i < g.InputLayout.NumElements && i < 16; i++) {
             const D3D12_INPUT_ELEMENT_DESC *e = &g.InputLayout.pInputElementDescs[i];
@@ -476,7 +521,47 @@ static HRESULT create_cached(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE
         }
         const D3D12_SHADER_BYTECODE stages[5] = {g.VS, g.PS, g.DS, g.HS, g.GS};
         pcache_key(key, stages, 5, &st, sizeof st);
-        blob = pcache_load(key, &len);
+    }
+}
+static BOOL wants_store(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *g, BOOL mesh) {
+    return !pcache_enabled() && (mesh || g->VS.BytecodeLength + g->PS.BytecodeLength >= pstore_min_bytes()) &&
+           pstore_enabled();
+}
+static HRESULT create_cached(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, BOOL mesh,
+                             ID3D12PipelineState **out) {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC g = *desc;
+    uint64_t key[2] = {0, 0};
+    void *blob = NULL;
+    size_t len = 0;
+    const BOOL want_store = wants_store(&g, mesh);
+    if (pcache_enabled() || want_store) {
+        gfx_key(&g, mesh, key);
+        if (pcache_enabled()) blob = pcache_load(key, &len);
+    }
+    static int trace = -1;
+    if (trace < 0) trace = GetEnvironmentVariableA("VISPOT_PSTORE_TRACE", NULL, 0) != 0;
+    if (trace && want_store) {
+        /* Key-stability diagnosis: key, stage hashes and the state hash. */
+        uint64_t sk[2], vk[2], pk[2];
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC z = g;
+        z.VS = z.PS = (D3D12_SHADER_BYTECODE){0};
+        gfx_key(&z, mesh, sk);
+        pcache_key(vk, &g.VS, 1, NULL, 0);
+        pcache_key(pk, &g.PS, 1, NULL, 0);
+        {
+            static _Thread_local char hex[2 * sizeof(D3D12_GRAPHICS_PIPELINE_STATE_DESC) + 1];
+            static volatile LONG once;
+            const uint8_t *b = (const uint8_t *)&g;
+            if (InterlockedIncrement(&once) <= 40) {
+                for (size_t i = 0; i < sizeof g; i++) snprintf(hex + 2 * i, 3, "%02x", b[i]);
+                vs_log("d3d12_xs: pstore trace desc %016llx/%zu %s", (unsigned long long)pk[0],
+                       (size_t)g.PS.BytecodeLength, hex);
+            }
+        }
+        vs_log("d3d12_xs: pstore trace key %016llx%016llx state %016llx vs %016llx/%zu ps %016llx/%zu",
+               (unsigned long long)key[0], (unsigned long long)key[1], (unsigned long long)sk[0],
+               (unsigned long long)vk[0], (size_t)g.VS.BytecodeLength, (unsigned long long)pk[0],
+               (size_t)g.PS.BytecodeLength);
     }
     ULONGLONG t0 = GetTickCount64();
     HRESULT hr;
@@ -491,8 +576,18 @@ static HRESULT create_cached(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE
         t0 = GetTickCount64();
     }
     if (!in_mesh_worker) title_hold_begin(); /* a synchronous create: the title waits for it */
+    pstore_ticket tk;
+    const int stored = want_store && pstore_begin(key, &tk);
+    if (stored) g.CachedPSO = (D3D12_CACHED_PIPELINE_STATE){&tk.marker, sizeof tk.marker};
     hr = mesh ? create_mesh_pipeline(device, &g, out)
               : ID3D12Device_CreateGraphicsPipelineState(device, &g, &IID_ID3D12PipelineState, (void **)out);
+    g.CachedPSO = (D3D12_CACHED_PIPELINE_STATE){0};
+    if (stored) {
+        pstore_end(key, &tk, hr, GetTickCount64() - t0);
+        if (FAILED(hr)) /* never lose a pipeline to the store: once more without it */
+            hr = mesh ? create_mesh_pipeline(device, &g, out)
+                      : ID3D12Device_CreateGraphicsPipelineState(device, &g, &IID_ID3D12PipelineState, (void **)out);
+    }
     if (!in_mesh_worker) title_hold_end();
     if (SUCCEEDED(hr) && pcache_enabled()) pcache_store(key, *out, GetTickCount64() - t0);
     return hr;
@@ -514,13 +609,73 @@ typedef struct mesh_job {
     void *native;
     BOOL native_ps;
     uint32_t rt_uint, rt_sint;
+    ULONGLONG queued_at; /* GetTickCount64 */
+    /* Identical requests while this job is queued or compiling join it
+     * (dkey: native programs + desktop state) instead of compiling again. */
+    uint64_t dkey;
+    struct mesh_job *hnext;
+    struct mesh_follower {
+        struct mesh_follower *next;
+        pso_ready_fn ready;
+        void *ctx;
+    } *followers;
 } mesh_job;
+/* Corpus record (pipeline_cache.c corpus_put): header, then the native MS
+ * and PS programs. desc has every pointer and padding byte zeroed. */
+typedef struct {
+    uint32_t magic, version; /* "VSMJ", 1 */
+    uint32_t vs_len, ps_len, native_ps, rt_uint, rt_sint, desc_size;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc;
+} mjob_record;
+#define MJOB_MAGIC 0x4a4d5356u
+static void mesh_job_record(const mesh_job *j);
+#define MESH_ACTIVE_BUCKETS 4096
+static mesh_job *mesh_active[MESH_ACTIVE_BUCKETS]; /* queued or compiling, under mesh_q_lock */
+static volatile LONG mj_joined;
+/* Deferred compile telemetry: queue wait, translation and backend creation
+ * times, creation-time histogram, logged every 512 jobs and when the queue
+ * drains ("mesh jobs:" lines, with process uptime). */
+static volatile LONG mj_done, mj_failed, mj_giant, mj_last_logged;
+static volatile LONG mj_hist[6]; /* creation < 10 ms, 100 ms, 1 s, 10 s, 30 s, more */
+static volatile LONG64 mj_wait_ms, mj_wait_max, mj_tr_ms, mj_tr_max, mj_cr_ms, mj_cr_max;
+static void max64(volatile LONG64 *m, LONG64 v) {
+    for (LONG64 o = *m; v > o; o = *m)
+        if (InterlockedCompareExchange64(m, v, o) == o) break;
+}
+static volatile LONG mesh_q_len;
+static void mesh_jobs_log(const char *why) {
+    LONG d = mj_done;
+    char st[256];
+    pstore_stats(st, sizeof st);
+    vs_log("d3d12_xs: mesh jobs (%s) at %.0f s: %ld done, %ld failed, %ld queued, %ld giant | wait mean %.0f max %lld ms"
+           " | translate mean %.1f max %lld ms | create mean %.1f max %lld ms, <10ms %ld <100ms %ld <1s %ld <10s %ld"
+           " <30s %ld >=30s %ld | joined %ld | %s", why, vs_uptime_s(), (long)d, (long)mj_failed, (long)mesh_q_len, (long)mj_giant,
+           d ? (double)mj_wait_ms / d : 0.0, (long long)mj_wait_max, d ? (double)mj_tr_ms / d : 0.0,
+           (long long)mj_tr_max, d ? (double)mj_cr_ms / d : 0.0, (long long)mj_cr_max, (long)mj_hist[0],
+           (long)mj_hist[1], (long)mj_hist[2], (long)mj_hist[3], (long)mj_hist[4], (long)mj_hist[5], (long)mj_joined, st);
+}
+static void mesh_jobs_note(LONG64 wait, LONG64 tr, LONG64 cr, BOOL giant, BOOL ok) {
+    if (!ok) InterlockedIncrement(&mj_failed);
+    if (giant) InterlockedIncrement(&mj_giant);
+    InterlockedAdd64(&mj_wait_ms, wait);
+    max64(&mj_wait_max, wait);
+    InterlockedAdd64(&mj_tr_ms, tr);
+    max64(&mj_tr_max, tr);
+    InterlockedAdd64(&mj_cr_ms, cr);
+    max64(&mj_cr_max, cr);
+    InterlockedIncrement(&mj_hist[cr < 10 ? 0 : cr < 100 ? 1 : cr < 1000 ? 2 : cr < 10000 ? 3 : cr < 30000 ? 4 : 5]);
+    LONG d = InterlockedIncrement(&mj_done);
+    if (d % 512 == 0) mesh_jobs_log("every 512");
+    else if (mesh_q_len == 0 && d - mj_last_logged >= 64) {
+        InterlockedExchange(&mj_last_logged, d);
+        mesh_jobs_log("queue empty");
+    }
+}
 /* FIFO of deferred compiles served by a fixed pool of workers (half the
  * logical processors, VISPOT_MESH_ASYNC_THREADS to override). */
 static CRITICAL_SECTION mesh_q_lock;
 static CONDITION_VARIABLE mesh_q_cv = CONDITION_VARIABLE_INIT;
 static mesh_job *mesh_q_head, *mesh_q_tail;
-static volatile LONG mesh_q_len;
 static void mesh_job_run(mesh_job *j);
 static DWORD WINAPI mesh_worker(void *arg) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -557,7 +712,10 @@ static INIT_ONCE mesh_pool_once = INIT_ONCE_STATIC_INIT;
 static void mesh_job_queue(mesh_job *j) {
     InitOnceExecuteOnce(&mesh_pool_once, mesh_pool_init, NULL, NULL);
     j->next = NULL;
+    j->queued_at = GetTickCount64();
     EnterCriticalSection(&mesh_q_lock);
+    j->hnext = mesh_active[j->dkey % MESH_ACTIVE_BUCKETS];
+    mesh_active[j->dkey % MESH_ACTIVE_BUCKETS] = j;
     if (mesh_q_tail) mesh_q_tail->next = j;
     else mesh_q_head = j;
     mesh_q_tail = j;
@@ -591,7 +749,9 @@ void pso_stream_prioritize(void *ctx) {
     BOOL moved = FALSE;
     EnterCriticalSection(&mesh_q_lock);
     for (mesh_job *prev = NULL, *j = mesh_q_head; j; prev = j, j = j->next) {
-        if (j->ctx != ctx) continue;
+        BOOL match = j->ctx == ctx;
+        for (struct mesh_follower *f = j->followers; f && !match; f = f->next) match = f->ctx == ctx;
+        if (!match) continue;
         if (prev) {
             prev->next = j->next;
             if (mesh_q_tail == j) mesh_q_tail = prev;
@@ -651,8 +811,9 @@ static void compile_admit(void) {
 }
 static void compile_done(void) { InterlockedDecrement(&compiles_running); }
 
+static void mesh_job_finish(mesh_job *j, ID3D12PipelineState *pso);
 static void mesh_job_run(mesh_job *j) {
-    compile_admit();
+    const ULONGLONG t_start = GetTickCount64();
     ID3D12PipelineState *pso = NULL;
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     InitOnceExecuteOnce(&once, giant_init, NULL, NULL);
@@ -670,17 +831,37 @@ static void mesh_job_run(mesh_job *j) {
             VS_LOG_ONCE_PER_POW2(failed, "d3d12_xs: async mesh PSO not translated #%ld: %s (%#lx)", failed,
                                  why ? why : "?", (unsigned long)hr);
             ID3D12Device_Release(j->device);
-            compile_done();
-            j->ready(j->ctx, NULL);
-            HeapFree(GetProcessHeap(), 0, j);
+            mesh_jobs_note((LONG64)(t_start - j->queued_at), (LONG64)(GetTickCount64() - t_start), 0, FALSE, FALSE);
+            mesh_job_finish(j, NULL);
             return;
         }
     }
-    BOOL giant = j->size[0] + j->size[1] > (1u << 20) && giant_slots;
+    const ULONGLONG t_translated = GetTickCount64();
+    /* Host-memory admission and the giant limit apply to cold heavy compiles
+     * only: a pipeline-store hit loads a driver binary and holds little
+     * memory, so warm boots compile on every worker. (Run pc-base: once host
+     * memory fell under the reserve, cold and warm jobs alike ran one at a
+     * time and story loading left ~11,700 jobs queued.) */
+    const size_t bytes = j->size[0] + j->size[1];
+    BOOL warm = FALSE;
+    if (bytes >= pstore_min_bytes() && wants_store(&j->g, TRUE)) {
+        uint64_t key[2];
+        gfx_key(&j->g, TRUE, key);
+        warm = pstore_exists(key);
+    }
+    const BOOL heavy = bytes >= pstore_min_bytes() && !warm;
+    BOOL giant = heavy && bytes > (1u << 20) && giant_slots;
+    if (heavy) compile_admit();
     if (giant) WaitForSingleObject(giant_slots, INFINITE);
+    const ULONGLONG t_create = GetTickCount64();
     int slot = mesh_begin(&j->g.VS, &j->g.PS);
     HRESULT hr = create_cached(j->device, &j->g, TRUE, &pso);
     mesh_end(slot);
+    const LONG64 create_ms = (LONG64)(GetTickCount64() - t_create);
+    if (create_ms >= 5000)
+        vs_log("d3d12_xs: mesh PSO slow create %lld ms at %.0f s (MS %zu B, PS %zu B, waited %llu ms in queue)",
+               (long long)create_ms, vs_uptime_s(), j->size[0], j->size[1],
+               (unsigned long long)(t_start - j->queued_at));
     if (giant) ReleaseSemaphore(giant_slots, 1, NULL);
     if (SUCCEEDED(hr) && j->hybrid.root) {
         hr = ID3D12PipelineState_SetPrivateDataInterface(pso, &hybrid_root_key, (IUnknown *)j->hybrid.root);
@@ -697,9 +878,89 @@ static void mesh_job_run(mesh_job *j) {
     free_vspv(j->bytecode[0], j->size[0]);
     free_vspv(j->bytecode[1], j->size[1]);
     ID3D12Device_Release(j->device);
-    compile_done();
+    if (heavy) compile_done();
+    mesh_jobs_note((LONG64)(t_start - j->queued_at), (LONG64)(t_translated - t_start), create_ms, giant, pso != NULL);
+    mesh_job_finish(j, pso);
+}
+/* Delivers the result to the job's requester and every joined request (one
+ * reference each), then frees the job. */
+static void mesh_job_finish(mesh_job *j, ID3D12PipelineState *pso) {
+    EnterCriticalSection(&mesh_q_lock);
+    for (mesh_job **pp = &mesh_active[j->dkey % MESH_ACTIVE_BUCKETS]; *pp; pp = &(*pp)->hnext)
+        if (*pp == j) {
+            *pp = j->hnext;
+            break;
+        }
+    struct mesh_follower *f = j->followers;
+    j->followers = NULL;
+    LeaveCriticalSection(&mesh_q_lock);
+    while (f) {
+        struct mesh_follower *n = f->next;
+        if (pso) ID3D12PipelineState_AddRef(pso);
+        f->ready(f->ctx, pso);
+        HeapFree(GetProcessHeap(), 0, f);
+        f = n;
+    }
     j->ready(j->ctx, pso);
     HeapFree(GetProcessHeap(), 0, j);
+}
+static void mesh_job_record(const mesh_job *j) {
+    const size_t vs = j->g.VS.BytecodeLength, ps = j->native_ps ? j->g.PS.BytecodeLength : 0;
+    const size_t len = sizeof(mjob_record) + vs + ps;
+    mjob_record *r = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, len);
+    if (!r) return;
+    r->magic = MJOB_MAGIC;
+    r->version = 1;
+    r->vs_len = (uint32_t)vs;
+    r->ps_len = (uint32_t)ps;
+    r->native_ps = !!j->native_ps;
+    r->rt_uint = j->rt_uint;
+    r->rt_sint = j->rt_sint;
+    r->desc_size = sizeof r->desc;
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC *g = &j->g;
+    /* Field by field into the zeroed record: no pointer or padding byte. */
+    r->desc.BlendState = g->BlendState;
+    r->desc.SampleMask = g->SampleMask;
+    r->desc.RasterizerState = g->RasterizerState;
+    r->desc.DepthStencilState = g->DepthStencilState;
+    r->desc.IBStripCutValue = g->IBStripCutValue;
+    r->desc.PrimitiveTopologyType = g->PrimitiveTopologyType;
+    r->desc.NumRenderTargets = g->NumRenderTargets;
+    memcpy(r->desc.RTVFormats, g->RTVFormats, sizeof g->RTVFormats);
+    r->desc.DSVFormat = g->DSVFormat;
+    r->desc.SampleDesc = g->SampleDesc;
+    r->desc.NodeMask = g->NodeMask;
+    r->desc.Flags = g->Flags;
+    memcpy(r + 1, g->VS.pShaderBytecode, vs);
+    if (ps) memcpy((char *)(r + 1) + vs, g->PS.pShaderBytecode, ps);
+    corpus_put(j->dkey, r, len);
+    HeapFree(GetProcessHeap(), 0, r);
+}
+/* Joins an identical queued or compiling job; returns 1 if joined. */
+static int mesh_job_join(uint64_t dkey, pso_ready_fn ready, void *ctx) {
+    InitOnceExecuteOnce(&mesh_pool_once, mesh_pool_init, NULL, NULL);
+    struct mesh_follower *f = HeapAlloc(GetProcessHeap(), 0, sizeof *f);
+    if (!f) return 0;
+    int joined = 0;
+    EnterCriticalSection(&mesh_q_lock);
+    for (mesh_job *j = mesh_active[dkey % MESH_ACTIVE_BUCKETS]; j; j = j->hnext)
+        if (j->dkey == dkey) {
+            *f = (struct mesh_follower){j->followers, ready, ctx};
+            j->followers = f;
+            joined = 1;
+            break;
+        }
+    LeaveCriticalSection(&mesh_q_lock);
+    if (!joined) HeapFree(GetProcessHeap(), 0, f);
+    else VS_LOG_ONCE_PER_POW2(mj_joined, "d3d12_xs: mesh PSO request #%ld joined an identical pending job", mj_joined);
+    return joined;
+}
+static uint64_t mesh_job_dkey(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *g, BOOL native_ps, uint32_t rt_uint,
+                              uint32_t rt_sint) {
+    uint64_t key[2];
+    gfx_key(g, TRUE, key); /* g carries the native programs here */
+    return (key[0] ^ (key[1] * 0x9e3779b97f4a7c15ull)) ^ ((uint64_t)native_ps << 63) ^
+           ((uint64_t)rt_uint << 40) ^ ((uint64_t)rt_sint << 48);
 }
 static size_t mesh_async_bytes(void) {
     static LONG64 v = -1;
@@ -739,7 +1000,9 @@ static HRESULT translate_stages(ID3D12Device *device, D3D12_GRAPHICS_PIPELINE_ST
         return E_NOTIMPL;
     }
     if (use_hybrid) {
-        if (!translate_hybrid || !hybrid_info || !hybrid_binding || !hybrid_sampler || !hybrid_free) {
+        /* vr2_table_bytes: ABI 5 (a DLL without it lacks the graphics sampler-heap records too). */
+        if (!translate_hybrid || !hybrid_info || !hybrid_binding || !hybrid_sampler || !hybrid_table_bytes ||
+            !hybrid_free) {
             *why = "hybrid translator unavailable";
             return E_NOTIMPL;
         }
@@ -898,6 +1161,16 @@ static HRESULT create_graphics(ID3D12Device *device, const xbox_gfx_pso *p, ID3D
             return E_NOTIMPL;
         }
         size_t vs_len = g.VS.BytecodeLength, ps_len = native_ps ? g.PS.BytecodeLength : 0;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC kd = g;
+        kd.pRootSignature = NULL;
+        kd.InputLayout = (D3D12_INPUT_LAYOUT_DESC){0};
+        if (!native_ps) kd.PS = (D3D12_SHADER_BYTECODE){0};
+        const uint64_t dkey = mesh_job_dkey(&kd, native_ps, rt_uint, rt_sint);
+        if (mesh_job_join(dkey, ready, ctx)) {
+            *out = NULL;
+            *why = "deferred (joined)";
+            return S_FALSE;
+        }
         mesh_job *j = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *j);
         BYTE *native = j ? HeapAlloc(GetProcessHeap(), 0, vs_len + ps_len) : NULL;
         if (!native) {
@@ -919,7 +1192,10 @@ static HRESULT create_graphics(ID3D12Device *device, const xbox_gfx_pso *p, ID3D
         j->rt_sint = rt_sint;
         j->ready = ready;
         j->ctx = ctx;
+        j->dkey = dkey;
         ID3D12Device_AddRef(device);
+        /* Recorded at request time: runs end with thousands still queued. */
+        mesh_job_record(j);
         mesh_job_queue(j);
         *out = NULL;
         *why = "deferred";
@@ -976,4 +1252,134 @@ static HRESULT create_graphics(ID3D12Device *device, const xbox_gfx_pso *p, ID3D
         free_vspv(bytecode[1], size[1]);
     }
     return hr;
+}
+
+/* ---- offline precompile (`vispot precompile`, VispotPrecompileMesh) -----
+ * Compiles every corpus record into the pipeline store, outside the title:
+ * translate, key, skip when stored, else create through the store. Workers
+ * default to the logical processor count; cold heavy compiles pass the same
+ * host-memory admission as in the title (VISPOT_COMPILE_RESERVE_PCT). */
+typedef struct {
+    ID3D12Device *device;
+    char (*paths)[MAX_PATH + 64];
+    LONG n;
+    volatile LONG next, done, present, compiled, failed, untranslated;
+    volatile LONG64 compile_ms;
+    ULONGLONG t0;
+} precompile_ctx;
+static int precompile_one(precompile_ctx *c, const char *path) {
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return -1;
+    LARGE_INTEGER size;
+    BYTE *buf = NULL;
+    DWORD got = 0;
+    if (GetFileSizeEx(f, &size) && size.QuadPart >= (LONGLONG)sizeof(mjob_record) && size.QuadPart < (1 << 26))
+        buf = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)size.QuadPart);
+    BOOL ok = buf && ReadFile(f, buf, (DWORD)size.QuadPart, &got, NULL) && got == (DWORD)size.QuadPart;
+    CloseHandle(f);
+    const mjob_record *r = (const mjob_record *)buf;
+    if (!ok || r->magic != MJOB_MAGIC || r->version != 1 || r->desc_size != sizeof r->desc ||
+        sizeof *r + (uint64_t)r->vs_len + r->ps_len != (uint64_t)got) {
+        if (buf) HeapFree(GetProcessHeap(), 0, buf);
+        return -1;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC g = r->desc;
+    g.VS = (D3D12_SHADER_BYTECODE){buf + sizeof *r, r->vs_len};
+    g.PS = (D3D12_SHADER_BYTECODE){r->ps_len ? buf + sizeof *r + r->vs_len : NULL, r->ps_len};
+    void *bytecode[2] = {NULL, NULL};
+    size_t sz[2] = {0, 0};
+    gfx_hybrid hybrid = {0};
+    const char *why = "translation";
+    HRESULT hr = translate_stages(c->device, &g, r->native_ps, TRUE, TRUE, r->rt_uint, r->rt_sint, bytecode, sz,
+                                  &hybrid, &why);
+    int rc;
+    if (FAILED(hr)) {
+        InterlockedIncrement(&c->untranslated);
+        rc = 0; /* the title logs the same failure and skips nothing it could draw */
+    } else {
+        uint64_t key[2];
+        gfx_key(&g, TRUE, key);
+        if (pstore_exists(key)) {
+            InterlockedIncrement(&c->present);
+            rc = 0;
+        } else {
+            const BOOL heavy = sz[0] + sz[1] >= pstore_min_bytes();
+            if (heavy) compile_admit();
+            ULONGLONG t = GetTickCount64();
+            ID3D12PipelineState *pso = NULL;
+            hr = create_cached(c->device, &g, TRUE, &pso);
+            InterlockedAdd64(&c->compile_ms, (LONG64)(GetTickCount64() - t));
+            if (heavy) compile_done();
+            if (pso) ID3D12PipelineState_Release(pso);
+            InterlockedIncrement(SUCCEEDED(hr) ? &c->compiled : &c->failed);
+            rc = SUCCEEDED(hr) ? 0 : -1;
+        }
+        if (hybrid.root) ID3D12RootSignature_Release(hybrid.root);
+        free_vspv(bytecode[0], sz[0]);
+        free_vspv(bytecode[1], sz[1]);
+    }
+    HeapFree(GetProcessHeap(), 0, buf);
+    return rc;
+}
+static void precompile_progress(precompile_ctx *c, const char *what) {
+    char st[256];
+    pstore_stats(st, sizeof st);
+    vs_log("vispot precompile: %s %ld/%ld records in %.0f s: %ld already stored, %ld compiled (%.0f ms mean), %ld "
+           "failed, %ld untranslated | %s", what, (long)c->done, (long)c->n, (GetTickCount64() - c->t0) / 1000.0,
+           (long)c->present, (long)c->compiled, c->compiled ? (double)c->compile_ms / c->compiled : 0.0,
+           (long)c->failed, (long)c->untranslated, st);
+}
+static DWORD WINAPI precompile_worker(void *arg) {
+    precompile_ctx *c = arg;
+    in_mesh_worker = 1;
+    for (LONG i; (i = InterlockedIncrement(&c->next) - 1) < c->n;) {
+        precompile_one(c, c->paths[i]);
+        if (InterlockedIncrement(&c->done) % 256 == 0) precompile_progress(c, "progress");
+    }
+    return 0;
+}
+int pso_stream_precompile(ID3D12Device *device, int threads) {
+    const char *dir = corpus_dir();
+    if (!dir[0] || !pstore_enabled()) {
+        vs_log("vispot precompile: corpus or pipeline store unavailable");
+        return -1;
+    }
+    InitOnceExecuteOnce(&vspv_once, load_vspv, NULL, NULL);
+    precompile_ctx c = {.device = device, .t0 = GetTickCount64()};
+    char pat[MAX_PATH + 16];
+    snprintf(pat, sizeof pat, "%s/*.mjob", dir);
+    LONG cap = 0;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (c.n == cap) {
+                cap = cap ? cap * 2 : 4096;
+                void *np = c.paths ? HeapReAlloc(GetProcessHeap(), 0, c.paths, (SIZE_T)cap * sizeof *c.paths)
+                                   : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)cap * sizeof *c.paths);
+                if (!np) break;
+                c.paths = np;
+            }
+            snprintf(c.paths[c.n++], sizeof *c.paths, "%s/%s", dir, fd.cFileName);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    if (threads < 1) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        threads = (int)si.dwNumberOfProcessors;
+    }
+    if (threads > 64) threads = 64;
+    vs_log("vispot precompile: %ld corpus records in %s, %d workers", (long)c.n, dir, threads);
+    HANDLE t[64];
+    int nt = 0;
+    for (int i = 0; i < threads; i++)
+        if ((t[nt] = CreateThread(NULL, 0, precompile_worker, &c, 0, NULL))) nt++;
+    for (int i = 0; i < nt; i++) {
+        WaitForSingleObject(t[i], INFINITE);
+        CloseHandle(t[i]);
+    }
+    precompile_progress(&c, "done");
+    if (c.paths) HeapFree(GetProcessHeap(), 0, c.paths);
+    return (int)c.failed;
 }

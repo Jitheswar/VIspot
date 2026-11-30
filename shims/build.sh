@@ -69,5 +69,10 @@ for n in "${dlls[@]}"; do
     -std=gnu11 -fno-strict-aliasing -I"$root/shims/include" "${extra[@]}" \
     -o "$out/$name" "${srcs[@]}" "${defs[@]}" "${libs[@]}" \
     -static-libgcc -Wl,--enable-stdcall-fixup -Wl,--kill-at -ldxguid
+  if [ "$n" = d3d12_xs ]; then
+    # Offline pipeline warming tool (scripts/precompile.sh).
+    mkdir -p "$out/tools"
+    "$cc" -O2 -Wall -Wextra -Werror -o "$out/tools/vispot_precompile.exe" "$root/shims/d3d12_xs/tools/precompile.c"
+  fi
   echo "built $name"
 done

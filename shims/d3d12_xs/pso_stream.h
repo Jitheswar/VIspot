@@ -50,15 +50,34 @@ HRESULT pso_stream_create_graphics_async(ID3D12Device *device, const xbox_gfx_ps
  * VS user[24], PS user[24], resource bytes, sampler bytes. Slots in the
  * synthetic root are constants, the resource heap, and the sampler heap. */
 enum { GFX_USER_WORDS = 24, GFX_PUSH_WORDS = 54 };
+/* vr2_binding kinds (crates/vispot-rdna2-capi). GFX_SAMPLER_HEAP (abi.rs
+ * ABI 5): the title's bindless sampler heap, read with no binding record;
+ * the host writes the graphics sampler-window base (0x80000000). */
 enum { GFX_SRV_TABLE, GFX_UAV_TABLE, GFX_ROOT_CBV, GFX_STATIC_SAMPLER,
-       GFX_OTHER, GFX_CBV_TABLE, GFX_ROOT_VSHARP, GFX_SAMPLER_TABLE };
+       GFX_OTHER, GFX_CBV_TABLE, GFX_ROOT_VSHARP, GFX_SAMPLER_TABLE, GFX_SAMPLER_HEAP };
+/* Raw descriptor tables (title memory, vkexec.c raw_table / cs_raw_table)
+ * are copied in 32-byte slots, as far as the pipeline's descriptor fetches
+ * from that table reach (vr2_table_bytes, abi.rs ABI 5): at least MIN, at
+ * most MAX (the title corpus reaches 0x2090 bytes: examples/
+ * table_extent_report.rs); DEFAULT when not known. */
+enum { RAW_TABLE_MIN_SLOTS = 8, RAW_TABLE_DEFAULT_SLOTS = 32, RAW_TABLE_MAX_SLOTS = 512 };
+/* Copy size in slots for a vr2_table_bytes value: UINT32_MAX (a run-time
+ * offset, no static bound) copies MAX. */
+static inline uint16_t raw_table_slots(uint32_t bytes) {
+    uint32_t n = bytes == UINT32_MAX ? RAW_TABLE_MAX_SLOTS : (bytes + 31) / 32;
+    return (uint16_t)(n < RAW_TABLE_MIN_SLOTS ? RAW_TABLE_MIN_SLOTS : n > RAW_TABLE_MAX_SLOTS ? RAW_TABLE_MAX_SLOTS : n);
+}
 typedef struct {
     uint8_t kind_plus_one, root_param;
 } gfx_sgpr;
 typedef struct {
     ID3D12RootSignature *root;
     gfx_sgpr stage[2][GFX_USER_WORDS];
+    /* Per root parameter: raw-table copy slots (max over both stages); 0 = not known. */
+    uint16_t table_slots[64];
 } gfx_hybrid;
 HRESULT pso_get_hybrid(ID3D12PipelineState *pso, gfx_hybrid *data);
 extern const GUID pso_root_blob_key;
+/* Offline precompile of the mesh PSO corpus (d3d12_xs VispotPrecompileMesh). */
+int pso_stream_precompile(ID3D12Device *device, int threads);
 #endif

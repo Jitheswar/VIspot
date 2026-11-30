@@ -3,7 +3,7 @@
  * Runs native RDNA2 (ACCC/FSPX) compute shaders translated by vispot-rdna2
  * (vispot_rdna2.dll, C ABI in crates/vispot-rdna2-capi) inside vkd3d-proton
  * command lists, through vkd3d-proton's DXVK interop interfaces. Binding
- * contract: crates/vispot-rdna2/src/abi.rs (TRANSLATOR_ABI 1). Design and
+ * contract: crates/vispot-rdna2/src/abi.rs (TRANSLATOR_ABI 4). Design and
  * state interplay: analysis/rdna2-translator.md ("In-title execution").
  */
 #ifndef D3D12_XS_VKEXEC_H
@@ -13,6 +13,10 @@
 /* descriptors.c hooks */
 void vkx_init(void *real_device);
 uint32_t vkx_vspv_flags(void);
+/* Backend-device VkPipelineCache helpers (pipeline_cache.c); 0 = unavailable. */
+int vkx_pipeline_cache_create(const void *data, size_t len, uint64_t *cache);
+void *vkx_pipeline_cache_data(uint64_t cache, size_t *len); /* HeapFree */
+void vkx_pipeline_cache_destroy(uint64_t cache);
 typedef struct vkx_heap vkx_heap;
 /* Shader-visible CBV_SRV_UAV shadow heap (gpu_start = backend GPU handle start). */
 vkx_heap *vkx_heap_create(uint64_t gpu_start, uint32_t n, int sampler);
@@ -23,7 +27,7 @@ int vkx_graphics_has_hybrid(void *list);
 void vkx_graphics_reset(void *list);
 int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real);
 void vkx_graphics_end(void *list, ID3D12GraphicsCommandList *real);
-/* View `id` created: kind 0 CBV, 1 SRV, 2 UAV; (a, b, c) as desc_create_* got them. */
+/* View `id` created: kind 0 CBV, 1 SRV, 2 UAV, 3 sampler; (a, b, c) as desc_create_* got them. */
 void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const void *c);
 /* Shadow slot `index` of `h` now holds view `id`. */
 void vkx_heap_slot(vkx_heap *h, uint32_t index, uint32_t id);

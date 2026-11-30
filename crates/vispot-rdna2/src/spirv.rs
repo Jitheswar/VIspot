@@ -209,6 +209,9 @@ struct E<'a> {
     window: Word,
     uses: HashMap<usize, Vec<ResourceUse>>,
     window_fetch: HashSet<usize>,
+    /// Compute (ABI 4): table fetches whose base is a sampler table / the
+    /// bindless sampler heap; they read the sampler window.
+    sampler_fetch: HashSet<usize>,
     samplers: Vec<SamplerDesc>,
     cur: u32,
     cur_label: Word,
@@ -2139,7 +2142,27 @@ impl<'a> E<'a> {
             }
             let lo = self.rd_s(base)?;
             let fetch = self.vkd3d.is_none() && self.window_fetch.contains(&k);
-            if fetch && self.hybrid {
+            if self.sampler_fetch.contains(&k) {
+                // Sampler window (ABI 4): byte offset in the 32-bit table
+                // pointer, bounded by the window size (0 past its end).
+                let off = self.bin(Op::IAdd, lo, off)?;
+                let off = self.op(Op::UConvert, self.t.u64, &[off])?;
+                let limit = self.op(Op::UConvert, self.t.u64, &[self.mirror_bytes[1]])?;
+                let window = self.sampler_window;
+                for d in 0..count {
+                    let c = self.u(4 * d as u32);
+                    let at = self.add64(off, c)?;
+                    let four = self.u(4);
+                    let end = self.add64(at, four)?;
+                    let ok = self.bin(Op::ULessThanEqual, end, limit)?;
+                    vals.push(
+                        self.if_load(ok, 1, |e| {
+                            let addr = e.op(Op::IAdd, e.t.u64, &[window, at])?;
+                            Ok(vec![e.psb_load(addr)?])
+                        })?[0],
+                    );
+                }
+            } else if fetch && self.hybrid {
                 let bit = self.u(0x8000_0000);
                 let tag = self.bin(Op::BitwiseAnd, lo, bit)?;
                 let sampler = self.nz(tag)?;
@@ -2892,6 +2915,22 @@ impl<'a> E<'a> {
             return unsup(i, "MIMG");
         };
         let n = i.name;
+        let uses = self.uses.get(&k).cloned().unwrap_or_default();
+        let res = uses.iter().find(|u| u.role == Role::Resource).cloned();
+        let class = res.as_ref().and_then(|r| r.binding).map(|b| b.class());
+        // Sampling, gathers and queries the compute paths below do not cover
+        // (cube / 1D-array dims, depth compare, gradients, bias, gather4,
+        // get_resinfo, image_load_mip on a sampled view) use the graphics
+        // image path: compute slots hold the same `{slot index, class}`
+        // words (ABI 3) and samplers come from `compute_sampler`.
+        let sampling = n.starts_with("image_sample") || n.starts_with("image_gather4");
+        let basic = matches!(dim, 0 | 1 | 2 | 5);
+        if (sampling && !(basic && (n == "image_sample_lz" || n == "image_sample_l")))
+            || n == "image_get_resinfo"
+            || (n.starts_with("image_load_mip") && class != Some(BindingClass::UavInTable))
+        {
+            return self.mimg_gfx(i, k);
+        }
         // (coordinate count, SPIR-V dim, arrayed)
         let (ncoord, sdim, arrayed) = match dim {
             0 => (1usize, Dim::Dim1D, 0u32),
@@ -2905,9 +2944,6 @@ impl<'a> E<'a> {
         if !(store || sample || n.starts_with("image_load")) || n.starts_with("image_load_mip") {
             return unsup(i, "image op (non-2D compute)");
         }
-        let uses = self.uses.get(&k).cloned().unwrap_or_default();
-        let res = uses.iter().find(|u| u.role == Role::Resource).cloned();
-        let class = res.as_ref().and_then(|r| r.binding).map(|b| b.class());
         let storage = store || (!sample && class != Some(BindingClass::SrvInTable));
         let regs: Vec<Operand> = if store {
             i.src.clone()
@@ -2966,20 +3002,7 @@ impl<'a> E<'a> {
             e.b.composite_construct(vt, None, v).map_err(berr)
         };
         if sample {
-            let Some(su) = uses.iter().find(|u| u.role == Role::Sampler) else {
-                return unsup(i, "sampler");
-            };
-            let Origin::Immediate(words) = &su.origin else {
-                return unsup(i, &format!("non-immediate sampler {:?}", su.origin));
-            };
-            let desc = SamplerDesc::decode([words[0], words[1], words[2], words[3]]);
-            let si = match self.samplers.iter().position(|s| *s == desc) {
-                Some(p) => p,
-                None => {
-                    self.samplers.push(desc);
-                    self.samplers.len() - 1
-                }
-            } as u32;
+            let smp = self.compute_sampler(i, k)?;
             let mut fs = vec![];
             for &c in &cs {
                 fs.push(self.bc_f(c)?);
@@ -2992,18 +3015,6 @@ impl<'a> E<'a> {
             };
             let f32t = self.t.f32;
             let uv = vec_of(self, f32t, fs)?;
-            let psamp = self
-                .b
-                .type_pointer(None, StorageClass::UniformConstant, self.t.sampler);
-            let sic = self.u(si);
-            let sp = self
-                .b
-                .access_chain(psamp, None, self.samplers_var, [sic])
-                .map_err(berr)?;
-            let smp = self
-                .b
-                .load(self.t.sampler, None, sp, None, vec![])
-                .map_err(berr)?;
             let sit = self.b.type_sampled_image(ty);
             let simg = self.b.sampled_image(sit, None, img, smp).map_err(berr)?;
             let texel = self
@@ -3104,6 +3115,97 @@ impl<'a> E<'a> {
             .composite_construct(self.t.v4f32, None, fs)
             .map_err(berr)?;
         self.write_texel(vd as u32, texel, &comps, d16, act)
+    }
+
+    /// Sampler of a compute sample/gather instruction. An immediate S# is a
+    /// static sampler (set 1, [`Emitted::samplers`] order). An S# read from a
+    /// sampler table or the bindless sampler heap (ABI 4: through the sampler
+    /// window, see `smem`) carries its heap slot in dword 0, which indexes
+    /// `sampler[]` of set [`abi::COMPUTE_SAMPLER_HEAP_SET`] (clamped).
+    fn compute_sampler(&mut self, i: &Instruction, k: usize) -> R<Word> {
+        let uses = self.uses.get(&k).cloned().unwrap_or_default();
+        let Some(su) = uses.iter().find(|u| u.role == Role::Sampler) else {
+            return unsup(i, "sampler");
+        };
+        let psamp = self
+            .b
+            .type_pointer(None, StorageClass::UniformConstant, self.t.sampler);
+        if let Origin::Immediate(words) = &su.origin {
+            let desc = SamplerDesc::decode([words[0], words[1], words[2], words[3]]);
+            let si = match self.samplers.iter().position(|s| *s == desc) {
+                Some(p) => p,
+                None => {
+                    self.samplers.push(desc);
+                    self.samplers.len() - 1
+                }
+            } as u32;
+            let sic = self.u(si);
+            let sp = self
+                .b
+                .access_chain(psamp, None, self.samplers_var, [sic])
+                .map_err(berr)?;
+            return self
+                .b
+                .load(self.t.sampler, None, sp, None, vec![])
+                .map_err(berr);
+        }
+        if !matches!(
+            su.origin,
+            Origin::Table { .. } | Origin::DynamicTable { .. }
+        ) || self.sampler_fetch.is_empty()
+        {
+            return unsup(i, &format!("non-immediate sampler {:?}", su.origin));
+        }
+        let Some(Operand::Sreg { idx, .. }) = i.src.last().copied() else {
+            return unsup(i, "sampler operand");
+        };
+        let w0 = self.rd_s(idx)?;
+        let last = self.u(abi::SAMPLER_HEAP_SLOTS - 1);
+        let index = self.ext(self.t.u32, GLOp::UMin, &[w0, last])?;
+        let heap = self.compute_sampler_heap();
+        let sp = self
+            .b
+            .access_chain(psamp, None, heap, [index])
+            .map_err(berr)?;
+        let smp = self
+            .b
+            .load(self.t.sampler, None, sp, None, vec![])
+            .map_err(berr)?;
+        // SGPR values are wave-uniform, not necessarily workgroup-uniform.
+        self.vkd3d_nonuniform(smp, Capability::SampledImageArrayNonUniformIndexing);
+        Ok(smp)
+    }
+
+    /// `sampler[SAMPLER_HEAP_SLOTS]` at set 2 binding 0 (compute, ABI 4).
+    fn compute_sampler_heap(&mut self) -> Word {
+        if self.sampler_heap_var != 0 {
+            return self.sampler_heap_var;
+        }
+        let n = self.u(abi::SAMPLER_HEAP_SLOTS);
+        let arr = self.b.type_array(self.t.sampler, n);
+        let p = self
+            .b
+            .type_pointer(None, StorageClass::UniformConstant, arr);
+        let id = self.b.id();
+        let inst = SInst::new(
+            Op::Variable,
+            Some(p),
+            Some(id),
+            vec![SOp::StorageClass(StorageClass::UniformConstant)],
+        );
+        self.b.module_mut().types_global_values.push(inst);
+        self.b.decorate(
+            id,
+            Decoration::DescriptorSet,
+            [SOp::LiteralBit32(abi::COMPUTE_SAMPLER_HEAP_SET)],
+        );
+        self.b.decorate(
+            id,
+            Decoration::Binding,
+            [SOp::LiteralBit32(abi::COMPUTE_SAMPLER_HEAP_BINDING)],
+        );
+        self.sampler_heap_var = id;
+        id
     }
 
     /// Bindless array of a non-2D compute image type, aliasing the sampled
@@ -3239,20 +3341,7 @@ impl<'a> E<'a> {
         };
         let comps: Vec<u32> = (0..4).filter(|c| dmask >> c & 1 != 0).collect();
         if n == "image_sample_lz" {
-            let Some(su) = uses.iter().find(|u| u.role == Role::Sampler) else {
-                return unsup(i, "sampler");
-            };
-            let Origin::Immediate(words) = &su.origin else {
-                return unsup(i, &format!("non-immediate sampler {:?}", su.origin));
-            };
-            let desc = SamplerDesc::decode([words[0], words[1], words[2], words[3]]);
-            let si = match self.samplers.iter().position(|s| *s == desc) {
-                Some(p) => p,
-                None => {
-                    self.samplers.push(desc);
-                    self.samplers.len() - 1
-                }
-            } as u32;
+            let smp = self.compute_sampler(i, k)?;
             let x = coord(self, 0)?;
             let y = coord(self, 1)?;
             let xf = self.bc_f(x)?;
@@ -3271,18 +3360,6 @@ impl<'a> E<'a> {
             let img = self
                 .b
                 .load(self.t.img_sampled, None, ip, None, vec![])
-                .map_err(berr)?;
-            let psamp = self
-                .b
-                .type_pointer(None, StorageClass::UniformConstant, self.t.sampler);
-            let sic = self.u(si);
-            let sp = self
-                .b
-                .access_chain(psamp, None, self.samplers_var, [sic])
-                .map_err(berr)?;
-            let smp = self
-                .b
-                .load(self.t.sampler, None, sp, None, vec![])
                 .map_err(berr)?;
             let simg = self
                 .b
@@ -3340,9 +3417,19 @@ impl<'a> E<'a> {
         let inb = self.bin(Op::LogicalAnd, inx, iny)?;
         let ok = self.bin(Op::LogicalAnd, inb, act)?;
         if atomic {
-            if n != "image_atomic_add" {
-                return unsup(i, "image atomic");
-            }
+            let op = match n {
+                "image_atomic_add" => Op::AtomicIAdd,
+                "image_atomic_sub" => Op::AtomicISub,
+                "image_atomic_or" => Op::AtomicOr,
+                "image_atomic_and" => Op::AtomicAnd,
+                "image_atomic_xor" => Op::AtomicXor,
+                "image_atomic_umin" => Op::AtomicUMin,
+                "image_atomic_umax" => Op::AtomicUMax,
+                "image_atomic_smin" => Op::AtomicSMin,
+                "image_atomic_smax" => Op::AtomicSMax,
+                "image_atomic_swap" => Op::AtomicExchange,
+                _ => return unsup(i, "image atomic"),
+            };
             let val = self.rd_v(vd as u32)?;
             let r = self.if_load(ok, 1, |e| {
                 let z = e.u(0);
@@ -3351,10 +3438,7 @@ impl<'a> E<'a> {
                         .map_err(berr)?;
                 let sc = e.u(spirv::Scope::Device as u32);
                 let sem = e.u(0);
-                Ok(vec![
-                    e.b.atomic_i_add(e.t.u32, None, p, sc, sem, val)
-                        .map_err(berr)?,
-                ])
+                Ok(vec![e.op(op, e.t.u32, &[p, sc, sem, val])?])
             })?;
             if glc {
                 self.wr_v_pred(vd as u32, r[0], act)?;
@@ -5458,11 +5542,13 @@ fn emit_impl<'a>(
         let c16 = b.constant_bit32(u32t, abi::MAX_USER_SGPRS as u32);
         let arr16 = b.type_array(u32t, c16);
         b.decorate(arr16, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
-        let st = b.type_struct([arr16, u64t, u64t]);
+        let st = b.type_struct([arr16, u64t, u64t, u64t, u32t]);
         for (m, off) in [
             (0, abi::PC_USER_SGPRS),
             (1, abi::PC_TABLE_WINDOW),
             (2, abi::PC_VA_MAP),
+            (3, abi::PC_SAMPLER_WINDOW),
+            (4, abi::PC_SAMPLER_BYTES),
         ] {
             b.member_decorate(st, m, Decoration::Offset, [SOp::LiteralBit32(off)]);
         }
@@ -5611,6 +5697,41 @@ fn emit_impl<'a>(
         uses.entry(u.inst).or_default().push(u.clone());
     }
     let window_fetch: HashSet<usize> = fe.resources.fetches.iter().map(|f| f.inst).collect();
+    // Compute (ABI 4): S# fetched from sampler tables / the bindless sampler
+    // heap come from the sampler window, not the resource table window.
+    let sampler_fetch: HashSet<usize> = if graphics || vkd3d.is_some() || hybrid {
+        HashSet::new()
+    } else {
+        let tables = fe
+            .resources
+            .sampler_tables()
+            .map_err(|sgpr| EmitError::Unsupported {
+                offset: 0,
+                what: format!("descriptor table s{sgpr} holds both samplers and resources"),
+            })?;
+        // The host fills a sampler-table SGPR with a sampler-window offset:
+        // no resource binding may share it.
+        if let Some(b) = fe
+            .accc
+            .bindings
+            .hw()
+            .find(|b| tables.contains(&b.user_sgpr) && !matches!(b.kind, 0x301 | 0x401))
+        {
+            return Err(EmitError::Unsupported {
+                offset: 0,
+                what: format!(
+                    "sampler table s{} also bound as kind {:#x}",
+                    b.user_sgpr, b.kind
+                ),
+            });
+        }
+        fe.resources
+            .fetches
+            .iter()
+            .filter(|f| tables.contains(&f.user_sgpr))
+            .map(|f| f.inst)
+            .collect()
+    };
     // Mesh: an `s_barrier` between `s_cbranch_execz` and its target runs only
     // in the waves with live lanes there (e.g. wave 0 around GS_ALLOC_REQ).
     // A Vulkan workgroup barrier must be reached by every invocation, so
@@ -5703,6 +5824,7 @@ fn emit_impl<'a>(
         window: 0,
         uses,
         window_fetch,
+        sampler_fetch,
         samplers: vec![],
         cur: 0,
         cur_label: 0,
@@ -5812,6 +5934,15 @@ fn emit_impl<'a>(
             e.b.access_chain(e.t.ptr_pc_u64, None, pcv, [c1])
                 .map_err(berr)?;
         e.window = e.b.load(u64t, None, pw, None, vec![]).map_err(berr)?;
+    }
+    if !e.sampler_fetch.is_empty() {
+        let (m3, m4) = (e.u(3), e.u(4));
+        let pw =
+            e.b.access_chain(e.t.ptr_pc_u64, None, pcv, [m3])
+                .map_err(berr)?;
+        e.sampler_window = e.b.load(u64t, None, pw, None, vec![]).map_err(berr)?;
+        let pb = e.b.access_chain(pc_u32, None, pcv, [m4]).map_err(berr)?;
+        e.mirror_bytes[1] = e.b.load(u32t, None, pb, None, vec![]).map_err(berr)?;
     }
     if hybrid {
         let member = e.u(1);
@@ -6038,6 +6169,13 @@ fn emit_impl<'a>(
         iface.push(samplers_var);
         iface.extend(imgs);
         iface.extend(e.dim_imgs.values().map(|v| v.0));
+        if e.gfx.is_none() {
+            // Graphics-path image arrays used by compute (see `mimg_dim`).
+            iface.extend(e.img_vars.values().map(|v| v.0));
+            if e.sampler_heap_var != 0 {
+                iface.push(e.sampler_heap_var);
+            }
+        }
     } else {
         iface.extend(e.relocations.iter().map(|&(var, _)| var));
     }
@@ -6198,6 +6336,153 @@ mod tests {
             assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `spirv-val --target-env vulkan1.3` (skipped when the tool is absent).
+    fn spirv_val(m: &Emitted, tag: &str) {
+        if std::process::Command::new("spirv-val")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = crate::test_tmp(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("m.spv");
+        let bytes: Vec<u8> = m.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(&p, bytes).unwrap();
+        let o = std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.3"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    #[test]
+    fn compute_sampler_heap_and_graphics_image_path() {
+        // (llvm-mc -mcpu=gfx1030; title CS layout: 12 user SGPRs, s11 = the
+        // bindless sampler heap, S# 16 bytes apart)
+        //   s_movk_i32 s40, 0x92 ; s_mov_b32 s41, 0xc00000 ; s_brev_b32 s42, 40
+        //   s_mov_b32 s43, 0 ; s_mov_b32 s22, s4 ; s_mov_b32 s23, 0
+        //   s_load_dwordx8 s[12:19], s[22:23], 0x0
+        //   s_mov_b32 s20, s11 ; s_mov_b32 s21, 0 ; s_cmp_eq_u32 s0, 0
+        //   s_cbranch_scc1 3 ; s_load_dwordx4 s[24:27], s[20:21], 0x410
+        //   s_branch 2 ; s_load_dwordx4 s[24:27], s[20:21], 0x430
+        //   s_waitcnt lgkmcnt(0)
+        //   image_sample_lz v[0:3], v[0:1], s[12:19], s[24:27] dmask:0xf dim:2D
+        //   image_sample_lz v[4:7], v[0:1], s[12:19], s[40:43] dmask:0xf dim:2D
+        //   image_sample_lz v[8:11], v[0:2], s[12:19], s[24:27] dmask:0xf dim:CUBE
+        //   image_sample_c_lz v12, v[0:2], s[12:19], s[24:27] dmask:0x1 dim:2D
+        //   image_get_resinfo v[13:16], v0, s[12:19] dmask:0xf dim:2D ; s_endpgm
+        let prog: [u32; 30] = [
+            0xb028_0092,
+            0xbea9_03ff,
+            0x00c0_0000,
+            0xbeaa_0ba8,
+            0xbeab_0380,
+            0xbe96_0304,
+            0xbe97_0380,
+            0xf40c_030b,
+            0xfa00_0000,
+            0xbe94_030b,
+            0xbe95_0380,
+            0xbf06_8000,
+            0xbf85_0003,
+            0xf408_060a,
+            0xfa00_0410,
+            0xbf82_0002,
+            0xf408_060a,
+            0xfa00_0430,
+            0xbf8c_c07f,
+            0xf09c_0f08,
+            0x00c3_0000,
+            0xf09c_0f08,
+            0x0143_0400,
+            0xf09c_0f18,
+            0x00c3_0800,
+            0xf0bc_0108,
+            0x00c3_0c00,
+            0xf038_0f08,
+            0x0003_0d00,
+            0xbf81_0000,
+        ];
+        let code: Vec<u8> = prog.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for wave32 in [true, false] {
+            let cs = crate::fssm::ComputeProgram {
+                record: 0,
+                code: &code,
+                wave32,
+                user_sgprs: 12,
+                rsrc2: 0x998,
+                threads: [64, 1, 1],
+                bindings: vec![],
+            };
+            let fe = crate::translator::title_compute_frontend(&cs).unwrap();
+            let origins: Vec<Origin> = fe
+                .resources
+                .uses
+                .iter()
+                .filter(|u| u.role == Role::Sampler)
+                .map(|u| u.origin.clone())
+                .collect();
+            // Two constant slots of the same table joined by the branch.
+            assert_eq!(origins[0], Origin::DynamicTable { user_sgpr: 11 });
+            // s_brev_b32 40 = 0x1400_0000 folds into the immediate S#.
+            assert_eq!(
+                origins[1],
+                Origin::Immediate(vec![0x92, 0x00c0_0000, 0x1400_0000, 0])
+            );
+            assert_eq!(
+                fe.resources.sampler_tables(),
+                Ok(std::collections::BTreeSet::from([11]))
+            );
+            let m = emit(&fe, EmitOptions::default()).unwrap();
+            assert_eq!(m.samplers.len(), 1, "one static sampler");
+            // The sampler heap is declared at set 2 binding 0.
+            let set2 = m.words.windows(4).any(|w| {
+                w[0] == (4 << 16 | Op::Decorate as u32)
+                    && w[2] == Decoration::DescriptorSet as u32
+                    && w[3] == abi::COMPUTE_SAMPLER_HEAP_SET
+            });
+            assert!(set2, "no set-2 sampler heap");
+            spirv_val(&m, if wave32 { "rdna2-sh32" } else { "rdna2-sh64" });
+        }
+    }
+
+    #[test]
+    fn sampler_table_shared_with_resources_is_rejected() {
+        // s_mov_b32 s21, 0 ; s_mov_b32 s20, s4 ; s_load_dwordx8 s[12:19], s[20:21], 0x0
+        // s_load_dwordx4 s[24:27], s[20:21], 0x400 ; s_waitcnt lgkmcnt(0)
+        // image_sample_lz v[0:3], v[0:1], s[12:19], s[24:27] dmask:0xf dim:2D ; s_endpgm
+        let prog: [u32; 10] = [
+            0xbe95_0380,
+            0xbe94_0304,
+            0xf40c_030a,
+            0xfa00_0000,
+            0xf408_060a,
+            0xfa00_0400,
+            0xbf8c_c07f,
+            0xf09c_0f08,
+            0x00c3_0000,
+            0xbf81_0000,
+        ];
+        let code: Vec<u8> = prog.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let cs = crate::fssm::ComputeProgram {
+            record: 0,
+            code: &code,
+            wave32: true,
+            user_sgprs: 12,
+            rsrc2: 0x998,
+            threads: [32, 1, 1],
+            bindings: vec![],
+        };
+        let fe = crate::translator::title_compute_frontend(&cs).unwrap();
+        assert_eq!(fe.resources.sampler_tables(), Err(4));
+        let e = emit(&fe, EmitOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("both samplers and resources"), "{e}");
     }
 
     #[test]
