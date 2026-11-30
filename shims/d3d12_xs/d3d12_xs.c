@@ -188,6 +188,7 @@ static int is_xlist(void *obj) {
 
 static void WINAPI queue_execute(void *obj, UINT n, void *const *lists) {
     ID3D12CommandQueue *real = vs_real(obj);
+    mem_sync_placements(); /* placements over pages the title remapped since */
     desc_sync(); /* title-written descriptor records -> backend shadow heaps */
     vkx_raw_trace_submit();
     ID3D12CommandList *stack[128];
@@ -667,12 +668,21 @@ static void WINAPI list_ia_set_topology(void *obj, D3D12_PRIMITIVE_TOPOLOGY topo
     ID3D12GraphicsCommandList_IASetPrimitiveTopology((ID3D12GraphicsCommandList *)vs_real(obj), topology);
 }
 
-/* Copies address placed buffers by resource offset: apply the backend start shift. */
+/* Copies address placed buffers by resource offset: the backend buffer over
+ * the pages mapped at the title VA now, and its start shift (memory.c). */
 static void WINAPI list_copy_buffer_region(void *obj, ID3D12Resource *dst, UINT64 doff, ID3D12Resource *src, UINT64 soff,
                                            UINT64 n) {
-    ID3D12GraphicsCommandList_CopyBufferRegion((ID3D12GraphicsCommandList *)vs_real(obj), dst,
-                                               doff + mem_buffer_delta(dst, NULL), src,
-                                               soff + mem_buffer_delta(src, NULL), n);
+    uint64_t dd = 0, sd = 0;
+    dst = mem_buffer_backing(dst, &dd, NULL);
+    src = mem_buffer_backing(src, &sd, NULL);
+    ID3D12GraphicsCommandList_CopyBufferRegion((ID3D12GraphicsCommandList *)vs_real(obj), dst, doff + dd, src, soff + sd,
+                                               n);
+}
+static void footprint_backing(D3D12_TEXTURE_COPY_LOCATION *l) {
+    if (l->Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) return;
+    uint64_t delta = 0;
+    l->pResource = mem_buffer_backing(l->pResource, &delta, NULL);
+    l->PlacedFootprint.Offset += delta;
 }
 static void WINAPI list_copy_texture_region(void *obj, const D3D12_TEXTURE_COPY_LOCATION *dst, UINT x, UINT y, UINT z,
                                             const D3D12_TEXTURE_COPY_LOCATION *src, const D3D12_BOX *box) {
@@ -683,8 +693,8 @@ static void WINAPI list_copy_texture_region(void *obj, const D3D12_TEXTURE_COPY_
     }
     if (d.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) tex_note_copy(d.pResource, TRUE);
     if (s.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) tex_note_copy(s.pResource, FALSE);
-    if (d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) d.PlacedFootprint.Offset += mem_buffer_delta(d.pResource, NULL);
-    if (s.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) s.PlacedFootprint.Offset += mem_buffer_delta(s.pResource, NULL);
+    footprint_backing(&d);
+    footprint_backing(&s);
     ID3D12GraphicsCommandList_CopyTextureRegion((ID3D12GraphicsCommandList *)vs_real(obj), &d, x, y, z, &s, box);
 }
 /* Slot 85 = CopyTextureRegionX(dst, x, y, z, src, box, D3D12XBOX_COPY_FLAGS)
@@ -710,7 +720,8 @@ static void WINAPI list_copy_texture_region_x(void *obj, const D3D12_TEXTURE_COP
     list_copy_texture_region(obj, dst, x, y, z, src, box);
 }
 static void WINAPI list_copy_resource(void *obj, ID3D12Resource *dst, ID3D12Resource *src) {
-    uint64_t dw = 0, sw = 0, dd = mem_buffer_delta(dst, &dw), sd = mem_buffer_delta(src, &sw);
+    uint64_t dw = 0, sw = 0, dd = 0, sd = 0;
+    ID3D12Resource *db = mem_buffer_backing(dst, &dd, &dw), *sb = mem_buffer_backing(src, &sd, &sw);
     ID3D12GraphicsCommandList *l = (ID3D12GraphicsCommandList *)vs_real(obj);
     if (present_is_source(dst)) {
         static volatile LONG k;
@@ -718,8 +729,8 @@ static void WINAPI list_copy_resource(void *obj, ID3D12Resource *dst, ID3D12Reso
     }
     tex_note_copy(dst, TRUE);
     tex_note_copy(src, FALSE);
-    if (dd || sd) /* never touch the shifted prefix */
-        ID3D12GraphicsCommandList_CopyBufferRegion(l, dst, dd, src, sd, dw ? dw : sw);
+    if (dd || sd || db != dst || sb != src) /* never touch the shifted prefix */
+        ID3D12GraphicsCommandList_CopyBufferRegion(l, db, dd, sb, sd, dw ? dw : sw);
     else
         ID3D12GraphicsCommandList_CopyResource(l, dst, src);
 }
@@ -911,7 +922,9 @@ static void WINAPI dev_create_srv_x(void *obj, const D3D12_RESOURCE_DESC *rdesc,
         UINT stride = d.Buffer.StructureByteStride ? d.Buffer.StructureByteStride
                       : (d.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4 : 0;
         if (!stride) stride = 4; /* typed: TODO derive from format */
-        d.Buffer.FirstElement += (va - base + mem_buffer_delta(res, NULL)) / stride;
+        uint64_t delta = 0;
+        res = mem_buffer_backing(res, &delta, NULL);
+        d.Buffer.FirstElement += (va - base + delta) / stride;
     }
     desc_create_srv(res, &d, h.ptr);
 }
@@ -1743,7 +1756,8 @@ static void ui_bytes_copy(ID3D12GraphicsCommandList *l, const uint64_t va[UIB_N]
             vs_log("d3d12_xs: UI probe bytes: %s %#llx has no backend buffer", uib_name[k], (unsigned long long)va[k]);
             continue;
         }
-        uint64_t width = 0, delta = mem_buffer_delta(src, &width);
+        uint64_t width = 0, delta = 0;
+        src = mem_buffer_backing(src, &delta, &width);
         memcpy(u->cpu[k], (const void *)(uintptr_t)va[k], len[k]);
         ID3D12GraphicsCommandList_CopyBufferRegion(l, u->rb, (UINT64)k * UIB_MAX, src, va[k] - rbase + delta, len[k]);
         u->len[k] = len[k];
@@ -2270,7 +2284,11 @@ static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *arg
         vs_log("d3d12_xs: indirect submissions #%ld (max commands %u, slot86=%d)", k, n,
                !!(vs_meta(obj)->flags & LIST_FLAG_GRAPHICS_PSO));
     uint32_t crumb = draw_crumb(obj, 4, n, kind, 0);
-    ID3D12GraphicsCommandList_ExecuteIndirect((ID3D12GraphicsCommandList *)vs_real(obj), sig, n, args, off, cnt, coff);
+    uint64_t ad = 0, cd = 0; /* placed argument/count buffers: current backing and start shift */
+    args = mem_buffer_backing(args, &ad, NULL);
+    cnt = mem_buffer_backing(cnt, &cd, NULL);
+    ID3D12GraphicsCommandList_ExecuteIndirect((ID3D12GraphicsCommandList *)vs_real(obj), sig, n, args, off + ad, cnt,
+                                              cnt ? coff + cd : coff);
     vkx_crumb_end(vs_real(obj), crumb);
     vkx_graphics_end(obj, vs_real(obj));
 }
@@ -2335,11 +2353,37 @@ static void WINAPI dev_create_srv(void *obj, ID3D12Resource *res, const D3D12_SH
     if (d && d->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
         c = *d; c.RaytracingAccelerationStructure.Location = mem_translate_va(c.RaytracingAccelerationStructure.Location);
         d = &c;
+    } else if (d && d->ViewDimension == D3D12_SRV_DIMENSION_BUFFER && res) {
+        /* A title placed buffer: the backend buffer over its current pages,
+         * shifted by its start offset. */
+        uint64_t delta = 0;
+        ID3D12Resource *b = mem_buffer_backing(res, &delta, NULL);
+        if (b != res || delta) {
+            UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride : 4;
+            c = *d;
+            c.Buffer.FirstElement += delta / stride;
+            d = &c;
+            res = b;
+        }
     }
     desc_create_srv(res, d, h.ptr);
 }
 static void WINAPI dev_create_uav(void *obj, ID3D12Resource *res, ID3D12Resource *ctr,
                                   const D3D12_UNORDERED_ACCESS_VIEW_DESC *d, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC c;
+    if (d && d->ViewDimension == D3D12_UAV_DIMENSION_BUFFER && res) {
+        uint64_t delta = 0, cdelta = 0;
+        ID3D12Resource *b = mem_buffer_backing(res, &delta, NULL), *cb = mem_buffer_backing(ctr, &cdelta, NULL);
+        if (b != res || delta || cb != ctr || cdelta) {
+            UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride : 4;
+            c = *d;
+            c.Buffer.FirstElement += delta / stride;
+            if (ctr) c.Buffer.CounterOffsetInBytes += cdelta;
+            d = &c;
+            res = b;
+            ctr = cb;
+        }
+    }
     desc_create_uav(res, ctr, d, h.ptr);
 }
 static void WINAPI dev_create_rtv(void *obj, ID3D12Resource *res, const D3D12_RENDER_TARGET_VIEW_DESC *d,
@@ -2488,12 +2532,14 @@ static void WINAPI list_clear_rtv(void *obj, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
 static void WINAPI list_clear_uav_uint(void *obj, D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c,
                                        ID3D12Resource *res, const UINT *v, UINT nr, const D3D12_RECT *rects) {
     c.ptr = (SIZE_T)desc_resolve_cpu(c.ptr);
+    res = mem_buffer_backing(res, NULL, NULL);
     ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint((ID3D12GraphicsCommandList *)vs_real(obj), desc_resolve_gpu(g), c, res, v,
                                                            nr, rects);
 }
 static void WINAPI list_clear_uav_float(void *obj, D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c,
                                         ID3D12Resource *res, const FLOAT *v, UINT nr, const D3D12_RECT *rects) {
     c.ptr = (SIZE_T)desc_resolve_cpu(c.ptr);
+    res = mem_buffer_backing(res, NULL, NULL);
     ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat((ID3D12GraphicsCommandList *)vs_real(obj), desc_resolve_gpu(g), c, res, v,
                                                             nr, rects);
 }

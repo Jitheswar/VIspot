@@ -42,6 +42,7 @@ typedef struct {
     uint64_t guard[CHUNK_PAGES / 64]; /* every alias and the chunk view are protected */
     uint64_t gone[CHUNK_PAGES / 64];  /* ...and the backing was discarded */
     uint32_t *owner;                  /* per page: guard owner (lazy) */
+    volatile LONG *gpu_refs;          /* per page: live d3d12_xs GPU placements over it (lazy) */
 } chunk_t;
 
 typedef struct {
@@ -230,6 +231,7 @@ static chunk_t *new_chunk(void) {
     return c;
 }
 
+static void note_gpu_referenced(uint64_t pfn, const char *what, void *caller);
 static int alloc_page(uint32_t *out) {
     for (;;) {
         for (uint32_t ci = 0; ci < nchunks; ci++) {
@@ -241,7 +243,11 @@ static int alloc_page(uint32_t *out) {
                 uint32_t i = w * 64 + b;
                 c->used[w] |= 1ull << b;
                 c->nfree--;
-                if (c->dirty[w] & (1ull << b)) memset(c->view + (uint64_t)i * PG, 0, (size_t)PG);
+                if (c->dirty[w] & (1ull << b)) {
+                    note_gpu_referenced((uint64_t)ci * CHUNK_PAGES + i, "handed out (zeroed) again",
+                                        __builtin_return_address(0));
+                    memset(c->view + (uint64_t)i * PG, 0, (size_t)PG);
+                }
                 c->dirty[w] |= 1ull << b;
                 *out = ci * CHUNK_PAGES + i;
                 return 1;
@@ -254,6 +260,43 @@ static int alloc_page(uint32_t *out) {
 static int page_valid(uint64_t pfn) {
     uint64_t ci = pfn / CHUNK_PAGES, i = pfn % CHUNK_PAGES;
     return ci < nchunks && (chunks[ci]->used[i / 64] & (1ull << (i % 64)));
+}
+
+/* ---- GPU references (diagnostics) ------------------------------------------
+ * d3d12_xs counts, per physical page, the live GPU placements (backend
+ * buffers over a chunk view or a VA import) that address it. On the console
+ * the GPU follows the page tables, so a placement never outlives the mapping
+ * it was made for; here it addresses the pages it was created over. A page
+ * freed or handed out again while still referenced means GPU work through
+ * that placement can write into memory the title now uses for something else
+ * (analysis/story-loading.md section 11). */
+static LONG gpu_ref_of(uint64_t pfn) {
+    if (pfn / CHUNK_PAGES >= nchunks) return 0;
+    volatile LONG *r = chunks[pfn / CHUNK_PAGES]->gpu_refs;
+    return r ? r[pfn % CHUNK_PAGES] : 0;
+}
+void phys_gpu_ref(const uint32_t *pfns, uint64_t n, int delta) {
+    for (uint64_t k = 0; k < n; k++) {
+        uint64_t pfn = pfns[k];
+        if (pfn == UINT32_MAX || pfn / CHUNK_PAGES >= nchunks) continue;
+        chunk_t *c = chunks[pfn / CHUNK_PAGES];
+        if (!c->gpu_refs) {
+            volatile LONG *a = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CHUNK_PAGES * sizeof *a);
+            if (!a) continue;
+            if (InterlockedCompareExchangePointer((void *volatile *)&c->gpu_refs, (void *)a, NULL))
+                HeapFree(GetProcessHeap(), 0, (void *)a);
+        }
+        InterlockedAdd(&c->gpu_refs[pfn % CHUNK_PAGES], delta);
+    }
+}
+static void note_gpu_referenced(uint64_t pfn, const char *what, void *caller) {
+    LONG refs = gpu_ref_of(pfn);
+    if (refs <= 0) return;
+    static volatile LONG n;
+    LONG k = InterlockedIncrement(&n);
+    if (k <= 64 || vs_should_log(k))
+        vs_log("xmem: page %#llx %s while %ld live GPU placement(s) still address it (caller %p) #%ld",
+               (unsigned long long)pfn, what, (long)refs, caller, (long)k);
 }
 
 int phys_alloc_pages(uint64_t *count, uint64_t *pfns) {
@@ -291,6 +334,8 @@ int phys_free_pages(uint64_t *count, const uint64_t *pfns) {
         chunk_t *c = chunks[pfns[k] / CHUNK_PAGES];
         uint32_t i = (uint32_t)(pfns[k] % CHUNK_PAGES);
         freed++;
+        note_gpu_referenced(pfns[k], c->maps && c->maps[i] ? "freed (still mapped)" : "freed",
+                            __builtin_return_address(0));
         if (c->maps && c->maps[i]) {
             /* Still mapped at some VA: the console never hands out (and zeroes)
              * a page that is still mapped. Handing it out again here zeroed
@@ -490,7 +535,10 @@ static uint64_t fast_run(region_t *r, uint64_t idx, const uint64_t *pfns, uint64
 static struct { uintptr_t va; uint64_t len; } maplog[MAPLOG];
 static uint64_t maplog_seq;               /* entries ever written */
 static volatile uint64_t maplog_reported; /* entries a reader has seen (never merged into) */
+static volatile LONG64 map_gen;           /* bumped by every change, merged or not */
+uint64_t phys_map_generation(void) { return (uint64_t)map_gen; }
 static void maplog_note(const void *va, uint64_t len) {
+    InterlockedIncrement64(&map_gen);
     uint64_t last = maplog_seq - 1;
     if (maplog_seq > maplog_reported && maplog[last % MAPLOG].va + maplog[last % MAPLOG].len == (uintptr_t)va) {
         maplog[last % MAPLOG].len += len; /* contiguous with the previous entry */
@@ -665,6 +713,44 @@ int phys_contig_run(const void *va, void **chunk_view, uint64_t *chunk_bytes, vo
     }
     ReleaseSRWLockShared(&lock);
     return ok;
+}
+
+/* VIspot-internal: the page number mapped at each of `pages` 64 KiB pages from
+ * va (UINT32_MAX where nothing is mapped). Returns how many are mapped. */
+uint64_t phys_pages_of(const void *va, uint64_t pages, uint32_t *pfns) {
+    uint64_t mapped = 0, k = 0;
+    AcquireSRWLockShared(&lock);
+    while (k < pages) {
+        uint64_t idx;
+        region_t *r = find_region((const uint8_t *)va + k * PG, &idx);
+        if (!r) {
+            pfns[k++] = UINT32_MAX;
+            continue;
+        }
+        for (; k < pages && idx < r->pages; k++, idx++) {
+            pfns[k] = r->slot[idx];
+            mapped += r->slot[idx] != SLOT_UNSPLIT;
+        }
+    }
+    ReleaseSRWLockShared(&lock);
+    return mapped;
+}
+
+/* VIspot-internal (diagnostics): state of page `pfn`: bit 0 allocated, bit 1
+ * freed by the title while still mapped, bits 8.. VA mappings, bits 24.. live
+ * GPU placements (both saturated at 0xffff / 0xff). */
+uint32_t phys_page_state(uint64_t pfn) {
+    AcquireSRWLockShared(&lock);
+    uint32_t st = 0;
+    if (pfn / CHUNK_PAGES < nchunks) {
+        chunk_t *c = chunks[pfn / CHUNK_PAGES];
+        uint32_t i = (uint32_t)(pfn % CHUNK_PAGES);
+        LONG g = gpu_ref_of(pfn);
+        st = page_valid(pfn) | (c->free_pending[i / 64] >> (i % 64) & 1) << 1 |
+             (uint32_t)(c->maps ? c->maps[i] : 0) << 8 | (uint32_t)(g > 0xff ? 0xff : g < 0 ? 0 : g) << 24;
+    }
+    ReleaseSRWLockShared(&lock);
+    return st;
 }
 
 /* 1 when every 64 KiB page of [va, va+size) is mapped and no two of them are

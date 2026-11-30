@@ -37,6 +37,10 @@ typedef struct {
     ID3D12Heap *heap;
     ID3D12Resource *implicit;
     int chunk; /* an xmem physical chunk's whole view (base is not a title VA) */
+    /* VA imports of xmem physical memory: pages pinned at import, and whether
+     * the title has since mapped other pages there (never reused then). */
+    uint32_t *pfns, npages;
+    int stale;
 } heap_ent;
 /* Where a title VA range lives in a heap: heap offset = va - va_base; the
  * title VA run [run_va, run_va + run_len) maps contiguously from there. */
@@ -44,18 +48,19 @@ typedef struct {
     heap_ent *h;
     uint64_t va_base, run_va, run_len;
 } heap_loc;
+/* Range kinds. Placed and implicit buffer ranges over xmem physical memory
+ * record the pages they were created over (see "Stale placements"). */
+enum { RK_TEXTURE, RK_PLACED, RK_IMPLICIT, RK_TITLE_VA };
 typedef struct {
     uint64_t va, size, gpu;
     ID3D12Resource *res;
     int buffer;
     uint64_t buffer_end; /* highest exclusive buffer end at or before this entry */
+    uint32_t *pfns;      /* physical memory: page mapped at each 64 KiB page at creation (else NULL) */
+    uint32_t npages;     /* pages from va & ~0xffff */
+    uint8_t kind, writable, stale_logged;
+    LONG uses;           /* lookups resolved through it (views, root arguments, copies) */
 } range_ent;
-/* Placed buffers whose title offset is not 64 KiB aligned start `delta` bytes
- * early in the backend; resource-relative offsets are shifted by it. */
-#define MAX_DELTAS 4096
-typedef struct { ID3D12Resource *res; uint64_t delta, width; } delta_ent;
-static delta_ent deltas[MAX_DELTAS];
-static volatile LONG ndeltas;
 
 static SRWLOCK lock = SRWLOCK_INIT;
 static heap_ent heaps[MAX_HEAPS];
@@ -70,6 +75,16 @@ static PFN_DistinctPages distinct_pages;
 typedef BOOL(WINAPI *PFN_ClassOf)(const void *, uint32_t *, uint64_t *);
 static PFN_ClassOf class_of;
 static ID3D12Device *mem_device;
+typedef uint64_t(WINAPI *PFN_MapGeneration)(void);
+typedef SIZE_T(WINAPI *PFN_MapChanges)(uint64_t *, uintptr_t *, uint64_t *, SIZE_T);
+typedef uint64_t(WINAPI *PFN_PagesOf)(const void *, uint64_t, uint32_t *);
+typedef void(WINAPI *PFN_GpuRef)(const uint32_t *, uint64_t, int);
+typedef uint32_t(WINAPI *PFN_PageState)(uint64_t);
+static PFN_MapGeneration map_generation;
+static PFN_MapChanges map_changes;
+static PFN_PagesOf pages_of;
+static PFN_GpuRef gpu_ref;
+static PFN_PageState page_state;
 
 void mem_init(void *real_device) {
     mem_device = real_device;
@@ -80,6 +95,13 @@ void mem_init(void *real_device) {
     contig_run = x ? (PFN_ContigRun)(void *)GetProcAddress(x, "VispotXMemContigRun") : NULL;
     class_of = x ? (PFN_ClassOf)(void *)GetProcAddress(x, "VispotXMemClassOf") : NULL;
     distinct_pages = x ? (PFN_DistinctPages)(void *)GetProcAddress(x, "VispotXMemPagesUnaliased") : NULL;
+    map_generation = x ? (PFN_MapGeneration)(void *)GetProcAddress(x, "VispotXMemMapGeneration") : NULL;
+    map_changes = x ? (PFN_MapChanges)(void *)GetProcAddress(x, "VispotXMemMapChanges") : NULL;
+    pages_of = x ? (PFN_PagesOf)(void *)GetProcAddress(x, "VispotXMemPagesOf") : NULL;
+    gpu_ref = x ? (PFN_GpuRef)(void *)GetProcAddress(x, "VispotXMemGpuRef") : NULL;
+    page_state = x ? (PFN_PageState)(void *)GetProcAddress(x, "VispotXMemPageState") : NULL;
+    if (!map_generation || !map_changes || !pages_of)
+        vs_log("d3d12_xs: xmem lacks map-change tracking: placements over remapped title memory are not refreshed");
     ranges = VirtualAlloc(NULL, MAX_RANGES * sizeof(range_ent), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 }
 
@@ -229,6 +251,24 @@ static int chunk_heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
     return 1;
 }
 
+static uint32_t *physical_pages(uint64_t va, uint64_t size, uint32_t *npages);
+static int stale_fix(void);
+static void sync_maps(const char *where);
+/* A VA-import heap whose pages under [lo, hi) the title has since remapped:
+ * not reused for a lookup there (other parts of it still serve). */
+static int heap_retired(const heap_ent *h, const uint8_t *lo, const uint8_t *hi) {
+    if (!h->stale || !h->pfns || !stale_fix()) return 0;
+    uint64_t a = (uint64_t)(((uintptr_t)lo & ~(uintptr_t)(PG - 1)) - (uintptr_t)h->base) / PG;
+    uint64_t b = (uint64_t)((uintptr_t)hi - (uintptr_t)h->base + PG - 1) / PG;
+    if (b > h->npages) b = h->npages;
+    uint32_t stack[64], *now = b - a <= 64 ? stack : HeapAlloc(GetProcessHeap(), 0, (b - a) * sizeof *now);
+    if (!now) return 1;
+    pages_of(h->base + a * PG, b - a, now);
+    int changed = memcmp(now, h->pfns + a, (b - a) * sizeof *now) != 0;
+    if (now != stack) HeapFree(GetProcessHeap(), 0, now);
+    return changed;
+}
+
 /* Heap covering [va, va+size) of title memory; caller holds lock. */
 static heap_ent *heap_for_va(const uint8_t *va, uint64_t size);
 static _Thread_local const char *heap_why; /* why heap_for failed (logged by callers) */
@@ -261,11 +301,14 @@ static int heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
         uint8_t *hi = (uint8_t *)(((uintptr_t)va + size + 0xffff) & ~(uintptr_t)0xffff);
         heap_ent *h = NULL;
         for (unsigned i = 0; i < nheaps && !h; i++)
-            if (!heaps[i].chunk && lo >= heaps[i].base && hi <= heaps[i].base + heaps[i].size) h = &heaps[i];
+            if (!heaps[i].chunk && lo >= heaps[i].base && hi <= heaps[i].base + heaps[i].size &&
+                !heap_retired(&heaps[i], lo, hi))
+                h = &heaps[i];
         if (!h && nheaps < MAX_HEAPS) {
             ID3D12Heap *heap = open_heap(lo, (uint64_t)(hi - lo));
             if (heap) {
-                heaps[nheaps] = (heap_ent){.base = lo, .size = (uint64_t)(hi - lo), .heap = heap};
+                uint32_t np = 0, *pf = physical_pages((uint64_t)(uintptr_t)lo, (uint64_t)(hi - lo), &np);
+                heaps[nheaps] = (heap_ent){.base = lo, .size = (uint64_t)(hi - lo), .heap = heap, .pfns = pf, .npages = np};
                 h = &heaps[nheaps++];
                 static volatile LONG exact;
                 LONG k = InterlockedIncrement(&exact);
@@ -350,7 +393,9 @@ static int heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
 /* Title memory imported by VA (committed memory, scattered physical runs). */
 static heap_ent *heap_for_va(const uint8_t *va, uint64_t size) {
     for (unsigned i = 0; i < nheaps; i++)
-        if (!heaps[i].chunk && va >= heaps[i].base && va + size <= heaps[i].base + heaps[i].size) return &heaps[i];
+        if (!heaps[i].chunk && va >= heaps[i].base && va + size <= heaps[i].base + heaps[i].size &&
+            !heap_retired(&heaps[i], va, va + size))
+            return &heaps[i];
     if (nheaps >= MAX_HEAPS) {
         heap_why = "heap table full";
         return NULL;
@@ -455,7 +500,8 @@ static heap_ent *heap_for_va(const uint8_t *va, uint64_t size) {
         len = (uint64_t)(hi - lo);
         vs_log("d3d12_xs: imported the tight range %p+%#llx instead", base, (unsigned long long)len);
     }
-    heaps[nheaps] = (heap_ent){.base = base, .size = len, .heap = h};
+    uint32_t np = 0, *pf = physical_pages((uint64_t)(uintptr_t)base, len, &np);
+    heaps[nheaps] = (heap_ent){.base = base, .size = len, .heap = h, .pfns = pf, .npages = np};
     VS_INFO("d3d12_xs: imported title memory %p+%#llx as heap %p", base, (unsigned long long)len, (void *)h);
     return &heaps[nheaps++];
 }
@@ -474,14 +520,50 @@ static void update_buffer_ends(unsigned first) {
     }
 }
 
-static int add_range(uint64_t va, uint64_t size, uint64_t gpu, ID3D12Resource *res, int buffer) {
+/* Pages currently mapped under the 64 KiB pages of [va, va+size) when that
+ * is xmem physical memory (NULL otherwise, e.g. committed memory). */
+static uint32_t *physical_pages(uint64_t va, uint64_t size, uint32_t *npages) {
+    void *rb = NULL;
+    uint64_t rl = 0;
+    uint64_t p0 = va & ~(PG - 1), n = (va + size + PG - 1 - p0) / PG;
+    if (!pages_of || !size || !n || n > (1u << 20) || !(mapped_run && mapped_run((const void *)(uintptr_t)va, &rb, &rl)))
+        return NULL;
+    uint32_t *pf = HeapAlloc(GetProcessHeap(), 0, n * sizeof *pf);
+    if (pf && !pages_of((const void *)(uintptr_t)p0, n, pf)) {
+        HeapFree(GetProcessHeap(), 0, pf);
+        pf = NULL;
+    }
+    *npages = pf ? (uint32_t)n : 0;
+    return pf;
+}
+
+/* Caller holds lock. */
+static int add_range_kind(uint64_t va, uint64_t size, uint64_t gpu, ID3D12Resource *res, int buffer, int kind,
+                          int writable) {
     if (nranges >= MAX_RANGES) return 0;
+    uint32_t np = 0, *pf = (kind == RK_PLACED || kind == RK_IMPLICIT) ? physical_pages(va, size, &np) : NULL;
+    if (pf && gpu_ref) gpu_ref(pf, np, +1);
     unsigned i = nranges;
     while (i > 0 && ranges[i - 1].va > va) { ranges[i] = ranges[i - 1]; i--; }
-    ranges[i] = (range_ent){.va = va, .size = size, .gpu = gpu, .res = res, .buffer = buffer};
+    ranges[i] = (range_ent){.va = va, .size = size, .gpu = gpu, .res = res, .buffer = buffer, .pfns = pf,
+                            .npages = np, .kind = (uint8_t)kind, .writable = (uint8_t)writable};
     nranges++;
     update_buffer_ends(i);
     return 1;
+}
+static int add_range(uint64_t va, uint64_t size, uint64_t gpu, ID3D12Resource *res, int buffer) {
+    return add_range_kind(va, size, gpu, res, buffer, buffer ? RK_TITLE_VA : RK_TEXTURE, 0);
+}
+
+/* Caller holds lock. */
+static void drop_range(unsigned j) {
+    if (ranges[j].pfns) {
+        if (gpu_ref) gpu_ref(ranges[j].pfns, ranges[j].npages, -1);
+        HeapFree(GetProcessHeap(), 0, ranges[j].pfns);
+    }
+    --nranges;
+    memmove(ranges + j, ranges + j + 1, (nranges - j) * sizeof(*ranges));
+    update_buffer_ends(j);
 }
 
 /* Caller holds lock. */
@@ -543,8 +625,10 @@ static void note_untranslated(uint64_t va, const char *what) {
 }
 
 static uint64_t translate_buffer_range(uint64_t va, uint64_t size) {
+    sync_maps("lookup");
     AcquireSRWLockShared(&lock);
     const range_ent *r = buffer_range_for(va, size);
+    if (r) InterlockedIncrement((LONG *)&r->uses);
     uint64_t out = r ? r->gpu + (va - r->va) : va;
     ReleaseSRWLockShared(&lock);
     return out;
@@ -623,6 +707,316 @@ static LONG texture_hook_index(void *res) {
         if (texture_hooks[i].vtbl == vt) return i;
     return -1;
 }
+
+/* ---- Stale placements -------------------------------------------------------
+ * On the console the GPU reaches title memory through its page tables: when
+ * the title maps other physical pages at a VA (XMemMapPhysicalPages[Scatter],
+ * unmapping, the queue page-mapping update), every buffer, root argument and
+ * view at that VA follows. Here a backend buffer addresses the physical pages
+ * it was created over (a chunk-view offset, or host pages pinned by a VA
+ * import), and the range map translated the VA to it for as long as the range
+ * lived (implicit lookups: forever). GPU writes through such a stale range
+ * land in pages the title may meanwhile use for other data
+ * (analysis/story-loading.md section 11, candidate 3).
+ *
+ * Placed and implicit buffer ranges and VA-import heaps over physical memory
+ * record their pages. Before every lookup, placement and submission the xmem
+ * map-change log is drained; a range over a changed VA whose pages differ is
+ * logged and dropped, so the next lookup places over the pages mapped now
+ * (implicit ranges, root arguments, raw V#s), and resource-relative uses of a
+ * title placed buffer (copies, ExecuteIndirect, views of the resource) get a
+ * buffer re-placed over the current pages (mem_buffer_backing). A remapped
+ * VA-import heap is never reused for new lookups. Views created before the
+ * remap keep the old placement (counted as lookups in the log).
+ * VISPOT_STALE_PLACEMENTS=0 only detects and logs. */
+static int stale_fix(void) {
+    static int v = -1;
+    if (v < 0) {
+        char e[4];
+        DWORD n = GetEnvironmentVariableA("VISPOT_STALE_PLACEMENTS", e, sizeof e);
+        v = !(n == 1 && e[0] == '0');
+    }
+    return v;
+}
+
+/* Title placed buffers by resource (open addressing; caller holds lock). */
+#define PLACED_TOMB ((ID3D12Resource *)(uintptr_t)1)
+typedef struct {
+    ID3D12Resource *res;       /* the title's buffer (key) */
+    ID3D12Resource *cur;       /* backend buffer over the pages mapped at va now (res until re-placed) */
+    uint64_t va, width, delta; /* cur starts `delta` bytes before va (64 KiB placement alignment) */
+    D3D12_RESOURCE_DESC desc;  /* backend description, unwidened */
+    int stale;                 /* range dropped after a remap: re-place before the next resource use */
+} placed_ent;
+static placed_ent *ptab;
+static uint32_t pcap, pused; /* pused: live entries + tombstones */
+static LONG plive;
+static uint32_t phash(const void *res, uint32_t cap) {
+    return (uint32_t)(((uint64_t)(uintptr_t)res >> 4) * 0x9e3779b97f4a7c15ull >> 32) & (cap - 1);
+}
+static placed_ent *placed_find(const void *res) {
+    if (!pcap || !res || res == PLACED_TOMB) return NULL;
+    for (uint32_t i = phash(res, pcap), n = 0; n < pcap; n++, i = (i + 1) & (pcap - 1)) {
+        if (!ptab[i].res) return NULL;
+        if (ptab[i].res == res) return &ptab[i];
+    }
+    return NULL;
+}
+static placed_ent *placed_insert(const placed_ent *e) {
+    placed_ent *old = placed_find(e->res); /* a recycled resource pointer */
+    if (old) {
+        *old = *e;
+        return old;
+    }
+    if ((pused + 1) * 4 >= pcap * 3) {
+        uint32_t cap = pcap ? pcap : 1024;
+        while ((uint32_t)(plive + 1) * 2 >= cap) cap *= 2;
+        placed_ent *t = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap * sizeof *t);
+        if (!t) return NULL;
+        for (uint32_t i = 0; i < pcap; i++) {
+            if (!ptab[i].res || ptab[i].res == PLACED_TOMB) continue;
+            uint32_t j = phash(ptab[i].res, cap);
+            while (t[j].res) j = (j + 1) & (cap - 1);
+            t[j] = ptab[i];
+        }
+        if (ptab) HeapFree(GetProcessHeap(), 0, ptab);
+        ptab = t;
+        pcap = cap;
+        pused = (uint32_t)plive;
+    }
+    uint32_t j = phash(e->res, pcap);
+    while (ptab[j].res && ptab[j].res != PLACED_TOMB) j = (j + 1) & (pcap - 1);
+    if (!ptab[j].res) pused++;
+    ptab[j] = *e;
+    plive++;
+    return &ptab[j];
+}
+
+/* Re-placements the title no longer uses are released 256 retirements later
+ * (GPU work recorded before may still reference them). Caller holds lock. */
+static void retire_locked(ID3D12Resource *r) {
+    static ID3D12Resource *ring[256];
+    static unsigned n;
+    ID3D12Resource **slot = &ring[n++ % 256];
+    if (*slot) {
+        LONG i = texture_hook_index(*slot);
+        if (i >= 0) texture_hooks[i].release(*slot); /* original Release: `lock` is held */
+        else ID3D12Resource_Release(*slot);
+    }
+    *slot = r;
+}
+
+static void placed_forget_locked(void *res) {
+    placed_ent *p = placed_find(res);
+    if (!p) return;
+    const range_ent *r = range_at_or_before(p->va);
+    while (r && r->va == p->va) {
+        const range_ent *prev = r == ranges ? NULL : r - 1;
+        if (r->res == res && r->kind == RK_PLACED) drop_range((unsigned)(r - ranges));
+        r = prev;
+    }
+    if (p->cur && p->cur != p->res) retire_locked(p->cur);
+    p->res = PLACED_TOMB;
+    p->cur = NULL;
+    plive--;
+}
+
+/* Builds a backend buffer for title placed buffer p over the pages mapped at
+ * its VA now. Caller holds lock (exclusive). */
+static int replace_locked(placed_ent *p) {
+    static volatile LONG done, fails;
+    heap_loc loc;
+    ID3D12Resource *res = NULL;
+    HRESULT hr = E_FAIL;
+    if (mem_device && heap_for((const uint8_t *)(uintptr_t)p->va, p->width, &loc)) {
+        D3D12_RESOURCE_DESC d = p->desc;
+        uint64_t off = p->va - loc.va_base, delta = off & 0xffff;
+        d.Width = p->width + delta;
+        hr = ID3D12Device_CreatePlacedResource(mem_device, loc.h->heap, off - delta, &d, D3D12_RESOURCE_STATE_COMMON,
+                                               NULL, &IID_ID3D12Resource, (void **)&res);
+        if (SUCCEEDED(hr)) {
+            add_range_kind(p->va, p->width, ID3D12Resource_GetGPUVirtualAddress(res) + delta, p->res, 1, RK_PLACED,
+                           !!(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+            if (p->cur && p->cur != p->res) retire_locked(p->cur);
+            p->cur = res;
+            p->delta = delta;
+            p->stale = 0;
+            LONG k = InterlockedIncrement(&done);
+            if (k <= 32 || vs_should_log(k))
+                vs_log("d3d12_xs: re-placed title buffer %p (va %#llx+%#llx) over the pages mapped now: %s heap %p "
+                       "offset %#llx #%ld", (void *)p->res, (unsigned long long)p->va, (unsigned long long)p->width,
+                       loc.h->chunk ? "chunk" : "VA", (void *)loc.h->heap, (unsigned long long)(off - delta), (long)k);
+            return 1;
+        }
+    }
+    LONG k = InterlockedIncrement(&fails);
+    if (k <= 16 || vs_should_log(k))
+        vs_log("d3d12_xs: cannot re-place title buffer %p (va %#llx+%#llx) after a remap (%s, hr %#lx): its old "
+               "placement stays in use #%ld", (void *)p->res, (unsigned long long)p->va, (unsigned long long)p->width,
+               heap_why ? heap_why : "?", (unsigned long)hr, (long)k);
+    return 0;
+}
+
+/* Backend buffer behind title resource `res` for resource-relative use (res
+ * itself unless re-placed after a remap) and its backend start shift. */
+ID3D12Resource *mem_buffer_backing(void *res, uint64_t *delta, uint64_t *width) {
+    if (delta) *delta = 0;
+    if (!res || !pcap) return res;
+    sync_maps("resource use");
+    AcquireSRWLockShared(&lock);
+    int excl = 0;
+    placed_ent *p = placed_find(res);
+    if (p && p->stale) {
+        ReleaseSRWLockShared(&lock);
+        AcquireSRWLockExclusive(&lock);
+        excl = 1;
+        p = placed_find(res);
+        if (p && p->stale) replace_locked(p);
+    }
+    ID3D12Resource *cur = res;
+    if (p) {
+        cur = p->cur ? p->cur : (ID3D12Resource *)res;
+        if (delta) *delta = p->delta; /* of p->cur */
+        if (width) *width = p->width;
+    }
+    if (excl) ReleaseSRWLockExclusive(&lock);
+    else ReleaseSRWLockShared(&lock);
+    return cur;
+}
+
+/* ---- map-change sync ---- */
+static uint64_t seen_gen, change_seq;
+static volatile LONG stale_events;
+static LONG64 stale_kind[4], stale_bytes, stale_writable, stale_old_free, stale_heaps;
+static const char *const kind_name[] = {"texture", "placed buffer", "implicit VA lookup", "title-VA buffer"};
+
+typedef struct { uintptr_t lo, hi; } va_span;
+static int span_cmp(const void *a, const void *b) {
+    uintptr_t x = ((const va_span *)a)->lo, y = ((const va_span *)b)->lo;
+    return x < y ? -1 : x > y;
+}
+/* sp sorted by lo; hmax[k] = max hi of sp[0..k]. */
+static int spans_overlap(const va_span *sp, const uintptr_t *hmax, size_t n, uintptr_t lo, uintptr_t hi) {
+    size_t a = 0, b = n; /* first span with sp.lo >= hi */
+    while (a < b) {
+        size_t m = (a + b) / 2;
+        if (sp[m].lo < hi) a = m + 1; else b = m;
+    }
+    return a && hmax[a - 1] > lo;
+}
+
+/* Pages of [p0, p0 + n pages) now vs `was`: changed count and first index. */
+static uint32_t pages_changed(uintptr_t p0, uint32_t n, const uint32_t *was, uint32_t *first, uint32_t *now_first) {
+    uint32_t stack[64], *now = n <= 64 ? stack : HeapAlloc(GetProcessHeap(), 0, n * sizeof *now);
+    if (!now) return 0;
+    pages_of((const void *)p0, n, now);
+    uint32_t changed = 0;
+    for (uint32_t k = 0; k < n; k++)
+        if (now[k] != was[k] && !changed++) {
+            *first = k;
+            *now_first = now[k];
+        }
+    if (now != stack) HeapFree(GetProcessHeap(), 0, now);
+    return changed;
+}
+
+/* Caller holds lock (exclusive). Returns 1 when range j was dropped. */
+static int check_range(unsigned j, const char *where) {
+    range_ent *r = &ranges[j];
+    uint32_t first = 0, now = 0, changed = pages_changed(r->va & ~(PG - 1), r->npages, r->pfns, &first, &now);
+    if (!changed) return 0;
+    uint32_t old = r->pfns[first], st = page_state && old != UINT32_MAX ? page_state(old) : 0;
+    int fix = stale_fix();
+    stale_kind[r->kind]++;
+    stale_bytes += r->size;
+    stale_writable += r->writable;
+    stale_old_free += old != UINT32_MAX && !(st & 1);
+    LONG k = InterlockedIncrement(&stale_events);
+    if (k <= 64 || vs_should_log(k))
+        vs_log("d3d12_xs: stale %s %#llx+%#llx (%s, res %p): %u of %u pages remapped since placement (page +%u: "
+               "%#x -> %#x; old page %s, %u VA mapping(s), %u live GPU placement(s)), %ld lookups through it, found "
+               "at %s: %s [#%ld: placed %lld, implicit %lld, %lld MiB, %lld GPU-writable, %lld with the old page "
+               "already free, %lld VA-import heaps]",
+               kind_name[r->kind], (unsigned long long)r->va, (unsigned long long)r->size,
+               r->kind == RK_PLACED ? (r->writable ? "UAV, GPU-writable" : "no UAV flag") : "UAV-capable",
+               (void *)r->res, changed, r->npages, first, old, now,
+               old == UINT32_MAX ? "was unmapped" : (st & 1) ? ((st & 2) ? "freed while mapped" : "allocated") : "FREE",
+               (st >> 8) & 0xffff, st >> 24, (long)r->uses, where,
+               fix ? "dropped (next use follows the current mapping)" : "kept (VISPOT_STALE_PLACEMENTS=0)", (long)k,
+               (long long)stale_kind[RK_PLACED], (long long)stale_kind[RK_IMPLICIT], (long long)(stale_bytes >> 20),
+               (long long)stale_writable, (long long)stale_old_free, (long long)stale_heaps);
+    if (!fix) {
+        r->stale_logged = 1;
+        return 0;
+    }
+    if (r->kind == RK_PLACED) {
+        placed_ent *p = placed_find(r->res);
+        if (p) p->stale = 1;
+    }
+    drop_range(j);
+    return 1;
+}
+
+static void check_heap(heap_ent *h, const char *where) {
+    uint32_t first = 0, now = 0, changed = pages_changed((uintptr_t)h->base, h->npages, h->pfns, &first, &now);
+    if (!changed) return;
+    h->stale = 1;
+    stale_heaps++;
+    static volatile LONG n;
+    LONG k = InterlockedIncrement(&n);
+    if (k <= 32 || vs_should_log(k))
+        vs_log("d3d12_xs: VA-import heap %p+%#llx: %u of %u pages remapped since import (page +%u: %#x -> %#x), "
+               "found at %s: %s #%ld (%u heaps)", (void *)h->base, (unsigned long long)h->size, changed, h->npages,
+               first, h->pfns[first], now, where,
+               stale_fix() ? "not reused for lookups over remapped pages" : "kept (detect only)", (long)k, nheaps);
+}
+
+/* Caller holds lock (exclusive). */
+static void sync_maps_locked(const char *where) {
+    uint64_t g = map_generation();
+    if (g == seen_gen) return;
+    seen_gen = g;
+    enum { CAP = 512 };
+    static uintptr_t cva[CAP], hmax[CAP];
+    static uint64_t clen[CAP];
+    static va_span sp[CAP];
+    for (;;) {
+        SIZE_T n = map_changes(&change_seq, cva, clen, CAP);
+        int all = n == (SIZE_T)-1;
+        if (!all && !n) break;
+        size_t m = 0;
+        if (!all) {
+            for (SIZE_T k = 0; k < n; k++) sp[m++] = (va_span){cva[k], cva[k] + (uintptr_t)clen[k]};
+            qsort(sp, m, sizeof *sp, span_cmp);
+            for (size_t k = 0; k < m; k++) hmax[k] = k && hmax[k - 1] > sp[k].hi ? hmax[k - 1] : sp[k].hi;
+        }
+        for (unsigned i = 0; i < nheaps; i++) {
+            heap_ent *h = &heaps[i];
+            if (!h->pfns || h->stale) continue;
+            if (all || spans_overlap(sp, hmax, m, (uintptr_t)h->base, (uintptr_t)h->base + (uintptr_t)h->npages * PG))
+                check_heap(h, where);
+        }
+        for (unsigned j = 0; j < nranges;) {
+            const range_ent *r = &ranges[j];
+            uintptr_t lo = (uintptr_t)(r->va & ~(PG - 1));
+            if (r->pfns && !r->stale_logged && (all || spans_overlap(sp, hmax, m, lo, lo + (uintptr_t)r->npages * PG)) &&
+                check_range(j, where))
+                continue; /* dropped: j is the next range now */
+            j++;
+        }
+        if (!all && n < CAP) break;
+    }
+}
+
+static void sync_maps(const char *where) {
+    if (!map_generation || !map_changes || !pages_of || map_generation() == seen_gen) return;
+    AcquireSRWLockExclusive(&lock);
+    sync_maps_locked(where);
+    ReleaseSRWLockExclusive(&lock);
+}
+
+/* Before every submission (d3d12_xs.c queue_execute). */
+void mem_sync_placements(void) { sync_maps("submission"); }
 
 static uint64_t title_buffer_va(void *res, LONG hook, uint64_t backend);
 static int backend_caller(const void *ret, LONG hook);
@@ -710,16 +1104,30 @@ static void WINAPI res_unmap(void *res, UINT subresource, const D3D12_RANGE *wri
 static ULONG release_texture_resource(void *res, BOOL staging) {
     LONG i = texture_hook_index(res);
     if (i < 0) return 0;
-    if (!get_texture_placement(res).va) return texture_hooks[i].release(res);
+    if (!get_texture_placement(res).va) {
+        /* A buffer the title placed at a VA: its range, table entry and any
+         * re-placement go with it (the range used to outlive the buffer, so
+         * later lookups at that VA handed out the destroyed resource). */
+        int placed = 0;
+        if (pcap) {
+            AcquireSRWLockShared(&lock);
+            placed = placed_find(res) != NULL;
+            ReleaseSRWLockShared(&lock);
+        }
+        if (!placed) return texture_hooks[i].release(res);
+        AcquireSRWLockExclusive(&lock);
+        ULONG refs = texture_hooks[i].release(res);
+        if (!refs) placed_forget_locked(res);
+        ReleaseSRWLockExclusive(&lock);
+        return refs;
+    }
     AcquireSRWLockExclusive(&lock);
     tex_lock();
     ULONG refs = texture_hooks[i].release(res);
     if (tex_release_placement(res, refs, staging)) {
         for (unsigned j = 0; j < nranges; ++j) {
             if (ranges[j].res != res) continue;
-            --nranges;
-            memmove(ranges + j, ranges + j + 1, (nranges - j) * sizeof(*ranges));
-            update_buffer_ends(j);
+            drop_range(j);
             break;
         }
     }
@@ -861,9 +1269,7 @@ static ULONG WINAPI tv_release(IUnknown *u) {
     AcquireSRWLockExclusive(&lock);
     for (unsigned j = 0; j < nranges; ++j)
         if (ranges[j].va == t->va && ranges[j].buffer) {
-            --nranges;
-            memmove(ranges + j, ranges + j + 1, (nranges - j) * sizeof(*ranges));
-            update_buffer_ends(j);
+            drop_range(j);
             break;
         }
     ReleaseSRWLockExclusive(&lock);
@@ -953,6 +1359,7 @@ done:
  * CPU-visible buffer is a host mapping Wine's VirtualQuery does not report);
  * other title VAs read as is when committed. NULL when not CPU-readable. */
 const void *mem_cpu_view(uint64_t va, size_t n) {
+    sync_maps("lookup");
     AcquireSRWLockShared(&lock);
     const range_ent *r = buffer_range_for(va, n);
     ID3D12Resource *res = r ? r->res : NULL;
@@ -993,6 +1400,7 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
     ID3D12Resource *res = NULL;
     HRESULT hr;
     title_hold_begin(); /* driver allocations can stall under host-memory pressure */
+    sync_maps("placement");
     AcquireSRWLockExclusive(&lock);
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         heap_loc loc;
@@ -1017,14 +1425,13 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
         d.Width = width;
         if (SUCCEEDED(hr)) {
             uint64_t gpu = ID3D12Resource_GetGPUVirtualAddress(res) + delta;
-            add_range(va, width, gpu, res, 1);
+            int uav = !!(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            add_range_kind(va, width, gpu, res, 1, RK_PLACED, uav);
             /* GetGPUVirtualAddress returns the title VA, as on Xbox. */
             if (hook_resource_vtbl(res) >= 0) ID3D12Resource_SetPrivateData(res, &title_va_id, sizeof va, &va);
             if (h->chunk) verify_alias(res, delta, (const uint8_t *)(uintptr_t)va, width, "chunk placed buffer");
-            if (delta) {
-                LONG i = InterlockedIncrement(&ndeltas) - 1;
-                if (i < MAX_DELTAS) deltas[i] = (delta_ent){res, delta, width};
-            }
+            placed_ent e = {.res = res, .cur = res, .va = va, .width = width, .delta = delta, .desc = d};
+            if (!placed_insert(&e)) vs_log("d3d12_xs: placed-buffer table: out of memory for %p", (void *)res);
             goto out;
         }
     } else {
@@ -1186,9 +1593,11 @@ ID3D12Resource *mem_materialize_texture(void *device, uint64_t va, const D3D12_R
 
 ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base) {
     ID3D12Resource *r0 = NULL;
+    sync_maps("lookup");
     AcquireSRWLockShared(&lock);
     const range_ent *r = buffer_range_for(va, 1);
     if (r) {
+        InterlockedIncrement((LONG *)&r->uses);
         r0 = r->res;
         *base = r->va;
     }
@@ -1200,6 +1609,7 @@ ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base) {
 }
 
 static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t size, uint64_t *base) {
+    sync_maps("lookup");
     AcquireSRWLockExclusive(&lock);
     ID3D12Resource *res = NULL;
     heap_loc loc;
@@ -1210,8 +1620,8 @@ static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t
         /* A chunk heap serves many VA runs: map this one (each lookup only
          * comes here when no range covers va yet). */
         if (res && h->chunk) {
-            add_range(loc.run_va, loc.run_len, ID3D12Resource_GetGPUVirtualAddress(res) + (loc.run_va - loc.va_base),
-                      res, 1);
+            add_range_kind(loc.run_va, loc.run_len,
+                           ID3D12Resource_GetGPUVirtualAddress(res) + (loc.run_va - loc.va_base), res, 1, RK_IMPLICIT, 1);
             uint64_t n = loc.run_va + loc.run_len - va;
             verify_alias(res, va - loc.va_base, (const uint8_t *)(uintptr_t)va, n, "chunk VA lookup");
         }
@@ -1225,8 +1635,8 @@ static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t
                                                        &IID_ID3D12Resource, (void **)&res);
         if (SUCCEEDED(hr)) {
             h->implicit = res;
-            add_range(loc.run_va, loc.run_len,
-                      ID3D12Resource_GetGPUVirtualAddress(res) + (loc.run_va - loc.va_base), res, 1);
+            add_range_kind(loc.run_va, loc.run_len,
+                           ID3D12Resource_GetGPUVirtualAddress(res) + (loc.run_va - loc.va_base), res, 1, RK_IMPLICIT, 1);
             if (h->chunk)
                 verify_alias(res, va - loc.va_base, (const uint8_t *)(uintptr_t)va, loc.run_va + loc.run_len - va,
                              "chunk VA lookup");
@@ -1555,13 +1965,6 @@ void mem_log_budget(void) {
     log_ledger(local.CurrentUsage, nonlocal.CurrentUsage, pinned);
 }
 
-/* Byte shift of a placed buffer's backend start (0 for all other resources). */
-uint64_t mem_buffer_delta(void *res, uint64_t *width) {
-    LONG n = ndeltas < MAX_DELTAS ? ndeltas : MAX_DELTAS;
-    for (LONG i = n - 1; i >= 0; i--)
-        if (deltas[i].res == res) { if (width) *width = deltas[i].width; return deltas[i].delta; }
-    return 0;
-}
 
 /* Diagnostics/tests: the backend device address of a buffer (what the title's
  * GetGPUVirtualAddress returned before title-space VAs). */
@@ -1569,3 +1972,7 @@ __declspec(dllexport) uint64_t WINAPI VispotD3D12DeviceAddress(void *res) {
     LONG i = res ? texture_hook_index(res) : -1;
     return i >= 0 ? texture_hooks[i].gpu_va(res) : res ? ID3D12Resource_GetGPUVirtualAddress((ID3D12Resource *)res) : 0;
 }
+
+/* Diagnostics/tests: the address the GPU gets for title VA `va` right now
+ * (as for a root argument). */
+__declspec(dllexport) uint64_t WINAPI VispotD3D12TranslateVA(uint64_t va) { return mem_translate_va(va); }

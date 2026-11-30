@@ -342,6 +342,19 @@ __declspec(dllexport) BOOL VispotXMemContigRun(const void *va, void **chunk_view
     return phys_contig_run(va, chunk_view, chunk_bytes, run_va, run_len, run_chunk_off);
 }
 
+/* VIspot-internal exports for d3d12_xs stale-placement tracking: a counter
+ * that changes with every page-mapping change, the pages currently mapped
+ * under a VA range, per-page live GPU placement counts (logged when such a
+ * page is freed or handed out again) and a page's state (diagnostics). */
+__declspec(dllexport) uint64_t WINAPI VispotXMemMapGeneration(void) { return phys_map_generation(); }
+__declspec(dllexport) uint64_t WINAPI VispotXMemPagesOf(const void *va, uint64_t pages, uint32_t *pfns) {
+    return pfns ? phys_pages_of(va, pages, pfns) : 0;
+}
+__declspec(dllexport) void WINAPI VispotXMemGpuRef(const uint32_t *pfns, uint64_t n, int delta) {
+    if (pfns) phys_gpu_ref(pfns, n, delta);
+}
+__declspec(dllexport) uint32_t WINAPI VispotXMemPageState(uint64_t pfn) { return phys_page_state(pfn); }
+
 /* VIspot-internal export for d3d12_xs: every page of the range mapped, no
  * physical page twice. */
 __declspec(dllexport) BOOL VispotXMemPagesUnaliased(const void *va, uint64_t size) {

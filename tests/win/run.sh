@@ -42,6 +42,9 @@ run d3d12_residency_gate 'PASS d3d12 residency gate' env VISPOT_TEX_RECHECK_EVER
 run d3d12_reclaim 'PASS d3d12 reclaim' env VISPOT_TEX_RECLAIM=1 VISPOT_TEX_SCAN_PERIOD=1 VISPOT_TEX_RECLAIM_QUIET=4 \
   $R "$t/d3d12_reclaim.exe"
 run d3d12_import_placement 'PASS d3d12 import placement' $R "$t/d3d12_import_placement.exe"
+# Placements follow a remap of their pages (story-loading section 11); detect-only reproduces the old corruption.
+run d3d12_stale_placement 'PASS d3d12 stale placement: GPU' $R "$t/d3d12_stale_placement.exe"
+run d3d12_stale_placement_detect 'PASS d3d12 stale placement \(detect only\)' $R "$t/d3d12_stale_placement.exe" --detect-only
 # Backend buffer device address colliding with committed title memory (FSR ring, story-loading section 10).
 run d3d12_backend_va 'PASS d3d12 backend VA' $R "$t/d3d12_backend_va.exe"
 run xcrdapi_pages 'PASS XCRDAPI destination pages' $R "$t/xcrdapi_pages.exe"
