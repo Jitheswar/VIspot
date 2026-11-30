@@ -33,8 +33,11 @@ void mem_init(void *real_device);
 uint64_t mem_translate_va(uint64_t va);
 uint64_t mem_translate_vertex_va(uint64_t va, UINT size);
 const void *mem_cpu_view(uint64_t va, size_t n); /* diagnostics: title VA -> CPU bytes, or NULL */
-uint64_t mem_buffer_delta(void *res, uint64_t *width);
+void mem_sync_placements(void); /* before each submission: refresh placements over remapped memory */
 #ifdef __d3d12_h__
+/* Backend buffer for resource-relative use of title resource `res` (itself
+ * unless re-placed over remapped pages) and its backend start shift. */
+ID3D12Resource *mem_buffer_backing(void *res, uint64_t *delta, uint64_t *width);
 #include "../xg_xs/xg_xs.h"
 HRESULT xg_texture_computer(const D3D12_RESOURCE_DESC *desc, VispotXGComputer **out);
 BOOL tex_register(ID3D12Device *dev, ID3D12Resource *res, uint64_t va, const D3D12_RESOURCE_DESC *desc, BOOL reserved);

@@ -19,6 +19,11 @@ size_t phys_map_changes(uint64_t *seq, uintptr_t *va, uint64_t *len, size_t cap)
 int phys_contig_run(const void *va, void **chunk_view, uint64_t *chunk_bytes, void **run_va, uint64_t *run_len,
                     uint64_t *run_chunk_off);
 int phys_alias(void *dst, const void *src, uint64_t count);  /* src NULL => unmap */
+/* Stale-placement tracking (VIspot-internal, d3d12_xs). */
+uint64_t phys_map_generation(void);                             /* changes with every map change */
+uint64_t phys_pages_of(const void *va, uint64_t pages, uint32_t *pfns); /* UINT32_MAX = unmapped */
+void phys_gpu_ref(const uint32_t *pfns, uint64_t n, int delta); /* live GPU placements per page */
+uint32_t phys_page_state(uint64_t pfn);
 
 typedef struct {
     size_t page_index;
