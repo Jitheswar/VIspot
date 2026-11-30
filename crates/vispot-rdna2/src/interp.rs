@@ -350,8 +350,12 @@ fn run_inner(fe: &Frontend, mem: &mut Memory, imgs: &mut Images, d: &Dispatch) -
     FTZ32.with(|f| f.set(d.ftz32));
     let hw = &fe.accc.hw;
     let ws = hw.wave_size() as usize;
-    let threads = hw.threads[0] as usize;
-    if !threads.is_multiple_of(ws) || hw.threads[1] != 1 || hw.threads[2] != 1 {
+    // Multi-dimensional groups: thread ids as the emitter derives them
+    // (x = t mod X, y = (t / X) mod Y, z = t / (X * Y)).
+    let dims = hw.threads.map(|t| t.max(1) as usize);
+    let threads = dims[0] * dims[1] * dims[2];
+    let tid_comps = hw.rsrc2.tidig_comp_cnt as usize;
+    if !threads.is_multiple_of(ws) || tid_comps > 2 {
         return Err(InterpError::Unsupported {
             offset: 0,
             what: "thread layout".into(),
@@ -412,9 +416,20 @@ fn run_inner(fe: &Frontend, mem: &mut Memory, imgs: &mut Images, d: &Dispatch) -
                         if ws == 64 {
                             s[sreg::EXEC_HI as usize] = u32::MAX;
                         }
-                        let mut v = vec![[0u32; 64]; nv];
-                        for (l, x) in v[0].iter_mut().enumerate().take(ws) {
-                            *x = (w * ws + l) as u32;
+                        let mut v = vec![[0u32; 64]; nv.max(tid_comps + 1)];
+                        for l in 0..ws {
+                            let t = w * ws + l;
+                            if dims[1] * dims[2] == 1 && tid_comps == 0 {
+                                v[0][l] = t as u32;
+                                continue;
+                            }
+                            v[0][l] = (t % dims[0]) as u32;
+                            if tid_comps >= 1 {
+                                v[1][l] = (t / dims[0] % dims[1]) as u32;
+                            }
+                            if tid_comps >= 2 {
+                                v[2][l] = (t / dims[0] / dims[1]) as u32;
+                            }
                         }
                         Wave {
                             s,
@@ -926,6 +941,18 @@ impl Ctx<'_> {
                 _ => return None,
             })
         };
+        if i.enc == Encoding::Sopc && n.starts_with("s_bitcmp") {
+            // SCC = (S0 bit S1) == 0 (bitcmp0) / == 1 (bitcmp1); b64 tests S1[5:0].
+            let b = sv(self, w, 1, 0);
+            let bit = if n.ends_with("_b64") {
+                let a = sv(self, w, 0, 0) as u64 | (sv(self, w, 0, 1) as u64) << 32;
+                (a >> (b & 63)) & 1
+            } else {
+                (sv(self, w, 0, 0) as u64 >> (b & 31)) & 1
+            };
+            w.scc = bit == n.starts_with("s_bitcmp1") as u64;
+            return Ok(());
+        }
         if i.enc == Encoding::Sopc {
             let (a, b) = (sv(self, w, 0, 0), sv(self, w, 1, 0));
             w.scc = cmp(n.trim_start_matches("s_cmp_"), a, b)
@@ -1101,6 +1128,10 @@ impl Ctx<'_> {
                 r
             }
             "s_bfm_b32" => (((1u64 << (a & 31)) - 1) as u32) << (b & 31),
+            // D = {hi half, lo half}: ll = {S1.lo, S0.lo}, lh = {S1.hi, S0.lo}, hh = {S1.hi, S0.hi}.
+            "s_pack_ll_b32_b16" => (a & 0xffff) | b << 16,
+            "s_pack_lh_b32_b16" => (a & 0xffff) | (b & 0xffff_0000),
+            "s_pack_hh_b32_b16" => a >> 16 | (b & 0xffff_0000),
             "s_min_u32" => {
                 w.scc = a < b;
                 a.min(b)

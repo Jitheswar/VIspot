@@ -832,3 +832,114 @@ descriptor, `spirv-val` passes).
 ... slots readable` (copies cut short by unreadable title memory) and for ring wraps. Unrecorded
 tables read only at run-time offsets and not as S# (PS s15, MS s23, VS s18, CS s10) still read the
 resource window from base 0. That is right only if they index the bound shader-visible heap.
+
+## 14. Xid 109 victims: driver statistics, preemption, run time (2026-11-30)
+
+**Question.** Is the recurring NVIDIA `Xid 109 CTX SWITCH TIMEOUT` at the first story cutscene
+caused by translated compute that is pathologically slow or uses huge per-thread local memory
+(registers as `Function` variables, wave64 as lane pairs, the `pc`-switch dispatch loop)? Offline
+on the RTX 3050 6 GB Laptop / driver 615.78, under the run lock; the game was not run. Tools:
+`examples/pipeline_stats.rs` (VK_KHR_pipeline_executable_properties), `examples/dispatch_time.rs`
+(synthetic inputs, CPU-interpreter safety gate, timestamp queries), `examples/preempt_probe.rs`
+(finite ALU spin plus a competing VkDevice).
+
+**Answer: no.** The translated code is neither spilling nor slow enough to matter. The Xid needs
+one *workgroup* that runs for more than ~4.3 s while another context waits for the GPU. Only a
+runaway loop or a stalled load does that, and the emitted loop bound still allows 7.4 s.
+
+### Driver statistics (NVIDIA reports registers, binary size, stack, local and shared memory)
+
+The driver puts junk (16) in the high 32 bits of "Local Memory Size": an empty shader reads
+0x10_0000_0000, a dynamically indexed `uint[512]` 0x10_0000_0800 (2,048 B). The low 32 bits are
+the per-thread bytes, so the tool masks the value.
+
+| Module | Words | Fn vars | Cases | Registers | Local mem | Shared | Binary |
+|---|---|---|---|---|---|---|---|
+| 4e7588021fe867a8 | 60,988 | 211 | 33 | 128 | 0 | 5,248 | 61,440 |
+| 57a131cef0ee524b (FSR) | 320,246 | 195 | 6 | 254 | 0 | 0 | 171,648 |
+| 55ab169b915b1436 | 53,334 | 179 | 40 | 108 | 0 | 512 | 59,776 |
+| ac4edcf842cc35be | 52,393 | 171 | 58 | 64 | 0 | 0 | 72,192 |
+| fdbf54283659a0bd | 12,718 | 153 | 5 | 64 | 0 | 0 | 15,360 |
+| 4690a632f47c5160 | 65,745 | 179 | 78 | 119 | 0 | 0 | 89,856 |
+| 40 random title CS (cache) | 4k-196k | 139-259 | 1-238 | 25-218 (median ~64) | **0 (all)** | 0-16,896 | 2k-371k |
+
+Every module, victims included, needs **0 bytes** of local memory: the driver promotes all register
+variables to SSA, and nothing spills. Victim register counts lie inside the non-victim range. Only
+57a131 is near the 255 cap, still without spills. Pipeline compile is 0.0-4.3 s per module.
+
+### Victim control flow (native ISA, `examples/cs_dump.rs`)
+
+| Code id | Wave, group | Blocks / insts | Back edges | In-game grid |
+|---|---|---|---|---|
+| fdbf54283659a0bd | wave64, 64 | 5 / 97 | **none** | 8x1x1 |
+| 4690a632f47c5160 | wave32, 32 | 78 / 1,073 | **none** | 44x1x1 |
+| 19b0f29ba700f7d9 (neighbour of 4e75) | wave64, 4x4x4 | 3 / 55 | **none** | 16x16x16 |
+| 4e7588021fe867a8 | wave64, 4x4x4 | 33 / 599 | 1: `for (s27 = 0; s27 != s26; s27++)`, s26 from a CB | 16x16x8 |
+| 57a131cef0ee524b | wave32, 32 | 6 / 2,215 | 1: grid-stride loop, stride from root CB | 15x270x1 |
+| 55ab169b915b1436 | wave64, 64 | 40 / 511 | 4 (7 waterfall `readfirstlane`) | 1x1x1 |
+| ac4edcf842cc35be | wave64, 1024 | 58 / 511 | 5, one `s_barrier` | 1x1x1 |
+
+A loop-free program runs each of its blocks at most once, so its dispatch loop makes at most
+"blocks" trips: no translation overhead can make fdbf, 4690 or 19b0 run for seconds. When those
+are first in flight, the work is a stalled load (an unmapped device address stalls the context
+exactly like this, story-loading.md §9) or a bystander of another queue's stuck dispatch. The loops
+in the others run as long as their *data* says: 4e75's `!=` count and 57a131's stride come from
+constant buffers. Zero or garbage CBs make them effectively endless (57a131 with a zero CB never
+leaves its loop in the interpreter; story-loading.md §10 has the FSR CB that arrives as zeros).
+
+### Run time with sane inputs (`dispatch_time`, gate = CPU interpreter over the same memory)
+
+| Module, grid | RDNA2 wave-instructions (grid) | GPU, one group | GPU, grid |
+|---|---|---|---|
+| 57a131 15x270x1, CB 1..5 (all 2,215 instructions covered) | 774,497 | 0.038 ms | 0.596 ms |
+| ac4e 1x1x1 | 1,024 | 0.006 ms | 0.003 ms |
+| 4690 44x1x1 | 2,142 | 0.006 ms | 0.003 ms |
+| fdbf 8x1x1 / 55ab 1x1x1 | 88 / 52 | 0.002-0.005 ms | 0.002 ms |
+
+4e75 could not be gated: with non-zero CBs it dereferences a CB-derived pointer, and it uses 3D
+image stores the interpreter lacks. Its loop is still per-light work: tens of trips at 64 threads
+per group are microseconds. The interpreter now runs 3-D thread layouts (ids as the emitter
+derives them) and `s_bitcmp0/1_b32/_b64`, `s_pack_{ll,lh,hh}_b32_b16` (`tests/gpu_ops.rs` cases
+against an ISA reference and the GPU).
+
+### What triggers Xid 109 here (`preempt_probe`, finite ALU spin, 32 invocations per group)
+
+| Spin | Competing context (second VkDevice, 4 KiB fill every 1 ms) | Result |
+|---|---|---|
+| 1 group x 95 ms / 458 ms / 1,984 ms / 4,249 ms | worst wait = the whole spin | completes, no Xid |
+| 300,000 groups x 2 ms (4.15 s total) | worst wait **4.9 ms** | completes, no Xid |
+| 1 group x ~6.8 s | waits 4.3 s, then the spin is killed | **`Xid 109 CTX SWITCH TIMEOUT`**, `ERROR_DEVICE_LOST` after 5.0 s |
+| 1 group x 8.0 s, no competitor | none | completes (7,997 ms), no Xid |
+
+So the driver preempts compute **only between workgroups** (it waits for running CTAs). A
+context that needs the GPU while one workgroup runs longer than **~4.3 s** gets exactly the
+title's Xid. A long *dispatch* of short workgroups is harmless, and so is a long workgroup with no
+other context waiting (another agent's 4e75 run with 1.0f-filled CBs, s26 ≈ 1.07e9, held the GPU
+at 100 % for over 8 minutes without an Xid). In the title, vkd3d-proton's other queues and the
+present always wait.
+
+**The emitted loop bound does not prevent it.** `CS_TRIP_MAX` (2^26 dispatch-loop trips per
+invocation, spirv.rs) was meant to stop runaway compute "past any GPU watchdog". 57a131 with a
+zero CB, one workgroup, no competitor (`dispatch_time ... 1x1x1 zero runaway`): **7.37 s** per
+workgroup until the bound ends it, about 110 ns per trip of its 11-instruction loop block. That is
+1.7x the ~4.3 s switch limit, and the in-game grid has 4,050 such workgroups. A larger loop block
+costs more per trip.
+
+### Recommendation
+
+1. **Fix the data, not the code generator.** Every confirmed victim mechanism is wrong input: zero
+   or unwritten CBs (57a131: the FSR ring's backend VA taken as a title VA, story-loading.md §10;
+   still open), stale raw-table words (§13: 4e75 reads a T# at +0x1e0, 55ab a V# at +0x180), or
+   unmapped addresses (§9). Option 1 of story-loading.md §10 (pass recorded backend VA ranges
+   through unchanged) comes first.
+2. **Make the bound match its stated intent** (a separate, deliberate change; it trades a hang for
+   an early loop exit only in programs that would hang anyway). Count *executed RDNA2
+   instructions* instead of trips: add the block's static instruction count in each `case`, and
+   bound at 2^26 instructions per invocation. That is 0.67 s for 57a131's block on this GPU
+   (6x under the limit), and over 36 ms of a single wave at 1.825 GHz on the console, longer than
+   a whole 30 fps frame. Bump `EMITTER_REVISION`. Also return a "bound hit" flag to the host (a
+   word in a host-visible buffer per dispatch), so a runaway dispatch is logged by code id and
+   inputs instead of ending in Xid 109.
+3. **No register or SSA rework is needed for this.** No module spills. The FSR pass runs its full
+   grid in 0.6 ms. Promoting registers, splitting modules or changing the wave64 halves would not
+   change the Xid.

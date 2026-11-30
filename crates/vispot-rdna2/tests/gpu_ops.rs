@@ -39,6 +39,9 @@ enum Check {
     F16(u32),
 }
 
+/// Name of the case that runs as a 3-D workgroup.
+const TID3D: &str = "3-D thread ids";
+
 struct Case {
     name: &'static str,
     body: &'static str,
@@ -345,6 +348,74 @@ fn cases() -> Vec<Case> {
                         (r[3] >> 32) as u32,
                     ])
                 })
+            }),
+            lds: false,
+        },
+        Case {
+            // Runs as a 4x4x(wave/16) group with TIDIG_COMP_CNT 2 (see
+            // `TID3D`): v0/v1/v2 = x/y/z of flat thread t; each lane stores
+            // them at t (v100 = 64 * t).
+            name: TID3D,
+            body: "
+  v_lshlrev_b32 v100, 2, v1
+  v_add_nc_u32 v100, v100, v0
+  v_lshl_add_u32 v100, v2, 4, v100
+  v_lshlrev_b32 v100, 6, v100
+  v_mov_b32 v10, v0
+  v_mov_b32 v11, v1
+  v_mov_b32 v12, v2",
+            check: Check::Exact,
+            reference: Some(|lv, _, _| {
+                // v13..v17 hold lane x's inputs (the frame loads by v0): unchecked.
+                each(lv, |l, _| {
+                    let l = l as u32;
+                    let mut r = [None; 8];
+                    r[0] = Some(l % 4);
+                    r[1] = Some(l / 4 % 4);
+                    r[2] = Some(l / 16);
+                    r
+                })
+            }),
+            lds: false,
+        },
+        Case {
+            name: "s_bitcmp/s_pack_b32_b16",
+            body: "
+  s_bitcmp1_b32 s16, s17
+  s_cselect_b32 s30, 1, 0
+  s_bitcmp0_b32 s16, 3
+  s_cselect_b32 s31, 1, 0
+  s_bitcmp1_b64 s[16:17], s18
+  s_cselect_b32 s32, 1, 0
+  s_bitcmp0_b64 s[16:17], 40
+  s_cselect_b32 s33, 1, 0
+  s_pack_ll_b32_b16 s34, s19, s20
+  s_pack_lh_b32_b16 s35, s19, s20
+  s_pack_hh_b32_b16 s36, s19, s20
+  v_mov_b32 v10, s30
+  v_mov_b32 v11, s31
+  v_mov_b32 v12, s32
+  v_mov_b32 v13, s33
+  v_mov_b32 v14, s34
+  v_mov_b32 v15, s35
+  v_mov_b32 v16, s36
+  v_mov_b32 v17, s21",
+            check: Check::Exact,
+            // SCC = S0[S1[4:0]] == 1 / 0 (b64: {S0+1, S0}[S1[5:0]]);
+            // pack: D = {S1 half, S0 half}, ll = lo/lo, lh = S0 lo / S1 hi, hh = hi/hi.
+            reference: Some(|lv, sc, _| {
+                let w = sc[0] as u64 | (sc[1] as u64) << 32;
+                let r = [
+                    sc[0] >> (sc[1] & 31) & 1,
+                    (sc[0] >> 3 & 1 == 0) as u32,
+                    (w >> (sc[2] & 63) & 1) as u32,
+                    (w >> 40 & 1 == 0) as u32,
+                    (sc[3] & 0xffff) | sc[4] << 16,
+                    (sc[3] & 0xffff) | (sc[4] & 0xffff_0000),
+                    sc[3] >> 16 | (sc[4] & 0xffff_0000),
+                    sc[5],
+                ];
+                each(lv, |_, _| all(r))
             }),
             lds: false,
         },
@@ -1186,8 +1257,14 @@ fn new_ops_match_reference_interpreter_and_gpu() {
                 code: frontend_bytes(&code),
                 wave32: !wave64,
                 user_sgprs: 4,
-                rsrc2: 4 << 1 | if case.lds { 2 << 15 } else { 0 },
-                threads: [ws as u32, 1, 1],
+                rsrc2: 4 << 1
+                    | if case.lds { 2 << 15 } else { 0 }
+                    | if case.name == TID3D { 2 << 11 } else { 0 },
+                threads: if case.name == TID3D {
+                    [4, 4, ws as u32 / 16]
+                } else {
+                    [ws as u32, 1, 1]
+                },
                 // s[0:1] / s[2:3]: 64-bit addresses (root-CBV class).
                 bindings: [0u8, 2]
                     .iter()

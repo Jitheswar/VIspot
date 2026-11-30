@@ -507,6 +507,18 @@ CB stays zero.
 - `VISPOT_GPU_CRUMBS=1` plus a watch on the CB's physical pages (aliases through another VA) remains
   the way to find who should write `cb[0x50]`/`cb[0x54]`.
 
+### 9.2 Victims are not slow translations (2026-11-30, offline)
+
+Measured offline (rdna2-translator.md §14). No title compute module spills: 0 B local memory per
+NVIDIA's pipeline statistics, victims included. With sane inputs the victims run in
+microseconds to 0.6 ms (FSR 57a131, full 15x270 grid). This driver preempts compute only between
+workgroups, and a *single workgroup* running longer than ~4.3 s while another context waits
+reproduces exactly `Xid 109 CTX SWITCH TIMEOUT` (`examples/preempt_probe.rs`). Three victims (fdbf,
+4690, 19b0) are loop-free, so for them only a stalled load fits. The others loop on CB data. The
+emitted `CS_TRIP_MAX` bound lets one runaway 57a131 workgroup (zero CB) run 7.4 s, so it does not
+prevent the Xid. Fix the inputs (§10 option 1); an instruction-weighted bound plus a host-visible
+"bound hit" flag would turn the remaining runaways into logged events.
+
 ## 11. CPU crashes during story loading, 2026-11-30 (static analysis)
 
 Sources: fault logger lines in `.cache/logs/q-all6.log` (crashes 1 and 3) and `q-pt1.log`
