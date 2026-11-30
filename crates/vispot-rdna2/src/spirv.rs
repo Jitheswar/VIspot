@@ -143,6 +143,20 @@ const MESH_TRIP_MAX: u64 = 1 << 30;
 thread_local! {
     static MESH_TRIP_OVERRIDE: std::cell::Cell<Option<(u64, u64, u64)>> =
         const { std::cell::Cell::new(None) };
+    static CS_TRIP_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Diagnostic hook: runs `f` with the compute dispatch-loop bound set to
+/// `max` iterations per invocation instead of [`CS_TRIP_MAX`], on this thread
+/// only. Lets an offline timing run tell a loop that ends by itself (time
+/// independent of the bound) from one that runs to the bound (time
+/// proportional to it) without ever risking a watchdog-length dispatch.
+#[doc(hidden)]
+pub fn with_cs_trip_bound<T>(max: u64, f: impl FnOnce() -> T) -> T {
+    let old = CS_TRIP_OVERRIDE.with(|c| c.replace(Some(max)));
+    let r = f();
+    CS_TRIP_OVERRIDE.with(|c| c.set(old));
+    r
 }
 
 /// Test hook: runs `f` with the mesh dispatch-loop bound set to
@@ -6076,7 +6090,11 @@ fn emit_impl<'a>(
     let mut trip_limit = 0;
     if let Some(t) = trips.filter(|_| bi_nwg == 0) {
         e.st(t, c0u)?;
-        trip_limit = e.u(if graphics { GFX_TRIP_MAX } else { CS_TRIP_MAX } as u32);
+        trip_limit = e.u(if graphics {
+            GFX_TRIP_MAX
+        } else {
+            CS_TRIP_OVERRIDE.with(|c| c.get()).unwrap_or(CS_TRIP_MAX)
+        } as u32);
     } else if let Some(t) = trips {
         e.st(t, c0u)?;
         // MESH_TRIP_BUDGET / (groups in the dispatch), clamped (u64: the

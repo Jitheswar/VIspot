@@ -500,6 +500,7 @@ unsafe fn run(g: &Gpu, words: &[u32], selectors: &[u32]) -> Vec<[f32; 4]> {
             put(abi::PC_TABLE_WINDOW, &ta.to_le_bytes());
             put(abi::PC_SAMPLER_WINDOW, &wa.to_le_bytes());
             put(abi::PC_SAMPLER_BYTES, &sbytes.to_le_bytes());
+            put(abi::PC_TABLE_BYTES, &abi::SLOT_BYTES.to_le_bytes());
             d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
             d.cmd_dispatch(cb, 1, 1, 1);
         }

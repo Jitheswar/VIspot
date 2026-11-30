@@ -713,6 +713,8 @@ unsafe fn run_gpu(g: &Gpu, m: &Emitted, s: &Setup) -> Result<GpuOut, String> {
             pc[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
         }
         pc[64..72].copy_from_slice(&disp.table_window.to_le_bytes());
+        let table_bytes = HEAP_SLOTS * abi::SLOT_BYTES;
+        pc[abi::PC_TABLE_BYTES as usize..][..4].copy_from_slice(&table_bytes.to_le_bytes());
         d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
         d.cmd_bind_descriptor_sets(
             cb,

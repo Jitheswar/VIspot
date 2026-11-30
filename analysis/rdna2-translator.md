@@ -947,3 +947,129 @@ programs therefore stay placeholders by default (`VISPOT_CS_SAMPLER_HEAP=1` enab
 - add `VISPOT_XMEM_ALIAS_LOG=1`, to see whether the crashes follow the physical-page reuse rather
   than the programs;
 - log the V#s that `cs_raw_table` translates for root params 0 and 1 of these programs.
+
+## 15. Xid 109 victims: statistics, dispatch times, unbounded table-window fetches (ABI 6, 2026-11-30)
+
+**Question.** Xid 109 (`CTX SWITCH TIMEOUT`) at the first story cutscene lands on a different
+translated compute program each run. Hypothesis under test: the victims run very long and/or carry
+large per-thread local memory, so the context cannot be switched out when another context (the
+compositor) needs the GPU. Offline only (RTX 3050 6 GB Laptop, driver 615.78.08, run lock held);
+victims are the `VISPOT_PSO_DUMP` prefixes in `.cache/pso-dump/` (`890dc...` was never dumped and
+is not covered).
+
+**Tools.** `examples/pipeline_stats.rs` (VK_KHR_pipeline_executable_properties per module) and
+`examples/dispatch_time.rs` (one dispatch at the in-game group count, GPU timestamps, synthetic
+bindings: every table-window slot a raw V# of a 64 MiB zero-filled buffer, root CBVs at that
+buffer, `--fill` / `--cb` for other inputs, every bindless image a null descriptor). The emitter
+gained a diagnostic hook, `spirv::with_cs_trip_bound`, so a program is timed under several small
+dispatch-loop bounds: a loop that ends by itself takes the same time under every bound, a runaway
+takes time proportional to it. No dispatch ever gets near a watchdog.
+
+### 14.1 Driver statistics
+
+NVIDIA reports `Local Memory Size` as UINT64 with a constant `0x10` in the high 32 bits; the low 32
+bits are bytes per thread (synthetic modules: a dynamically indexed `uint[512]` reads
+`0x10_0000_0800` = 2048 B, `uint[4096]` 16384 B, `uint[64]` 0 (promoted to registers), an empty
+shader `0x10_0000_0000`). The earlier `68719476736` for every module was that high word.
+
+| Module | Role | Registers | Local B | Shared B | ISA loops | Shape |
+|---|---|---|---|---|---|---|
+| 57a131cef0ee524b | victim (FSR) | 254 | 0 | 0 | 1 (grid-stride clear) | wave32, 16 KB straight-line block |
+| 4e7588021fe867a8 | victim | 128 | 0 | 5248 | 1 | wave64, 4x4x4 |
+| 4690a632f47c5160 | victim | 119 | 0 | 0 | **none** | wave32 |
+| 55ab169b915b1436 | victim | 108 | 0 | 512 | 4 | wave64, 64 threads |
+| ac4edcf842cc35be | victim | 64 | 0 | 0 | 5 | wave64, 1024 threads |
+| fdbf54283659a0bd | victim | 64 | 0 | 0 | **none** | wave64, 64 threads |
+| 19b0f29ba700f7d9 | non-victim | 48 | 0 | 0 | none | |
+| f85cd3a737249606 | non-victim (FSR) | 42 | 0 | 0 | none | |
+
+400 random current (`abi5-e4`) title compute modules from `.cache/shaders` (of 1,537): registers
+median 85, p75 141, p90 210; 34 % use >= 128, 10 % >= 200, 6 % (22) >= 250. Local memory is
+non-zero in 3 of 400 (32, 32, 80 B). **No victim uses local memory, and their register counts are
+ordinary.** The Function-storage register file (median 179 `OpVariable`s), the pc-switch dispatch
+loop and the wave64 halves are all promoted to registers by the driver; they cost registers, not
+local memory.
+
+### 14.2 Dispatch times at in-game sizes
+
+Zero-filled inputs, median of 5, bounds 64 .. 16384 trips per invocation:
+
+| Module | Groups | GPU time | Bound-dependent? |
+|---|---|---|---|
+| fdbf54283659a0bd | 8x1x1 | 0.003 ms | no |
+| 4690a632f47c5160 | 44x1x1 | 0.006 ms | no |
+| ac4edcf842cc35be | 1x1x1 | 0.006 ms | no |
+| 55ab169b915b1436 | 1x1x1 | 0.006 ms | no |
+| 4e7588021fe867a8 | 16x16x8 | 0.060 ms | no |
+| f85cd3a737249606 | 47x1x1 | 0.005 ms | no |
+| 19b0f29ba700f7d9 | 16x16x8 | 0.010 ms | no |
+| 57a131cef0ee524b, CB `[0x50]=480, [0x54]=270` | 15x270x1 | 0.724 ms (also at the title's 2^26 bound) | no |
+| 57a131cef0ee524b, CB zero | 15x270x1 | 0.245 ms @64 ... 52.7 ms @16384 | **yes, linear**: ~216 s at 2^26 |
+
+With sane inputs every victim finishes in microseconds (57a131 in 0.7 ms). Only 57a131 with the
+zero root CBV of story-loading.md §9-10 runs away (zero grid stride).
+
+**Garbage inputs** (`--fill` of the whole data buffer, i.e. CBs and buffer contents): with `1` all
+stay fast. With `0x3f800000` (1.0f), `0xffff` or `0xffffffff` some loops run to the bound: 55ab
+(~2.7-3.6 ms @16384, ~11-15 s extrapolated to 2^26), ac4edc (3.9 ms @16384, ~16 s), and, after the
+fix below, 4e7588 (185 ms @16384, ~12.6 min). Before the fix, 4e7588 and **4690a (loop-free)**
+with 1.0f inputs never completed: the 20 s fence wait timed out, the GPU stayed at 100 % for 9
+minutes, and killing the process recovered it without an Xid (no other context wanted the GPU).
+
+### 14.3 Long dispatches are preemptible
+
+57a131 with a zero CB under bound 2^20 is one 3.65 s dispatch. Run alone and next to a second
+process submitting tiny dispatches back to back: no Xid, no device loss, and the second process's
+submit-to-fence time peaked at 142 ms (1.6 ms baseline). The driver time-slices a long-running,
+progressing compute dispatch. A load from an unmapped device address is different: it never
+completes, the context cannot be saved, and NVRM reports Xid 109 as soon as another context needs
+the GPU (story-loading.md §9; here: 9 min of a wedged GPU with nothing else to schedule).
+
+### 14.4 Conclusion
+
+The hypothesis does not hold as stated: no victim has local memory, register use is typical, the
+victims run in microseconds with sane data, and a multi-second compute dispatch is preempted
+without Xid 109. What does produce Xid 109 is GPU work that **never completes**: a load from an
+unmapped address. The victims are victims of their *inputs*: with zero or garbage data (a CB not
+yet written, a stale table entry, an offset read from the wrong memory) they either loop until the
+2^26-trip bound (seconds to minutes; preemptible, but a title-level stall) or, through a run-time
+descriptor offset, read far outside the descriptor window and wedge the GPU.
+
+**Cause in the emitted SPIR-V.** Compute descriptor fetches (`s_load_dword*` from a 32-bit table
+pointer, `Origin::Table`/`DynamicTable`) read `table_window + table_ptr + offset` **with no
+bound** (`spirv.rs` `smem`, non-hybrid path). Sampler-window and graphics (hybrid) fetches were
+already bounded. 4e7588 and 4690a fetch from user SGPR 6 at a run-time offset; any garbage offset
+above the mirror (heap slots + 32 MiB raw ring) is an unmapped address.
+
+### 14.5 Fix: bounded compute table window (ABI 6)
+
+- `abi.rs`: `TRANSLATOR_ABI` 6; compute push constant `PC_TABLE_BYTES` (u32 at byte 92, which was
+  padding) = table-window size in bytes.
+- `spirv.rs`: compute modules load it and bound every descriptor-table fetch the way the sampler
+  window does: a dword whose end is past the window reads 0, in 64-bit arithmetic (a 32-bit
+  table pointer plus offset cannot wrap back into range). In-range fetches are unchanged (lossless).
+- `vkexec.c`: writes `(heap->n + RAW_RING_SLOTS) * SLOT`, the size of the compute mirror it binds
+  (heap slots plus the raw-table ring). `VR2_ABI` 6, so a stale `vispot_rdna2.dll` is refused.
+- Test: `tests/gpu_table_window.rs` (a title-layout program fetching two dwords at a run-time
+  SGPR offset from a 64-byte window: in range, straddling the end, `0x3f800000`, `0xfffffffc` →
+  window words, `[last, 0]`, zeros, zeros). `tests/gpu.rs` and `gpu_sampler_heap.rs` hosts pass
+  the size.
+
+After the fix, the same 1.0f inputs: 4690a 0.013 ms (was: never completed), 4e7588 completes (and
+shows its data-dependent loop instead).
+
+### 14.6 Recommendations
+
+1. **Run the title with ABI 6** (rebuild `vispot_rdna2.dll` + `d3d12_xs.dll`) and `VISPOT_GPU_CRUMBS=1`.
+   If Xid 109 persists, the remaining never-completing loads are the other unbounded address
+   sources in compute: 64-bit pointers in SGPR pairs that are not descriptor tables (root
+   VAs, pointers loaded from memory), `global_*` VGPR addresses, and V# whose base comes from a
+   stale but in-window slot. Only the host can validate those (root VA translation, zeroed
+   unwritten slots: a null V# has `num_records` 0 and reads 0).
+2. **Runaway loops are a symptom of bad inputs**, not of slow shaders. 57a131's zero CB is the
+   known case (story-loading.md §10). The 2^26-trip compute bound keeps them finite but lets one
+   dispatch run seconds to minutes (57a131: ~216 s; 4e7588 with garbage: ~12.6 min). A tighter
+   bound is not lossless in general; keep it, and treat a dispatch that reaches it as an input bug
+   (a GPU-side "bound reached" crumb would name the program).
+3. Register pressure (22/400 modules at >= 250 registers) is a performance topic, not a hang cause:
+   the Function-variable register file is fully promoted (0 local memory) and no victim spills.
