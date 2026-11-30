@@ -586,3 +586,195 @@ fn sampler_heap_selects_samplers_on_the_gpu() {
     assert!(near(r[0], [0.0, 1.0, 0.0, 1.0]), "point: {:?}", r[0]);
     assert!(near(r[1], [0.3, 0.7, 0.0, 1.0]), "linear: {:?}", r[1]);
 }
+
+/// Title CS layout with 10 user SGPRs (`s8` = bindless resource heap, as in
+/// title CS 0xc12c1a1). llvm-mc -mcpu=gfx1030:
+/// ```text
+/// s_mov_b32 s9, 0 ; s_load_dwordx4 s[12:15], s[8:9], s1 ; s_waitcnt lgkmcnt(0)
+/// v_mov_b32 v1, 0 ; buffer_load_dword v2, v1, s[12:15], 0 offen
+/// s_waitcnt vmcnt(0) ; global_store_dword v1, v2, s[2:3] ; s_endpgm
+/// ```
+const HEAP_PROG: [u32; 11] = [
+    0xbe89_0380,
+    0xf408_0304,
+    0x0200_0000,
+    0xbf8c_c07f,
+    0x7e02_0280,
+    0xe030_1000,
+    0x8003_0201,
+    0xbf8c_3f70,
+    0xdc70_8000,
+    0x0002_0201,
+    0xbf81_0000,
+];
+
+/// Runs [`HEAP_PROG`] once per `(s8, s1, table bytes)`: the table window has
+/// two 32-byte slots, slot 1 holds a V# of a 4-byte buffer containing
+/// 0x1234_5678. Returns the stored dword of each run.
+unsafe fn run_heap(g: &Gpu, words: &[u32], cases: &[(u32, u32, u32)]) -> Vec<u32> {
+    unsafe {
+        let d = &g.dev;
+        let cpool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(g.qfam),
+                None,
+            )
+            .unwrap();
+        let cb = d
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cpool)
+                    .command_buffer_count(1),
+            )
+            .unwrap()[0];
+        d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())
+            .unwrap();
+        let (db, dbm, da, dp) = g.buffer(4, vk::BufferUsageFlags::empty());
+        std::ptr::copy_nonoverlapping(0x1234_5678u32.to_le_bytes().as_ptr(), dp, 4);
+        let (tb, tbm, ta, tp) =
+            g.buffer(2 * abi::SLOT_BYTES as usize, vk::BufferUsageFlags::empty());
+        let v = abi::raw_vsharp(da, 4);
+        std::ptr::copy_nonoverlapping(
+            v.as_ptr() as *const u8,
+            tp.add(abi::SLOT_BYTES as usize),
+            16,
+        );
+        let outs: Vec<_> = cases
+            .iter()
+            .map(|_| g.buffer(4, vk::BufferUsageFlags::empty()))
+            .collect();
+        for o in &outs {
+            std::ptr::copy_nonoverlapping(0xdead_beefu32.to_le_bytes().as_ptr(), o.3, 4);
+        }
+        let sm = d
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
+            .unwrap();
+        let pcr = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(abi::PC_SIZE)];
+        let layout = d
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pcr),
+                None,
+            )
+            .unwrap();
+        let mut rss = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(32);
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(sm)
+            .name(c"main")
+            .push_next(&mut rss);
+        let pipe = d
+            .create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::ComputePipelineCreateInfo::default()
+                    .stage(stage)
+                    .layout(layout)],
+                None,
+            )
+            .map_err(|e| e.1)
+            .unwrap()[0];
+        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+        for (&(s8, s1, bytes), out) in cases.iter().zip(&outs) {
+            let mut pc = vec![0u8; abi::PC_SIZE as usize];
+            let mut put =
+                |at: u32, b: &[u8]| pc[at as usize..at as usize + b.len()].copy_from_slice(b);
+            put(4, &s1.to_le_bytes()); // s1: run-time byte offset into the heap
+            put(8, &out.2.to_le_bytes()); // s[2:3]: output address
+            put(32, &s8.to_le_bytes()); // s8: resource heap (window offset)
+            put(abi::PC_TABLE_WINDOW, &ta.to_le_bytes());
+            put(abi::PC_TABLE_BYTES, &bytes.to_le_bytes());
+            d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+            d.cmd_dispatch(cb, 1, 1, 1);
+        }
+        let mb = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ);
+        d.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[mb],
+            &[],
+            &[],
+        );
+        d.end_command_buffer(cb).unwrap();
+        let fence = d
+            .create_fence(&vk::FenceCreateInfo::default(), None)
+            .unwrap();
+        d.queue_submit(
+            g.queue,
+            &[vk::SubmitInfo::default().command_buffers(&[cb])],
+            fence,
+        )
+        .unwrap();
+        d.wait_for_fences(&[fence], true, 20_000_000_000)
+            .expect("GPU timeout/fault");
+        let res = outs
+            .iter()
+            .map(|o| u32::from_le_bytes(std::slice::from_raw_parts(o.3, 4).try_into().unwrap()))
+            .collect();
+        d.destroy_fence(fence, None);
+        d.destroy_pipeline(pipe, None);
+        d.destroy_pipeline_layout(layout, None);
+        d.destroy_shader_module(sm, None);
+        for (b, m) in [(db, dbm), (tb, tbm)]
+            .into_iter()
+            .chain(outs.iter().map(|o| (o.0, o.1)))
+        {
+            d.destroy_buffer(b, None);
+            d.free_memory(m, None);
+        }
+        d.destroy_command_pool(cpool, None);
+        res
+    }
+}
+
+/// ABI 6: table-window descriptor fetches are bounded by `PC_TABLE_BYTES`.
+/// Before, a heap SGPR left at 0xffffffff by a 4-SGPR root V# fill (title CS
+/// with 10 user SGPRs: root V# s6..s9 over resource heap s8) or a bindless
+/// offset past the mirror read device memory ~4 GiB past the window as V#s.
+#[test]
+fn table_window_fetches_are_bounded() {
+    let code: Vec<u8> = HEAP_PROG.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let cs = ComputeProgram {
+        record: 0,
+        code: &code,
+        wave32: true,
+        user_sgprs: 10,
+        rsrc2: 0x994,
+        threads: [32, 1, 1],
+        bindings: vec![],
+    };
+    let fe = title_compute_frontend(&cs).unwrap();
+    assert_eq!(
+        fe.resources
+            .resource_heaps(&[], 10)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [8],
+        "s8 is an unrecorded run-time-offset heap"
+    );
+    let m = emit(&fe, EmitOptions::default()).unwrap();
+    let Some(g) = Gpu::new() else {
+        eprintln!("SKIP: no Vulkan 1.3 device with 32-wide subgroups");
+        return;
+    };
+    let w = 2 * abi::SLOT_BYTES;
+    let r = unsafe {
+        run_heap(
+            &g,
+            &m.words,
+            &[
+                (0, abi::SLOT_BYTES, w),        // heap base, slot 1: the V#
+                (0, abi::SLOT_BYTES, 0),        // no bound (pre-ABI-6 host)
+                (u32::MAX, abi::SLOT_BYTES, w), // clobbered heap SGPR
+                (0, 2 * abi::SLOT_BYTES, w),    // past the window
+                (0, abi::SLOT_BYTES + 8, w),    // V# straddles the window end
+            ],
+        )
+    };
+    assert_eq!(r, [0x1234_5678, 0x1234_5678, 0, 0, 0]);
+}

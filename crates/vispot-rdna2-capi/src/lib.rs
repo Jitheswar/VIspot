@@ -37,6 +37,8 @@
 //! `VR2_BIND_SAMPLER_HEAP` (the bindless sampler heap the code reads with no
 //! binding record: the host writes 0); see `abi.rs`. Graphics modules carry
 //! them too (ABI 5), with the graphics sampler-window tag (`0x8000_0000 |`).
+//! Compute modules (ABI 6) also report `VR2_BIND_RESOURCE_HEAP` (an unrecorded
+//! bindless resource-heap SGPR: the host writes 0, after all other bindings).
 //! Graphics binding records use the same `vr2_binding` with the extra kinds
 //! `VR2_BIND_CBV_TABLE` (CBV in a descriptor table) and `VR2_BIND_ROOT_VSHARP`
 //! (root CBV/SRV whose 4-dword V# the host writes into user SGPRs).
@@ -69,6 +71,13 @@ pub const VR2_BIND_SAMPLER_TABLE: u32 = 7;
 /// most PS). The host writes the sampler window base (compute ABI 4: 0;
 /// graphics ABI 5: `0x8000_0000`); `root_param` is `u32::MAX`.
 pub const VR2_BIND_SAMPLER_HEAP: u32 = 8;
+/// Compute (ABI 6): a user SGPR the code uses as the base of run-time-offset
+/// descriptor fetches with no binding record (the title's bindless resource
+/// heap: `s10` in 12-SGPR title CS, `s8` in 10-SGPR ones). The host writes
+/// the table-window base (0) there, after every other binding, so that a
+/// 4-SGPR root V# whose span covers the register cannot overwrite it;
+/// `root_param` is `u32::MAX`. Reported after the hardware records.
+pub const VR2_BIND_RESOURCE_HEAP: u32 = 9;
 
 /// One graphics interface variable (`spirv::IoVar`).
 #[repr(C)]
@@ -404,6 +413,20 @@ fn finish(
                 ..Default::default()
             });
         }
+    }
+    // ABI 6: unrecorded bindless resource-heap SGPRs, last so the host's
+    // window base wins over any root V# span covering them.
+    let recorded: Vec<u8> = fe.accc.bindings.hw().map(|b| b.user_sgpr).collect();
+    for sgpr in fe
+        .resources
+        .resource_heaps(&recorded, fe.accc.hw.rsrc2.user_sgpr)
+    {
+        bindings.push(Vr2Binding {
+            kind: VR2_BIND_RESOURCE_HEAP,
+            user_sgpr: sgpr as u32,
+            root_param: u32::MAX,
+            ..Default::default()
+        });
     }
     if let Some(b) = bindings.iter().find(|b| b.kind == VR2_BIND_OTHER) {
         return Err((
@@ -1156,6 +1179,55 @@ mod tests {
         let m = translate_parts(&hw, &id, &code, &bind, false, None).unwrap();
         assert_eq!(unsafe { vr2_table_bytes(&*m, 4) }, 0x190);
         assert_eq!(unsafe { vr2_table_bytes(&*m, 0) }, 0, "no fetch from s0");
+    }
+
+    #[test]
+    fn reports_resource_heap_after_root_vsharp() {
+        // Title CS layout with 10 user SGPRs (e.g. 0xc12c1a1): a 4-dword root
+        // binding (kind 2) at s6 whose host V# spans s6..s9, while the code
+        // uses s8 as the bindless resource heap. llvm-mc -mcpu=gfx1030:
+        // s_mov_b32 s9, 0 ; s_load_dwordx4 s[12:15], s[8:9], s0 ;
+        // s_load_dwordx4 s[16:19], s[8:9], 0x40 ; s_endpgm.
+        let hw: Vec<u8> = [
+            0x4005_cf00u32,
+            0x6c09_0102,
+            0,
+            0x0001_0040,
+            1,
+            0x402c_0343,
+            10 << 1,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let id: Vec<u8> = [0x1236u32, 3, 0, 0, 0]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let words = [
+            0xbe89_0380u32,
+            0xf408_0304,
+            0x0000_0000,
+            0xf408_0404,
+            0xfa00_0040,
+            0xbf81_0000,
+            0xbf9f_0000,
+            0xbf9f_0000,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let record = [0x41u32, 0x2, 0, 500, 0, 4 | 6 << 8 | 2 << 16, u32::MAX, 0];
+        let mut bind = vec![0x403u32, 0, words.len() as u32, 0, 0, 1 << 15 | 0x440];
+        bind.extend(record);
+        bind[1] = (bind.len() * 4 - 20) as u32;
+        let bind: Vec<u8> = bind.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let m = translate_parts(&hw, &id, &code, &bind, false, None).unwrap();
+        let kinds: Vec<(u32, u32)> = m.bindings.iter().map(|b| (b.kind, b.user_sgpr)).collect();
+        assert_eq!(
+            kinds,
+            [(VR2_BIND_ROOT_VSHARP, 6), (VR2_BIND_RESOURCE_HEAP, 8)],
+            "the heap SGPR is reported after the root V# that covers it"
+        );
+        assert_eq!(m.bindings[1].root_param, u32::MAX);
     }
 
     #[test]

@@ -181,6 +181,22 @@ impl Report {
         }
     }
 
+    /// User SGPRs (below `user_sgprs`) that are the base of run-time-offset
+    /// descriptor fetches without a binding record of their own and are not
+    /// sampler tables: the title's bindless resource heap (CS `s10` with 12
+    /// user SGPRs, `s8` with 10, `s12` with 14). The host must write the
+    /// table-window base there even when another binding's SGPR span (a
+    /// 4-SGPR root V#) covers the register (ABI 6).
+    pub fn resource_heaps(&self, recorded: &[u8], user_sgprs: u8) -> BTreeSet<u8> {
+        let samplers = self.sampler_tables().unwrap_or_default();
+        self.fetches
+            .iter()
+            .filter(|f| f.byte_offset.is_none())
+            .map(|f| f.user_sgpr)
+            .filter(|s| *s < user_sgprs && !recorded.contains(s) && !samplers.contains(s))
+            .collect()
+    }
+
     /// Per table user SGPR, how far its descriptor fetches reach (see
     /// [`TableExtent`]). The host sizes copies of raw descriptor tables by it.
     pub fn table_extents(&self) -> BTreeMap<u8, TableExtent> {
