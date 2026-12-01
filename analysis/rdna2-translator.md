@@ -1248,3 +1248,64 @@ dwords match CPU vs GPU (RTX 3050, wave32 and wave64), with 152 known divergence
   3. Extend the conformance suite to images (sample/load/store per dim and format), DS atomics
      beyond add/cmpst, SDWA integer forms and DPP8 with inactive lanes. Decide on an explicit
      denormal input flush for the FTZ-divergent ops (§17).
+
+## Handoff: access classes (2026-12-01, branch `t3/hang-guards`)
+
+**State.** No code was written. The branch is `origin/t3/aa2a-bound` (e5d126e: ABI 8, emitter rev
+12, the root-descriptor bound for inline V#s) plus this note. The plan changed mid-task: the
+masking guards (raw-address table, per-dispatch loop budget) were **dropped**, by owner decision.
+No sweep has run, so there is **no class table yet**.
+
+**Decisions.**
+- Fix each class of unbounded access correctly in the translator, with the right base and the
+  real size. Do not mask the access.
+- An address check exists only as a detector (`VISPOT_ADDR_CHECK=1`, a diagnostic run). It logs
+  shader id, instruction offset and address. Any masking is an explicit opt-in, default OFF.
+- No general loop-abort budget. Loop stalls come from garbage inputs.
+- Base on t3/aa2a-bound and reuse its `Report::root_bounds` (`RootBound`).
+
+**What the code survey found.** This is where the sweep has to mirror the emitter.
+- **One funnel.** Every device access in the emitter goes through `spirv.rs` `psb_load` /
+  `psb_load_raw` / `psb_store`, or an inline `ConvertUToPtr` for atomics: typed-store
+  AND/OR, FLAT atomics, MUBUF atomics, the loop-diag record. A detector belongs there, keyed by
+  instruction offset.
+- **Bounded today (no fix needed):**
+  - SMEM `s_load` in `fe.resources.fetches` (`window_fetch`: table window, `PC_TABLE_BYTES`);
+  - `sampler_fetch`;
+  - FLAT loads in `window_fetch` (`flat_table_load`);
+  - MUBUF / `s_buffer_load` listed in `root_bounds` (root size in user word u+2);
+  - code-image reads (`code_table`).
+- **Candidate unbounded classes, by emitter path:**
+  1. SMEM `s_load` from a raw SGPR pair (not a fetch). The hybrid path only checks
+     base != 0.
+  2. FLAT/GLOBAL load, store or atomic through a raw VGPR/`saddr` pair.
+  3. MUBUF/MTBUF/`s_buffer_load` whose V# is `Origin::Unknown`, or is `Table` with
+     num_records patched (`modified`; `origin_of` has no per-word info).
+  4. A `RootVa` V# without a 4-SGPR root binding (2-dword root CBV: the inline
+     `s_mov -1` num_records).
+  5. The vkd3d-lowering path (`spirv_vkd3d.rs`): word 2 of a raw root parameter is a constant
+     (65536 / u32::MAX), so its V#s stay unbounded (story-loading 12.14).
+- **Provenance a per-access sweep needs, not in `Report` today:**
+  - the `Sv` of each of the four V# words (to tell a patched num_records from a patched
+    stride/OOB);
+  - for raw pairs, what wrote the address: user root VA, table + index, loaded from
+    (SMEM / buffer / FLAT load of which class), constant, inline-built.
+  - `examples/smem_pointer_report.rs` approximates writers by the last writer in program order
+    (no CFG). It is a starting point, not a classifier.
+- **07e8dcfdd420edb4** (frame 9,534 stall, story-loading 12.14) had **no** loop-diag record, so
+  no dispatch loop reached 2^16 trips. That does not fit "long loop" (class B) alone. Check it
+  for class A first: `VISPOT_PSO_DUMP=07e8dcfdd420edb4`, then `examples/cs_dump.rs` and the sweep.
+
+**Next 3 steps.**
+1. Add `examples/access_classes.rs` (or a `resources::unbounded_accesses(fe)` library function
+   plus a thin example). It covers every memory instruction of every stage in `shaders.rpf`
+   (in memory), `.cache/pso-dump` and the FFX DLL. It marks each access bounded or unbounded
+   using the rules above, and classifies the unbounded ones by provenance. Output: counts,
+   program counts and 2-3 example sites per class (small text). Push the class table here before
+   any fix.
+2. Fix the largest class first in resources.rs + spirv.rs + interp.rs with the real size
+   (host-provided where needed; bump ABI / `EMITTER_REVISION`). Add one GPU test per class in
+   the style of `tests/gpu_root_bound.rs`.
+3. Add the `VISPOT_ADDR_CHECK=1` detector at the `psb_*` funnel, backed by a host range table
+   from memory.c. Then run the differential corpus test (GPU vs `interp.rs`, synthetic inputs,
+   time limit) to find classes the sweep misses.
