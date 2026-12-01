@@ -2408,5 +2408,6 @@ Linux.
 - **Root constants.** Putting constants in 256-byte CBVs (`PORT_CBV=1`) broke the scene (only
   671 of 14k fit) and was rejected.
 - **Not mentioned anywhere:** GPU timeouts (TDR/Xid), robustness, or unbounded mesh-shader reads.
-  On Windows the title's D3D12 shaders run as the console compiled them, with no translator, so
-  our translator-specific hangs (unbounded V#/FLAT addresses) have no counterpart there.
+  VIctory also translates the console shaders (about 25,800 on first start), so it must resolve
+  the same inline-V# / root-VA base addresses somehow. The read did not show how: its source
+  would have to be read for facts.
