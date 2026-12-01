@@ -3,7 +3,7 @@
  * Runs native RDNA2 (ACCC/FSPX) compute shaders translated by vispot-rdna2
  * (vispot_rdna2.dll, C ABI in crates/vispot-rdna2-capi) inside vkd3d-proton
  * command lists, through vkd3d-proton's DXVK interop interfaces. Binding
- * contract: crates/vispot-rdna2/src/abi.rs (TRANSLATOR_ABI 6). Design and
+ * contract: crates/vispot-rdna2/src/abi.rs (TRANSLATOR_ABI 8). Design and
  * state interplay: analysis/rdna2-translator.md ("In-title execution").
  */
 #ifndef D3D12_XS_VKEXEC_H

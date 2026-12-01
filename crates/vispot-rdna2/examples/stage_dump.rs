@@ -28,6 +28,9 @@ fn main() {
     for u in &fe.resources.uses {
         println!("use {:?}", u);
     }
+    for (k, b) in &fe.resources.root_bounds {
+        println!("root_bound inst {k} {b:?}");
+    }
     for (k, b) in fe.cfg.blocks.iter().enumerate() {
         println!(
             "-- block {k} [{:#x}, {:#x}) succs {:?} cond {:?}{}",

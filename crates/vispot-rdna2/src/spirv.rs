@@ -228,6 +228,11 @@ struct Mb {
     num: Word,
     oob: Word,
     act: Word,
+    /// Active and inside the access's root-descriptor bound
+    /// (`resources::RootBound`; `act` when unbounded): what the typed
+    /// helpers test, so an access past the bound reads 0 / is dropped while
+    /// the destination VGPRs of active lanes are still written.
+    hact: Word,
 }
 
 struct E<'a> {
@@ -1335,6 +1340,36 @@ impl<'a> E<'a> {
         self.op(Op::IAdd, self.t.u64, &[a, o])
     }
 
+    /// Root-descriptor bound of buffer access `k` (`resources::RootBound`,
+    /// abi.rs ABI 8): (byte size from user SGPR `u + 2` as u64, whether it is
+    /// known (not `u32::MAX`), byte offset of the V# base from the root VA).
+    fn root_limit(&mut self, k: usize) -> R<Option<(Word, Word, u32)>> {
+        let Some(rb) = self.fe.resources.root_bound(k) else {
+            return Ok(None);
+        };
+        let Some(&size) = self.user.get(rb.user_sgpr as usize + 2) else {
+            return Ok(None);
+        };
+        let all = self.u(u32::MAX);
+        let known = self.bin(Op::INotEqual, size, all)?;
+        let size64 = self.op(Op::UConvert, self.t.u64, &[size])?;
+        Ok(Some((size64, known, rb.byte_offset)))
+    }
+
+    /// The `bytes` (u32) at `rel` (u64 bytes from the V# base) lie inside
+    /// the root bound `lim` (always true when its size is unknown).
+    fn root_ok(&mut self, lim: (Word, Word, u32), rel: Word, bytes: Word) -> R<Word> {
+        let (size64, known, base) = lim;
+        let u64t = self.t.u64;
+        let b64 = self.op(Op::UConvert, u64t, &[bytes])?;
+        let end = self.op(Op::IAdd, u64t, &[rel, b64])?;
+        let c = self.c(u64t, base as u64);
+        let end = self.op(Op::IAdd, u64t, &[end, c])?;
+        let inside = self.bin(Op::ULessThanEqual, end, size64)?;
+        let unknown = self.op(Op::LogicalNot, self.t.bool_, &[known])?;
+        self.bin(Op::LogicalOr, unknown, inside)
+    }
+
     /// V# fields from the 4 SGPRs at `base`: (base address, stride, num_records, oob_select).
     fn vsharp(&mut self, base: u8) -> R<(Word, Word, Word, Word)> {
         let w0 = self.rd_s(base)?;
@@ -1627,7 +1662,7 @@ impl<'a> E<'a> {
         let (lf, _) = self.mb_fns();
         let sel = self.u(!matches!(m.shape.format, abi::MubufFormat::Fixed(_)) as u32);
         let args = [
-            m.base, m.off, m.index, m.stride, m.num, m.oob, m.w3, fword, m.act, sel,
+            m.base, m.off, m.index, m.stride, m.num, m.oob, m.w3, fword, m.hact, sel,
         ];
         let r = self
             .b
@@ -1838,7 +1873,7 @@ impl<'a> E<'a> {
         let void = self.b.type_void();
         let n = self.u(sh_.comps.min(4) as u32);
         let args = [
-            m.base, m.off, m.index, m.stride, m.num, m.oob, m.w3, fword, m.act, vals[0], vals[1],
+            m.base, m.off, m.index, m.stride, m.num, m.oob, m.w3, fword, m.hact, vals[0], vals[1],
             vals[2], vals[3], n,
         ];
         self.b.function_call(void, None, sf, args).map_err(berr)?;
@@ -3025,6 +3060,7 @@ impl<'a> E<'a> {
             // In 64 bits: a large num_records x stride must not wrap to a
             // small range.
             let (a, stride, num, _) = self.vsharp(base)?;
+            let root = self.root_limit(k)?;
             let z = self.u(0);
             let strided = self.bin(Op::INotEqual, stride, z)?;
             let u64t = self.t.u64;
@@ -3045,7 +3081,12 @@ impl<'a> E<'a> {
                 let off64 = self.op(Op::UConvert, u64t, &[off])?;
                 let c4_64 = self.op(Op::UConvert, u64t, &[c4])?;
                 let o64 = self.op(Op::IAdd, u64t, &[off64, c4_64])?;
-                let ok = self.bin(Op::ULessThan, o64, num)?;
+                let mut ok = self.bin(Op::ULessThan, o64, num)?;
+                if let Some(lim) = root {
+                    let four = self.u(4);
+                    let inside = self.root_ok(lim, o64, four)?;
+                    ok = self.bin(Op::LogicalAnd, ok, inside)?;
+                }
                 let v = self.if_load(ok, 1, |e| {
                     let ad = e.add64(a, o)?;
                     Ok(vec![e.psb_load(ad)?])
@@ -3680,13 +3721,27 @@ impl<'a> E<'a> {
         let istr64 = self.op(Op::UConvert, self.t.u64, &[istr])?;
         let base = self.op(Op::IAdd, self.t.u64, &[base, istr64])?;
         let dwords = crate::isa::mem_dwords(n) as u32;
+        // V# built from a root descriptor's address: bounded by the size of
+        // the memory behind it (abi.rs ABI 8), at `istr64 + offset` bytes.
+        let root = self.root_limit(k)?;
+        // `ok` and (when bounded) the `bytes` at offset `o` inside the bound.
+        let root_ok = |e: &mut Self, ok: Word, o: Word, bytes: u32| -> R<Word> {
+            let Some(lim) = root else {
+                return Ok(ok);
+            };
+            let o64 = e.op(Op::UConvert, e.t.u64, &[o])?;
+            let rel = e.op(Op::IAdd, e.t.u64, &[istr64, o64])?;
+            let bytes = e.u(bytes);
+            let inside = e.root_ok(lim, rel, bytes)?;
+            e.bin(Op::LogicalAnd, ok, inside)
+        };
         if let Some(shape) = abi::MubufShape::of(n) {
             let w3 = self.rd_s(rs + 3)?;
             let ifmt = match i.extra {
                 Extra::Mubuf { format, .. } => format,
                 _ => None,
             };
-            let mb = Mb {
+            let mut mb = Mb {
                 shape,
                 w3,
                 ifmt,
@@ -3699,7 +3754,26 @@ impl<'a> E<'a> {
                 num,
                 oob,
                 act,
+                hact: act,
             };
+            if let Some(lim) = root {
+                // The whole element (its byte size per the format) must lie
+                // inside the bound.
+                let fword = self.mb_fword(&mb)?;
+                let (wid, _) = self.mb_element(fword)?;
+                let mut total = wid[0];
+                for w in &wid[1..] {
+                    total = self.bin(Op::IAdd, total, *w)?;
+                }
+                let (c7, c3, one) = (self.u(7), self.u(3), self.u(1));
+                let b = self.bin(Op::IAdd, total, c7)?;
+                let bytes = self.bin(Op::ShiftRightLogical, b, c3)?;
+                let bytes = self.ext(self.t.u32, GLOp::UMax, &[bytes, one])?;
+                let o64 = self.op(Op::UConvert, self.t.u64, &[off])?;
+                let rel = self.op(Op::IAdd, self.t.u64, &[istr64, o64])?;
+                let inside = self.root_ok(lim, rel, bytes)?;
+                mb.hact = self.bin(Op::LogicalAnd, act, inside)?;
+            }
             return if store {
                 self.mubuf_store(&mb)
             } else {
@@ -3724,6 +3798,7 @@ impl<'a> E<'a> {
             };
             let ok = self.vs_in_range(off, index, stride, num, oob)?;
             let ok = self.bin(Op::LogicalAnd, ok, act)?;
+            let ok = root_ok(self, ok, off, 4)?;
             let val = self.rd_v(vd as u32)?;
             let cmp = if aop == Op::AtomicCompareExchange {
                 Some(self.rd_v(vd as u32 + 1)?)
@@ -3750,6 +3825,7 @@ impl<'a> E<'a> {
             let o = self.bin(Op::IAdd, off, c)?;
             let ok = self.vs_in_range(o, index, stride, num, oob)?;
             let ok = self.bin(Op::LogicalAnd, ok, act)?;
+            let ok = root_ok(self, ok, o, 4)?;
             if store {
                 let v = self.rd_v(vd as u32 + d)?;
                 self.if_then(ok, |e| {

@@ -34,7 +34,7 @@
 #define MAX_HEAP_BINDINGS 8u /* abi.rs ABI 6: VR2_BIND_RESOURCE_HEAP records on top */
 
 /* ---- vispot_rdna2.dll C ABI (crates/vispot-rdna2-capi) ------------------ */
-#define VR2_ABI 7u
+#define VR2_ABI 8u
 /* abi.rs ABI 6: compute table-window size at PC_TABLE_BYTES (pc[23]) and the
  * bindless resource-heap SGPR reported as VR2_BIND_RESOURCE_HEAP.
  * abi.rs ABI 4: push constants, compute sampler heap (set 2), sampler window.
@@ -190,7 +190,8 @@ typedef struct {
     ID3D12RootSignature *gfx_root;
     gfx_hybrid gfx;
     vkx_heap *gfx_heaps[2];
-    struct { uint64_t value, written; uint32_t words[64]; unsigned type; } gfx_args[MAX_ROOT];
+    /* bytes: backend memory behind a root CBV/SRV/UAV VA (0 = unknown; abi.rs ABI 8) */
+    struct { uint64_t value, written, bytes; uint32_t words[64]; unsigned type; } gfx_args[MAX_ROOT];
     int gfx_active;
     /* Compute root 32-bit constants (SetComputeRoot32BitConstant(s)) and
      * whether each root parameter last received constants (vs a root VA). */
@@ -2190,10 +2191,14 @@ static void gfx_forward_va(ID3D12GraphicsCommandList *real, UINT param, uint64_t
 
 static void gfx_set_va(void *list, UINT param, uint64_t va, unsigned type) {
     lstate *s = list_state(list, 1);
+    uint64_t title = va;
     va = mem_translate_va(va);
     if (s && param < MAX_ROOT) {
         s->gfx_args[param].type = type;
         s->gfx_args[param].value = va;
+        /* The range the translation just used (or imported): the size a
+         * root V# gets in word 2 (abi.rs ABI 8, story-loading.md 12.14). */
+        s->gfx_args[param].bytes = mem_backing_bytes(title);
     }
     gfx_forward_va(vs_real(list), param, va, type);
 }
@@ -2225,10 +2230,10 @@ void vkx_log_root_args(void *list, unsigned long long id, UINT x, UINT y, UINT z
             unsigned p = b.root_param;
             const uint32_t *w = s->gfx_args[p].words;
             vs_log("d3d12_xs: mesh root args %016llx (%u,%u,%u): stage %u s%u kind %u param %u type %u value %#llx "
-                   "words %08x %08x %08x %08x written %#llx",
+                   "bytes %#llx words %08x %08x %08x %08x written %#llx",
                    id, x, y, z, stage, reg, kind, p, s->gfx_args[p].type,
-                   (unsigned long long)s->gfx_args[p].value, w[0], w[1], w[2], w[3],
-                   (unsigned long long)s->gfx_args[p].written);
+                   (unsigned long long)s->gfx_args[p].value, (unsigned long long)s->gfx_args[p].bytes, w[0], w[1],
+                   w[2], w[3], (unsigned long long)s->gfx_args[p].written);
         }
 }
 
@@ -2306,7 +2311,15 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
                 user[reg] = (uint32_t)arg;
                 user[reg + 1] = (uint32_t)(arg >> 32);
                 if (words == 4) {
-                    user[reg + 2] = type == GFX_ARG_CBV ? 65536 : UINT32_MAX;
+                    /* abi.rs ABI 8: num_records = the bytes behind the VA.
+                     * The shader also bounds V#s it builds from these
+                     * address words by it (mesh aa2a2ee0d26579bf reads a
+                     * root SRV with num_records -1 at data-computed offsets:
+                     * past the buffer's end that was unmapped memory, Xid
+                     * 109, story-loading.md 12.13). */
+                    uint64_t avail = s->gfx_args[param].bytes;
+                    user[reg + 2] = avail ? (uint32_t)(avail < UINT32_MAX ? avail : UINT32_MAX)
+                                          : type == GFX_ARG_CBV ? 65536 : UINT32_MAX;
                     user[reg + 3] = 0x31016facu; /* raw V# */
                 }
             } else if (kind == GFX_SAMPLER_HEAP) {
