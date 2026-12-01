@@ -36,12 +36,12 @@ start_iso=$(date '+%Y-%m-%d %H:%M:%S')
     r=$(ps -eo rss,comm | awk '$2 ~ /^game_scarlett_m/ {s+=$1} END {print int(s/1024)}')
     # Cumulative CPU seconds (user + system) of the game process.
     cpu=0
-    for p in $(pgrep '^game_scarlett_m'); do
+    for p in $(pgrep -x game_scarlett_m); do
       cpu=$((cpu + $(awk '{print $14 + $15}' "/proc/$p/stat" 2>/dev/null || echo 0)))
     done
     # RSS by owner: anonymous (heaps, driver, Wine), file-backed, shared memory
     # (xmem physical pages, which are the title's own memory).
-    split=$(for p in $(pgrep '^game_scarlett_m'); do cat "/proc/$p/status" 2>/dev/null; done |
+    split=$(for p in $(pgrep -x game_scarlett_m); do cat "/proc/$p/status" 2>/dev/null; done |
       awk '/^RssAnon/ {a+=$2} /^RssFile/ {f+=$2} /^RssShmem/ {s+=$2} END {printf "%d,%d,%d", a/1024, f/1024, s/1024}')
     avail=$(awk '/^MemAvailable/ {print int($2/1024)}' /proc/meminfo)
     echo "$(( $(date +%s) - start_epoch )),${v:-0},${r:-0},$((cpu / tck)),${split:-0,0,0},${avail:-0}" >> "$out/mem.csv"
