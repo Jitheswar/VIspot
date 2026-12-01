@@ -2356,3 +2356,15 @@ Reference HEADs read on 2026-11-27, with depth-1 clones and full history for
 
 Nothing was copied from these repositories. The clones were removed after
 reading.
+
+## R. lobomfz/VIctory-xmem (GPL-3.0, read 2026-12-01; facts only, no code copied)
+
+Source: https://github.com/lobomfz/VIctory-xmem (README; `crates/victory-hle/src/modules/dsp.rs` comments).
+
+- **What it is:** VIctory on Linux with an AMD card (RX 9070 XT, Mesa RADV patched) mapping the title's memory directly into the GPU like the console's shared memory, so nothing is copied per frame. Reports ~44 fps at 1080p (Series X profile, ray tracing off). AMD/RADV-specific: the memory-mapping approach does not transfer to the NVIDIA driver.
+- **Audio DSP (`chad.dll`) contract**, per its notes:
+  - The title connects once with a memory block, activates streams, and submits one command per audio block (gains, input buffer, output buffer).
+  - Activation returns a **status block**: word 2 (second dword) = ticket of the last completed command, word 4 = its result. The title checks it one block later and treats a command not yet completed as an overrun.
+  - Its implementation completes every command at submit time. It does not compute the DSP transforms (the hardware's partitioned frequency-domain impulse-response layout is unknown): short convolutions (e.g. the phone-speaker voice effect) pass the input through, amplified; other outputs are silence, so reverb returns are dry.
+  - Relevance: our `XDspSubmitCommand` stub returned success without completing anything; the title then read a NULL completion at the first story cutscene (analysis/story-loading.md section 12.5).
+- **Other settings worth noting:** prepares every pipeline from the dump before the first launch (~6 GiB cache, resumable); optional skipping of one-shot Bink movies (off by default).
