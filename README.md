@@ -56,6 +56,9 @@ What's being worked on, and the measured results so far, is in
   `meson`/`ninja` for vkd3d-proton
 - Python 3 with `numpy` and `Pillow` (quality reports only)
 - Optional: a Wayland session; Hyprland gets automatic window placement
+- Optional: `vkcube` (vulkan-tools). On NVIDIA + Wayland the launcher runs it
+  once per boot for a moment; without it, the first launch after a reboot can
+  show a white window
 
 ## Setup
 
@@ -78,6 +81,14 @@ What's being worked on, and the measured results so far, is in
 
    ```bash
    cargo run -p vispot -- check
+   ```
+
+4. Optional, recommended once: compile the game's recorded mesh pipelines
+   ahead of time, so the first launch does not stutter while it compiles them
+   (about 18 minutes, resumable):
+
+   ```bash
+   scripts/precompile.sh
    ```
 
 ## Playing
@@ -107,9 +118,13 @@ Useful options:
 |---|---|
 | `VISPOT_CONSOLE=s` / `x` | Series S profile, 1080p (default), or Series X, 4K |
 | `VISPOT_INPUT_SCRIPT=none` | Never inject scripted button presses |
+| `VISPOT_HYPR_WS=N` | Put the game window on Hyprland workspace N (default 5, without switching to it) |
+| `VISPOT_WSI_WARM=0` | Skip the once-per-boot `vkcube` warm-up |
 | `scripts/run.sh --timeout SECS` | Stop the game after SECS seconds |
 
 Logs go to the terminal; `vispot[...]` lines come from VIspot itself.
+Every other `VISPOT_*` variable (diagnostics and engineering switches) is
+listed in [`analysis/env-switches.md`](analysis/env-switches.md).
 
 ## Testing
 
@@ -134,6 +149,7 @@ screenshots with known-good reference screens kept in `target/quality/golden/`.
 ```
 crates/vispot         CLI: finds and checks the game, lists its imports
 crates/vispot-rdna2   Xbox GPU (RDNA2) machine code -> Vulkan SPIR-V translator
+crates/vispot-rdna2-capi  the translator as a Windows DLL the runtime loads
 shims/                Xbox system DLLs (one folder per DLL), built with MinGW
   d3d12_xs            Xbox Direct3D 12 on top of vkd3d-proton
   xmem, xg_xs         Xbox memory and texture layouts
@@ -149,6 +165,27 @@ analysis/             findings, designs and benchmark results
 
 `AGENTS.md` holds the full engineering rules and roadmap;
 `analysis/architecture.md` holds the design decisions.
+
+## How VIspot differs from VIctory
+
+[VIctory](https://github.com/Marvisak/VIctory) and its forks are the other
+projects that run this game. They work, and their published findings (formats,
+slot numbers, bug causes) helped here; VIspot copies none of their code.
+
+| | VIctory (original) | VIspot |
+|---|---|---|
+| Platform | Windows | Linux |
+| How the game runs | Its own loader on Windows with a D3D12 host | Wine, with replacement Xbox system DLLs |
+| Graphics | Direct to the PC's D3D12 driver | Xbox D3D12 calls translated to Vulkan through vkd3d-proton |
+| Game memory seen by the GPU | Copied to GPU buffers; changes found by watching and hashing memory | Mapped in place where the driver allows (host-memory import), so most memory is not copied |
+| Xbox GPU shaders | Translated by its own translator | Translated by VIspot's own RDNA2 -> SPIR-V translator |
+| License | GPL-3.0 | MIT / Apache-2.0, clean-room |
+| State | Playable (forks report e.g. ~44 fps at 1080p on an AMD RX 9070 XT) | Not playable yet (see Status) |
+
+Linux forks such as VIctory-xmem run VIctory under Wine with patched Mesa
+drivers on AMD cards. VIspot targets NVIDIA as well, where that driver route
+does not exist. Notes on what each reference project found:
+[`analysis/victory-reference.md`](analysis/victory-reference.md).
 
 ## Licensing
 
