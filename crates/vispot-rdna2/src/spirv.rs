@@ -2139,7 +2139,7 @@ impl<'a> E<'a> {
             Encoding::Vintrp => self.vintrp(i),
             Encoding::Exp => self.export(i),
             Encoding::Flat => {
-                self.halves(|e| e.flat(i))?;
+                self.halves(|e| e.flat(i, k))?;
                 if i.name.contains("store") || i.name.contains("atomic") {
                     self.subgroup_barrier()?;
                 }
@@ -3317,7 +3317,7 @@ impl<'a> E<'a> {
     /// FLAT / GLOBAL memory (64-bit device addresses; the FLAT segment is
     /// treated as global: no LDS or scratch aperture is mapped). Address =
     /// saddr + zext(vaddr32) + offset, or vaddr64 + offset without saddr.
-    fn flat(&mut self, i: &Instruction) -> R<()> {
+    fn flat(&mut self, i: &Instruction, k: usize) -> R<()> {
         let Extra::Flat {
             offset, seg, glc, ..
         } = i.extra
@@ -3347,6 +3347,14 @@ impl<'a> E<'a> {
         };
         let act = self.active()?;
         let lo = self.rd_v(va as u32)?;
+        // A load from `{s_table + v, 0}` (resources.rs: a run-time table
+        // fetch): the table window plus the 32-bit low half, bounded like an
+        // `s_load` from the window, never the raw address (with the host's
+        // window offset in the table SGPR that is unmapped: Xid 109,
+        // story-loading.md §12.10).
+        if self.vkd3d.is_none() && self.window_fetch.contains(&k) && !store && !atomic {
+            return self.flat_table_load(i, op, lo, offset as i32, act);
+        }
         let base = match saddr {
             Some(sa) => {
                 let (b0, b1) = (self.rd_s(sa)?, self.rd_s(sa + 1)?);
@@ -3490,6 +3498,116 @@ impl<'a> E<'a> {
         })?;
         for (d, v) in vals.into_iter().enumerate() {
             self.wr_v_pred(vd as u32 + d as u32, v, act)?;
+        }
+        Ok(())
+    }
+
+    /// FLAT/GLOBAL load whose address is a table pointer plus a per-lane
+    /// value (`lo`, high half 0): reads the table window at that offset.
+    /// Compute: bounded by `PC_TABLE_BYTES` (0 = unbounded); hybrid graphics:
+    /// bit 31 selects the sampler window, as in `smem`. Out-of-window lanes
+    /// read 0.
+    fn flat_table_load(
+        &mut self,
+        i: &Instruction,
+        op: &str,
+        lo: Word,
+        offset: i32,
+        act: Word,
+    ) -> R<()> {
+        let Some(&Operand::Vreg { idx: vd, count }) = i.dst.first() else {
+            return unsup(i, "FLAT load dst");
+        };
+        let (bytes, small) = match op {
+            "load_ubyte" => (1, Some((8, false))),
+            "load_sbyte" => (1, Some((8, true))),
+            "load_ushort" => (2, Some((16, false))),
+            "load_sshort" => (2, Some((16, true))),
+            _ if op.contains("d16") => return unsup(i, "FLAT d16 load"),
+            _ => (4 * crate::isa::mem_dwords(i.name) as u32, None),
+        };
+        let u64t = self.t.u64;
+        let (window, lo, limit) = if self.hybrid {
+            let bit = self.u(0x8000_0000);
+            let tag = self.bin(Op::BitwiseAnd, lo, bit)?;
+            let sampler = self.nz(tag)?;
+            let mask = self.u(0x7fff_ffff);
+            let lo = self.bin(Op::BitwiseAnd, lo, mask)?;
+            let window = self.sel(u64t, sampler, self.sampler_window, self.window)?;
+            let limit = self.sel(
+                self.t.u32,
+                sampler,
+                self.mirror_bytes[1],
+                self.mirror_bytes[0],
+            )?;
+            (window, lo, Some(limit))
+        } else {
+            (self.window, lo, self.table_bytes)
+        };
+        let lo64 = self.op(Op::UConvert, u64t, &[lo])?;
+        let o = self.c(u64t, offset as i64 as u64);
+        let rel = self.op(Op::IAdd, u64t, &[lo64, o])?;
+        let bound = match limit {
+            Some(limit) => {
+                let lim = self.op(Op::UConvert, u64t, &[limit])?;
+                let unbounded = if self.hybrid {
+                    None
+                } else {
+                    let z = self.u(0);
+                    Some(self.bin(Op::IEqual, limit, z)?)
+                };
+                Some((lim, unbounded))
+            }
+            None => None,
+        };
+        let check = |e: &mut Self, at: Word, nbytes: u32| -> R<Word> {
+            let Some((lim, unbounded)) = bound else {
+                return Ok(act);
+            };
+            let n = e.c(u64t, nbytes as u64);
+            let end = e.op(Op::IAdd, u64t, &[at, n])?;
+            // `at < lim` rejects negative `offset` underflow (where `at` wraps
+            // near u64::MAX and `at + n` would wrap back below `lim`).
+            let no_underflow = e.bin(Op::ULessThan, at, lim)?;
+            let end_ok = e.bin(Op::ULessThanEqual, end, lim)?;
+            let inside = e.bin(Op::LogicalAnd, no_underflow, end_ok)?;
+            let inside = match unbounded {
+                Some(u) => e.bin(Op::LogicalOr, u, inside)?,
+                None => inside,
+            };
+            e.bin(Op::LogicalAnd, act, inside)
+        };
+        if let Some((bits, signed)) = small {
+            let ok = check(self, rel, bytes)?;
+            let addr = self.op(Op::IAdd, u64t, &[window, rel])?;
+            let v = self.if_load(ok, 1, |e| {
+                let m = e.c(e.t.u64, !3u64);
+                let al = e.op(Op::BitwiseAnd, e.t.u64, &[addr, m])?;
+                let a32 = e.op(Op::UConvert, e.t.u32, &[addr])?;
+                let (c3, c8) = (e.u(3), e.u(8));
+                let b = e.bin(Op::BitwiseAnd, a32, c3)?;
+                let sh = e.bin(Op::IMul, b, c8)?;
+                let w = e.psb_load(al)?;
+                let wd = e.u(bits);
+                let r = if signed {
+                    e.op(Op::BitFieldSExtract, e.t.u32, &[w, sh, wd])?
+                } else {
+                    e.op(Op::BitFieldUExtract, e.t.u32, &[w, sh, wd])?
+                };
+                Ok(vec![r])
+            })?;
+            return self.wr_v_pred(vd as u32, v[0], act);
+        }
+        let nd = (crate::isa::mem_dwords(i.name) as u32).min(count as u32);
+        for d in 0..nd {
+            let c = self.u(4 * d);
+            let at = self.add64(rel, c)?;
+            let ok = check(self, at, 4)?;
+            let v = self.if_load(ok, 1, |e| {
+                let a = e.op(Op::IAdd, u64t, &[window, at])?;
+                Ok(vec![e.psb_load(a)?])
+            })?[0];
+            self.wr_v_pred(vd as u32 + d, v, act)?;
         }
         Ok(())
     }

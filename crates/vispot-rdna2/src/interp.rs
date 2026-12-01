@@ -609,7 +609,7 @@ impl Ctx<'_> {
             }
             Encoding::Vintrp => self.vintrp(w, i)?,
             Encoding::Exp => self.export(w, i)?,
-            Encoding::Flat => self.flat(w, i)?,
+            Encoding::Flat => self.flat(w, i, k)?,
         }
         w.pc = next;
         if w.pc >= fe.insts.len() {
@@ -1439,7 +1439,7 @@ impl Ctx<'_> {
     }
 
     // ------------------------------------------------------------ FLAT/GLOBAL
-    fn flat(&mut self, w: &mut Wave, i: &Instruction) -> R<()> {
+    fn flat(&mut self, w: &mut Wave, i: &Instruction, k: usize) -> R<()> {
         let Extra::Flat {
             offset, seg, glc, ..
         } = i.extra
@@ -1471,15 +1471,21 @@ impl Ctx<'_> {
         if saddr.is_none() && vac < 2 {
             return unsup(i, "FLAT 32-bit vaddr");
         }
+        let table_fetch =
+            self.window_fetch.contains(&k) && !op.starts_with("store") && !op.starts_with("atomic");
         for l in 0..self.ws {
             if !self.active(w, l) {
                 continue;
             }
             let lo = w.v[va as usize][l];
-            let base = match saddr {
-                Some(sa) => (w.s[sa as usize] as u64 | (w.s[sa as usize + 1] as u64) << 32)
-                    .wrapping_add(lo as u64),
-                None => lo as u64 | (w.v[va as usize + 1][l] as u64) << 32,
+            let base = if table_fetch {
+                self.d.table_window.wrapping_add(lo as u64)
+            } else {
+                match saddr {
+                    Some(sa) => (w.s[sa as usize] as u64 | (w.s[sa as usize + 1] as u64) << 32)
+                        .wrapping_add(lo as u64),
+                    None => lo as u64 | (w.v[va as usize + 1][l] as u64) << 32,
+                }
             };
             let a = base.wrapping_add(offset as i64 as u64);
             if let Some(atom) = op.strip_prefix("atomic_") {
