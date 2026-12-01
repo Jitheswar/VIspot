@@ -177,6 +177,11 @@ fn binding_of(b: &vispot_rdna2::accc::HwBinding) -> Vr2Binding {
     }
 }
 
+fn addr_check_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VISPOT_ADDR_CHECK").as_deref() == Ok("1"))
+}
+
 /// Safe core of [`vr2_translate_graphics`].
 pub fn translate_graphics(
     blob: &[u8],
@@ -190,6 +195,7 @@ pub fn translate_graphics(
         ftz32,
         rt_uint,
         rt_sint,
+        addr_check: addr_check_enabled(),
     };
     let t = vispot_rdna2::translator::translate_graphics_stage(
         blob,
@@ -380,6 +386,7 @@ fn finish(
 ) -> Result<Box<Vr2Module>, (i32, String)> {
     let opts = EmitOptions {
         ftz32,
+        addr_check: addr_check_enabled(),
         ..Default::default()
     };
     let cache = cache_dir.and_then(|d| ShaderCache::open(d).ok());
@@ -801,6 +808,7 @@ pub unsafe extern "C" fn vr2_translate_vspv(
             ftz32: flags & 1 != 0,
             rt_uint: rt_uint_mask as u8,
             rt_sint: rt_sint_mask as u8,
+            addr_check: false,
         };
         let layout = Vkd3dLayout {
             raw_cbv: flags & 2 != 0,
@@ -870,7 +878,8 @@ pub unsafe extern "C" fn vr2_translate_vspv_hybrid(
     let link = (!vs.is_null()).then(|| unsafe { std::slice::from_raw_parts(vs, vs_len) });
     use std::hash::{Hash, Hasher};
     let mut fingerprint = std::hash::DefaultHasher::new();
-    (blob, link, flags, rt_uint, rt_sint).hash(&mut fingerprint);
+    let ac = addr_check_enabled();
+    (blob, link, flags, rt_uint, rt_sint, ac).hash(&mut fingerprint);
     let key = fingerprint.finish();
     let cached = HYBRID_CACHE.lock().unwrap().entries.get(&key).cloned();
     let result = match cached {
@@ -881,6 +890,7 @@ pub unsafe extern "C" fn vr2_translate_vspv_hybrid(
                     ftz32: flags & 1 != 0,
                     rt_uint: rt_uint as u8,
                     rt_sint: rt_sint as u8,
+                    addr_check: ac,
                 };
                 let (mut t, reloc) =
                     vispot_rdna2::translator::translate_graphics_hybrid(blob, link, opts)

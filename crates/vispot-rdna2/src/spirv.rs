@@ -44,6 +44,11 @@ pub struct EmitOptions {
     /// formats get `uvec4` / `ivec4` outputs; all others are `vec4`.
     pub rt_uint: u8,
     pub rt_sint: u8,
+    /// Diagnostic device-address detector (`VISPOT_ADDR_CHECK=1`, off by default):
+    /// checks every `PhysicalStorageBuffer` load/store/atomic against the host's
+    /// mapped-memory range table and records any out-of-range access before the
+    /// memory operation executes (never masks the access).
+    pub addr_check: bool,
 }
 
 impl Default for EmitOptions {
@@ -52,6 +57,7 @@ impl Default for EmitOptions {
             ftz32: true,
             rt_uint: 0,
             rt_sint: 0,
+            addr_check: false,
         }
     }
 }
@@ -318,6 +324,14 @@ struct E<'a> {
     fmt_table: Option<(Word, Word)>,
     /// Typed MUBUF helper functions (load, store), once used.
     mb_fn: Option<(Word, Word)>,
+    /// Diagnostic address detector (`VISPOT_ADDR_CHECK=1`, off by default):
+    /// `Private` `u64` control-block BDA, `Private` `u32` current-instruction
+    /// byte offset (for typed MUBUF helpers), helper function id, and shader id.
+    ac_tbl_var: Word,
+    ac_off_var: Word,
+    ac_fn: Option<Word>,
+    in_mb_helper: bool,
+    shader_id: u64,
 }
 
 /// Words per code-image constant array (SPIR-V instructions hold < 65,536 words).
@@ -1305,7 +1319,7 @@ impl<'a> E<'a> {
         Ok(id)
     }
 
-    fn psb_load_raw(&mut self, addr: Word) -> R<Word> {
+    fn psb_load_unchecked(&mut self, addr: Word) -> R<Word> {
         let p = self.op(Op::ConvertUToPtr, self.t.ptr_psb_u32, &[addr])?;
         self.b
             .load(
@@ -1318,7 +1332,7 @@ impl<'a> E<'a> {
             .map_err(berr)
     }
 
-    fn psb_store(&mut self, addr: Word, val: Word) -> R<()> {
+    fn psb_store_unchecked(&mut self, addr: Word, val: Word) -> R<()> {
         let p = self.op(Op::ConvertUToPtr, self.t.ptr_psb_u32, &[addr])?;
         self.b
             .store(
@@ -1328,6 +1342,223 @@ impl<'a> E<'a> {
                 vec![SOp::LiteralBit32(4)],
             )
             .map_err(berr)
+    }
+
+    fn emit_addr_check(&mut self, addr: Word, kind: u32) -> R<()> {
+        if self.ac_tbl_var == 0 {
+            return Ok(());
+        }
+        let fn_id = *self.ac_fn.get_or_insert_with(|| self.b.id());
+        let inst_off = if self.in_mb_helper {
+            self.ld(self.ac_off_var)?
+        } else {
+            self.u(self.cur)
+        };
+        let k = self.u(kind);
+        let void = self.b.type_void();
+        self.b
+            .function_call(void, None, fn_id, [addr, inst_off, k])
+            .map_err(berr)?;
+        Ok(())
+    }
+
+    fn psb_load_raw(&mut self, addr: Word) -> R<Word> {
+        self.emit_addr_check(addr, 0)?;
+        self.psb_load_unchecked(addr)
+    }
+
+    fn psb_store(&mut self, addr: Word, val: Word) -> R<()> {
+        self.emit_addr_check(addr, 1)?;
+        self.psb_store_unchecked(addr, val)
+    }
+
+    fn psb_atomic_ptr(&mut self, addr: Word) -> R<Word> {
+        self.emit_addr_check(addr, 2)?;
+        self.op(Op::ConvertUToPtr, self.t.ptr_psb_u32, &[addr])
+    }
+
+    /// Emits the diagnostic address-check helper function (`VISPOT_ADDR_CHECK=1`),
+    /// binary-searching the host's sorted `[lo, hi)` mapped-memory range table
+    /// and recording out-of-range accesses before the memory op executes.
+    fn emit_addr_check_function(&mut self) -> R<()> {
+        let Some(fn_id) = self.ac_fn else {
+            return Ok(());
+        };
+        let void = self.b.type_void();
+        let u32t = self.t.u32;
+        let u64t = self.t.u64;
+        let boolt = self.t.bool_;
+        let fty = self.b.type_function(void, [u64t, u32t, u32t]);
+        self.b
+            .begin_function(void, Some(fn_id), FunctionControl::NONE, fty)
+            .map_err(berr)?;
+        let addr = self.b.function_parameter(u64t).map_err(berr)?;
+        let inst_off = self.b.function_parameter(u32t).map_err(berr)?;
+        let kind = self.b.function_parameter(u32t).map_err(berr)?;
+        let entry = self.label();
+        self.block(entry)?;
+
+        // Function-scope locals MUST be declared at the start of the entry block.
+        let p_fn_u32 = self.t.ptr_fn_u32;
+        let p_fn_bool = self.b.type_pointer(None, StorageClass::Function, boolt);
+        let lo_v = self
+            .b
+            .variable(p_fn_u32, None, StorageClass::Function, None);
+        let hi_v = self
+            .b
+            .variable(p_fn_u32, None, StorageClass::Function, None);
+        let found_v = self
+            .b
+            .variable(p_fn_bool, None, StorageClass::Function, None);
+
+        let tbl = self
+            .b
+            .load(u64t, None, self.ac_tbl_var, None, vec![])
+            .map_err(berr)?;
+        let z64 = self.c(u64t, 0);
+        let has_tbl = self.bin(Op::INotEqual, tbl, z64)?;
+        self.if_then(has_tbl, |e| {
+            let o8 = e.u(8);
+            let a_off = e.add64(tbl, o8)?;
+            let roff = e.psb_load_unchecked(a_off)?;
+            let z = e.u(0);
+            let has_off = e.bin(Op::INotEqual, roff, z)?;
+            e.if_then(has_off, |e| {
+                let slot_base = e.add64(tbl, roff)?;
+                let n = e.psb_load_unchecked(slot_base)?;
+                let z = e.u(0);
+                let has_n = e.bin(Op::INotEqual, n, z)?;
+                e.if_then(has_n, |e| {
+                    let z0 = e.u(0);
+                    let bf = e.bool_c(false);
+                    e.st(lo_v, z0)?;
+                    e.st(hi_v, n)?;
+                    e.b.store(found_v, bf, None, vec![]).map_err(berr)?;
+                    let hdr_sz = e.u(abi::ADDR_CHECK_TABLE_HDR_BYTES);
+                    let base_r = e.add64(slot_base, hdr_sz)?;
+
+                    let (hdr, body, cont, merge) = (e.label(), e.label(), e.label(), e.label());
+                    e.b.branch(hdr).map_err(berr)?;
+                    e.block(hdr)?;
+                    let lo = e.ld(lo_v)?;
+                    let hi = e.ld(hi_v)?;
+                    let go = e.bin(Op::ULessThan, lo, hi)?;
+                    e.b.loop_merge(merge, cont, LoopControl::NONE, vec![])
+                        .map_err(berr)?;
+                    e.b.branch_conditional(go, body, merge, vec![])
+                        .map_err(berr)?;
+                    e.block(body)?;
+                    let sum = e.bin(Op::IAdd, lo, hi)?;
+                    let one = e.u(1);
+                    let mid = e.bin(Op::ShiftRightLogical, sum, one)?;
+                    let mid64 = e.op(Op::UConvert, u64t, &[mid])?;
+                    let c4 = e.c(u64t, 4);
+                    let disp = e.op(Op::ShiftLeftLogical, u64t, &[mid64, c4])?;
+                    let ent = e.op(Op::IAdd, u64t, &[base_r, disp])?;
+                    let u4 = e.u(4);
+                    let u8 = e.u(8);
+                    let u12 = e.u(12);
+                    let e4 = e.add64(ent, u4)?;
+                    let e8 = e.add64(ent, u8)?;
+                    let e12 = e.add64(ent, u12)?;
+                    let lo0 = e.psb_load_unchecked(ent)?;
+                    let lo1 = e.psb_load_unchecked(e4)?;
+                    let hi0 = e.psb_load_unchecked(e8)?;
+                    let hi1 = e.psb_load_unchecked(e12)?;
+                    let r_lo = e.u64_of(lo0, lo1)?;
+                    let r_hi = e.u64_of(hi0, hi1)?;
+                    let below = e.bin(Op::ULessThan, addr, r_lo)?;
+                    e.if_else(
+                        below,
+                        |e| {
+                            e.st(hi_v, mid)?;
+                            Ok(e.u(0))
+                        },
+                        |e| {
+                            let four64 = e.c(u64t, 4);
+                            let end = e.op(Op::IAdd, u64t, &[addr, four64])?;
+                            let no_wrap = e.bin(Op::ULessThan, addr, end)?;
+                            let in_hi = e.bin(Op::ULessThanEqual, end, r_hi)?;
+                            let ok = e.bin(Op::LogicalAnd, no_wrap, in_hi)?;
+                            e.if_else(
+                                ok,
+                                |e| {
+                                    let bt = e.bool_c(true);
+                                    e.b.store(found_v, bt, None, vec![]).map_err(berr)?;
+                                    let h = e.ld(hi_v)?;
+                                    e.st(lo_v, h)?;
+                                    Ok(e.u(0))
+                                },
+                                |e| {
+                                    let o1 = e.u(1);
+                                    let next = e.bin(Op::IAdd, mid, o1)?;
+                                    e.st(lo_v, next)?;
+                                    Ok(e.u(0))
+                                },
+                            )
+                        },
+                    )?;
+                    e.b.branch(cont).map_err(berr)?;
+                    e.block(cont)?;
+                    e.b.branch(hdr).map_err(berr)?;
+                    e.block(merge)?;
+
+                    let found = e.b.load(boolt, None, found_v, None, vec![]).map_err(berr)?;
+                    let missed = e.op(Op::LogicalNot, boolt, &[found])?;
+                    e.if_then(missed, |e| {
+                        let o4 = e.u(4);
+                        let a_cnt = e.add64(tbl, o4)?;
+                        let p_cnt = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[a_cnt])?;
+                        let sc = e.u(spirv::Scope::Device as u32);
+                        let sem = e.u(0);
+                        let rel = e.u((spirv::MemorySemantics::RELEASE
+                            | spirv::MemorySemantics::UNIFORM_MEMORY)
+                            .bits());
+                        let one = e.u(1);
+                        let slot = e.op(Op::AtomicIAdd, u32t, &[p_cnt, sc, sem, one])?;
+                        let maxh = e.u(abi::ADDR_CHECK_MAX_HITS);
+                        let fits = e.bin(Op::ULessThan, slot, maxh)?;
+                        e.if_then(fits, |e| {
+                            let stride = e.u(abi::ADDR_CHECK_HIT_BYTES);
+                            let hbase = e.u(abi::ADDR_CHECK_HITS_OFF);
+                            let mul = e.bin(Op::IMul, slot, stride)?;
+                            let hoff = e.bin(Op::IAdd, hbase, mul)?;
+                            let haddr = e.add64(tbl, hoff)?;
+                            let sh_lo = e.u(e.shader_id as u32);
+                            let sh_hi = e.u((e.shader_id >> 32) as u32);
+                            let a_lo = e.op(Op::UConvert, u32t, &[addr])?;
+                            let c32 = e.c(u64t, 32);
+                            let a_hi64 = e.op(Op::ShiftRightLogical, u64t, &[addr, c32])?;
+                            let a_hi = e.op(Op::UConvert, u32t, &[a_hi64])?;
+                            for (dw, val) in [
+                                (0u32, sh_lo),
+                                (1, sh_hi),
+                                (2, inst_off),
+                                (4, a_lo),
+                                (5, a_hi),
+                            ] {
+                                let dwo = e.u(4 * dw);
+                                let dst = e.add64(haddr, dwo)?;
+                                e.psb_store_unchecked(dst, val)?;
+                            }
+                            let o1 = e.u(1);
+                            let kp1 = e.bin(Op::IAdd, kind, o1)?;
+                            let o12 = e.u(12);
+                            let a_k = e.add64(haddr, o12)?;
+                            let p_k = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[a_k])?;
+                            e.op(Op::AtomicExchange, u32t, &[p_k, sc, rel, kp1])?;
+                            Ok(())
+                        })?;
+                        let p_flag = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[tbl])?;
+                        let one = e.u(1);
+                        e.op(Op::AtomicExchange, u32t, &[p_flag, sc, rel, one])?;
+                        Ok(())
+                    })
+                })
+            })
+        })?;
+        self.b.ret().map_err(berr)?;
+        self.b.end_function().map_err(berr)
     }
 
     fn u64_of(&mut self, lo: Word, hi: Word) -> R<Word> {
@@ -1684,6 +1915,10 @@ impl<'a> E<'a> {
     fn mubuf_load(&mut self, m: &Mb) -> R<()> {
         let fword = self.mb_fword(m)?;
         let (lf, _) = self.mb_fns();
+        if self.ac_off_var != 0 {
+            let off = self.u(self.cur);
+            self.st(self.ac_off_var, off)?;
+        }
         let sel = self.u(!matches!(m.shape.format, abi::MubufFormat::Fixed(_)) as u32);
         let args = [
             m.base, m.off, m.index, m.stride, m.num, m.oob, m.w3, fword, m.hact, sel,
@@ -1894,6 +2129,10 @@ impl<'a> E<'a> {
             };
         }
         let (_, sf) = self.mb_fns();
+        if self.ac_off_var != 0 {
+            let off = self.u(self.cur);
+            self.st(self.ac_off_var, off)?;
+        }
         let void = self.b.type_void();
         let n = self.u(sh_.comps.min(4) as u32);
         let args = [
@@ -1985,7 +2224,7 @@ impl<'a> E<'a> {
                         Ok(e.u(0))
                     },
                     |e| {
-                        let p = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[ad])?;
+                        let p = e.psb_atomic_ptr(ad)?;
                         let sc = e.u(spirv::Scope::Device as u32);
                         let sem = e.u(0);
                         let keep = e.not(dm)?;
@@ -2005,6 +2244,7 @@ impl<'a> E<'a> {
         let Some((lf, sf)) = self.mb_fn else {
             return Ok(());
         };
+        self.in_mb_helper = true;
         let (lt, st, lp, sp) = self.mb_fn_types();
         self.b
             .begin_function(self.t.v4u32, Some(lf), FunctionControl::NONE, lt)
@@ -2040,6 +2280,7 @@ impl<'a> E<'a> {
             [p[9], p[10], p[11], p[12]],
             p[13],
         )?;
+        self.in_mb_helper = false;
         self.b.ret().map_err(berr)?;
         self.b.end_function().map_err(berr)
     }
@@ -3472,7 +3713,7 @@ impl<'a> E<'a> {
                 _ => return unsup(i, "FLAT atomic"),
             };
             let r = self.if_load(act, 1, |e| {
-                let p = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[addr])?;
+                let p = e.psb_atomic_ptr(addr)?;
                 let sc = e.u(spirv::Scope::Device as u32);
                 let sem = e.u(0);
                 let v = match cmp {
@@ -3511,7 +3752,7 @@ impl<'a> E<'a> {
                     let v = e.bin(Op::ShiftLeftLogical, v, sh)?;
                     let mk = e.bin(Op::ShiftLeftLogical, m, sh)?;
                     let keep = e.not(mk)?;
-                    let p = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[al])?;
+                    let p = e.psb_atomic_ptr(al)?;
                     let sc = e.u(spirv::Scope::Device as u32);
                     let sem = e.u(0);
                     e.op(Op::AtomicAnd, e.t.u32, &[p, sc, sem, keep])?;
@@ -3831,7 +4072,7 @@ impl<'a> E<'a> {
             };
             let r = self.if_load(ok, 1, |e| {
                 let ad = e.add64(base, off)?;
-                let p = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[ad])?;
+                let p = e.psb_atomic_ptr(ad)?;
                 let sc = e.u(spirv::Scope::Device as u32);
                 let sem = e.u(0);
                 Ok(vec![match cmp {
@@ -6543,7 +6784,18 @@ fn emit_impl<'a>(
         let arr = b.type_array(u32t, cn);
         b.decorate(arr, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
         let st = if hybrid {
-            let st = b.type_struct([u64t, u64t, arr, u32t, u32t]);
+            let st = if opts.addr_check {
+                let st = b.type_struct([u64t, u64t, arr, u32t, u32t, u64t]);
+                b.member_decorate(
+                    st,
+                    5,
+                    Decoration::Offset,
+                    [SOp::LiteralBit32(abi::GFX_PC_ADDR_CHECK)],
+                );
+                st
+            } else {
+                b.type_struct([u64t, u64t, arr, u32t, u32t])
+            };
             for (member, offset) in [(3, abi::GFX_PC_SIZE), (4, abi::GFX_PC_SIZE + 4)] {
                 b.member_decorate(st, member, Decoration::Offset, [SOp::LiteralBit32(offset)]);
             }
@@ -6850,6 +7102,27 @@ fn emit_impl<'a>(
         } else {
             None
         };
+    let (ac_tbl_var, ac_off_var) = if opts.addr_check && vkd3d.is_none() {
+        let p_u64 = b.type_pointer(None, StorageClass::Private, u64t);
+        let p_u32 = b.type_pointer(None, StorageClass::Private, u32t);
+        let v_tbl = b.id();
+        let v_off = b.id();
+        b.module_mut().types_global_values.push(SInst::new(
+            Op::Variable,
+            Some(p_u64),
+            Some(v_tbl),
+            vec![SOp::StorageClass(StorageClass::Private)],
+        ));
+        b.module_mut().types_global_values.push(SInst::new(
+            Op::Variable,
+            Some(p_u32),
+            Some(v_off),
+            vec![SOp::StorageClass(StorageClass::Private)],
+        ));
+        (v_tbl, v_off)
+    } else {
+        (0, 0)
+    };
     let mut e = E {
         b,
         fe,
@@ -6906,6 +7179,11 @@ fn emit_impl<'a>(
         code_table,
         fmt_table,
         mb_fn: None,
+        ac_tbl_var,
+        ac_off_var,
+        ac_fn: None,
+        in_mb_helper: false,
+        shader_id: abi::code_id(fe.accc.code_section),
     };
 
     // Entry: load built-ins / push constants, initialise registers.
@@ -7040,6 +7318,32 @@ fn emit_impl<'a>(
                 e.b.access_chain(pc_u32, None, pcv, [member])
                     .map_err(berr)?;
             e.mirror_bytes[i] = e.b.load(u32t, None, ptr, None, vec![]).map_err(berr)?;
+        }
+    }
+    if e.ac_tbl_var != 0 {
+        let z64 = e.c(u64t, 0);
+        let z32 = e.u(0);
+        e.b.store(e.ac_tbl_var, z64, None, vec![]).map_err(berr)?;
+        e.st(e.ac_off_var, z32)?;
+        if hybrid && graphics {
+            let m5 = e.u(5);
+            let p =
+                e.b.access_chain(e.t.ptr_pc_u64, None, pcv, [m5])
+                    .map_err(berr)?;
+            let v = e.b.load(u64t, None, p, None, vec![]).map_err(berr)?;
+            e.b.store(e.ac_tbl_var, v, None, vec![]).map_err(berr)?;
+        } else if let Some(da) = diag_addr {
+            let on = e.bin(Op::INotEqual, da, z64)?;
+            e.if_then(on, |e| {
+                let off0 = e.u(4 * abi::DIAG_ADDR_CHECK_DWORD);
+                let off1 = e.u(4 * (abi::DIAG_ADDR_CHECK_DWORD + 1));
+                let a0 = e.add64(da, off0)?;
+                let a1 = e.add64(da, off1)?;
+                let lo = e.psb_load_unchecked(a0)?;
+                let hi = e.psb_load_unchecked(a1)?;
+                let v = e.u64_of(lo, hi)?;
+                e.b.store(e.ac_tbl_var, v, None, vec![]).map_err(berr)
+            })?;
         }
     }
     for (axis, sg) in hw.rsrc2.system_sgprs().tgid.iter().enumerate() {
@@ -7198,13 +7502,13 @@ fn emit_impl<'a>(
                     for (dw, v) in [(2u32, magic), (3, pcv_), (4, n)] {
                         let o = e.u(4 * dw);
                         let a = e.add64(da, o)?;
-                        e.psb_store(a, v)?;
+                        e.psb_store_unchecked(a, v)?;
                     }
                     for (k, &sv) in svars.iter().enumerate() {
                         let v = e.ld(sv)?;
                         let o = e.u(4 * (abi::DIAG_SGPR_DWORD + k as u32));
                         let a = e.add64(da, o)?;
-                        e.psb_store(a, v)?;
+                        e.psb_store_unchecked(a, v)?;
                     }
                     Ok(())
                 })
@@ -7277,6 +7581,7 @@ fn emit_impl<'a>(
     e.b.ret().map_err(berr)?;
     e.b.end_function().map_err(berr)?;
     e.emit_mb_functions()?;
+    e.emit_addr_check_function()?;
 
     let local = if graphics && !mesh {
         hw.threads[0] as u32
@@ -7291,6 +7596,10 @@ fn emit_impl<'a>(
     }
     if let Some((var, _)) = e.fmt_table {
         iface.push(var);
+    }
+    if e.ac_tbl_var != 0 {
+        iface.push(e.ac_tbl_var);
+        iface.push(e.ac_off_var);
     }
     if e.vkd3d.is_none() && !hybrid {
         iface.push(samplers_var);
@@ -7667,6 +7976,78 @@ mod tests {
             }
         }
         assert!(checked > 0);
+    }
+
+    #[test]
+    fn hybrid_graphics_addr_check_validates() {
+        use crate::translator::{GraphicsProgram, GraphicsStage, Stage, graphics_frontend};
+        let binding = crate::accc::HwBinding {
+            kind: 0x300,
+            table_dword_offset: 0,
+            register: 0,
+            dimension: 0,
+            dwords: 1,
+            user_sgpr: 8,
+            root_param: 0,
+        };
+        let program = GraphicsProgram {
+            // s_load_dwordx4 s[0:3], s[8:9], 224
+            // s_buffer_load_dword s4, s[0:3], 0; s_endpgm
+            code: [
+                0xf408_0004u32,
+                0xfa00_00e0,
+                0xf420_0100,
+                0xfa00_0000,
+                0xbf81_0000,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect(),
+            user_sgprs: 10,
+            bindings: vec![binding],
+            hash: None,
+            interface: GraphicsStage {
+                stage: Stage::Vertex,
+                wave32: true,
+                inputs: vec![],
+                outputs: vec![],
+                vs: None,
+                ps: None,
+                mesh: None,
+                link: None,
+            },
+        };
+        let fe = graphics_frontend(&program).unwrap();
+        let (ac_m, _) = emit_hybrid(
+            &fe,
+            EmitOptions {
+                addr_check: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rspirv::dr::load_words(&ac_m.words).is_ok());
+        if std::process::Command::new("spirv-val")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let tmp = crate::test_tmp("hybrid-ac").join("m.spv");
+            std::fs::create_dir_all(tmp.parent().unwrap()).unwrap();
+            let bytes: Vec<u8> = ac_m.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(&tmp, &bytes).unwrap();
+            let out = std::process::Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.3"])
+                .arg(&tmp)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(tmp.parent().unwrap());
+            assert!(
+                out.status.success(),
+                "spirv-val hybrid addr_check failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[test]

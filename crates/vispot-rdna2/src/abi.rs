@@ -128,8 +128,43 @@ pub const PC_VA_MAP: u32 = 72;
 /// never change; a loop that ends by itself is only recorded.
 pub const PC_DIAG: u32 = PC_VA_MAP;
 pub const DIAG_MAGIC: u32 = 0x4744_4956; // "VIDG"
+/// Dwords `6..8` (byte offset 24, 8-byte aligned) of the compute `PC_DIAG`
+/// record hold an optional `u64` BDA of the `VISPOT_ADDR_CHECK=1` control
+/// block (`0` = off).
+pub const DIAG_ADDR_CHECK_DWORD: u32 = 6;
 pub const DIAG_SGPR_DWORD: u32 = 8;
 pub const DIAG_RECORD_BYTES: u32 = 512;
+
+/// GPU out-of-range device-address detector (`VISPOT_ADDR_CHECK=1`, diagnostic
+/// runs only, off by default). Control block layout at `addr_check_va`:
+/// - `+0`  `flag: u32` (0 = clean, set to 1 by GPU on any hit)
+/// - `+4`  `hit_count: u32` (atomic total out-of-range accesses)
+/// - `+8`  `active_off: u32` (byte offset from `addr_check_va` to active range
+///   table; 0 = disabled). The active table starts with a 16-byte header
+///   `{ range_count: u32, _pad: [u32; 3] }` followed by `range_count` sorted
+///   non-overlapping `[lo: u64, hi: u64)` entries. Publishing a new snapshot is
+///   a single 32-bit write to `+8`, so GPU shaders never see a torn `(count, off)`.
+/// - `+12` reserved (`0`)
+/// - `+16` (`ADDR_CHECK_HITS_OFF`): `ADDR_CHECK_MAX_HITS` × `ADDR_CHECK_HIT_BYTES`
+///   records `{ shader_lo, shader_hi, inst_offset, kind_plus_one, addr_lo, addr_hi }`
+///   (`kind_plus_one`: 0 = in progress, 1 = load, 2 = store, 3 = atomic; published last).
+pub const ADDR_CHECK_MAX_HITS: u32 = 64;
+pub const ADDR_CHECK_HITS_OFF: u32 = 16;
+pub const ADDR_CHECK_HIT_BYTES: u32 = 24;
+pub const ADDR_CHECK_RANGES_OFF: u32 =
+    ADDR_CHECK_HITS_OFF + ADDR_CHECK_MAX_HITS * ADDR_CHECK_HIT_BYTES;
+pub const ADDR_CHECK_TABLE_HDR_BYTES: u32 = 16;
+pub const ADDR_CHECK_MAX_RANGES: u32 = 8192;
+
+/// FNV-1a 64-bit id of a program's native ISA bytes (matches `vkexec.c` `code_fnv`).
+pub fn code_id(code: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in code {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
 /// Compute sampler window (ABI 4): u64 device address, then its byte size.
 pub const PC_SAMPLER_WINDOW: u32 = 80;
 pub const PC_SAMPLER_BYTES: u32 = 88;
@@ -168,6 +203,9 @@ pub const GFX_MAX_USER_SGPRS: usize = 24;
 /// Index of the first PS user SGPR in `user[]`.
 pub const GFX_PS_USER_BASE: usize = GFX_MAX_USER_SGPRS;
 pub const GFX_PC_SIZE: u32 = GFX_PC_USER + 8 * GFX_MAX_USER_SGPRS as u32;
+/// Hybrid graphics push constant offset of the optional `VISPOT_ADDR_CHECK=1`
+/// control block BDA (`u64`, bytes `216..224`, after the two mirror sizes).
+pub const GFX_PC_ADDR_CHECK: u32 = GFX_PC_SIZE + 8;
 /// Static samplers live in a per-pipeline set (compute and graphics).
 pub const SAMPLER_SET: u32 = 1;
 pub const GFX_SAMPLER_SET: u32 = SAMPLER_SET;

@@ -92,8 +92,9 @@ impl ShaderCache {
         } else {
             String::new()
         };
+        let ac = if opts.addr_check { "-ac1" } else { "" };
         format!(
-            "{h}-abi{TRANSLATOR_ABI}-v{}-e{EMITTER_REVISION}-ftz{}{rt}",
+            "{h}-abi{TRANSLATOR_ABI}-v{}-e{EMITTER_REVISION}-ftz{}{rt}{ac}",
             env!("CARGO_PKG_VERSION"),
             opts.ftz32 as u8
         )
@@ -261,7 +262,17 @@ mod tests {
                 ..Default::default()
             },
         );
+        let k3 = ShaderCache::key(
+            &[7; 16],
+            EmitOptions {
+                ftz32: true,
+                addr_check: true,
+                ..Default::default()
+            },
+        );
         assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+        assert!(k3.ends_with("-ac1"));
         assert!(c.get(&k1).is_none());
         c.put(&k1, &sample()).unwrap();
         assert_eq!(c.get(&k1), Some(sample()));

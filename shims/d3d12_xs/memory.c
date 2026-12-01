@@ -537,6 +537,8 @@ static uint32_t *physical_pages(uint64_t va, uint64_t size, uint32_t *npages) {
     return pf;
 }
 
+static volatile LONG64 ranges_gen;
+
 /* Caller holds lock. */
 static int add_range_kind(uint64_t va, uint64_t size, uint64_t gpu, ID3D12Resource *res, int buffer, int kind,
                           int writable) {
@@ -549,6 +551,7 @@ static int add_range_kind(uint64_t va, uint64_t size, uint64_t gpu, ID3D12Resour
                             .npages = np, .kind = (uint8_t)kind, .writable = (uint8_t)writable};
     nranges++;
     update_buffer_ends(i);
+    InterlockedIncrement64(&ranges_gen);
     return 1;
 }
 static int add_range(uint64_t va, uint64_t size, uint64_t gpu, ID3D12Resource *res, int buffer) {
@@ -564,6 +567,69 @@ static void drop_range(unsigned j) {
     --nranges;
     memmove(ranges + j, ranges + j + 1, (nranges - j) * sizeof(*ranges));
     update_buffer_ends(j);
+    InterlockedIncrement64(&ranges_gen);
+}
+
+static SRWLOCK cbuf_lock = SRWLOCK_INIT;
+static mem_gpu_range *cbufs;
+static unsigned ncbufs, cap_cbufs;
+
+static void cbuf_add(uint64_t lo, uint64_t hi) {
+    if (!lo || hi <= lo) return;
+    AcquireSRWLockExclusive(&cbuf_lock);
+    if (ncbufs == cap_cbufs) {
+        unsigned nc = cap_cbufs ? cap_cbufs * 2 : 256;
+        mem_gpu_range *p = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)nc * sizeof *p);
+        if (p) {
+            if (cbufs) {
+                memcpy(p, cbufs, (SIZE_T)ncbufs * sizeof *p);
+                HeapFree(GetProcessHeap(), 0, cbufs);
+            }
+            cbufs = p;
+            cap_cbufs = nc;
+        }
+    }
+    if (ncbufs < cap_cbufs) {
+        cbufs[ncbufs++] = (mem_gpu_range){lo, hi};
+        InterlockedIncrement64(&ranges_gen);
+    }
+    ReleaseSRWLockExclusive(&cbuf_lock);
+}
+
+static void cbuf_remove(uint64_t lo, uint64_t hi) {
+    if (!lo || hi <= lo) return;
+    AcquireSRWLockExclusive(&cbuf_lock);
+    for (unsigned i = 0; i < ncbufs; i++) {
+        if (cbufs[i].lo == lo && cbufs[i].hi == hi) {
+            cbufs[i] = cbufs[--ncbufs];
+            InterlockedIncrement64(&ranges_gen);
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&cbuf_lock);
+}
+
+uint64_t mem_ranges_generation(void) {
+    return (uint64_t)InterlockedAdd64(&ranges_gen, 0);
+}
+
+size_t mem_snapshot_gpu_ranges(mem_gpu_range *out, size_t cap, uint64_t *gen_out) {
+    uint64_t g = (uint64_t)InterlockedAdd64(&ranges_gen, 0);
+    size_t n = 0;
+    AcquireSRWLockShared(&lock);
+    for (unsigned i = 0; i < nranges && n < cap; i++) {
+        uint64_t lo = ranges[i].gpu, sz = ranges[i].size;
+        if (!lo || !sz || lo + sz < lo) continue;
+        out[n].lo = lo;
+        out[n].hi = lo + sz;
+        n++;
+    }
+    ReleaseSRWLockShared(&lock);
+    AcquireSRWLockShared(&cbuf_lock);
+    for (unsigned i = 0; i < ncbufs && n < cap; i++) out[n++] = cbufs[i];
+    ReleaseSRWLockShared(&cbuf_lock);
+    if (gen_out) *gen_out = g;
+    return n;
 }
 
 /* Caller holds lock. */
@@ -1825,7 +1891,7 @@ static volatile LONG64 ledger_bytes[MEM_KINDS], ledger_count[MEM_KINDS];
 static const char *const ledger_name[MEM_KINDS] = {
     "RT", "DS", "UAV", "CPU tex", "reserved tex", "title committed", "title upload/readback", "tile pools",
     "staging", "shim internal"};
-typedef struct { IUnknownVtbl *vt; LONG refs; int kind; uint64_t bytes; } ledger_token;
+typedef struct { IUnknownVtbl *vt; LONG refs; int kind; uint64_t bytes; uint64_t gpu_lo, gpu_hi; } ledger_token;
 static HRESULT WINAPI lt_qi(IUnknown *u, REFIID iid, void **out) {
     if (IsEqualGUID(iid, &IID_IUnknown)) { *out = u; u->lpVtbl->AddRef(u); return S_OK; }
     *out = NULL;
@@ -1836,6 +1902,7 @@ static ULONG WINAPI lt_release(IUnknown *u) {
     ledger_token *t = (ledger_token *)u;
     LONG r = InterlockedDecrement(&t->refs);
     if (!r) {
+        if (t->gpu_hi > t->gpu_lo) cbuf_remove(t->gpu_lo, t->gpu_hi);
         InterlockedAdd64(&ledger_bytes[t->kind], -(LONG64)t->bytes);
         InterlockedDecrement64(&ledger_count[t->kind]);
         HeapFree(GetProcessHeap(), 0, t);
@@ -1843,11 +1910,12 @@ static ULONG WINAPI lt_release(IUnknown *u) {
     return r;
 }
 static IUnknownVtbl lt_vtbl = {lt_qi, lt_addref, lt_release};
-void mem_ledger_add(void *object, int kind, uint64_t bytes) {
+static void mem_ledger_add_range(void *object, int kind, uint64_t bytes, uint64_t gpu_lo, uint64_t gpu_hi) {
     if (!object || kind < 0 || kind >= MEM_KINDS) return;
     ledger_token *t = HeapAlloc(GetProcessHeap(), 0, sizeof *t);
     if (!t) return;
-    *t = (ledger_token){&lt_vtbl, 1, kind, bytes};
+    *t = (ledger_token){&lt_vtbl, 1, kind, bytes, gpu_lo, gpu_hi};
+    if (gpu_hi > gpu_lo) cbuf_add(gpu_lo, gpu_hi);
     InterlockedAdd64(&ledger_bytes[kind], (LONG64)bytes);
     InterlockedIncrement64(&ledger_count[kind]);
     /* ID3D12Object::SetPrivateDataInterface is slot 6 on resources and heaps. */
@@ -1855,6 +1923,7 @@ void mem_ledger_add(void *object, int kind, uint64_t bytes) {
                                                               (const IUnknown *)t);
     lt_release((IUnknown *)t); /* the object holds it now (or it is uncounted again) */
 }
+void mem_ledger_add(void *object, int kind, uint64_t bytes) { mem_ledger_add_range(object, kind, bytes, 0, 0); }
 uint64_t mem_resource_bytes(ID3D12Device *dev, ID3D12Resource *res) {
     D3D12_RESOURCE_DESC d;
     D3D12_RESOURCE_ALLOCATION_INFO info;
@@ -1876,7 +1945,14 @@ void mem_ledger_committed(void *obj_or_null, const D3D12_HEAP_PROPERTIES *hp, vo
     (void)obj_or_null;
     int kind = hp && (hp->Type == D3D12_HEAP_TYPE_UPLOAD || hp->Type == D3D12_HEAP_TYPE_READBACK ||
                       hp->Type == D3D12_HEAP_TYPE_CUSTOM) ? MEM_TITLE_HOST : MEM_TITLE_COMMITTED;
-    mem_ledger_add(res, kind, mem_resource_bytes(mem_device, res));
+    uint64_t gpu_lo = 0, gpu_hi = 0;
+    D3D12_RESOURCE_DESC d;
+    res->lpVtbl->GetDesc(res, &d);
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && d.Width) {
+        gpu_lo = ID3D12Resource_GetGPUVirtualAddress(res);
+        if (gpu_lo && gpu_lo + d.Width > gpu_lo) gpu_hi = gpu_lo + d.Width;
+    }
+    mem_ledger_add_range(res, kind, mem_resource_bytes(mem_device, res), gpu_lo, gpu_hi);
     hook_resource_vtbl(res); /* its GetGPUVirtualAddress is a title-space VA */
     ID3D12Resource_Release(res);
 }
