@@ -165,7 +165,10 @@ fn binding_of(b: &vispot_rdna2::accc::HwBinding) -> Vr2Binding {
             (BindingClass::StaticSampler, _) => VR2_BIND_STATIC_SAMPLER,
             (_, 0x302) => VR2_BIND_CBV_TABLE,
             (_, 0x301) => VR2_BIND_SAMPLER_TABLE,
-            (_, 0x2 | 0x100) if b.dwords == 4 => VR2_BIND_ROOT_VSHARP,
+            // 2-dword root SRV (`0x100`) / root UAV (`0x103`): 64-bit GPU VA
+            // in user_sgpr[0..2], same host ABI as 2-dword root CBV (`0x102`).
+            (_, 0x100 | 0x103) if b.dwords == 2 => VR2_BIND_ROOT_CBV,
+            (_, 0x2 | 0x100 | 0x103) if b.dwords == 4 => VR2_BIND_ROOT_VSHARP,
             _ => VR2_BIND_OTHER,
         },
         user_sgpr: b.user_sgpr as u32,
@@ -428,10 +431,24 @@ fn finish(
             ..Default::default()
         });
     }
-    if let Some(b) = bindings.iter().find(|b| b.kind == VR2_BIND_OTHER) {
+    if let Some(b) = fe
+        .accc
+        .bindings
+        .hw()
+        .find(|b| binding_of(b).kind == VR2_BIND_OTHER)
+    {
         return Err((
             VR2_UNSUPPORTED,
-            format!("unknown binding kind for user SGPR {}", b.user_sgpr),
+            format!(
+                "unknown binding kind {:#x} (dwords {}, root {}, reg {}, off {:#x}, dim {}) for user SGPR {}",
+                b.kind,
+                b.dwords,
+                b.root_param,
+                b.register,
+                b.table_byte_offset(),
+                b.dimension,
+                b.user_sgpr
+            ),
         ));
     }
     let info = Vr2Info {
@@ -1228,6 +1245,84 @@ mod tests {
             "the heap SGPR is reported after the root V# that covers it"
         );
         assert_eq!(m.bindings[1].root_param, u32::MAX);
+    }
+
+    #[test]
+    fn maps_two_dword_root_srv_and_uav_bindings() {
+        // Title CS pattern (observed in 32 native PSOs): 64-bit Root SRV
+        // (kind 0x100, 2 dwords) at s[7:8] or Root UAV (kind 0x103, 2 dwords)
+        // at s[6:7], turned into an inline V# (`s_mov_b32` + `-1` + `0x31016fac`)
+        // and read via `s_buffer_load_dword`. llvm-mc -mcpu=gfx1030:
+        //   s_mov_b32 s20, s7 ; s_mov_b32 s21, s8 ; s_mov_b32 s22, -1 ;
+        //   s_mov_b32 s23, 0x31016fac ; s_buffer_load_dword s24, s[20:23], 0x0 ;
+        //   s_waitcnt lgkmcnt(0) ; s_endpgm
+        let hw: Vec<u8> = [
+            0x4005_cf00u32,
+            0x6c09_0102,
+            0,
+            0x0001_0040,
+            1,
+            0x402c_0343,
+            9 << 1,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let id: Vec<u8> = [0x1237u32, 3, 0, 0, 0]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let words = [
+            0xbe94_0307u32,
+            0xbe95_0308,
+            0xbe96_03c1,
+            0xbe97_03ff,
+            0x3101_6fac,
+            0xf420_060a,
+            0xfa00_0000,
+            0xbf8c_c07f,
+            0xbf81_0000,
+            0xbf9f_0000,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for (kind, user_sgpr, root_param) in [(0x100u32, 7u32, 3u32), (0x103u32, 6u32, 2u32)] {
+            let record = [
+                0x41u32,
+                kind,
+                0,
+                0,
+                0,
+                2 | user_sgpr << 8 | root_param << 16,
+                u32::MAX,
+                0,
+            ];
+            let mut bind = vec![0x403u32, 0, words.len() as u32, 0, 0, 1 << 15 | 0x440];
+            bind.extend(record);
+            bind[1] = (bind.len() * 4 - 20) as u32;
+            let bind: Vec<u8> = bind.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let m = translate_parts(&hw, &id, &code, &bind, false, None).unwrap();
+            assert_eq!(m.bindings.len(), 1);
+            assert_eq!(m.bindings[0].kind, VR2_BIND_ROOT_CBV);
+            assert_eq!(m.bindings[0].user_sgpr, user_sgpr);
+            assert_eq!(m.bindings[0].root_param, root_param);
+            assert_eq!(m.bindings[0].table_byte_offset, 0);
+        }
+        // Unknown binding kind still fails closed with diagnostic details.
+        let bad = [0x41u32, 0x777, 0, 0, 0, 2 | 6 << 8 | 2 << 16, u32::MAX, 0];
+        let mut bind = vec![0x403u32, 0, words.len() as u32, 0, 0, 1 << 15 | 0x440];
+        bind.extend(bad);
+        bind[1] = (bind.len() * 4 - 20) as u32;
+        let bind: Vec<u8> = bind.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let err = match translate_parts(&hw, &id, &code, &bind, false, None) {
+            Ok(_) => panic!("unknown binding kind must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.0, VR2_UNSUPPORTED);
+        assert!(
+            err.1.contains("0x777") && err.1.contains("user SGPR 6"),
+            "{}",
+            err.1
+        );
     }
 
     #[test]

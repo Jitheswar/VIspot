@@ -44,8 +44,12 @@ use std::path::{Path, PathBuf};
 /// descriptor's address words are bounded by the root size in user SGPR
 /// `u + 2` (ABI 8; aa2a2ee0d26579bf, story-loading.md §12.14).
 /// 13: 64-bit constant folding (`s_bfm_b64`, bitwise/shifts), algebraic
-/// XOR-swap tracking (`s_xor_b32`/`s_xor_b64`), VGPR spill-lane joins, and
-/// 64-bit sampler-window bounds.
+/// XOR-swap tracking (`s_xor_b32`/`s_xor_b64`), VGPR spill-lane joins,
+/// 64-bit sampler-window bounds, cube `image_sample_d*` 2D face gradients
+/// (`deriv_count = 2`, `cube_grad`), `g16`/`a16` separation, non-prefix
+/// `image_store` dmasks, non-2D compute image atomics + `image_atomic_cmpswap`,
+/// multi-wave partial groups, `ds_bpermute_b32`, `s_brev_b64`, `v_xnor_b32`,
+/// and `v_add_nc_u16`/`v_sub_nc_u16`/`v_mul_lo_u16`.
 pub const EMITTER_REVISION: u32 = 13;
 
 pub struct ShaderCache {

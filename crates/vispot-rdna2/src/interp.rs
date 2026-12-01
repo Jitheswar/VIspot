@@ -389,8 +389,13 @@ fn run_inner(fe: &Frontend, mem: &mut Memory, imgs: &mut Images, d: &Dispatch) -
     FTZ32.with(|f| f.set(d.ftz32));
     let hw = &fe.accc.hw;
     let ws = hw.wave_size() as usize;
-    let threads = hw.threads[0] as usize;
-    if !threads.is_multiple_of(ws) || hw.threads[1] != 1 || hw.threads[2] != 1 {
+    let dims = [
+        hw.threads[0].max(1) as usize,
+        hw.threads[1].max(1) as usize,
+        hw.threads[2].max(1) as usize,
+    ];
+    let group_threads = dims[0] * dims[1] * dims[2];
+    if group_threads == 0 || group_threads > 1024 {
         return Err(InterpError::Unsupported {
             offset: 0,
             what: "thread layout".into(),
@@ -432,13 +437,15 @@ fn run_inner(fe: &Frontend, mem: &mut Memory, imgs: &mut Images, d: &Dispatch) -
             }
         })
         .max()
-        .unwrap_or(1);
+        .unwrap_or(1)
+        .max(hw.rsrc2.tidig_comp_cnt as usize + 1);
     let mut executed = 0u64;
+    let nwaves = group_threads.div_ceil(ws);
     for gz in 0..d.groups[2] {
         for gy in 0..d.groups[1] {
             for gx in 0..d.groups[0] {
                 ctx.lds.iter_mut().for_each(|x| *x = 0);
-                let mut waves: Vec<Wave> = (0..threads / ws)
+                let mut waves: Vec<Wave> = (0..nwaves)
                     .map(|w| {
                         let mut s = [0u32; 128];
                         for (k, v) in s.iter_mut().enumerate().take(hw.rsrc2.user_sgpr as usize) {
@@ -449,13 +456,32 @@ fn run_inner(fe: &Frontend, mem: &mut Memory, imgs: &mut Images, d: &Dispatch) -
                                 s[*sg as usize] = [gx, gy, gz][axis];
                             }
                         }
-                        s[sreg::EXEC_LO as usize] = u32::MAX;
+                        let active_lanes = (group_threads - w * ws).min(ws);
+                        let mask = if active_lanes >= 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << active_lanes) - 1
+                        };
+                        s[sreg::EXEC_LO as usize] = mask as u32;
                         if ws == 64 {
-                            s[sreg::EXEC_HI as usize] = u32::MAX;
+                            s[sreg::EXEC_HI as usize] = (mask >> 32) as u32;
                         }
                         let mut v = vec![[0u32; 64]; nv];
-                        for (l, x) in v[0].iter_mut().enumerate().take(ws) {
-                            *x = (w * ws + l) as u32;
+                        for l in 0..ws {
+                            let tid = (w * ws + l) as u32;
+                            if hw.rsrc2.tidig_comp_cnt == 0 && dims[1] * dims[2] == 1 {
+                                v[0][l] = tid;
+                            } else {
+                                let (cx, cy) = (dims[0] as u32, dims[1] as u32);
+                                v[0][l] = tid % cx;
+                                let row = tid / cx;
+                                if hw.rsrc2.tidig_comp_cnt >= 1 {
+                                    v[1][l] = row % cy;
+                                }
+                                if hw.rsrc2.tidig_comp_cnt >= 2 {
+                                    v[2][l] = row / cy;
+                                }
+                            }
                         }
                         Wave {
                             s,
@@ -1047,6 +1073,15 @@ impl Ctx<'_> {
             }
             return Ok(());
         }
+        if n == "s_brev_b64" {
+            let (lo, hi) = (sv(self, w, 0, 0), sv(self, w, 0, 1));
+            let Some(d) = sdst(i) else {
+                return unsup(i, "s_brev_b64 dst");
+            };
+            self.wr_s(w, d, hi.reverse_bits());
+            self.wr_s(w, d + 1, lo.reverse_bits());
+            return Ok(());
+        }
         let a = if i.src.is_empty() {
             0
         } else {
@@ -1372,6 +1407,28 @@ impl Ctx<'_> {
                         ^ (off as usize >> 10 & 0x1f)
                 };
                 w.v[d as usize][l] = src[g + sl];
+            }
+            return Ok(());
+        }
+        if n == "ds_bpermute_b32" {
+            let off = (offset1 as u32) << 8 | offset0 as u32;
+            let (Some(Operand::Vreg { idx: d, .. }), Some(&addr_op), Some(&data_op)) =
+                (i.dst.first().copied(), i.src.first(), i.src.get(1))
+            else {
+                return unsup(i, "ds_bpermute operands");
+            };
+            let mut src_data = [0u32; 64];
+            let mut src_addr = [0u32; 64];
+            for l in 0..self.ws {
+                src_addr[l] = self.cval(w, &addr_op, 0, l, false);
+                src_data[l] = self.cval(w, &data_op, 0, l, false);
+            }
+            for l in 0..self.ws {
+                if !self.active(w, l) {
+                    continue;
+                }
+                let sl = ((src_addr[l].wrapping_add(off) >> 2) as usize) & (self.ws - 1);
+                w.v[d as usize][l] = if self.active(w, sl) { src_data[sl] } else { 0 };
             }
             return Ok(());
         }
@@ -1991,8 +2048,29 @@ impl Ctx<'_> {
                 let t = y as usize * img.width as usize + x as usize;
                 if atomic {
                     let old = if inb { img.uint[t] } else { 0 };
+                    let v0 = w.v[vd as usize][l];
+                    let new = match n {
+                        "image_atomic_add" => old.wrapping_add(v0),
+                        "image_atomic_sub" => old.wrapping_sub(v0),
+                        "image_atomic_or" => old | v0,
+                        "image_atomic_and" => old & v0,
+                        "image_atomic_xor" => old ^ v0,
+                        "image_atomic_umin" => old.min(v0),
+                        "image_atomic_umax" => old.max(v0),
+                        "image_atomic_smin" => (old as i32).min(v0 as i32) as u32,
+                        "image_atomic_smax" => (old as i32).max(v0 as i32) as u32,
+                        "image_atomic_swap" => v0,
+                        "image_atomic_cmpswap" => {
+                            if old == w.v[vd as usize + 1][l] {
+                                v0
+                            } else {
+                                old
+                            }
+                        }
+                        _ => return unsup(i, "image atomic"),
+                    };
                     if inb {
-                        img.uint[t] = old.wrapping_add(w.v[vd as usize][l]);
+                        img.uint[t] = new;
                     }
                     if glc {
                         w.v[vd as usize][l] = old;
@@ -2000,18 +2078,21 @@ impl Ctx<'_> {
                     continue;
                 }
                 if store {
-                    if !matches!(dmask, 0x1 | 0x3 | 0x7 | 0xf) {
-                        return unsup(i, "image store dmask");
+                    if dmask == 0 {
+                        return unsup(i, "zero image store dmask");
                     }
-                    let nc = dmask.count_ones() as usize;
                     let mut c = [0.0f32; 4];
-                    for (d, cv) in c.iter_mut().enumerate().take(nc) {
-                        *cv = if d16 {
-                            let v = w.v[vd as usize + d / 2][l];
-                            f16_to_f32((v >> (16 * (d % 2))) as u16)
-                        } else {
-                            f32::from_bits(w.v[vd as usize + d][l])
-                        };
+                    let mut src_idx = 0usize;
+                    for (d, cv) in c.iter_mut().enumerate() {
+                        if (dmask >> d) & 1 != 0 {
+                            *cv = if d16 {
+                                let v = w.v[vd as usize + src_idx / 2][l];
+                                f16_to_f32((v >> (16 * (src_idx % 2))) as u16)
+                            } else {
+                                f32::from_bits(w.v[vd as usize + src_idx][l])
+                            };
+                            src_idx += 1;
+                        }
                     }
                     if inb {
                         img.float[t] = c;
@@ -2768,6 +2849,41 @@ impl Ctx<'_> {
                     };
                     vec![r & 0xffff]
                 }
+                "v_add_nc_u16" | "v_sub_nc_u16" | "v_mul_lo_u16" => {
+                    let (opsel, clamp) = match i.extra {
+                        Extra::Valu { op_sel, clamp, .. } => (op_sel, clamp),
+                        _ => (0, false),
+                    };
+                    let a = (s(0) >> if opsel & 1 != 0 { 16 } else { 0 }) & 0xffff;
+                    let b = (s(1) >> if opsel & 2 != 0 { 16 } else { 0 }) & 0xffff;
+                    let r = match n {
+                        "v_add_nc_u16" => {
+                            if clamp {
+                                (a + b).min(0xffff)
+                            } else {
+                                (a + b) & 0xffff
+                            }
+                        }
+                        "v_sub_nc_u16" => {
+                            if clamp {
+                                a.saturating_sub(b)
+                            } else {
+                                a.wrapping_sub(b) & 0xffff
+                            }
+                        }
+                        _ => a.wrapping_mul(b) & 0xffff,
+                    };
+                    let Operand::Vreg { idx, .. } = i.dst[0] else {
+                        return unsup(i, "u16 dst");
+                    };
+                    let old = w.v[idx as usize][l];
+                    let out = if opsel & 8 != 0 {
+                        (old & 0xffff) | (r << 16)
+                    } else {
+                        (old & 0xffff_0000) | r
+                    };
+                    vec![out]
+                }
                 "v_fmac_f16" => {
                     let Operand::Vreg { idx, .. } = i.dst[0] else {
                         return unsup(i, "fmac_f16");
@@ -2814,6 +2930,7 @@ impl Ctx<'_> {
                 "v_and_b32" => vec![s(0) & s(1)],
                 "v_or_b32" => vec![s(0) | s(1)],
                 "v_xor_b32" => vec![s(0) ^ s(1)],
+                "v_xnor_b32" => vec![!(s(0) ^ s(1))],
                 "v_not_b32" => vec![!s(0)],
                 "v_mul_lo_u32" => vec![s(0).wrapping_mul(s(1))],
                 "v_mul_hi_u32" => vec![((s(0) as u64 * s(1) as u64) >> 32) as u32],

@@ -283,7 +283,8 @@ struct E<'a> {
     gfx: Option<gfx::Gfx>,
     img_vars: HashMap<(abi::ImageKind, Option<vkd3d::Descriptor>), (Word, Word)>,
     /// Non-2D compute image arrays (dim, arrayed, storage) -> (variable, image type).
-    dim_imgs: HashMap<(u32, u32, bool), (Word, Word)>,
+    /// Non-2D compute image arrays aliasing set 0 bindings 0/1/2 (mode 0 sampled, 1 storage float, 2 storage r32ui).
+    dim_imgs: HashMap<(u32, u32, u8), (Word, Word)>,
     vkd3d: Option<vkd3d::Lowering<'a>>,
     root_pc: Word,
     hybrid: bool,
@@ -2155,6 +2156,7 @@ impl<'a> E<'a> {
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => self.salu(i),
             Encoding::Smem => self.smem(i, k),
             Encoding::Ds if matches!(i.name, "ds_append" | "ds_consume") => self.ds_append(i),
+            Encoding::Ds if i.name == "ds_bpermute_b32" => self.ds_bpermute(i),
             Encoding::Ds => self.halves(|e| e.ds(i)),
             Encoding::Mubuf | Encoding::Mtbuf => self.halves(|e| e.mubuf(i, k)),
             Encoding::Mimg
@@ -2472,6 +2474,12 @@ impl<'a> E<'a> {
             let o = self.bin(Op::BitwiseOr, r_lo, r_hi)?;
             let c = self.nz(o)?;
             self.set_scc(c)?;
+            return self.wr_sdst(i, &[r_lo, r_hi]);
+        }
+        if n == "s_brev_b64" {
+            let (lo, hi) = (self.s_src(i, 0, 0)?, self.s_src(i, 0, 1)?);
+            let r_lo = self.op(Op::BitReverse, self.t.u32, &[hi])?;
+            let r_hi = self.op(Op::BitReverse, self.t.u32, &[lo])?;
             return self.wr_sdst(i, &[r_lo, r_hi]);
         }
         if i.enc == Encoding::Sopc && n.ends_with("_u64") {
@@ -3201,6 +3209,77 @@ impl<'a> E<'a> {
         self.subgroup_barrier()
     }
 
+    /// `ds_bpermute_b32 vd, addr, data0 [offset]`: backward permute (pull).
+    /// Each active lane reads `data0` from lane `((addr + offset) >> 2) & (W-1)`,
+    /// returning 0 if that source lane is inactive in EXEC. Runs wave-wide so
+    /// wave64 reads both halves of `data0` before writing `vd` (safe when
+    /// `vd == data0` or `vd == addr`).
+    fn ds_bpermute(&mut self, i: &Instruction) -> R<()> {
+        let Extra::Ds {
+            offset0, offset1, ..
+        } = i.extra
+        else {
+            return unsup(i, "DS");
+        };
+        let (Some(Operand::Vreg { idx: vd, .. }), Some(&addr_op), Some(&data_op)) =
+            (i.dst.first().copied(), i.src.first(), i.src.get(1))
+        else {
+            return unsup(i, "ds_bpermute operands");
+        };
+        let off = self.u((offset1 as u32) << 8 | offset0 as u32);
+        let c2 = self.u(2);
+        let c31 = self.u(31);
+        let z = self.u(0);
+        let one = self.u(1);
+        let mask_lane = self.u(if self.wave64 { 63 } else { 31 });
+        let exec_lo = self.rd_s(sreg::EXEC_LO)?;
+        let exec_hi = if self.wave64 {
+            self.rd_s(sreg::EXEC_HI)?
+        } else {
+            z
+        };
+        let n = self.halves;
+        let mut addrs = [0u32; 2];
+        let mut datas = [0u32; 2];
+        for h in 0..n {
+            self.set_half(h)?;
+            addrs[h] = self.cval(&addr_op, 0, false)?;
+            datas[h] = self.cval(&data_op, 0, false)?;
+        }
+        let mut results = [0u32; 2];
+        for h in 0..n {
+            let a = self.bin(Op::IAdd, addrs[h], off)?;
+            let sl = self.bin(Op::ShiftRightLogical, a, c2)?;
+            let sl = self.bin(Op::BitwiseAnd, sl, mask_lane)?;
+            let idx32 = self.bin(Op::BitwiseAnd, sl, c31)?;
+            let from_lo = self.shuffle(datas[0], idx32)?;
+            let (val, src_exec) = if self.wave64 {
+                let c32 = self.u(32);
+                let is_hi = self.bin(Op::UGreaterThanEqual, sl, c32)?;
+                let from_hi = if n == 2 {
+                    self.shuffle(datas[1], idx32)?
+                } else {
+                    z
+                };
+                let v = self.sel(self.t.u32, is_hi, from_hi, from_lo)?;
+                let ex = self.sel(self.t.u32, is_hi, exec_hi, exec_lo)?;
+                (v, ex)
+            } else {
+                (from_lo, exec_lo)
+            };
+            let bit = self.bin(Op::ShiftRightLogical, src_exec, idx32)?;
+            let bit = self.bin(Op::BitwiseAnd, bit, one)?;
+            let src_act = self.nz(bit)?;
+            results[h] = self.sel(self.t.u32, src_act, val, z)?;
+        }
+        for (h, &res) in results.iter().enumerate().take(n) {
+            self.set_half(h)?;
+            let act = self.active()?;
+            self.wr_v_pred(vd as u32, res, act)?;
+        }
+        self.set_half(0)
+    }
+
     fn ds(&mut self, i: &Instruction) -> R<()> {
         let Extra::Ds {
             offset0, offset1, ..
@@ -3860,6 +3939,7 @@ impl<'a> E<'a> {
             a16,
             d16,
             nsa,
+            glc,
             ..
         } = i.extra
         else {
@@ -3891,12 +3971,15 @@ impl<'a> E<'a> {
             _ => return unsup(i, &format!("image dim {dim} (compute)")),
         };
         let store = n.starts_with("image_store");
+        let atomic = n.starts_with("image_atomic");
         let sample = n == "image_sample_lz" || n == "image_sample_l";
-        if !(store || sample || n.starts_with("image_load")) || n.starts_with("image_load_mip") {
+        if !(store || atomic || sample || n.starts_with("image_load"))
+            || n.starts_with("image_load_mip")
+        {
             return unsup(i, "image op (non-2D compute)");
         }
-        let storage = store || (!sample && class != Some(BindingClass::SrvInTable));
-        let regs: Vec<Operand> = if store {
+        let storage = store || atomic || (!sample && class != Some(BindingClass::SrvInTable));
+        let regs: Vec<Operand> = if store || atomic {
             i.src.clone()
         } else {
             [i.dst.clone(), i.src.clone()].concat()
@@ -3934,7 +4017,14 @@ impl<'a> E<'a> {
         let act = self.active()?;
         let index = self.rd_s(rsrc)?;
         let index = self.clamp_image_index(index)?;
-        let (var, ty) = self.compute_image_array(sdim, arrayed, storage)?;
+        let mode = if atomic {
+            2
+        } else if storage {
+            1
+        } else {
+            0
+        };
+        let (var, ty) = self.compute_image_array(sdim, arrayed, mode)?;
         let pimg = self.b.type_pointer(None, StorageClass::UniformConstant, ty);
         let ip = self
             .b
@@ -4008,21 +4098,66 @@ impl<'a> E<'a> {
             ok = self.bin(Op::LogicalAnd, ok, inb)?;
         }
         let xyz = vec_of(self, u32t, cs)?;
-        if store {
-            if !matches!(dmask, 0x1 | 0x3 | 0x7 | 0xf) {
-                return unsup(i, "non-prefix image store dmask");
+        if atomic {
+            let op = match n {
+                "image_atomic_add" => Op::AtomicIAdd,
+                "image_atomic_sub" => Op::AtomicISub,
+                "image_atomic_or" => Op::AtomicOr,
+                "image_atomic_and" => Op::AtomicAnd,
+                "image_atomic_xor" => Op::AtomicXor,
+                "image_atomic_umin" => Op::AtomicUMin,
+                "image_atomic_umax" => Op::AtomicUMax,
+                "image_atomic_smin" => Op::AtomicSMin,
+                "image_atomic_smax" => Op::AtomicSMax,
+                "image_atomic_swap" => Op::AtomicExchange,
+                // DATA[0] = new value, DATA[1] = compare value.
+                "image_atomic_cmpswap" => Op::AtomicCompareExchange,
+                _ => return unsup(i, "image atomic"),
+            };
+            let val = self.rd_v(vd as u32)?;
+            let cmp = if op == Op::AtomicCompareExchange {
+                Some(self.rd_v(vd as u32 + 1)?)
+            } else {
+                None
+            };
+            let r = self.if_load(ok, 1, |e| {
+                let z = e.u(0);
+                let p =
+                    e.b.image_texel_pointer(e.t.ptr_img_u32_texel, None, ip, xyz, z)
+                        .map_err(berr)?;
+                let sc = e.u(spirv::Scope::Device as u32);
+                let sem = e.u(0);
+                let v = if let Some(cmp) = cmp {
+                    e.op(op, e.t.u32, &[p, sc, sem, sem, val, cmp])?
+                } else {
+                    e.op(op, e.t.u32, &[p, sc, sem, val])?
+                };
+                Ok(vec![v])
+            })?;
+            if glc {
+                self.wr_v_pred(vd as u32, r[0], act)?;
             }
-            let nc = dmask.count_ones();
+            return self.subgroup_barrier();
+        }
+        if store {
+            if dmask == 0 {
+                return unsup(i, "zero image store dmask");
+            }
+            let mut src_idx = 0u32;
             let mut c = vec![];
             for d in 0..4u32 {
-                let f = if d >= nc {
+                let f = if (dmask >> d) & 1 == 0 {
                     self.fc(0.0)
-                } else if d16 {
-                    let v = self.rd_v(vd as u32 + d / 2)?;
-                    self.h2f(v, d % 2 == 1)?
                 } else {
-                    let v = self.rd_v(vd as u32 + d)?;
-                    self.bc_f(v)?
+                    let v = if d16 {
+                        let w = self.rd_v(vd as u32 + src_idx / 2)?;
+                        self.h2f(w, src_idx % 2 == 1)?
+                    } else {
+                        let w = self.rd_v(vd as u32 + src_idx)?;
+                        self.bc_f(w)?
+                    };
+                    src_idx += 1;
+                    v
                 };
                 c.push(f);
             }
@@ -4161,21 +4296,32 @@ impl<'a> E<'a> {
     }
 
     /// Bindless array of a non-2D compute image type, aliasing the sampled
-    /// (binding 0) or storage (binding 1) slot-indexed array of set 0.
-    fn compute_image_array(&mut self, dim: Dim, arrayed: u32, storage: bool) -> R<(Word, Word)> {
-        let key = (dim as u32, arrayed, storage);
+    /// (mode 0, binding 0), storage float (mode 1, binding 1), or storage
+    /// R32ui (mode 2, binding 2) slot-indexed array of set 0.
+    fn compute_image_array(&mut self, dim: Dim, arrayed: u32, mode: u8) -> R<(Word, Word)> {
+        if dim == Dim::Dim2D && arrayed == 0 {
+            let tys = [self.t.img_sampled, self.t.img_storage, self.t.img_u32];
+            return Ok((self.imgs[mode as usize], tys[mode as usize]));
+        }
+        let key = (dim as u32, arrayed, mode);
         if let Some(&v) = self.dim_imgs.get(&key) {
             return Ok(v);
         }
-        let f32t = self.t.f32;
+        let storage = mode != 0;
+        let st = if mode == 2 { self.t.u32 } else { self.t.f32 };
+        let fmt = if mode == 2 {
+            ImageFormat::R32ui
+        } else {
+            ImageFormat::Unknown
+        };
         let it = self.b.type_image(
-            f32t,
+            st,
             dim,
             0,
             arrayed,
             0,
             if storage { 2 } else { 1 },
-            ImageFormat::Unknown,
+            fmt,
             None,
         );
         if dim == Dim::Dim1D {
@@ -4197,10 +4343,10 @@ impl<'a> E<'a> {
         self.b.module_mut().types_global_values.push(inst);
         self.b
             .decorate(id, Decoration::DescriptorSet, [SOp::LiteralBit32(abi::SET)]);
-        let binding = if storage {
-            abi::BINDING_STORAGE
-        } else {
-            abi::BINDING_SAMPLED
+        let binding = match mode {
+            0 => abi::BINDING_SAMPLED,
+            1 => abi::BINDING_STORAGE,
+            _ => abi::BINDING_STORAGE_U32,
         };
         self.b
             .decorate(id, Decoration::Binding, [SOp::LiteralBit32(binding)]);
@@ -4381,9 +4527,15 @@ impl<'a> E<'a> {
                 "image_atomic_smin" => Op::AtomicSMin,
                 "image_atomic_smax" => Op::AtomicSMax,
                 "image_atomic_swap" => Op::AtomicExchange,
+                "image_atomic_cmpswap" => Op::AtomicCompareExchange,
                 _ => return unsup(i, "image atomic"),
             };
             let val = self.rd_v(vd as u32)?;
+            let cmp = if op == Op::AtomicCompareExchange {
+                Some(self.rd_v(vd as u32 + 1)?)
+            } else {
+                None
+            };
             let r = self.if_load(ok, 1, |e| {
                 let z = e.u(0);
                 let p =
@@ -4391,7 +4543,12 @@ impl<'a> E<'a> {
                         .map_err(berr)?;
                 let sc = e.u(spirv::Scope::Device as u32);
                 let sem = e.u(0);
-                Ok(vec![e.op(op, e.t.u32, &[p, sc, sem, val])?])
+                let v = if let Some(cmp) = cmp {
+                    e.op(op, e.t.u32, &[p, sc, sem, sem, val, cmp])?
+                } else {
+                    e.op(op, e.t.u32, &[p, sc, sem, val])?
+                };
+                Ok(vec![v])
             })?;
             if glc {
                 self.wr_v_pred(vd as u32, r[0], act)?;
@@ -4399,22 +4556,26 @@ impl<'a> E<'a> {
             return self.subgroup_barrier();
         }
         if store {
-            // dmask must select a prefix (x, xy, xyz, xyzw): the image format
-            // decides which channels are stored; missing channels are 0.
-            if !matches!(dmask, 0x1 | 0x3 | 0x7 | 0xf) {
-                return unsup(i, "non-prefix image store dmask");
+            // `dmask` bits [0..3] map to RGBA; packed `vdata` supplies only
+            // the enabled channels, and disabled channels are 0.0.
+            if dmask == 0 {
+                return unsup(i, "zero image store dmask");
             }
-            let nc = dmask.count_ones();
+            let mut src_idx = 0u32;
             let mut c = vec![];
             for d in 0..4u32 {
-                let f = if d >= nc {
+                let f = if (dmask >> d) & 1 == 0 {
                     self.fc(0.0)
-                } else if d16 {
-                    let v = self.rd_v(vd as u32 + d / 2)?;
-                    self.h2f(v, d % 2 == 1)?
                 } else {
-                    let v = self.rd_v(vd as u32 + d)?;
-                    self.bc_f(v)?
+                    let v = if d16 {
+                        let w = self.rd_v(vd as u32 + src_idx / 2)?;
+                        self.h2f(w, src_idx % 2 == 1)?
+                    } else {
+                        let w = self.rd_v(vd as u32 + src_idx)?;
+                        self.bc_f(w)?
+                    };
+                    src_idx += 1;
+                    v
                 };
                 c.push(f);
             }
@@ -5653,6 +5814,50 @@ impl<'a> E<'a> {
                 let r = self.bin(Op::BitwiseAnd, r, m16)?;
                 wr!(r)
             }
+            "v_add_nc_u16" | "v_sub_nc_u16" | "v_mul_lo_u16" => {
+                let (opsel, clamp) = match i.extra {
+                    Extra::Valu { op_sel, clamp, .. } => (op_sel, clamp),
+                    _ => (0, false),
+                };
+                let (x, y) = (s(self, 0)?, s(self, 1)?);
+                let c16 = self.u(16);
+                let oa = self.u(if opsel & 1 != 0 { 16 } else { 0 });
+                let ob = self.u(if opsel & 2 != 0 { 16 } else { 0 });
+                let a = self.op(Op::BitFieldUExtract, self.t.u32, &[x, oa, c16])?;
+                let b = self.op(Op::BitFieldUExtract, self.t.u32, &[y, ob, c16])?;
+                let m16 = self.u(0xffff);
+                let z = self.u(0);
+                let r = match n {
+                    "v_add_nc_u16" => {
+                        let sum = self.bin(Op::IAdd, a, b)?;
+                        if clamp {
+                            self.ext(self.t.u32, GLOp::UMin, &[sum, m16])?
+                        } else {
+                            self.bin(Op::BitwiseAnd, sum, m16)?
+                        }
+                    }
+                    "v_sub_nc_u16" => {
+                        let diff = self.bin(Op::ISub, a, b)?;
+                        if clamp {
+                            let under = self.bin(Op::ULessThan, a, b)?;
+                            self.sel(self.t.u32, under, z, diff)?
+                        } else {
+                            self.bin(Op::BitwiseAnd, diff, m16)?
+                        }
+                    }
+                    _ => {
+                        let prod = self.bin(Op::IMul, a, b)?;
+                        self.bin(Op::BitwiseAnd, prod, m16)?
+                    }
+                };
+                let Operand::Vreg { idx, .. } = i.dst[0] else {
+                    return unsup(i, "u16 dst");
+                };
+                let old = self.rd_v(idx as u32)?;
+                let od = self.u(if opsel & 8 != 0 { 16 } else { 0 });
+                let r = self.op(Op::BitFieldInsert, self.t.u32, &[old, r, od, c16])?;
+                wr!(r)
+            }
             "v_rcp_f16" => {
                 let a = s(self, 0)?;
                 let x = self.h2f(a, false)?;
@@ -5754,6 +5959,12 @@ impl<'a> E<'a> {
             "v_and_b32" => ibin!(Op::BitwiseAnd),
             "v_or_b32" => ibin!(Op::BitwiseOr),
             "v_xor_b32" => ibin!(Op::BitwiseXor),
+            "v_xnor_b32" => {
+                let a = s(self, 0)?;
+                let b = s(self, 1)?;
+                let x = self.bin(Op::BitwiseXor, a, b)?;
+                wr!(self.not(x)?)
+            }
             "v_not_b32" => {
                 let a = s(self, 0)?;
                 wr!(self.not(a)?)
@@ -6435,13 +6646,21 @@ fn emit_impl<'a>(
         });
     }
     let wave = hw.wave_size();
-    // A workgroup smaller than one wave is a single partial wave: EXEC holds
-    // only the present lanes (larger groups must be whole waves).
-    let partial = !graphics && group_threads < wave;
-    if !partial && !group_threads.is_multiple_of(wave) {
+    // A workgroup smaller than one wave is a single partial wave (one subgroup
+    // with constant EXEC). A multi-wave workgroup whose thread count is not a
+    // multiple of the wave size pads to whole waves and masks the final wave's
+    // tail lanes out of EXEC at entry (`tid < group_threads`).
+    let single_partial = !graphics && group_threads < wave;
+    let multi_partial = !graphics && group_threads > wave && !group_threads.is_multiple_of(wave);
+    let padded_threads = if multi_partial {
+        group_threads.next_multiple_of(wave)
+    } else {
+        group_threads
+    };
+    if multi_partial && padded_threads / if wave64 { 2 } else { 1 } > 1024 {
         return Err(EmitError::Unsupported {
             offset: 0,
-            what: "partial waves".into(),
+            what: format!("partial waves ({group_threads} threads)"),
         });
     }
     let mut b = Builder::new();
@@ -7029,23 +7248,37 @@ fn emit_impl<'a>(
     } else {
         // EXEC = all lanes (a partial wave: the present ones); v0 = thread
         // id within the workgroup.
-        let lanes = |n: u32| if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
-        let (lo, hi) = if partial {
-            (
-                lanes(group_threads),
-                lanes(group_threads.saturating_sub(32)),
-            )
-        } else {
-            (u32::MAX, u32::MAX)
-        };
-        let lo = e.u(lo);
-        e.st(e.s[sreg::EXEC_LO as usize], lo)?;
-        if wave64 {
-            let hi = e.u(hi);
-            e.st(e.s[sreg::EXEC_HI as usize], hi)?;
-        }
         let wsz = e.u(wave);
         let wbase = e.bin(Op::IMul, sgid, wsz)?;
+        if multi_partial {
+            let gt = e.u(group_threads);
+            let tid0 = e.bin(Op::IAdd, wbase, sid)?;
+            let in0 = e.bin(Op::ULessThan, tid0, gt)?;
+            let lo = e.ballot(in0)?;
+            e.st(e.s[sreg::EXEC_LO as usize], lo)?;
+            if wave64 {
+                let tid1 = e.bin(Op::IAdd, wbase, e.lane_hi)?;
+                let in1 = e.bin(Op::ULessThan, tid1, gt)?;
+                let hi = e.ballot(in1)?;
+                e.st(e.s[sreg::EXEC_HI as usize], hi)?;
+            }
+        } else {
+            let lanes = |n: u32| if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+            let (lo, hi) = if single_partial {
+                (
+                    lanes(group_threads),
+                    lanes(group_threads.saturating_sub(32)),
+                )
+            } else {
+                (u32::MAX, u32::MAX)
+            };
+            let lo = e.u(lo);
+            e.st(e.s[sreg::EXEC_LO as usize], lo)?;
+            if wave64 {
+                let hi = e.u(hi);
+                e.st(e.s[sreg::EXEC_HI as usize], hi)?;
+            }
+        }
         for h in 0..halves {
             let off = e.u(32 * h as u32);
             let l = e.bin(Op::IAdd, sid, off)?;
@@ -7235,10 +7468,10 @@ fn emit_impl<'a>(
 
     let local = if graphics && !mesh {
         hw.threads[0] as u32
-    } else if partial {
+    } else if single_partial {
         group_threads.min(32)
     } else {
-        group_threads / if wave64 { 2 } else { 1 }
+        padded_threads / if wave64 { 2 } else { 1 }
     };
     let mut iface = vec![pcv, bi_sid];
     if let Some((vars, _, _)) = &e.code_table {
@@ -7622,6 +7855,142 @@ mod tests {
             }
         }
         assert!(checked > 0);
+    }
+
+    #[test]
+    fn image_sample_d_cl_cube_and_2d_layouts() {
+        // Assembled with `llvm-mc -arch=amdgcn -mcpu=gfx1030`:
+        //   immediate S# in s[40:43], T# loaded from s4 into s[12:19], then:
+        //   - image_sample_d_cl Cube NSA (8 address dwords: ds/dh,dt/dh,ds/dv,dt/dv,s,t,face,clamp)
+        //   - image_sample_d_cl Cube non-NSA v[0:7]
+        //   - image_sample_d_cl 2D NSA (7 address dwords)
+        //   - image_sample_d_cl 2D a16 NSA (6 address dwords)
+        //   - image_sample_d_cl Cube g16 NSA (6 address dwords)
+        //   - image_sample_d_cl 3D g16 NSA (7 address dwords)
+        let prog: [u32; 33] = [
+            0xb028_0092,
+            0xbea9_03ff,
+            0x00c0_0000,
+            0xbeaa_0ba8,
+            0xbeab_0380,
+            0xbe96_0304,
+            0xbe97_0380,
+            0xf40c_030b,
+            0xfa00_0000,
+            0xbf8c_c07f,
+            0xf08c_071c,
+            0x0143_0000,
+            0x0403_0201,
+            0x0007_0605,
+            0xf08c_0718,
+            0x0143_0300,
+            0xf08c_0f0c,
+            0x0143_0600,
+            0x0403_0201,
+            0x0000_0605,
+            0xf08c_0f0c,
+            0x4143_0a00,
+            0x0403_0201,
+            0x0000_0005,
+            0xf08c_071d,
+            0x0143_0e00,
+            0x0403_0201,
+            0x0000_0005,
+            0xf088_0715,
+            0x0143_1100,
+            0x0403_0201,
+            0x0000_0605,
+            0xbf81_0000,
+        ];
+        let code: Vec<u8> = prog.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for wave32 in [true, false] {
+            let cs = crate::fssm::ComputeProgram {
+                record: 0,
+                code: &code,
+                wave32,
+                user_sgprs: 6,
+                rsrc2: 6 << 1,
+                threads: [64, 1, 1],
+                bindings: vec![],
+            };
+            let fe = crate::translator::title_compute_frontend(&cs).unwrap();
+            let m = emit(&fe, EmitOptions::default()).unwrap();
+            spirv_val(
+                &m,
+                if wave32 {
+                    "rdna2-sample-d-cl-32"
+                } else {
+                    "rdna2-sample-d-cl-64"
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn compute_non_prefix_store_3d_atomics_and_partial_waves() {
+        // Assembled with `llvm-mc -arch=amdgcn -mcpu=gfx1030`:
+        //   T# loaded from s4 into s[12:19], then:
+        //   - image_store 2D dmask:0x9 (non-prefix R+A)
+        //   - image_store 2D dmask:0x4 d16 (non-prefix B f16)
+        //   - image_store 2D_ARRAY NSA dmask:0xd (non-prefix R+B+A)
+        //   - image_store 3D dmask:0x9
+        //   - image_atomic_add 3D
+        //   - image_atomic_cmpswap 3D glc
+        let prog: [u32; 19] = [
+            0xbe96_0304,
+            0xbe97_0380,
+            0xf40c_030b,
+            0xfa00_0000,
+            0xbf8c_c07f,
+            0xf020_1908,
+            0x0003_0002,
+            0xf020_1408,
+            0x8003_0102,
+            0xf020_1d2a,
+            0x0003_0402,
+            0x0000_0703,
+            0xf020_1910,
+            0x0003_0004,
+            0xf044_1110,
+            0x0003_0210,
+            0xf040_3310,
+            0x0003_0a0d,
+            0xbf81_0000,
+        ];
+        let code: Vec<u8> = prog.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for (threads, wave32, want_local, rsrc2, tag) in [
+            ([64, 1, 1], true, 64, 6 << 1, "rdna2-img-3d-32"),
+            ([64, 1, 1], false, 32, 6 << 1, "rdna2-img-3d-64"),
+            ([9, 9, 1], true, 96, (6 << 1) | (1 << 11), "rdna2-pw-9x9-32"),
+            (
+                [9, 9, 1],
+                false,
+                64,
+                (6 << 1) | (1 << 11),
+                "rdna2-pw-9x9-64",
+            ),
+            (
+                [28, 36, 1],
+                true,
+                1024,
+                (6 << 1) | (1 << 11),
+                "rdna2-pw-28x36-32",
+            ),
+        ] {
+            let cs = crate::fssm::ComputeProgram {
+                record: 0,
+                code: &code,
+                wave32,
+                user_sgprs: 6,
+                rsrc2,
+                threads,
+                bindings: vec![],
+            };
+            let fe = crate::translator::title_compute_frontend(&cs).unwrap();
+            let m = emit(&fe, EmitOptions::default()).unwrap();
+            assert_eq!(m.local_size, [want_local, 1, 1], "{tag}");
+            spirv_val(&m, tag);
+        }
     }
 
     #[test]

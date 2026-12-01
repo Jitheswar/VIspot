@@ -873,22 +873,20 @@ fn transfer(
         }
         (Encoding::Sop1, "s_brev_b64" | "s_not_b64") => {
             let a = read_slots_2(st, &i.src[0]);
-            if let (Sv::Const(lo), Sv::Const(hi)) = (a[0].val, a[1].val) {
-                let x = lo as u64 | (hi as u64) << 32;
-                let r = if i.name == "s_brev_b64" {
-                    x.reverse_bits()
+            let f = |v: Sv| match v {
+                Sv::Const(c) => Sv::Const(if i.name == "s_brev_b64" {
+                    c.reverse_bits()
                 } else {
-                    !x
-                };
-                write(
-                    st,
-                    &i.dst[0],
-                    &[Sv::Const(r as u32), Sv::Const((r >> 32) as u32)],
-                    k,
-                );
+                    !c
+                }),
+                _ => Sv::Unknown,
+            };
+            let out = if i.name == "s_brev_b64" {
+                [f(a[1].val), f(a[0].val)]
             } else {
-                clobber(st, &i.dst[0], k);
-            }
+                [f(a[0].val), f(a[1].val)]
+            };
+            write(st, &i.dst[0], &out, k);
         }
         // 64-bit bitfield mask (e.g. `s_bfm_b64 s[40:41], 2, 54` building
         // immediate static-sampler words {0, 0x00c0_0000}).
@@ -1242,7 +1240,11 @@ fn resolve_binding(accc: &Accc, origin: &Origin, role: Role) -> Option<HwBinding
             .copied(),
         Origin::RootVa { user_sgpr, .. } => hw
             .iter()
-            .find(|b| b.user_sgpr == user_sgpr && b.class() == BindingClass::RootCbv)
+            .find(|b| {
+                b.user_sgpr == user_sgpr
+                    && (b.class() == BindingClass::RootCbv
+                        || (matches!(b.kind, 0x100 | 0x103) && b.dwords == 2))
+            })
             .copied()
             .copied(),
         Origin::Immediate(_) if role == Role::Sampler => hw
