@@ -34,6 +34,36 @@ const PROG: [u32; 11] = [
     0xbf81_0000,
 ];
 
+/// The same fetch with the address formed the way title waterfall loops form
+/// it (compute eb53b2276964d7db, story-loading.md §12.8): the table pointer
+/// advanced by a run-time offset in the low half, the carry in the high half.
+/// ```text
+/// v_mov_b32 v1, s0 ; v_readfirstlane_b32 s20, v1
+/// s_add_u32 s22, s4, s20 ; s_add_u32 s23, 0, src_scc
+/// s_load_dwordx2 s[12:13], s[22:23], null ; s_waitcnt lgkmcnt(0)
+/// v_mov_b32 v1, s12 ; v_mov_b32 v2, s13 ; v_mov_b32 v3, 0
+/// global_store_dwordx2 v3, v[1:2], s[2:3]
+/// s_endpgm
+/// ```
+/// Before the fix this was a raw 64-bit address load from `{s4 + s20, carry}`:
+/// with the host's table-window base 0 in `s4`, an address the GPU has no
+/// mapping for (the load never completes: Xid 109).
+const PROG_CARRY: [u32; 13] = [
+    0x7e02_0200,
+    0x7e28_0501,
+    0x8016_1404,
+    0x8017_fd80,
+    0xf404_030b,
+    0xfa00_0000,
+    0xbf8c_c07f,
+    0x7e02_020c,
+    0x7e04_020d,
+    0x7e06_0280,
+    0xdc74_8000,
+    0x0002_0103,
+    0xbf81_0000,
+];
+
 /// Table window: 64 bytes (two descriptor slots), dword k = 0x100 + k.
 const WINDOW_BYTES: u32 = 2 * abi::SLOT_BYTES;
 
@@ -391,7 +421,16 @@ unsafe fn run(g: &Gpu, words: &[u32], offsets: &[u32]) -> Vec<[u32; 2]> {
 
 #[test]
 fn table_window_fetches_past_the_window_read_zero_on_the_gpu() {
-    let code: Vec<u8> = PROG.iter().flat_map(|w| w.to_le_bytes()).collect();
+    window_fetch_case(&PROG);
+}
+
+#[test]
+fn pointer_plus_index_with_carry_is_a_bounded_window_fetch() {
+    window_fetch_case(&PROG_CARRY);
+}
+
+fn window_fetch_case(prog: &[u32]) {
+    let code: Vec<u8> = prog.iter().flat_map(|w| w.to_le_bytes()).collect();
     let cs = ComputeProgram {
         record: 0,
         code: &code,
