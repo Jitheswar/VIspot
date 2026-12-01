@@ -19,6 +19,9 @@ fn main() {
         p.interface.stage, p.interface.wave32, p.user_sgprs, p.interface.mesh
     );
     let fe = graphics_frontend(&p).expect("frontend");
+    for r in &fe.accc.bindings.records {
+        println!("record {:?}", r);
+    }
     for f in &fe.resources.fetches {
         println!("fetch {:?}", f);
     }

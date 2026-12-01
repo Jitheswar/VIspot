@@ -1158,3 +1158,21 @@ compute dispatches are still skipped (untranslated), so some data buffers are ne
   3. Bound the inline V# as above.
   Until then, any shader with an unbound user SGPR used as an address reads near 0: corpus-sweep
   for that pattern (unbound user SGPR -> V#/FLAT base) across all stages.
+
+**Correction (2026-12-01 19:30): s19..s22 are root parameter 3.**
+- The full binding list, which `examples/stage_dump` now prints as `record` lines, has a fifth
+  record that the `use` lines did not show: `HwBinding { kind: 0x100, register: b0, dwords: 4,
+  user_sgpr: 19, root_param: 3 }`.
+- So s19/s20 are set by the title through the root signature; they are not driver state. The
+  host fills them in `vkx_graphics_begin` (GFX_ROOT_VSHARP).
+- If the title sets param 3 with `SetGraphicsRoot32BitConstants`, the §12.9 rule writes the
+  constant words as values. The shader then uses words 0/1 as a buffer base (`s_mov s0, s19;
+  s_mov s1, s20`), so those constants hold a title GPU VA.
+- If the title sets param 3 with a root CBV/SRV VA, `user[19..20]` is that VA. Either way the
+  base is a title VA, read with num_records -1.
+- **To check first:** log `type`, the four words and `mem_backing_bytes(base)` for param 3 on
+  the draw before the hang, using VISPOT_DRAW_TRACE or a one-shot log keyed by
+  `ngfx_stable_id`. Then:
+  - if the VA is valid, cap the inline V#'s num_records at the backing bytes (resources.rs:
+    recognise `{User(u), User(u+1)|bitset}` as a root-VA V#; host: provide the backing bytes);
+  - if the VA is a title VA without a device mapping, translate or import it.
