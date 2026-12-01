@@ -197,7 +197,13 @@ typedef struct {
      * whether each root parameter last received constants (vs a root VA). */
     uint32_t cs_words[MAX_ROOT][64];
     uint8_t cs_constants[MAX_ROOT];
-
+    /* Raw descriptor tables this recording reads, translated when the list
+     * is executed (vkx_list_submit), not when it is recorded. */
+    struct raw_pend *pend;
+    uint32_t npend, pend_cap;
+    /* VISPOT_CS_PROBE: probed slots, logged again at submit. */
+    struct probe_later *probes[32];
+    uint32_t nprobes;
 } lstate;
 static lstate **lmap;
 static uint32_t lcap, lcount;
@@ -1339,18 +1345,13 @@ static void trace_view(uint32_t k, uint32_t id, const vview *v) {
            v ? (v->image ? "image" : "buffer") : "?", (void *)r, d.Dimension, d.Format, (unsigned long long)d.Width,
            d.Height, d.DepthOrArraySize, d.MipLevels, d.Flags);
 }
-/* Translates `slots` slots of the raw table at `va` (those readable; the
- * rest zero). Returns the mirror byte offset of the copy, or UINT64_MAX. */
-static uint64_t raw_table(vkx_heap *h, uint64_t va, uint32_t slots) {
-    size_t got = 0;
-    va = raw_cpu_prefix(va, (size_t)slots * SLOT, (size_t)umin(slots, RAW_TABLE_MIN_SLOTS) * SLOT, &got);
+/* Translates the `have` readable slots of the raw table at CPU `va` into
+ * `dst` (graphics ABI). Runs at record and again when the list is executed
+ * if the table's bytes changed in between (vkx_list_submit): D3D12 reads a
+ * descriptor table when the GPU executes (story-loading.md 12.16). */
+static void raw_table_fill(vkx_heap *h, uint64_t va, uint32_t have, uint32_t *dst) {
     const uint32_t *src = (const uint32_t *)(uintptr_t)va;
-    if (!h->gfx_map || !va || va % 16) return UINT64_MAX;
-    if (got < (size_t)slots * SLOT) log_short_table(va, got, slots);
-    const uint32_t have = (uint32_t)(got / SLOT);
-    uint64_t offset = reserve_graphics_data(h, slots);
-    uint32_t *dst = h->gfx_map + offset / sizeof *dst;
-    memset(dst + 8 * have, 0, (size_t)(slots - have) * SLOT);
+    const uint32_t slots = have;
     static volatile LONG images, missing, dumped;
     if (GetEnvironmentVariableA("VISPOT_RAW_TABLE_TRACE", NULL, 0) && InterlockedIncrement(&dumped) <= 3) {
         raw_trace_va = va;
@@ -1457,7 +1458,6 @@ static uint64_t raw_table(vkx_heap *h, uint64_t va, uint32_t slots) {
         }
         memcpy(dst + 8 * k, w, sizeof w);
     }
-    return offset;
 }
 
 static uint64_t materialize_gfx(vkx_heap *h) {
@@ -1526,20 +1526,12 @@ static uint32_t cs_raw_image(vkx_heap *h, uint32_t id, const vview *v) {
     ReleaseSRWLockExclusive(&h->raw_lk);
     return out;
 }
-/* Compute counterpart of raw_table: copies the raw descriptor table at title
- * VA `va` into the ring after the compute mirror slots, in compute-ABI form
- * (buffer views: V# with device address; images: {index, class}; raw V#
- * bases translated). Returns the mirror byte offset or UINT64_MAX. */
-static uint64_t cs_raw_table(vkx_heap *h, uint64_t va, uint32_t slots) {
-    size_t got = 0;
-    va = raw_cpu_prefix(va, (size_t)slots * SLOT, (size_t)umin(slots, RAW_TABLE_MIN_SLOTS) * SLOT, &got);
-    if (!va || va % 16 || !h->map) return UINT64_MAX;
-    if (got < (size_t)slots * SLOT) log_short_table(va, got, slots);
-    const uint32_t have = (uint32_t)(got / SLOT);
+/* Compute counterpart of raw_table_fill: translates the `have` readable
+ * slots of the raw descriptor table at CPU `va` into `dst` (the ring after
+ * the compute mirror slots) in compute-ABI form (buffer views: V# with
+ * device address; images: {index, class}; raw V# bases translated). */
+static void cs_raw_fill(vkx_heap *h, uint64_t va, uint32_t have, uint32_t *dst) {
     const uint32_t *src = (const uint32_t *)(uintptr_t)va;
-    uint32_t at = ring_reserve(&h->ring_next, &h->ring_wrap_ms, slots, "compute");
-    uint32_t *dst = (uint32_t *)(h->map + ((uint64_t)h->n + at) * SLOT);
-    memset(dst + 8 * have, 0, (size_t)(slots - have) * SLOT);
     for (uint32_t k = 0; k < have; k++) {
         uint32_t w[8], id;
         memcpy(w, src + 8 * k, sizeof w);
@@ -1564,7 +1556,73 @@ static uint64_t cs_raw_table(vkx_heap *h, uint64_t va, uint32_t slots) {
         }
         memcpy(dst + 8 * k, w, sizeof w);
     }
-    return ((uint64_t)h->n + at) * SLOT;
+}
+
+/* ---- raw tables checked at submit ------------------------------------------
+ * A root descriptor table is read when the GPU executes the work, so its
+ * contents may change until the list is executed (D3D12; D3D12.X adds
+ * nothing for tables in title memory). Recording translates the table into
+ * its ring slots (their offset is a push constant, fixed at record) and
+ * keeps a hash of the title bytes; vkx_list_submit hashes them again when
+ * the list is executed and translates every table whose bytes changed. A
+ * full re-translation at every submission cost 1-2.4 ms per submission
+ * in-world (run sub1: ~17 tables per submission, VirtualQuery-bound V#
+ * translation), the hash ~1 us per table. */
+typedef struct raw_pend {
+    vkx_heap *h;
+    uint64_t cpu;      /* title CPU address of the table (resolved at record) */
+    uint64_t dst;      /* byte offset of the copy in h->gfx_map (gfx) or h->map */
+    uint64_t hash;     /* the bytes last translated */
+    uint32_t have, gfx;
+} raw_pend;
+static uint64_t raw_hash(uint64_t va, uint32_t have) {
+    const uint64_t *p = (const uint64_t *)(uintptr_t)va;
+    uint64_t x = 0x9e3779b97f4a7c15ull ^ have;
+    for (size_t i = 0; i < (size_t)have * (SLOT / 8); i++) x = (x ^ p[i]) * 0x100000001b3ull;
+    return x;
+}
+static int pend_push(lstate *s, vkx_heap *h, uint64_t cpu, uint64_t dst, uint32_t have, uint32_t gfx) {
+    if (!s) return 0;
+    if (s->npend == s->pend_cap) {
+        uint32_t cap = s->pend_cap ? s->pend_cap * 2 : 64;
+        raw_pend *p = s->pend ? HeapReAlloc(GetProcessHeap(), 0, s->pend, cap * sizeof *p)
+                              : HeapAlloc(GetProcessHeap(), 0, cap * sizeof *p);
+        if (!p) return 0;
+        s->pend = p;
+        s->pend_cap = cap;
+    }
+    s->pend[s->npend++] = (raw_pend){h, cpu, dst, raw_hash(cpu, have), have, gfx};
+    return 1;
+}
+/* Graphics raw table at title VA `va` (`slots` slots, those readable; the
+ * rest zero) for list state `s`. Returns the mirror byte offset, or UINT64_MAX. */
+static uint64_t raw_table(lstate *s, vkx_heap *h, uint64_t va, uint32_t slots) {
+    size_t got = 0;
+    va = raw_cpu_prefix(va, (size_t)slots * SLOT, (size_t)umin(slots, RAW_TABLE_MIN_SLOTS) * SLOT, &got);
+    if (!h->gfx_map || !va || va % 16) return UINT64_MAX;
+    if (got < (size_t)slots * SLOT) log_short_table(va, got, slots);
+    const uint32_t have = (uint32_t)(got / SLOT);
+    uint64_t offset = reserve_graphics_data(h, slots);
+    uint32_t *dst = h->gfx_map + offset / sizeof *dst;
+    memset(dst + 8 * have, 0, (size_t)(slots - have) * SLOT);
+    raw_table_fill(h, va, have, dst);
+    pend_push(s, h, va, offset, have, 1);
+    return offset;
+}
+/* Compute raw table (see raw_table). Returns the mirror byte offset or UINT64_MAX. */
+static uint64_t cs_raw_table(lstate *s, vkx_heap *h, uint64_t va, uint32_t slots) {
+    size_t got = 0;
+    va = raw_cpu_prefix(va, (size_t)slots * SLOT, (size_t)umin(slots, RAW_TABLE_MIN_SLOTS) * SLOT, &got);
+    if (!va || va % 16 || !h->map) return UINT64_MAX;
+    if (got < (size_t)slots * SLOT) log_short_table(va, got, slots);
+    const uint32_t have = (uint32_t)(got / SLOT);
+    uint32_t at = ring_reserve(&h->ring_next, &h->ring_wrap_ms, slots, "compute");
+    uint64_t offset = ((uint64_t)h->n + at) * SLOT;
+    uint32_t *dst = (uint32_t *)(h->map + offset);
+    memset(dst + 8 * have, 0, (size_t)(slots - have) * SLOT);
+    cs_raw_fill(h, va, have, dst);
+    pend_push(s, h, va, offset, have, 0);
+    return offset;
 }
 /* Compute sampler heap (abi.rs ABI 4): a 16 B/slot window whose dword 0 is
  * the slot index (static), and a set-2 descriptor set holding each slot's
@@ -2110,6 +2168,9 @@ enum { GFX_ARG_TABLE = 1, GFX_ARG_CBV, GFX_ARG_SRV, GFX_ARG_UAV, GFX_ARG_CONSTAN
 void vkx_graphics_reset(void *list) {
     lstate *s = list_state(list, 0);
     if (!s) return;
+    s->npend = 0; /* a new recording: its own raw tables */
+    for (uint32_t i = 0; i < s->nprobes; i++) HeapFree(GetProcessHeap(), 0, s->probes[i]);
+    s->nprobes = 0;
     s->gfx_root = NULL;
     s->gfx_active = 0;
     s->gfx = (gfx_hybrid){0};
@@ -2335,7 +2396,7 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
                     if (!materialize_gfx(heap)) return gfx_skip("descriptor mirror unavailable", param);
                     if (raw_off[param % MAX_ROOT] == 0) {
                         uint32_t slots = s->gfx.table_slots[param % MAX_ROOT];
-                        raw_off[param % MAX_ROOT] = raw_table(heap, arg, slots ? slots : RAW_TABLE_DEFAULT_SLOTS) + 1;
+                        raw_off[param % MAX_ROOT] = raw_table(s, heap, arg, slots ? slots : RAW_TABLE_DEFAULT_SLOTS) + 1;
                     }
                     if (raw_off[param % MAX_ROOT] == 0) return gfx_skip("raw descriptor table unreadable", param);
                     user[reg] = (uint32_t)(raw_off[param % MAX_ROOT] - 1);
@@ -2473,28 +2534,34 @@ static int probe_listed(uint64_t id, int *idx) {
 }
 /* Re-reads one probed descriptor slot later (what the GPU sees when the
  * dispatch runs: the title may fill a table after recording it). */
-typedef struct { const uint8_t *slot; uint32_t *ids; uint32_t index, raw_id; uint64_t id; LONG k; uint32_t root, off; } probe_later;
+typedef struct probe_later { const uint8_t *slot; uint32_t *ids; uint32_t index, raw_id; uint64_t id; LONG k; uint32_t root, off; } probe_later;
+/* Logs what probed slot `q` holds now (`when`: "after +50 ms", "at submit"). */
+static void cs_probe_log(const probe_later *q, const char *when) {
+    uint32_t w[8];
+    memcpy(w, q->slot, sizeof w);
+    /* Heap slots: the view now in the slot and its bytes (Map pointer). */
+    uint32_t vid = q->ids ? q->ids[q->index] : q->raw_id;
+    const vview *v = vid ? view_get(vid, 0) : NULL;
+    const uint32_t *c = v && !v->image ? (const uint32_t *)(v->cpu ? v->cpu : NULL) : NULL;
+    if (!c && v && v->title_va) c = mem_cpu_view(v->title_va, 32);
+    vs_log("d3d12_xs: cs probe %016llx #%ld root %u +%#x %s: view %u V# %08x %08x %08x %08x data%s %08x "
+           "%08x %08x %08x %08x %08x %08x %08x", (unsigned long long)q->id, (long)q->k, q->root, q->off, when, vid,
+           w[0], w[1], w[2], w[3], c ? "" : " (not CPU-visible)", c ? c[0] : 0, c ? c[1] : 0, c ? c[2] : 0, c ? c[3] : 0,
+           c ? c[4] : 0, c ? c[5] : 0, c ? c[6] : 0, c ? c[7] : 0);
+}
 static DWORD WINAPI cs_probe_later(void *arg) {
     probe_later *q = arg;
     static const DWORD at[] = {50, 450, 2500};
     for (int i = 0; i < 3; i++) {
         Sleep(at[i]);
-        uint32_t w[8];
-        memcpy(w, q->slot, sizeof w);
-        /* Heap slots: the view now in the slot and its bytes (Map pointer). */
-        uint32_t vid = q->ids ? q->ids[q->index] : q->raw_id;
-        const vview *v = vid ? view_get(vid, 0) : NULL;
-        const uint32_t *c = v && !v->image ? (const uint32_t *)(v->cpu ? v->cpu : NULL) : NULL;
-        if (!c && v && v->title_va) c = mem_cpu_view(v->title_va, 32);
-        vs_log("d3d12_xs: cs probe %016llx #%ld root %u +%#x after +%lu ms: view %u V# %08x %08x %08x %08x data%s %08x "
-               "%08x %08x %08x %08x %08x %08x %08x", (unsigned long long)q->id, (long)q->k, q->root, q->off,
-               (unsigned long)at[i], vid, w[0], w[1], w[2], w[3], c ? "" : " (not CPU-visible)", c ? c[0] : 0, c ? c[1] : 0, c ? c[2] : 0, c ? c[3] : 0,
-               c ? c[4] : 0, c ? c[5] : 0, c ? c[6] : 0, c ? c[7] : 0);
+        char when[32];
+        snprintf(when, sizeof when, "after +%lu ms", (unsigned long)at[i]);
+        cs_probe_log(q, when);
     }
     HeapFree(GetProcessHeap(), 0, q);
     return 0;
 }
-static void cs_probe(const vpso *p, const lstate *s, vkx_heap *heap, const uint64_t *raw_off, unsigned x, unsigned y,
+static void cs_probe(const vpso *p, lstate *s, vkx_heap *heap, const uint64_t *raw_off, unsigned x, unsigned y,
                      unsigned z) {
     int pi;
     if (!probe_listed(p->code_id, &pi)) return;
@@ -2567,6 +2634,9 @@ static void cs_probe(const vpso *p, const lstate *s, vkx_heap *heap, const uint6
         if (q) {
             vkx_heap *hh = slot != UINT32_MAX ? heap_for(s->table[b->root_param]) : NULL;
             *q = (probe_later){mirror, hh ? hh->slot_id : NULL, slot, id, p->code_id, k, b->root_param, b->table_byte_offset};
+            /* The same slot again when the list is executed: what the GPU reads. */
+            probe_later *c = s->nprobes < 32 ? HeapAlloc(GetProcessHeap(), 0, sizeof *c) : NULL;
+            if (c) *c = *q, s->probes[s->nprobes++] = c;
             HANDLE th = CreateThread(NULL, 0, cs_probe_later, q, 0, NULL);
             if (th) CloseHandle(th); else HeapFree(GetProcessHeap(), 0, q);
         }
@@ -2664,7 +2734,7 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
                 /* Raw descriptor table in title memory (graphics: raw_table). */
                 if (!raw_off[b->root_param]) {
                     uint32_t slots = p->table_slots[b->root_param];
-                    raw_off[b->root_param] = cs_raw_table(heap, t, slots ? slots : RAW_TABLE_DEFAULT_SLOTS) + 1;
+                    raw_off[b->root_param] = cs_raw_table(s, heap, t, slots ? slots : RAW_TABLE_DEFAULT_SLOTS) + 1;
                 }
                 if (!raw_off[b->root_param]) return skip("raw descriptor table unreadable", p, b->root_param);
                 pc[b->user_sgpr] = (uint32_t)(raw_off[b->root_param] - 1);
@@ -2779,6 +2849,85 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
         vs_log("d3d12_xs: RDNA2 dispatch #%ld executed (PSO #%u, %ux%ux%u groups) [skipped %ld]", k, p->serial, x, y, z,
                (long)n_skipped);
     return 1;
+}
+
+/* ExecuteCommandLists of wrapped list `list` (d3d12_xs.c queue_execute,
+ * after desc_sync): translates again every raw descriptor table of its
+ * recording whose title bytes changed since they were translated, and logs
+ * probed slots (VISPOT_CS_PROBE) as the GPU will read them. A list executed
+ * again is checked again (the title must not execute it while a previous
+ * execution still runs). */
+static struct {
+    SRWLOCK lk;
+    uint64_t submits, tables, gfx_tables, slots, changed, gfx_changed, unreadable, ticks, max_ticks;
+    ULONGLONG t0;
+} rs = {.lk = SRWLOCK_INIT};
+void vkx_list_submit(void *list) {
+    lstate *s = list_state(list, 0);
+    if (!s || (!s->npend && !s->nprobes)) return;
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    uint64_t slots = 0, changed = 0, gfx_tables = 0, gfx_changed = 0, unreadable = 0;
+    for (uint32_t i = 0; i < s->npend; i++) {
+        raw_pend *e = &s->pend[i];
+        uint32_t have = e->have;
+        /* Still committed? (A table the title released since would fault here.) */
+        size_t ok = have ? raw_readable_bytes((const void *)(uintptr_t)e->cpu, (size_t)have * SLOT) : 0;
+        if (ok < (size_t)have * SLOT) {
+            unreadable++;
+            have = (uint32_t)(ok / SLOT);
+        }
+        uint64_t hash = raw_hash(e->cpu, have);
+        slots += have;
+        gfx_tables += e->gfx;
+        if (hash == e->hash) continue;
+        changed++;
+        gfx_changed += e->gfx;
+        e->hash = hash;
+        if (e->gfx) {
+            uint32_t *dst = e->h->gfx_map + e->dst / sizeof *dst;
+            raw_table_fill(e->h, e->cpu, have, dst);
+            memset(dst + 8 * have, 0, (size_t)(e->have - have) * SLOT);
+        } else {
+            uint32_t *dst = (uint32_t *)(e->h->map + e->dst);
+            cs_raw_fill(e->h, e->cpu, have, dst);
+            memset(dst + 8 * have, 0, (size_t)(e->have - have) * SLOT);
+        }
+    }
+    for (uint32_t i = 0; i < s->nprobes; i++) {
+        cs_probe_log(s->probes[i], "at submit");
+        HeapFree(GetProcessHeap(), 0, s->probes[i]);
+    }
+    s->nprobes = 0;
+    QueryPerformanceCounter(&t1);
+    uint64_t dt = (uint64_t)(t1.QuadPart - t0.QuadPart);
+    AcquireSRWLockExclusive(&rs.lk);
+    rs.submits++;
+    rs.tables += s->npend;
+    rs.gfx_tables += gfx_tables;
+    rs.slots += slots;
+    rs.changed += changed;
+    rs.gfx_changed += gfx_changed;
+    rs.unreadable += unreadable;
+    rs.ticks += dt;
+    if (dt > rs.max_ticks) rs.max_ticks = dt;
+    ULONGLONG now = GetTickCount64();
+    if (!rs.t0) rs.t0 = now;
+    if (now - rs.t0 >= 10000) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        double ms = 1000.0 / (double)f.QuadPart;
+        vs_log("d3d12_xs: raw tables at submit (last %.0f s): %llu list submissions, %llu tables (%llu graphics, "
+               "%llu slots), %llu changed since translated (%llu graphics; translated again), %llu no longer "
+               "readable; %.3f ms per submission (worst %.3f ms)",
+               (double)(now - rs.t0) / 1000.0, (unsigned long long)rs.submits, (unsigned long long)rs.tables,
+               (unsigned long long)rs.gfx_tables, (unsigned long long)rs.slots, (unsigned long long)rs.changed,
+               (unsigned long long)rs.gfx_changed, (unsigned long long)rs.unreadable,
+               rs.submits ? (double)rs.ticks * ms / (double)rs.submits : 0.0, (double)rs.max_ticks * ms);
+        memset(&rs.submits, 0, offsetof(typeof(rs), t0) - offsetof(typeof(rs), submits));
+        rs.t0 = now;
+    }
+    ReleaseSRWLockExclusive(&rs.lk);
 }
 
 /* ---- GPU breadcrumbs (VISPOT_GPU_CRUMBS=1; diagnostics only, off by default) ----

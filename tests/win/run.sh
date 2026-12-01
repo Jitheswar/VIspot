@@ -42,6 +42,8 @@ run d3d12_residency_gate 'PASS d3d12 residency gate' env VISPOT_TEX_RECHECK_EVER
 # Title-memory reclaim: quiet after 4 submissions; every byte through both aliases.
 run d3d12_reclaim 'PASS d3d12 reclaim' env VISPOT_TEX_RECLAIM=1 VISPOT_TEX_SCAN_PERIOD=1 VISPOT_TEX_RECLAIM_QUIET=4 \
   $R "$t/d3d12_reclaim.exe"
+# Descriptors written after a dispatch is recorded (heap slots and raw tables) reach the GPU (story-loading 12.16).
+run d3d12_late_descriptors 'PASS d3d12 late descriptors' $R "$t/d3d12_late_descriptors.exe"
 run d3d12_import_placement 'PASS d3d12 import placement' $R "$t/d3d12_import_placement.exe"
 # Placements follow a remap of their pages (story-loading section 11); detect-only reproduces the old corruption.
 run d3d12_stale_placement 'PASS d3d12 stale placement: GPU' $R "$t/d3d12_stale_placement.exe"

@@ -1388,3 +1388,80 @@ Run csprobe2 was on master c4c6272 with `VISPOT_CS_PROBE=07e8dcfdd420edb4,e24ef9
   4. Check the GDKX docs for the D3D12.X descriptor-heap lifetime rules first.
 - **This run's hang** was elsewhere: Xid 109 at frame 6,722, on `FIRST IN FLIGHT indirect id
   5e17e686f0db9f84 (1,1,0)` (ExecuteIndirect).
+
+### 12.16 Descriptors at execute time: heap tables were already live, raw tables were not (2026-12-02, branch t3/submit-descriptors)
+
+**GDKX first.**
+- `D3D12_DESCRIPTOR_RANGE_FLAGS` (GDKX `d3d12_descriptor_range_flags`): descriptors are volatile
+  (may change until the GPU executes the work) with `DESCRIPTORS_VOLATILE`, which is also the
+  Root Signature 1.0 behaviour. With the 1.1 default (`NONE`) they are static. The GDKX adds no
+  descriptor-lifetime rule for D3D12.X. A runtime must therefore read a table's descriptors when
+  the list is executed, not when it is recorded.
+- D3D12.X adds "direct manipulation of descriptors" (`d3d12x-differences-from-pc`): the title
+  writes descriptor bytes into heap memory with plain stores. Our heaps are `MEM_WRITE_WATCH`
+  memory, and `desc_sync` picks those stores up (descriptors.c).
+- D3D12.X allows `ExecuteCommandLists` before `Close` ("Asynchronous execution",
+  `id3d12commandqueue_executecommandlists`): the queue then holds back all work until `Close`.
+  d3d12_xs does not implement this. The title does not use it: vkd3d-proton marks the device
+  removed ("Command list ... is in recording state") on an open list, and no run logged that.
+
+**Where descriptors were snapshotted at record time** (shims/d3d12_xs):
+
+| Path | Record time | GPU reads | Verdict |
+|---|---|---|---|
+| Compute heap tables (`vkx_dispatch`) | push constant = table offset into the heap mirror | the mirror (`h->map`, upload heap) and the bindless image set, live | live |
+| Graphics heap tables (`vkx_graphics_begin`) | push constant = offset into `gfx_map` | `gfx_map`, live | live |
+| Heap mirror updates | `create_view`/`copy_range` immediately; title stores by `desc_sync` (GetWriteWatch) before every `ExecuteCommandLists` | — | live by submit |
+| Image slots | `vkUpdateDescriptorSets` at update time | set layout is `UPDATE_AFTER_BIND` + `UPDATE_UNUSED_WHILE_PENDING` | valid after bind |
+| Compute raw tables (`cs_raw_table`) | **title bytes translated into the ring** | the ring copy | **snapshot** |
+| Graphics raw tables (`raw_table`) | **title bytes translated into the ring** | the ring copy | **snapshot** |
+| Root constants, root VAs | recorded values (D3D12 semantics) | — | correct |
+| `ExecuteIndirect` arguments/count | `mem_buffer_backing` picks the backing buffer | argument bytes read by the GPU at execute | contents live; placement fixed at record (same class as every recorded VA) |
+
+So §12.15 was half right. The csprobe2 "at record" probe read the heap mirror before the title
+had created the views, and the "+50 ms" re-read showed the slots after `create_view` /
+`desc_sync`. Neither showed what the GPU read. The probe now also logs each probed slot **at
+submit** (`vkx_list_submit`, after `desc_sync`), which is what the GPU reads.
+
+**Run sub1 (1200 s requested, `VISPOT_GPU_CRUMBS=1 VISPOT_CS_PROBE=07e8dcfdd420edb4,e24ef9a85ad032b4,15610435fedb6f03`).**
+- Every heap slot that was empty at record held a valid view at submit. Examples: e24ef #1
+  `+0x200` view 143571, `+0x2e0` 143570, `+0x3a0` 143542, `+0x780` 143551; 15610435 #1 the
+  same views. **The GPU never read those zeros.** The heap-table snapshot theory of §12.15 is
+  wrong.
+- Raw tables are real record-time snapshots. But in-title none changed between record and
+  submit: 0 of ~5,000-15,000 tables per 10 s window, over all 33 windows (menus, loading,
+  cutscene start).
+- The run still hung: Xid 109 at frame 6,915 on `FIRST IN FLIGHT #132561 compute
+  15610435fedb6f03 serial 443 (1331, 1, 1) RUNNING`, its first dispatch. All its descriptors
+  were valid at submit. No `gpu loop diag` record.
+- Screenshot means (grey, 0-255, title bar cropped): 120 s 76.0, 240 s 32.9, 360 s 0.27 (the
+  story card: black with the skip hint).
+
+**Fix (raw tables).** A raw table is still translated at record, into ring slots whose offset is a
+push constant. Its CPU address, its ring offset and a 64-bit hash of its title bytes are kept per
+list (`raw_pend`). At `ExecuteCommandLists` (`queue_execute` → `vkx_list_submit`, after
+`mem_sync_placements` and `desc_sync`) every table is hashed again. A table whose bytes changed is
+translated again into the same slots. A list executed again is checked again. `Reset` clears
+the list's tables. A first version translated every table again at submit. That cost 0.7-3.3 ms
+per submission in-world and up to 3.46 s in loading: imports and the VirtualQuery-bound V#
+translation moved from the recording threads to the submitting thread. The hash costs ~1 µs per
+table. Telemetry line every 10 s: `raw tables at submit`.
+
+**Test.** `tests/win/d3d12_late_descriptors.c` (in tests/win/run.sh). It uses a synthetic
+Xbox-native compute PSO (+0x218; `s_load_dwordx4` from the table at s4, `buffer_store_dword`
+MAGIC; encodings from llvm-mc gfx1030) and needs no game files. Each case records the dispatch,
+writes the descriptor, then executes, and checks which of two buffers the GPU wrote:
+
+| Case | master (3ecfb57) | this branch |
+|---|---|---|
+| heap-before (written before record) | ok | ok |
+| heap-create (CreateUAV after record) | ok | ok |
+| heap-copy (title store of B's record over A after record) | ok | ok |
+| raw-before | ok | ok |
+| raw-late (A at record, B stored after) | **FAIL (GPU wrote A)** | ok |
+| raw-again (same closed list executed again after B → A) | ok | ok |
+
+No graphics variant exists. A hybrid graphics PSO needs a title-format VS/PS DXBC, and I found no
+synthetic builder for one. The graphics raw-table path goes through the same `vkx_list_submit`
+code (the `gfx` flag picks `raw_table_fill`). In-title telemetry counts graphics tables
+separately.

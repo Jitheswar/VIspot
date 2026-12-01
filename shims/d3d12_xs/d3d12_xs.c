@@ -199,6 +199,7 @@ static void WINAPI queue_execute(void *obj, UINT n, void *const *lists) {
         BOOL wrapped = is_xlist(lists[i]);
         unwrapped[i] = wrapped ? vs_real(lists[i]) : lists[i];
         journals[i] = wrapped ? vs_meta(lists[i])->texture_ops : NULL;
+        if (wrapped) vkx_list_submit(lists[i]); /* raw descriptor tables as they are now */
     }
     D3D12_COMMAND_QUEUE_DESC desc;
     real->lpVtbl->GetDesc(real, &desc);
