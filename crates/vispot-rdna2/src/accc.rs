@@ -272,6 +272,13 @@ impl HwBinding {
         }
     }
 
+    /// A 4-SGPR root descriptor / root constants binding (kind `0x2` or
+    /// `0x100`): the host loads a root VA as a raw V# (or the root constants)
+    /// into its four user SGPRs (`VR2_BIND_ROOT_VSHARP`).
+    pub fn is_root_vsharp(&self) -> bool {
+        matches!(self.kind, 0x2 | 0x100) && self.dwords == 4
+    }
+
     /// Byte offset of the descriptor within its table.
     pub fn table_byte_offset(&self) -> u32 {
         self.table_dword_offset * 4

@@ -1229,3 +1229,136 @@ compute dispatches are still skipped (untranslated), so some data buffers are ne
 - Before steps 2-4, confirm which path translates slot-86 aa2a (`hybrid` in pso_stream.c, the
   vr2 modules). Put the size where that path reads s(u+2). For the vkd3d path, the root size
   would need an extra push word or a buffer-length query on the root descriptor.
+
+### 12.14 Root-descriptor bound for inline V#s (2026-12-01, branch t3/aa2a-bound; ABI 8, emitter rev 12)
+
+**Layout check.** Slot-86 mesh PSOs use the **hybrid** path. pso_stream.c picks it unless
+`VISPOT_GFX_BACKEND=1`, and `emit_hybrid` runs with `e.vkd3d = None`. User SGPRs therefore come
+straight from the push constants (`pc + 4 + stage*GFX_USER_WORDS + reg`), and all four words of
+the 4-SGPR root binding exist. No new push word was needed. The vkd3d path is unchanged: its
+d == 2 word is still a constant, so V#s stay unbounded there.
+
+**Fix.**
+- **Host** (vkexec.c). `gfx_set_va` records `mem_backing_bytes(title VA)` right after the
+  translation (the same range lookup). `vkx_graphics_begin` then writes it as word 2 of a
+  4-SGPR root V#. If it is unknown, the old 65536 (CBV) / `UINT32_MAX` stays. Compute already
+  did this (`pc[u+2]` from `cbv_title`).
+- **Analysis** (resources.rs).
+  - New `Sv::UserHi(u)`: user SGPR `u` with only bits 16..31 changed (`s_bitset1/0` with a bit
+    of 16 or more, `s_or` with a constant whose low 16 bits are 0, `s_and` with a constant whose
+    low 16 bits are 0xffff). It joins with `User(u)`.
+  - A V# `{User(u) [+c], UserHi(u+1)}` is now `Origin::RootVa`. Before, it was `Unknown`.
+  - When such a buffer access (`buffer_*`, `tbuffer_*`, `s_buffer_load*`) has a 4-SGPR root
+    binding at `u` (kind 0x2/0x100, `HwBinding::is_root_vsharp`), it is listed in
+    `Report::root_bounds` (`RootBound { user_sgpr, byte_offset }`).
+- **Emitter and interpreter.** Such an access reads 0, or is dropped, unless
+  `index*stride + offset + element bytes + byte_offset <= user word u+2`. The check is skipped
+  when that word is `u32::MAX`, and it holds whatever num_records and OOB_SELECT the shader
+  wrote. Typed accesses pass it as the helper's `act`, so out-of-bound lanes still get zeros
+  written. The root V# word 3 of aa2a is 0x11014fac, which is OOB_SELECT 1. For `offen`
+  accesses only `index < num_records` is checked, so clamping num_records alone would not have
+  bounded these reads.
+- `TRANSLATOR_ABI` 7 -> 8 (abi.rs "Root descriptor size", `VR2_ABI` in vkexec.c).
+  `EMITTER_REVISION` 11 -> 12.
+
+**Scope** (`examples/smem_pointer_report.rs`, corpus plus pso-dump). The aa2a pattern is the
+common case:
+
+| Stage | Bounded accesses | Programs (of total) |
+|---|---|---|
+| MS | 119,668 | 9,178 of 9,282 |
+| VS | 12,877 | 1,026 of 2,041 |
+| CS | 624 | 46 |
+| PS | 0 | — |
+
+All 20 accesses in aa2a are bounded (`stage_dump` prints `root_bound` lines). Only 3 buffer
+accesses in the corpus still use an unknown V#. They are in one CS, and the V# is loaded through
+an unclassified raw `s_load` pointer, which is a different class.
+
+**Tests.**
+- `tests/gpu_root_bound.rs`: an inline V# from a root VA at s4 (`s_bitset1 s9, 16`, `s2 = -1`,
+  OOB_SELECT 1) with `buffer_load_dword`, `tbuffer_load_format_x` and `s_buffer_load_dword`.
+  The root size is 64 bytes in a 128-byte buffer. Offsets 0 and 60 read the data; 64,
+  0x3f800000 and 0xfffffffc read 0 on the interpreter and on the GPU. With an unknown size, or
+  without the binding, offset 64 reads 0x210, which proves the test can tell the two cases
+  apart. spirv-val passes.
+- Unit test `inline_vsharp_from_root_va_words_is_root_bounded`: bitset, or, and, a one-branch
+  bitset and `s_add` base offsets are bounded. An address-bit bitset, no binding, and a 2-dword
+  root CBV are not.
+- The translated aa2a module passes `spirv-val --target-env vulkan1.3`.
+
+**Verification.**
+- `cargo fmt`, `clippy -D warnings`, and `cargo test --release --workspace` all pass.
+- `--include-ignored` under the run lock: 107 passed, 0 failed.
+- `shims/build.sh`: OK. `tests/win/run.sh`: 28/28 OK.
+
+**Run aa2a1** (cold cache for rev 12, 1200 s, `VISPOT_GPU_CRUMBS=1
+VISPOT_MESH_TRACE=aa2a2ee0d26579bf`).
+- The host now records a size for each aa2a root SRV (`bytes 0x60000 / 0xd0000 / 0xe0000`).
+- The 92-group aa2a dispatch that hung in peekaa completed.
+- The run passed the old hang window (frames 6,830-6,980) and reached **frame 9,534**.
+- It then stopped on a new hang: `FIRST IN FLIGHT #183544 compute id 07e8dcfdd420edb4 serial
+  443 (4586, 1, 1) RUNNING (all earlier work done)`. That is compute PSO #443 (wave64,
+  13 bindings, 315k SPIR-V words).
+- After 3.5 s vkd3d reported `VK_ERROR_DEVICE_LOST`, but the kernel logged **no Xid**, so
+  run.sh did not stop the title. The title's 30 s watchdog then fired (AV write 0 at
+  game+0x23cf683).
+- No `gpu loop diag` record was logged, so no dispatch loop of 07e8 reached 2^16 trips.
+- Pictures were not judged (cold cache).
+
+**Handoff (2026-12-01 ~20:15, branch t3/aa2a-bound).**
+- **Verified (aa2a fix, 0347f03).**
+  - `cargo fmt --check`, `clippy -D warnings`, and `cargo test --release --workspace` pass.
+  - `--include-ignored` under the run lock: 107/107, including the new
+    `tests/gpu_root_bound.rs`, which checks the interpreter, the GPU and spirv-val.
+  - `shims/build.sh`: OK. `tests/win/run.sh`: 28/28.
+  - Run aa2a1 (cold cache) passed the aa2a hang window and reached frame 9,534.
+  - Run aa2a2 (warm cache) also passed it: aa2a no longer hangs, and the pictures up to the
+    hang were normal (the report's Picture verdict is PASS).
+- **Unverified.**
+  - The vkd3d backend path (`VISPOT_GFX_BACKEND=1`) is not bounded. Its d == 2 word is still a
+    constant.
+  - Graphics root CBVs with an unknown backing keep a 64 KiB bound. Inline V#s through them
+    now inherit it; I found no case that reads past it.
+  - No warm-cache in-world picture comparison yet: both runs stopped at the next hang.
+- **Next hang: the 07e8dcfdd420edb4 / e24ef9a85ad032b4 compute family.**
+  - The two are sibling programs: same 19,904 B code size but different code, wave64, 64
+    threads, about 315k SPIR-V words.
+  - aa2a1 stalled on 07e8 (4586 groups, frame 9,534): `VK_ERROR_DEVICE_LOST` and **no Xid**.
+  - aa2a2 stalled on e24ef (458 groups, frame 6,857): **Xid 109** at 20:03:08. In that run 07e8
+    itself had completed earlier with 1143 groups.
+  - Neither run logged a `gpu loop diag` record, so no dispatch loop reached 2^16 trips. A long
+    loop is therefore unlikely, and an unmapped access through a descriptor is the lead.
+  - Dumps: `.cache/pso-dump/{07e8dcfdd420edb4,e24ef9a85ad032b4}-cs-{hw,id,code,bind}.bin`.
+    `examples/cs_dump` translates both.
+  - Analysis (07e8 / e24ef):
+    - 137 / 169 accesses use the s4 heap table, 12 / 10 the s5 raw table (title memory) and
+      42 / 41 the bindless heap s7 (`DynamicTable`).
+    - There are no raw SMEM/FLAT pointers and no unknown V#s (`smem_pointer_report`), so every
+      access is bounded by its descriptor's num_records.
+    - The loops are frustum/plane loops (`s_cmp_eq_i32 counter, <count read from s4-table
+      data>`) plus waterfall loops.
+  - `VISPOT_CS_PROBE=07e8dcfdd420edb4` (aa2a2, 1143-group dispatch):
+    - **Every s4 (root 0) heap-table slot is empty** (slots 327680..327865: `id 0`, V# all
+      zero), so 137 accesses read 0.
+    - The s5 raw table +0 and +0x80 are valid views (ids 142283, 9539).
+    - The s5 raw table +0xa0 holds the raw V# `0c7cfd00 00100000 0000001e 0002403c` (stride
+      16, 30 records, no view id; it went through `raw_vsharp`), read by s_buffer_load only.
+  - Run aa2a3 (dump e24ef, probe both) was stopped for the handoff before either program was
+    dispatched.
+  - **Suspects:**
+    1. A bindless (s7) heap V# whose buffer was freed or remapped (§12.8).
+    2. A raw-table V# that `raw_vsharp` translated but could not size (`avail == 0` leaves
+       num_records as is).
+    3. The empty s4 table itself: the title (or a skipped producer dispatch) never wrote those
+       slots, so the culling inputs are zeros. 1,514 "untranslated" events per run are
+       still skipped.
+- **Next 3 steps:**
+  1. Run with `VISPOT_CS_PROBE=07e8dcfdd420edb4,e24ef9a85ad032b4` and
+     `VISPOT_RAW_TABLE_TRACE=1` up to the hang. Log, for the bindless s7 slots and the raw-table
+     V#s of the hanging dispatch: base, size, `mem_backing_bytes`, and whether the view's
+     resource is still alive.
+  2. Find who writes heap slots 327680.. (CreateShaderResourceView / CopyDescriptors to that
+     range, or a GPU copy). If it is a skipped or untranslated producer, translate it.
+  3. Reproduce the faulting descriptor in a gpu_*.rs test and fix it in the host
+     (view/raw_vsharp sizing or translation) or in the translator, whichever is at fault.

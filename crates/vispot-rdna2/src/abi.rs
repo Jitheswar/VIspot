@@ -76,13 +76,29 @@
 //!   only dword loads use. Before ABI 7 the emitter read raw dwords for
 //!   format ops and hosts wrote typed views with stride 0: every lane read
 //!   element 0's dword (garbage loop counts: Xid 109, story-loading.md §12).
+//! * **Root descriptor size** (ABI 8): for a 4-SGPR root descriptor binding
+//!   (`VR2_BIND_ROOT_VSHARP`, kind `0x2` / `0x100`) set from a root VA, the
+//!   host writes the raw V# `{va lo, va hi & 0xffff, size, RAW_VSHARP_WORD3}`
+//!   where `size` is the byte size of the backend memory behind the VA
+//!   (unknown: `u32::MAX`, or 65536 for a graphics root CBV), in compute
+//!   and graphics alike. Buffer accesses
+//!   (`buffer_*`, `tbuffer_*`, `s_buffer_load*`) through a V# the shader
+//!   builds itself from that binding's address words (`{s(u) [+ c],
+//!   s(u+1) [| stride bits]}`, any num_records / OOB_SELECT it writes) read 0
+//!   / are dropped past `size` (`resources::RootBound`). Title mesh shader
+//!   aa2a2ee0d26579bf builds such a V# with num_records -1 and reads at
+//!   data-computed offsets; past the end of the root SRV's buffer the GPU
+//!   hit unmapped memory (Xid 109, story-loading.md §12.13); 9,178 of the
+//!   9,282 title mesh shaders, 1,026 VS and 46 CS build such V#s
+//!   (`examples/smem_pointer_report.rs`). Before ABI 8 graphics hosts wrote
+//!   65536 (CBV) / `u32::MAX` there.
 //! * **Address translation hook**: addresses read from title memory (not from
 //!   user SGPRs or V# words) would still be title VAs. None occur in the
 //!   FidelityFX corpus; the emitter rejects nothing on that basis, but the
 //!   contract reserves push-constant bytes 72..80 for a future
 //!   translation-table BDA (`va_map`, sorted `{title_va, size, device_addr}`).
 
-pub const TRANSLATOR_ABI: u32 = 7;
+pub const TRANSLATOR_ABI: u32 = 8;
 
 /// Device address `s_getpc_b64` reports for byte 0 of a program's code image
 /// (within the 48-bit V# base range, far from any real allocation). Loads

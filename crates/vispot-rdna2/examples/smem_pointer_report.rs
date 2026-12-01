@@ -14,6 +14,12 @@
 //! load counts, and the instructions that last wrote the address pair
 //! (pattern counts).
 //!
+//! Buffer accesses (`buffer_*`, `tbuffer_*`, `s_buffer_load*`): how many go
+//! through a V# built from a 4-SGPR root descriptor's address words (bounded
+//! by the root size, abi.rs ABI 8: mesh aa2a2ee0d26579bf, story-loading.md
+//! §12.14), and how many through a V# of unknown origin (raw base, the
+//! shader's own num_records), keyed by the writers of V# words 0/1.
+//!
 //! `SMEM_SHOW=<pattern>` / `FLAT_SHOW=<pattern>` prints the instructions before
 //! the first matching load of a program whose writer matches `<pattern>`.
 //! `PSO_DUMP_DIR=<path>` overrides `.cache/pso-dump`.
@@ -27,6 +33,7 @@ use vispot_rdna2::accc::Accc;
 use vispot_rdna2::dxbc::Container;
 use vispot_rdna2::fssm::Fssm;
 use vispot_rdna2::isa::{Encoding, Extra, FlatSeg, Instruction, Operand};
+use vispot_rdna2::resources::{Origin, Role};
 use vispot_rdna2::title;
 use vispot_rdna2::translator::{
     Frontend, GraphicsProgram, frontend_from_accc, graphics_frontend, title_compute_frontend,
@@ -49,6 +56,37 @@ struct Stage {
     /// Subset of raw SMEM/FLAT loads whose high half looks like 0/carry or
     /// whose addressing mode uses `saddr` (32-bit table-pointer suspects).
     suspects: BTreeMap<String, usize>,
+    /// Buffer accesses bounded by a root descriptor size (and programs).
+    root_bounded: usize,
+    with_root_bounded: usize,
+    /// Buffer accesses through a V# of unknown origin (and programs).
+    unknown_vsharp: usize,
+    with_unknown_vsharp: usize,
+    /// Writers of an unknown V#'s words 0 / 1.
+    vsharp_writers: BTreeMap<String, usize>,
+}
+
+impl Stage {
+    fn add(&mut self, o: Stage) {
+        self.with_raw_smem += o.with_raw_smem;
+        self.raw_smem += o.raw_smem;
+        self.with_raw_flat += o.with_raw_flat;
+        self.raw_flat += o.raw_flat;
+        self.root_bounded += o.root_bounded;
+        self.with_root_bounded += o.with_root_bounded;
+        self.unknown_vsharp += o.unknown_vsharp;
+        self.with_unknown_vsharp += o.with_unknown_vsharp;
+        for (dst, src) in [
+            (&mut self.smem_writers, o.smem_writers),
+            (&mut self.flat_writers, o.flat_writers),
+            (&mut self.suspects, o.suspects),
+            (&mut self.vsharp_writers, o.vsharp_writers),
+        ] {
+            for (k, v) in src {
+                *dst.entry(k).or_default() += v;
+            }
+        }
+    }
 }
 
 fn is_zero_hi(hi: &str) -> bool {
@@ -109,6 +147,39 @@ fn scan(fe: &Frontend, label: &str, s: &mut Stage) {
     let mut n_flat = 0;
     let mut shown_smem = false;
     let mut shown_flat = false;
+    let (mut n_root, mut n_unknown) = (0, 0);
+    for u in &fe.resources.uses {
+        let i = &fe.insts[u.inst];
+        let buffer = matches!(i.enc, Encoding::Mubuf | Encoding::Mtbuf)
+            || i.name.starts_with("s_buffer_load");
+        if !buffer || u.role != Role::Resource {
+            continue;
+        }
+        if fe.resources.root_bound(u.inst).is_some() {
+            n_root += 1;
+        } else if u.origin == Origin::Unknown {
+            n_unknown += 1;
+            let base = match i.enc {
+                Encoding::Smem => i.src.first(),
+                _ => i.src.get(i.src.len().wrapping_sub(2)),
+            };
+            if let Some(&Operand::Sreg { idx, .. }) = base {
+                let w = |r: u8| {
+                    writer_str(
+                        last_sreg_writer(&fe.insts[..u.inst], r),
+                        format!("user s{r}"),
+                    )
+                };
+                *s.vsharp_writers
+                    .entry(format!("{} | w1: {}", w(idx), w(idx + 1)))
+                    .or_default() += 1;
+            }
+        }
+    }
+    s.root_bounded += n_root;
+    s.with_root_bounded += (n_root > 0) as usize;
+    s.unknown_vsharp += n_unknown;
+    s.with_unknown_vsharp += (n_unknown > 0) as usize;
     for (k, i) in fe.insts.iter().enumerate() {
         if fetches.contains(&k) {
             continue;
@@ -205,9 +276,27 @@ fn scan(fe: &Frontend, label: &str, s: &mut Stage) {
 
 fn print_stage(name: &str, s: &Stage) {
     println!(
-        "{name}: {} programs ({} failed), SMEM raw {} ({} progs), FLAT raw {} ({} progs)",
-        s.programs, s.failed, s.raw_smem, s.with_raw_smem, s.raw_flat, s.with_raw_flat
+        "{name}: {} programs ({} failed), SMEM raw {} ({} progs), FLAT raw {} ({} progs), \
+         buffer V# root-bounded {} ({} progs), unknown V# {} ({} progs)",
+        s.programs,
+        s.failed,
+        s.raw_smem,
+        s.with_raw_smem,
+        s.raw_flat,
+        s.with_raw_flat,
+        s.root_bounded,
+        s.with_root_bounded,
+        s.unknown_vsharp,
+        s.with_unknown_vsharp
     );
+    if !s.vsharp_writers.is_empty() {
+        println!("  [unknown buffer V#: w0 | w1 writers]");
+        let mut w: Vec<_> = s.vsharp_writers.iter().collect();
+        w.sort_by(|a, b| b.1.cmp(a.1));
+        for (k, v) in w.iter().take(12) {
+            println!("    {v:6}  {k}");
+        }
+    }
     if !s.smem_writers.is_empty() {
         println!("  [SMEM]");
         let mut w: Vec<_> = s.smem_writers.iter().collect();
@@ -350,19 +439,7 @@ fn main() {
                         continue;
                     }
                     s.programs += 1;
-                    s.with_raw_smem += local.with_raw_smem;
-                    s.raw_smem += local.raw_smem;
-                    for (k, v) in local.smem_writers {
-                        *s.smem_writers.entry(k).or_default() += v;
-                    }
-                    s.with_raw_flat += local.with_raw_flat;
-                    s.raw_flat += local.raw_flat;
-                    for (k, v) in local.flat_writers {
-                        *s.flat_writers.entry(k).or_default() += v;
-                    }
-                    for (k, v) in local.suspects {
-                        *s.suspects.entry(k).or_default() += v;
-                    }
+                    s.add(local);
                 }
             });
         }

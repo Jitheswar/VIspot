@@ -33,6 +33,11 @@ pub enum Sv {
     Const(u32),
     /// Initial value of user SGPR `n`.
     User(u8),
+    /// Initial value of user SGPR `n` with only bits 16..31 changed: the
+    /// high word of a root VA given V# stride / swizzle bits
+    /// (`s_bitset1_b32 s1, 16`, `s_or_b32 s1, s1, 0x10000`). The address
+    /// bits (0..15) are still those of `n`.
+    UserHi(u8),
     /// Workgroup id component (from COMPUTE_PGM_RSRC2 TGID_*_EN).
     TgId(u8),
     /// `User(n) + offset` (low half of an address).
@@ -71,6 +76,8 @@ fn join(a: Sv, b: Sv) -> Sv {
     match (a, b) {
         _ if a == b => a,
         (Sv::Undef, x) | (x, Sv::Undef) => x,
+        // The same root-VA high word with and without stride bits.
+        (Sv::User(u) | Sv::UserHi(u), Sv::User(v) | Sv::UserHi(v)) if u == v => Sv::UserHi(u),
         // Descriptors fetched from the same table at different offsets (e.g.
         // a sampler chosen per branch): still that table, at a run-time slot.
         (Sv::Desc { user: u, .. } | Sv::DynDesc { user: u }, Sv::Desc { user: v, .. })
@@ -172,6 +179,23 @@ pub struct Report {
     pub fetches: Vec<DescFetch>,
     /// Constant-buffer byte offsets read per root-VA user SGPR.
     pub cb_reads: BTreeMap<u8, BTreeSet<i32>>,
+    /// Buffer accesses (instruction index) whose V# base is the address in
+    /// a 4-SGPR root descriptor binding (`abi.rs` ABI 8).
+    pub root_bounds: BTreeMap<usize, RootBound>,
+}
+
+/// A buffer access (`buffer_*`, `tbuffer_*`, `s_buffer_load*`) through a V#
+/// whose base words are `{User(u) [+ byte_offset], User(u + 1)}` (the high
+/// word possibly with stride bits) of a 4-SGPR root descriptor binding (kind
+/// `0x2` / `0x100`). The host writes the byte size of the memory behind that
+/// root VA into user SGPR `u + 2` (`abi.rs` ABI 8), and the access reads 0 /
+/// is dropped past `size - byte_offset`, whatever num_records and OOB_SELECT
+/// the shader itself wrote (aa2a2ee0d26579bf sets `s2 = -1`, OOB_SELECT 1,
+/// and reads at data-computed `offen` offsets: story-loading.md §12.13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootBound {
+    pub user_sgpr: u8,
+    pub byte_offset: u32,
 }
 
 impl Report {
@@ -234,6 +258,12 @@ impl Report {
             }
         }
         out
+    }
+
+    /// Bound of a buffer access through a V# the shader built from a 4-SGPR
+    /// root descriptor's address words (see [`RootBound`]).
+    pub fn root_bound(&self, inst: usize) -> Option<RootBound> {
+        self.root_bounds.get(&inst).copied()
     }
 
     pub fn resolved(&self) -> usize {
@@ -495,7 +525,12 @@ fn origin_of(vals: &[Sv]) -> (Origin, bool) {
         return (Origin::DynamicTable { user_sgpr: user }, false);
     }
     if vals.len() >= 2
-        && let Some((u, off)) = base_ptr(vals[0], vals[1])
+        && let Some((u, off)) = base_ptr(vals[0], vals[1]).or(match (vals[0], vals[1]) {
+            // V# word 1 = root VA high word plus stride / swizzle bits.
+            (Sv::User(u), Sv::UserHi(h)) if h == u + 1 => Some((u, 0)),
+            (Sv::Ptr { user, offset }, Sv::UserHi(h)) if h == user + 1 => Some((user, offset)),
+            _ => None,
+        })
     {
         return (
             Origin::RootVa {
@@ -760,6 +795,24 @@ fn transfer(
             };
             write(st, &i.dst[0], &vals);
         }
+        // Stride / swizzle bits set in (or cleared from) the high word of a
+        // root VA: still that root VA's address bits.
+        (Encoding::Sop1, "s_bitset1_b32" | "s_bitset0_b32")
+            if matches!(src(0), Sv::Const(b) if b & 31 >= 16)
+                && let Some((d, 1)) = i.dst.first().and_then(reg_range)
+                && let Sv::User(u) | Sv::UserHi(u) = st.s[d] =>
+        {
+            st.s[d] = Sv::UserHi(u);
+        }
+        (Encoding::Sop2, "s_or_b32" | "s_and_b32")
+            if let Some((u, c)) = match (src(0), src(1)) {
+                (Sv::User(u) | Sv::UserHi(u), Sv::Const(c))
+                | (Sv::Const(c), Sv::User(u) | Sv::UserHi(u)) => Some((u, c)),
+                _ => None,
+            } && c & 0xffff == if i.name == "s_or_b32" { 0 } else { 0xffff } =>
+        {
+            write(st, &i.dst[0], &[Sv::UserHi(u)]);
+        }
         (Encoding::Sop2, n)
             if matches!((src(0), src(1)), (Sv::Const(_), Sv::Const(_)))
                 && fold(n, 0, 0).is_some() =>
@@ -976,6 +1029,29 @@ pub fn analyze(accc: &Accc, insts: &[Instruction], cfg: &Cfg) -> Report {
                     let (origin, modified) = origin_of(&vals);
                     let binding = resolve_binding(accc, &origin, role);
                     let decl = binding.as_ref().and_then(|b| decl_for(accc, b));
+                    if role == Role::Resource
+                        && matches!(
+                            (i.enc, access),
+                            (Encoding::Mubuf | Encoding::Mtbuf, _) | (_, Access::ScalarLoad)
+                        )
+                        && let Origin::RootVa {
+                            user_sgpr,
+                            byte_offset,
+                        } = origin
+                        && byte_offset >= 0
+                        && accc
+                            .bindings
+                            .hw()
+                            .any(|b| b.user_sgpr == user_sgpr && b.is_root_vsharp())
+                    {
+                        report.root_bounds.insert(
+                            k,
+                            RootBound {
+                                user_sgpr,
+                                byte_offset: byte_offset as u32,
+                            },
+                        );
+                    }
                     report.uses.push(ResourceUse {
                         inst: k,
                         offset: i.offset,
@@ -1273,5 +1349,104 @@ mod tests {
             "64-bit root VA must not be treated as a table fetch: {:?}",
             r.fetches
         );
+    }
+
+    /// Analysis of `s_mov s8, s4 ; s_mov s9, s5 ; <hi> ; s_mov s10, -1 ;
+    /// s_mov s11, 0x11014fac ; s_buffer_load_dword s12, s[8:11], 0x10` with
+    /// the given root binding at `s4` (wave32 title compute layout).
+    fn root_bound_case(hi: &[u32], binding: Option<HwBinding>) -> Report {
+        let mut words = vec![0xbe88_0304, 0xbe89_0305];
+        words.extend_from_slice(hi);
+        words.extend_from_slice(&[
+            0xbe8a_03c1,
+            0xbe8b_03ff,
+            0x1101_4fac,
+            0xf420_0304,
+            0xfa00_0010,
+            0xbf81_0000,
+        ]);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let cs = crate::fssm::ComputeProgram {
+            record: 0,
+            code: &code,
+            wave32: true,
+            user_sgprs: 8,
+            rsrc2: 0x980 | 8 << 1,
+            threads: [32, 1, 1],
+            bindings: binding.into_iter().collect(),
+        };
+        crate::translator::title_compute_frontend(&cs)
+            .unwrap()
+            .resources
+            .clone()
+    }
+
+    const ROOT: HwBinding = HwBinding {
+        kind: 0x100,
+        table_dword_offset: 0,
+        register: 0,
+        dimension: 1,
+        dwords: 4,
+        user_sgpr: 4,
+        root_param: 3,
+    };
+
+    #[test]
+    fn inline_vsharp_from_root_va_words_is_root_bounded() {
+        let bounded = |r: &Report| {
+            let k = r
+                .uses
+                .iter()
+                .find(|u| u.op == "s_buffer_load_dword")
+                .unwrap()
+                .inst;
+            r.root_bound(k)
+        };
+        let at = |byte_offset| {
+            Some(RootBound {
+                user_sgpr: 4,
+                byte_offset,
+            })
+        };
+        // aa2a2ee0d26579bf form: stride bit set in the high word.
+        let r = root_bound_case(&[0xbe89_1d90], Some(ROOT)); // s_bitset1_b32 s9, 16
+        assert_eq!(bounded(&r), at(0));
+        assert!(matches!(
+            r.uses[0].origin,
+            Origin::RootVa {
+                user_sgpr: 4,
+                byte_offset: 0
+            }
+        ));
+        // Plain `{s4, s5}`, stride bits ORed in, or cleared.
+        assert_eq!(bounded(&root_bound_case(&[], Some(ROOT))), at(0));
+        assert_eq!(
+            bounded(&root_bound_case(&[0x8809_ff05, 0x0002_0000], Some(ROOT))), // s_or_b32 s9, s5, 0x20000
+            at(0)
+        );
+        assert_eq!(
+            bounded(&root_bound_case(&[0x8709_ff05, 0x0000_ffff], Some(ROOT))), // s_and_b32 s9, s5, 0xffff
+            at(0)
+        );
+        // Stride bit set on one path only: still the root VA's high word.
+        assert_eq!(
+            bounded(&root_bound_case(&[0xbf85_0001, 0xbe89_1d90], Some(ROOT))), // s_cbranch_scc1 1 ; s_bitset1_b32 s9, 16
+            at(0)
+        );
+        // Base advanced by a constant: bounded at that offset.
+        assert_eq!(
+            bounded(&root_bound_case(&[0x8008_9004, 0xbe89_1d90], Some(ROOT))), // s_add_u32 s8, s4, 16 ; s_bitset1_b32 s9, 16
+            at(16)
+        );
+        // An address bit changed: not the root VA any more.
+        assert_eq!(bounded(&root_bound_case(&[0xbe89_1d83], Some(ROOT))), None); // s_bitset1_b32 s9, 3
+        // No 4-SGPR root binding at s4 (none, or a 2-dword root CBV).
+        assert_eq!(bounded(&root_bound_case(&[0xbe89_1d90], None)), None);
+        let cbv = HwBinding {
+            kind: 0x102,
+            dwords: 2,
+            ..ROOT
+        };
+        assert_eq!(bounded(&root_bound_case(&[0xbe89_1d90], Some(cbv))), None);
     }
 }

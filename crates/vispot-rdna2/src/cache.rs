@@ -40,7 +40,10 @@ use std::path::{Path, PathBuf};
 /// toward zero (integer arithmetic), `v_cvt_pknorm_i16_f32` NaN -> 0, DPP
 /// bank_mask bank k = lanes 4k..4k+3 of a row.
 /// 11: integration of 9 + 10 (x109-title-va).
-pub const EMITTER_REVISION: u32 = 11;
+/// 12: buffer accesses through a V# the shader builds from a 4-SGPR root
+/// descriptor's address words are bounded by the root size in user SGPR
+/// `u + 2` (ABI 8; aa2a2ee0d26579bf, story-loading.md §12.14).
+pub const EMITTER_REVISION: u32 = 12;
 
 pub struct ShaderCache {
     dir: PathBuf,
