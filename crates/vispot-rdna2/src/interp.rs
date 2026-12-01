@@ -1214,9 +1214,9 @@ impl Ctx<'_> {
             let lo = w.s[base as usize];
             if self.sampler_fetch.contains(&k) {
                 // Sampler window (compute ABI 4): the 32-bit table pointer is
-                // a byte offset into the sampler-heap mirror. `spirv.rs` adds
-                // it to the immediate offset in 32 bits, so mirror that.
-                let rel = lo.wrapping_add(off) as u64;
+                // a byte offset into the sampler-heap mirror, bounded in 64-bit
+                // arithmetic to match `spirv.rs` so 32-bit wrap reads 0.
+                let rel = lo as u64 + off as u64;
                 let limit = self.d.sampler_bytes as u64;
                 for d in 0..count as u64 {
                     let at = rel + 4 * d;

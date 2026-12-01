@@ -1031,3 +1031,642 @@ fn sampler_address_modes_on_the_cpu() {
         ));
     }
 }
+
+/// Immediate S# built with `s_bfm_b64 s[24:25], 2, 54` + `s_mov_b64 s[26:27],
+/// 0x14500000` (WRAP + linear), sampling a 2x1 red/green image at u = 1.25.
+const BFM_B64_PROG: [u32; 18] = [
+    0xbe96_0304,
+    0xbe97_0380,
+    0xf40c_030b,
+    0xfa00_0000,
+    0x9298_b682,
+    0xbe9a_04ff,
+    0x1450_0000,
+    0x7e02_02ff,
+    0x3fa0_0000,
+    0x7e04_02f0,
+    0xbf8c_c07f,
+    0xf09c_0f08,
+    0x00c3_0401,
+    0x7e06_0280,
+    0xbf8c_3f70,
+    0xdc78_8000,
+    0x0002_0403,
+    0xbf81_0000,
+];
+
+/// Sampler-heap pointer `s11` XOR-swapped with `s0` (32-bit, interleaved),
+/// then the fetched S# `s[24:27]` XOR-swapped into `s[28:31]` (64-bit).
+const XOR_SWAP_PROG: [u32; 30] = [
+    0xbe96_0304,
+    0xbe97_0380,
+    0xf40c_030b,
+    0xfa00_0000,
+    0xbe94_030b,
+    0x8914_0014,
+    0xbe95_0380,
+    0x8900_0014,
+    0x8914_0014,
+    0xbe9e_0300,
+    0xbe9f_0380,
+    0xf408_060f,
+    0xfa00_0020,
+    0x899c_181c,
+    0x8998_181c,
+    0x899c_181c,
+    0x899e_1a1e,
+    0x899a_1a1e,
+    0x899e_1a1e,
+    0x7e02_02ff,
+    0x3f19_999a,
+    0x7e04_02f0,
+    0xbf8c_c07f,
+    0xf09c_0f08,
+    0x00e3_0401,
+    0x7e06_0280,
+    0xbf8c_3f70,
+    0xdc78_8000,
+    0x0002_0403,
+    0xbf81_0000,
+];
+
+fn vk_address_mode(m: u8) -> vk::SamplerAddressMode {
+    match m {
+        0 => vk::SamplerAddressMode::REPEAT,
+        1 => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        3 => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
+        _ => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+    }
+}
+
+fn check_spirv_val(words: &[u32]) {
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let Ok(mut child) = std::process::Command::new("spirv-val")
+        .arg("--target-env")
+        .arg("vulkan1.3")
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return;
+    };
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(&bytes).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "spirv-val failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn run_custom_gpu(
+    g: &Gpu,
+    words: &[u32],
+    static_smp: Option<abi::SamplerDesc>,
+    heap_samplers: &[abi::SamplerDesc],
+    dispatches: &[(u32, u32)], // (s0, s11)
+) -> Vec<[f32; 4]> {
+    unsafe {
+        let d = &g.dev;
+        let cp = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(g.qfam),
+                None,
+            )
+            .unwrap();
+        let cb = d
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cp)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .unwrap()[0];
+        d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())
+            .unwrap();
+        let (img, imem, view, sb, smem) = {
+            let fmt = vk::Format::R8G8B8A8_UNORM;
+            let im = d
+                .create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(fmt)
+                        .extent(vk::Extent3D {
+                            width: 2,
+                            height: 1,
+                            depth: 1,
+                        })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED),
+                    None,
+                )
+                .unwrap();
+            let req = d.get_image_memory_requirements(im);
+            let imem = d
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(
+                            g.mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+                        ),
+                    None,
+                )
+                .unwrap();
+            d.bind_image_memory(im, imem, 0).unwrap();
+            let (sb, sbm, _, sp) = g.buffer(8, vk::BufferUsageFlags::TRANSFER_SRC);
+            std::ptr::copy_nonoverlapping([255u8, 0, 0, 255, 0, 255, 0, 255].as_ptr(), sp, 8);
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1);
+            let bar = |old, new, src, dst| {
+                vk::ImageMemoryBarrier::default()
+                    .image(im)
+                    .subresource_range(range)
+                    .old_layout(old)
+                    .new_layout(new)
+                    .src_access_mask(src)
+                    .dst_access_mask(dst)
+            };
+            d.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[bar(
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::TRANSFER_WRITE,
+                )],
+            );
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: 2,
+                    height: 1,
+                    depth: 1,
+                });
+            d.cmd_copy_buffer_to_image(
+                cb,
+                sb,
+                im,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+            d.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[bar(
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                )],
+            );
+            let view = d
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(im)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(fmt)
+                        .subresource_range(range),
+                    None,
+                )
+                .unwrap();
+            (im, imem, view, sb, sbm)
+        };
+        let mk_smp = |s: abi::SamplerDesc| {
+            let f = |lin: bool| {
+                if lin {
+                    vk::Filter::LINEAR
+                } else {
+                    vk::Filter::NEAREST
+                }
+            };
+            d.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(f(s.mag_linear))
+                    .min_filter(f(s.min_linear))
+                    .address_mode_u(vk_address_mode(s.address[0]))
+                    .address_mode_v(vk_address_mode(s.address[1]))
+                    .address_mode_w(vk_address_mode(s.address[2])),
+                None,
+            )
+            .unwrap()
+        };
+        let default_s = abi::SamplerDesc {
+            words: [0; 4],
+            address: [2, 2, 2],
+            mag_linear: false,
+            min_linear: false,
+            mip: 0,
+            force_unnormalized: false,
+        };
+        let vk_static = mk_smp(static_smp.unwrap_or(default_s));
+        let vk_heap: Vec<vk::Sampler> = if heap_samplers.is_empty() {
+            vec![mk_smp(default_s)]
+        } else {
+            heap_samplers.iter().copied().map(mk_smp).collect()
+        };
+        let n = 16;
+        let b0: Vec<vk::DescriptorSetLayoutBinding> = [
+            (abi::BINDING_SAMPLED, vk::DescriptorType::SAMPLED_IMAGE),
+            (abi::BINDING_STORAGE, vk::DescriptorType::STORAGE_IMAGE),
+            (abi::BINDING_STORAGE_U32, vk::DescriptorType::STORAGE_IMAGE),
+        ]
+        .iter()
+        .map(|&(b, t)| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(b)
+                .descriptor_type(t)
+                .descriptor_count(n)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        })
+        .collect();
+        let flags0 = [vk::DescriptorBindingFlags::PARTIALLY_BOUND; 3];
+        let mut bf0 =
+            vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags0);
+        let b1 = [vk::DescriptorSetLayoutBinding::default()
+            .binding(abi::COMPUTE_SAMPLER_BINDING)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let b2 = [vk::DescriptorSetLayoutBinding::default()
+            .binding(abi::COMPUTE_SAMPLER_HEAP_BINDING)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .descriptor_count(abi::SAMPLER_HEAP_SLOTS)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let flags2 = [vk::DescriptorBindingFlags::PARTIALLY_BOUND];
+        let mut bf2 =
+            vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags2);
+        let dsl0 = d
+            .create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default()
+                    .bindings(&b0)
+                    .push_next(&mut bf0),
+                None,
+            )
+            .unwrap();
+        let dsl1 = d
+            .create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&b1),
+                None,
+            )
+            .unwrap();
+        let dsl2 = d
+            .create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default()
+                    .bindings(&b2)
+                    .push_next(&mut bf2),
+                None,
+            )
+            .unwrap();
+        let sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: n,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_IMAGE,
+                descriptor_count: 2 * n,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLER,
+                descriptor_count: 1 + abi::SAMPLER_HEAP_SLOTS,
+            },
+        ];
+        let pool = d
+            .create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(3)
+                    .pool_sizes(&sizes),
+                None,
+            )
+            .unwrap();
+        let sets = d
+            .allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&[dsl0, dsl1, dsl2]),
+            )
+            .unwrap();
+        let ii = [vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let s1 = [vk::DescriptorImageInfo::default().sampler(vk_static)];
+        let heap_ii: Vec<vk::DescriptorImageInfo> = vk_heap
+            .iter()
+            .map(|&s| vk::DescriptorImageInfo::default().sampler(s))
+            .collect();
+        d.update_descriptor_sets(
+            &[
+                vk::WriteDescriptorSet::default()
+                    .dst_set(sets[0])
+                    .dst_binding(abi::BINDING_SAMPLED)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&ii),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(sets[1])
+                    .dst_binding(abi::COMPUTE_SAMPLER_BINDING)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&s1),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(sets[2])
+                    .dst_binding(abi::COMPUTE_SAMPLER_HEAP_BINDING)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&heap_ii),
+            ],
+            &[],
+        );
+        let (tb, tbm, ta, _) = g.buffer(abi::SLOT_BYTES as usize, vk::BufferUsageFlags::empty());
+        let sslots = vk_heap.len() as u32;
+        let sbytes = sslots * abi::SAMPLER_SLOT_BYTES;
+        let (wb, wbm, wa, wp) = g.buffer(sbytes as usize, vk::BufferUsageFlags::empty());
+        for k in 0..sslots {
+            std::ptr::copy_nonoverlapping(
+                k.to_le_bytes().as_ptr(),
+                wp.add((k * abi::SAMPLER_SLOT_BYTES) as usize),
+                4,
+            );
+        }
+        let outs: Vec<_> = dispatches
+            .iter()
+            .map(|_| g.buffer(16, vk::BufferUsageFlags::empty()))
+            .collect();
+        let sm = d
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
+            .unwrap();
+        let pcr = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(abi::PC_SIZE)];
+        let layout = d
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&[dsl0, dsl1, dsl2])
+                    .push_constant_ranges(&pcr),
+                None,
+            )
+            .unwrap();
+        let mut rss = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(32);
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(sm)
+            .name(c"main")
+            .push_next(&mut rss);
+        let pipe = d
+            .create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::ComputePipelineCreateInfo::default()
+                    .stage(stage)
+                    .layout(layout)],
+                None,
+            )
+            .map_err(|e| e.1)
+            .unwrap()[0];
+        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+        d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &sets, &[]);
+        for (&(s0, s11), out) in dispatches.iter().zip(&outs) {
+            let mut pc = vec![0u8; abi::PC_SIZE as usize];
+            let mut put =
+                |at: u32, b: &[u8]| pc[at as usize..at as usize + b.len()].copy_from_slice(b);
+            put(0, &s0.to_le_bytes());
+            put(8, &out.2.to_le_bytes());
+            put(16, &0u32.to_le_bytes());
+            put(44, &s11.to_le_bytes());
+            put(abi::PC_TABLE_WINDOW, &ta.to_le_bytes());
+            put(abi::PC_SAMPLER_WINDOW, &wa.to_le_bytes());
+            put(abi::PC_SAMPLER_BYTES, &sbytes.to_le_bytes());
+            put(abi::PC_TABLE_BYTES, &abi::SLOT_BYTES.to_le_bytes());
+            d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+            d.cmd_dispatch(cb, 1, 1, 1);
+        }
+        let mb = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ);
+        d.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[mb],
+            &[],
+            &[],
+        );
+        d.end_command_buffer(cb).unwrap();
+        d.queue_submit(
+            g.queue,
+            &[vk::SubmitInfo::default().command_buffers(&[cb])],
+            vk::Fence::null(),
+        )
+        .unwrap();
+        d.queue_wait_idle(g.queue).unwrap();
+        let results: Vec<[f32; 4]> = outs
+            .iter()
+            .map(|o| {
+                let mut f = [0f32; 4];
+                std::ptr::copy_nonoverlapping(o.3, f.as_mut_ptr() as *mut u8, 16);
+                f
+            })
+            .collect();
+        d.destroy_pipeline(pipe, None);
+        d.destroy_pipeline_layout(layout, None);
+        d.destroy_shader_module(sm, None);
+        d.destroy_descriptor_pool(pool, None);
+        for l in [dsl0, dsl1, dsl2] {
+            d.destroy_descriptor_set_layout(l, None);
+        }
+        d.destroy_sampler(vk_static, None);
+        for s in vk_heap {
+            d.destroy_sampler(s, None);
+        }
+        d.destroy_image_view(view, None);
+        d.destroy_image(img, None);
+        d.free_memory(imem, None);
+        for (b, m) in [(sb, smem), (tb, tbm), (wb, wbm)] {
+            d.destroy_buffer(b, None);
+            d.free_memory(m, None);
+        }
+        for o in outs {
+            d.destroy_buffer(o.0, None);
+            d.free_memory(o.1, None);
+        }
+        d.destroy_command_pool(cp, None);
+        results
+    }
+}
+
+/// Immediate S# built with `s_bfm_b64` + `s_mov_b64` (WRAP + linear) translates,
+/// passes `spirv-val`, and matches between CPU `interp.rs` and Vulkan GPU.
+#[test]
+fn bfm_b64_immediate_sampler_matches_cpu_and_gpu() {
+    let code: Vec<u8> = BFM_B64_PROG.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let cs = ComputeProgram {
+        record: 0,
+        code: &code,
+        wave32: true,
+        user_sgprs: 12,
+        rsrc2: 0x998,
+        threads: [32, 1, 1],
+        bindings: vec![],
+    };
+    let fe = title_compute_frontend(&cs).unwrap();
+    let m = emit(&fe, EmitOptions::default()).unwrap();
+    check_spirv_val(&m.words);
+    assert_eq!(m.samplers.len(), 1);
+    assert_eq!(m.samplers[0].address, [0, 0, 0]);
+    assert!(m.samplers[0].mag_linear && m.samplers[0].min_linear);
+
+    let out = 0x10_0000_0000u64;
+    let mut mem = interp::Memory::default();
+    mem.regions.push((out, vec![0u8; 16]));
+    mem.regions
+        .push((0x7f_0000_0000, vec![0u8; abi::SLOT_BYTES as usize]));
+    let mut user = [0u32; 16];
+    user[2] = out as u32;
+    user[3] = (out >> 32) as u32;
+    let d = interp::Dispatch {
+        user_sgprs: user,
+        table_window: 0x7f_0000_0000,
+        table_bytes: abi::SLOT_BYTES,
+        sampler_window: 0,
+        sampler_bytes: 0,
+        sampler_heap: vec![],
+        groups: [1, 1, 1],
+        budget: 100_000,
+        ftz32: false,
+    };
+    let mut imgs = interp::Images::default();
+    imgs.by_slot.insert(
+        0,
+        interp::Image {
+            width: 2,
+            height: 1,
+            float: vec![[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]],
+            uint: vec![],
+        },
+    );
+    interp::run(&fe, &mut mem, &mut imgs, &d).unwrap();
+    let b = &mem.regions[0].1;
+    let cpu: [f32; 4] =
+        std::array::from_fn(|k| f32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap()));
+    let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.02);
+    assert!(
+        near(cpu, [1.0, 0.0, 0.0, 1.0]),
+        "CPU WRAP at u=1.25 must give texel 0 (red), got {cpu:?}"
+    );
+    let Some(g) = Gpu::new() else {
+        eprintln!("SKIP: no Vulkan 1.3 device");
+        return;
+    };
+    let gpu = run_custom_gpu(&g, &m.words, Some(m.samplers[0]), &[], &[(0, 0)])[0];
+    assert!(near(gpu, cpu), "GPU {gpu:?} != CPU {cpu:?}");
+}
+
+/// XOR-swapped sampler-heap pointer (`s_xor_b32`) and 64-bit XOR-swapped S#
+/// (`s_xor_b64`) translate, pass `spirv-val`, and agree between CPU `interp.rs`
+/// and Vulkan GPU for both in-window and 32-bit-wrapping out-of-window bases.
+#[test]
+fn xor_swapped_sampler_heap_matches_cpu_and_gpu() {
+    let code: Vec<u8> = XOR_SWAP_PROG.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let cs = ComputeProgram {
+        record: 0,
+        code: &code,
+        wave32: true,
+        user_sgprs: 12,
+        rsrc2: 0x998,
+        threads: [32, 1, 1],
+        bindings: vec![],
+    };
+    let fe = title_compute_frontend(&cs).unwrap();
+    let m = emit(&fe, EmitOptions::default()).unwrap();
+    check_spirv_val(&m.words);
+
+    let pt = abi::SamplerDesc {
+        words: [0; 4],
+        address: [2, 2, 2],
+        mag_linear: false,
+        min_linear: false,
+        mip: 0,
+        force_unnormalized: false,
+    };
+    let lin = abi::SamplerDesc {
+        mag_linear: true,
+        min_linear: true,
+        ..pt
+    };
+    // Heap: slot 0 = point (OOB default), slot 1 = point, slot 2 = linear.
+    let heap = vec![pt, pt, lin];
+    let mut window = vec![0u8; 3 * abi::SAMPLER_SLOT_BYTES as usize];
+    for k in 0..3u32 {
+        let at = (k * abi::SAMPLER_SLOT_BYTES) as usize;
+        window[at..at + 4].copy_from_slice(&k.to_le_bytes());
+    }
+    let cases = [(0u32, 0u32), (0u32, 0xffff_fff0u32)];
+    let run_cpu = |s0: u32, s11: u32| -> [f32; 4] {
+        let out = 0x10_0000_0000u64;
+        let mut mem = interp::Memory::default();
+        mem.regions.push((out, vec![0u8; 16]));
+        mem.regions
+            .push((0x7f_0000_0000, vec![0u8; abi::SLOT_BYTES as usize]));
+        mem.regions.push((0x7f_0001_0000, window.clone()));
+        let mut user = [0u32; 16];
+        user[0] = s0;
+        user[2] = out as u32;
+        user[3] = (out >> 32) as u32;
+        user[11] = s11;
+        let d = interp::Dispatch {
+            user_sgprs: user,
+            table_window: 0x7f_0000_0000,
+            table_bytes: abi::SLOT_BYTES,
+            sampler_window: 0x7f_0001_0000,
+            sampler_bytes: 3 * abi::SAMPLER_SLOT_BYTES,
+            sampler_heap: heap.clone(),
+            groups: [1, 1, 1],
+            budget: 100_000,
+            ftz32: false,
+        };
+        let mut imgs = interp::Images::default();
+        imgs.by_slot.insert(
+            0,
+            interp::Image {
+                width: 2,
+                height: 1,
+                float: vec![[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]],
+                uint: vec![],
+            },
+        );
+        interp::run(&fe, &mut mem, &mut imgs, &d).unwrap();
+        let b = &mem.regions[0].1;
+        std::array::from_fn(|k| f32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap()))
+    };
+    let cpu: Vec<[f32; 4]> = cases.iter().map(|&(s0, s11)| run_cpu(s0, s11)).collect();
+    let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.02);
+    // In-window s11=0 + 0x20 -> slot 2 (linear) at u=0.6 -> 0.3 / 0.7.
+    assert!(near(cpu[0], [0.3, 0.7, 0.0, 1.0]), "cpu[0] = {:?}", cpu[0]);
+    // 32-bit wrap s11=0xffff_fff0 + 0x20 -> past window in 64-bit -> slot 0 (point) -> green.
+    assert!(near(cpu[1], [0.0, 1.0, 0.0, 1.0]), "cpu[1] = {:?}", cpu[1]);
+    let Some(g) = Gpu::new() else {
+        eprintln!("SKIP: no Vulkan 1.3 device");
+        return;
+    };
+    let gpu = run_custom_gpu(&g, &m.words, None, &heap, &cases);
+    for (idx, (&gv, &cv)) in gpu.iter().zip(&cpu).enumerate() {
+        assert!(near(gv, cv), "case {idx}: GPU {gv:?} != CPU {cv:?}");
+    }
+}

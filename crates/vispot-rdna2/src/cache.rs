@@ -32,7 +32,10 @@ use std::path::{Path, PathBuf};
 /// 8: a table pointer advanced by a run-time value with the carry in the high
 /// half (`s_add_u32 lo, s_heap, s_idx` / `s_add_u32 hi, 0, src_scc`) is a
 /// bounded table-window fetch, not a raw device address.
-pub const EMITTER_REVISION: u32 = 8;
+/// 9: 64-bit constant folding (`s_bfm_b64`, bitwise/shifts), algebraic
+/// XOR-swap tracking (`s_xor_b32`/`s_xor_b64`), VGPR spill-lane joins, and
+/// 64-bit sampler-window bounds.
+pub const EMITTER_REVISION: u32 = 9;
 
 pub struct ShaderCache {
     dir: PathBuf,

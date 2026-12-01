@@ -241,34 +241,96 @@ impl Report {
 
 const NREG: usize = 108; // s0..s105 + vcc_lo/vcc_hi (used as scalar temporaries)
 
+/// Static identity of the value currently held in a scalar register or VGPR
+/// spill lane. Used by [`XorPair`] to cancel `a ^ b ^ b == a` during LLVM's
+/// 3-instruction temp-free SGPR swap (`a ^= b; b ^= a; a ^= b`), even when
+/// one of the swapped values is `Sv::Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DefId {
+    None,
+    Entry(u8),
+    Inst(u32, u8),
+    Join(u32, u8),
+    LaneJoin(u32, u8, u8),
+}
+
+/// An intra-block XOR of two exact scalar values (`a ^ b`). Cleared before
+/// every CFG edge so stale identities never cancel across loop iterations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct XorPair {
+    a: (Sv, DefId),
+    b: (Sv, DefId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Slot {
+    val: Sv,
+    id: DefId,
+    xor: Option<XorPair>,
+}
+
+impl Slot {
+    const UNKNOWN: Slot = Slot {
+        val: Sv::Unknown,
+        id: DefId::None,
+        xor: None,
+    };
+
+    fn fresh(val: Sv, id: DefId) -> Slot {
+        Slot { val, id, xor: None }
+    }
+}
+
 /// Abstract machine state: SGPR provenance plus SGPR values spilled into
 /// VGPR lanes with `v_writelane_b32` (restored by `v_readlane_b32`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct State {
-    s: [Sv; NREG],
-    lanes: BTreeMap<(u8, u8), Sv>,
-}
-
-impl std::ops::Index<usize> for State {
-    type Output = Sv;
-    fn index(&self, i: usize) -> &Sv {
-        &self.s[i]
-    }
+    s: [Slot; NREG],
+    lanes: BTreeMap<(u8, u8), Slot>,
 }
 
 impl State {
-    fn get(&self, i: usize) -> Option<&Sv> {
-        self.s.get(i)
+    fn get(&self, i: usize) -> Option<Sv> {
+        self.s.get(i).map(|s| s.val)
     }
 
-    fn join(&self, o: &State) -> State {
+    fn clear_xors(&mut self) {
+        for s in &mut self.s {
+            s.xor = None;
+        }
+        for s in self.lanes.values_mut() {
+            s.xor = None;
+        }
+    }
+
+    fn join(&self, o: &State, block: usize) -> State {
         State {
-            s: core::array::from_fn(|r| join(self.s[r], o.s[r])),
+            s: core::array::from_fn(|r| {
+                let (a, b) = (self.s[r], o.s[r]);
+                Slot {
+                    val: join(a.val, b.val),
+                    id: if a.id == b.id {
+                        a.id
+                    } else {
+                        DefId::Join(block as u32, r as u8)
+                    },
+                    xor: None,
+                }
+            }),
             lanes: self
                 .lanes
                 .iter()
-                .filter(|(k, v)| o.lanes.get(k) == Some(v))
-                .map(|(k, v)| (*k, *v))
+                .filter_map(|(&(v, l), &a)| {
+                    let b = *o.lanes.get(&(v, l))?;
+                    let val = join(a.val, b.val);
+                    let id = if a.id == b.id {
+                        a.id
+                    } else {
+                        DefId::LaneJoin(block as u32, v, l)
+                    };
+                    (val != Sv::Unknown || a.id == b.id)
+                        .then_some(((v, l), Slot { val, id, xor: None }))
+                })
                 .collect(),
         }
     }
@@ -281,10 +343,39 @@ fn fold(name: &str, a: u32, b: u32) -> Option<u32> {
         "s_or_b32" => a | b,
         "s_xor_b32" => a ^ b,
         "s_andn2_b32" => a & !b,
+        "s_orn2_b32" => a | !b,
+        "s_nand_b32" => !(a & b),
+        "s_nor_b32" => !(a | b),
+        "s_xnor_b32" => !(a ^ b),
         "s_lshl_b32" => a.wrapping_shl(b & 31),
         "s_lshr_b32" => a.wrapping_shr(b & 31),
+        "s_ashr_i32" => ((a as i32).wrapping_shr(b & 31)) as u32,
         "s_mul_i32" => a.wrapping_mul(b),
         "s_bfm_b32" => (((1u64 << (a & 31)) - 1) as u32).wrapping_shl(b & 31),
+        "s_lshl1_add_u32" => a.wrapping_shl(1).wrapping_add(b),
+        "s_lshl2_add_u32" => a.wrapping_shl(2).wrapping_add(b),
+        "s_lshl3_add_u32" => a.wrapping_shl(3).wrapping_add(b),
+        "s_lshl4_add_u32" => a.wrapping_shl(4).wrapping_add(b),
+        "s_pack_ll_b32_b16" => (a & 0xffff) | (b << 16),
+        "s_pack_lh_b32_b16" => (a & 0xffff) | (b & 0xffff_0000),
+        "s_pack_hh_b32_b16" => (a >> 16) | (b & 0xffff_0000),
+        _ => return None,
+    })
+}
+
+/// Folds 64-bit bitwise/shift scalar ops on constants.
+fn fold64(name: &str, a: u64, b: u64) -> Option<u64> {
+    Some(match name {
+        "s_and_b64" => a & b,
+        "s_or_b64" => a | b,
+        "s_xor_b64" => a ^ b,
+        "s_andn2_b64" => a & !b,
+        "s_orn2_b64" => a | !b,
+        "s_nand_b64" => !(a & b),
+        "s_nor_b64" => !(a | b),
+        "s_xnor_b64" => !(a ^ b),
+        "s_lshl_b64" => a.wrapping_shl((b & 63) as u32),
+        "s_lshr_b64" => a.wrapping_shr((b & 63) as u32),
         _ => return None,
     })
 }
@@ -300,40 +391,149 @@ fn reg_range(o: &Operand) -> Option<(usize, usize)> {
 
 fn read(st: &State, o: &Operand) -> Sv {
     match *o {
-        Operand::Sreg { idx, .. } if (idx as usize) < NREG => st.s[idx as usize],
+        Operand::Sreg { idx, .. } if (idx as usize) < NREG => st.s[idx as usize].val,
         _ => o.const_u32().map_or(Sv::Unknown, Sv::Const),
+    }
+}
+
+fn read_slot(st: &State, o: &Operand) -> Slot {
+    match *o {
+        Operand::Sreg { idx, .. } if (idx as usize) < NREG => st.s[idx as usize],
+        _ => Slot::fresh(o.const_u32().map_or(Sv::Unknown, Sv::Const), DefId::None),
+    }
+}
+
+/// Constant 64-bit widening matching `spirv.rs` / `interp.rs` `cval`:
+/// inline integers sign-extend to 64 bits; float/literal constants zero-extend.
+fn const_u64_words(o: &Operand) -> Option<[u32; 2]> {
+    match *o {
+        Operand::Int(v) => {
+            let x = v as i64 as u64;
+            Some([x as u32, (x >> 32) as u32])
+        }
+        Operand::Float(f) => Some([f.f32_bits(), 0]),
+        Operand::Literal(v) => Some([v, 0]),
+        _ => None,
+    }
+}
+
+fn read_slots_2(st: &State, o: &Operand) -> [Slot; 2] {
+    match reg_range(o) {
+        Some((b, _)) => [
+            st.s.get(b).copied().unwrap_or(Slot::UNKNOWN),
+            st.s.get(b + 1).copied().unwrap_or(Slot::UNKNOWN),
+        ],
+        None => match const_u64_words(o) {
+            Some([lo, hi]) => [
+                Slot::fresh(Sv::Const(lo), DefId::None),
+                Slot::fresh(Sv::Const(hi), DefId::None),
+            ],
+            None => [Slot::UNKNOWN, Slot::UNKNOWN],
+        },
     }
 }
 
 fn read_n(st: &State, o: &Operand, n: usize) -> Vec<Sv> {
     match reg_range(o) {
         Some((b, _)) => (0..n)
-            .map(|k| st.get(b + k).copied().unwrap_or(Sv::Unknown))
+            .map(|k| st.get(b + k).unwrap_or(Sv::Unknown))
             .collect(),
         None => vec![read(st, o); n],
     }
 }
 
-fn write(st: &mut State, o: &Operand, vals: &[Sv]) {
+fn write_slots(st: &mut State, o: &Operand, vals: &[Slot], inst: usize) {
     if let Some((b, c)) = reg_range(o) {
-        for k in 0..c {
-            if b + k < NREG {
-                st.s[b + k] = vals.get(k).copied().unwrap_or(Sv::Unknown);
+        for d in 0..c {
+            if b + d < NREG {
+                st.s[b + d] = vals
+                    .get(d)
+                    .copied()
+                    .unwrap_or_else(|| Slot::fresh(Sv::Unknown, DefId::Inst(inst as u32, d as u8)));
             }
         }
     }
 }
 
-fn clobber(st: &mut State, o: &Operand) {
+fn write(st: &mut State, o: &Operand, vals: &[Sv], inst: usize) {
     if let Some((b, c)) = reg_range(o) {
-        for v in st.s.iter_mut().take((b + c).min(NREG)).skip(b) {
-            *v = Sv::Unknown;
+        for d in 0..c {
+            if b + d < NREG {
+                st.s[b + d] = Slot::fresh(
+                    vals.get(d).copied().unwrap_or(Sv::Unknown),
+                    DefId::Inst(inst as u32, d as u8),
+                );
+            }
+        }
+    }
+}
+
+fn clobber(st: &mut State, o: &Operand, inst: usize) {
+    if let Some((b, c)) = reg_range(o) {
+        for d in 0..c {
+            if b + d < NREG {
+                st.s[b + d] = Slot::fresh(Sv::Unknown, DefId::Inst(inst as u32, d as u8));
+            }
         }
     }
     if let Operand::Vreg { idx, count } = *o {
         st.lanes
             .retain(|&(v, _), _| v < idx || v >= idx.saturating_add(count));
     }
+}
+
+/// Evaluates `lhs ^ rhs` for one 32-bit scalar word: folds constants, handles
+/// identity (`x ^ 0 = x`) and self-cancel (`x ^ x = 0`), and tracks/cancels
+/// intra-block XOR-swaps (`a ^= b; b ^= a; a ^= b`).
+fn xor_slot(lhs: Slot, rhs: Slot, def: DefId) -> Slot {
+    if let (Sv::Const(a), Sv::Const(b)) = (lhs.val, rhs.val) {
+        return Slot::fresh(Sv::Const(a ^ b), def);
+    }
+    if lhs.val == Sv::Const(0) {
+        return rhs;
+    }
+    if rhs.val == Sv::Const(0) {
+        return lhs;
+    }
+    if lhs.id != DefId::None && lhs.id == rhs.id {
+        return Slot::fresh(Sv::Const(0), def);
+    }
+    if let Some(xp) = lhs.xor
+        && rhs.id != DefId::None
+    {
+        if xp.a.1 == rhs.id {
+            return Slot::fresh(xp.b.0, xp.b.1);
+        }
+        if xp.b.1 == rhs.id {
+            return Slot::fresh(xp.a.0, xp.a.1);
+        }
+    }
+    if let Some(xp) = rhs.xor
+        && lhs.id != DefId::None
+    {
+        if xp.a.1 == lhs.id {
+            return Slot::fresh(xp.b.0, xp.b.1);
+        }
+        if xp.b.1 == lhs.id {
+            return Slot::fresh(xp.a.0, xp.a.1);
+        }
+    }
+    if lhs.id != DefId::None
+        && rhs.id != DefId::None
+        && lhs.xor.is_none()
+        && rhs.xor.is_none()
+        && (lhs.val != Sv::Unknown || rhs.val != Sv::Unknown)
+    {
+        return Slot {
+            val: Sv::Unknown,
+            id: def,
+            xor: Some(XorPair {
+                a: (lhs.val, lhs.id),
+                b: (rhs.val, rhs.id),
+            }),
+        };
+    }
+    Slot::fresh(Sv::Unknown, def)
 }
 
 /// Address `(user, byte)` of a 64-bit scalar base pointer pair.
@@ -434,26 +634,37 @@ fn transfer(
     let src = |n: usize| i.src.get(n).map_or(Sv::Unknown, |o| read(st, o));
     match (i.enc, i.name) {
         (Encoding::Sop1, "s_mov_b32") => {
-            let v = src(0);
-            write(st, &i.dst[0], &[v]);
+            let v = match i.src[0] {
+                Operand::Sreg { .. } => read_slot(st, &i.src[0]),
+                _ => Slot::fresh(src(0), DefId::Inst(k as u32, 0)),
+            };
+            write_slots(st, &i.dst[0], &[v], k);
         }
         (Encoding::Sop1, "s_mov_b64") => {
-            let v = read_n(st, &i.src[0], 2);
-            let v = match (i.src[0], src(0)) {
-                (Operand::Sreg { .. }, _) => v,
-                // 32-bit constant widened to 64 bits; the high half is only
-                // known when the sign bit is clear.
-                (_, Sv::Const(c)) if c >> 31 == 0 => vec![Sv::Const(c), Sv::Const(0)],
-                (_, c) => vec![c, Sv::Unknown],
+            let v = match i.src[0] {
+                Operand::Sreg { .. } => read_slots_2(st, &i.src[0]),
+                _ => match const_u64_words(&i.src[0]) {
+                    Some([lo, hi]) => [
+                        Slot::fresh(Sv::Const(lo), DefId::Inst(k as u32, 0)),
+                        Slot::fresh(Sv::Const(hi), DefId::Inst(k as u32, 1)),
+                    ],
+                    None => [
+                        Slot::fresh(src(0), DefId::Inst(k as u32, 0)),
+                        Slot::fresh(Sv::Unknown, DefId::Inst(k as u32, 1)),
+                    ],
+                },
             };
-            write(st, &i.dst[0], &v);
+            write_slots(st, &i.dst[0], &v, k);
         }
         (Encoding::Vop3, "v_writelane_b32") => {
             if let (Operand::Vreg { idx, .. }, Some(lane)) = (i.dst[0], i.src[1].const_u32()) {
-                let v = src(0);
+                let v = match i.src[0] {
+                    Operand::Sreg { .. } => read_slot(st, &i.src[0]),
+                    _ => Slot::fresh(src(0), DefId::Inst(k as u32, 0)),
+                };
                 st.lanes.insert((idx, lane as u8), v);
             } else {
-                clobber(st, &i.dst[0]);
+                clobber(st, &i.dst[0], k);
             }
         }
         (Encoding::Vop3, "v_readlane_b32") => {
@@ -462,14 +673,14 @@ fn transfer(
                     .lanes
                     .get(&(idx, lane as u8))
                     .copied()
-                    .unwrap_or(Sv::Unknown),
-                _ => Sv::Unknown,
+                    .unwrap_or_else(|| Slot::fresh(Sv::Unknown, DefId::Inst(k as u32, 0))),
+                _ => Slot::fresh(Sv::Unknown, DefId::Inst(k as u32, 0)),
             };
-            write(st, &i.dst[0], &[v]);
+            write_slots(st, &i.dst[0], &[v], k);
         }
         (Encoding::Sopk, "s_movk_i32") => {
             if let crate::isa::Extra::Simm16(imm) = i.extra {
-                write(st, &i.dst[0], &[Sv::Const(imm as i16 as i32 as u32)]);
+                write(st, &i.dst[0], &[Sv::Const(imm as i16 as i32 as u32)], k);
             }
         }
         // Unary constant folds seen building immediate S# words (e.g.
@@ -481,7 +692,96 @@ fn transfer(
             } else {
                 !c
             };
-            write(st, &i.dst[0], &[Sv::Const(v)]);
+            write(st, &i.dst[0], &[Sv::Const(v)], k);
+        }
+        (Encoding::Sop1, "s_brev_b64" | "s_not_b64") => {
+            let a = read_slots_2(st, &i.src[0]);
+            if let (Sv::Const(lo), Sv::Const(hi)) = (a[0].val, a[1].val) {
+                let x = lo as u64 | (hi as u64) << 32;
+                let r = if i.name == "s_brev_b64" {
+                    x.reverse_bits()
+                } else {
+                    !x
+                };
+                write(
+                    st,
+                    &i.dst[0],
+                    &[Sv::Const(r as u32), Sv::Const((r >> 32) as u32)],
+                    k,
+                );
+            } else {
+                clobber(st, &i.dst[0], k);
+            }
+        }
+        // 64-bit bitfield mask (e.g. `s_bfm_b64 s[40:41], 2, 54` building
+        // immediate static-sampler words {0, 0x00c0_0000}).
+        (Encoding::Sop2, "s_bfm_b64") => {
+            if let (Sv::Const(a), Sv::Const(b)) = (src(0), src(1)) {
+                let r = (1u64 << (a & 63)).wrapping_sub(1) << (b & 63);
+                write(
+                    st,
+                    &i.dst[0],
+                    &[Sv::Const(r as u32), Sv::Const((r >> 32) as u32)],
+                    k,
+                );
+            } else {
+                clobber(st, &i.dst[0], k);
+            }
+        }
+        (Encoding::Sop2, "s_xor_b32") => {
+            let a = read_slot(st, &i.src[0]);
+            let b = read_slot(st, &i.src[1]);
+            let v = xor_slot(a, b, DefId::Inst(k as u32, 0));
+            write_slots(st, &i.dst[0], &[v], k);
+        }
+        (Encoding::Sop2, "s_xor_b64") => {
+            let a = read_slots_2(st, &i.src[0]);
+            let b = read_slots_2(st, &i.src[1]);
+            let v = [
+                xor_slot(a[0], b[0], DefId::Inst(k as u32, 0)),
+                xor_slot(a[1], b[1], DefId::Inst(k as u32, 1)),
+            ];
+            write_slots(st, &i.dst[0], &v, k);
+        }
+        (Encoding::Sop2, "s_cselect_b32") => {
+            let v = join(src(0), src(1));
+            write(st, &i.dst[0], &[v], k);
+        }
+        (Encoding::Sop2, "s_cselect_b64") => {
+            let a = read_slots_2(st, &i.src[0]);
+            let b = read_slots_2(st, &i.src[1]);
+            write(
+                st,
+                &i.dst[0],
+                &[join(a[0].val, b[0].val), join(a[1].val, b[1].val)],
+                k,
+            );
+        }
+        (Encoding::Sop2, n) if fold64(n, 0, 0).is_some() => {
+            let a = read_slots_2(st, &i.src[0]);
+            let b_val = if matches!(n, "s_lshl_b64" | "s_lshr_b64") {
+                match src(1) {
+                    Sv::Const(c) => Some(c as u64),
+                    _ => None,
+                }
+            } else {
+                let b = read_slots_2(st, &i.src[1]);
+                match (b[0].val, b[1].val) {
+                    (Sv::Const(lo), Sv::Const(hi)) => Some(lo as u64 | (hi as u64) << 32),
+                    _ => None,
+                }
+            };
+            if let (Sv::Const(lo), Sv::Const(hi), Some(bv)) = (a[0].val, a[1].val, b_val) {
+                let r = fold64(n, lo as u64 | (hi as u64) << 32, bv).unwrap();
+                write(
+                    st,
+                    &i.dst[0],
+                    &[Sv::Const(r as u32), Sv::Const((r >> 32) as u32)],
+                    k,
+                );
+            } else {
+                clobber(st, &i.dst[0], k);
+            }
         }
         (Encoding::Sop2, "s_add_u32" | "s_add_i32" | "s_sub_u32" | "s_sub_i32") => {
             let sub = i.name.starts_with("s_sub");
@@ -529,7 +829,7 @@ fn transfer(
                 }
                 _ => Sv::Unknown,
             };
-            write(st, &i.dst[0], &[v]);
+            write(st, &i.dst[0], &[v], k);
         }
         (Encoding::Sop2, "s_addc_u32" | "s_subb_u32") => {
             // High half of a pointer: stays 0 when adding 0 (table pointers are 32-bit).
@@ -538,7 +838,7 @@ fn transfer(
                 (Sv::User(h), Sv::Const(0)) => Sv::User(h),
                 _ => Sv::Unknown,
             };
-            write(st, &i.dst[0], &[v]);
+            write(st, &i.dst[0], &[v], k);
         }
         (Encoding::Smem, n) if n.starts_with("s_load_dword") => {
             let base = read_n(st, &i.src[0], 2);
@@ -588,7 +888,7 @@ fn transfer(
                 }
                 _ => vec![Sv::Unknown; count],
             };
-            write(st, &i.dst[0], &vals);
+            write(st, &i.dst[0], &vals, k);
         }
         (Encoding::Smem, n) if n.starts_with("s_buffer_load") => {
             let desc = read_n(st, &i.src[0], 4);
@@ -618,7 +918,7 @@ fn transfer(
                 }
                 _ => vec![Sv::Unknown; count],
             };
-            write(st, &i.dst[0], &vals);
+            write(st, &i.dst[0], &vals, k);
         }
         (Encoding::Sop2, n)
             if matches!((src(0), src(1)), (Sv::Const(_), Sv::Const(_)))
@@ -627,7 +927,7 @@ fn transfer(
             let (Sv::Const(a), Sv::Const(b)) = (src(0), src(1)) else {
                 unreachable!()
             };
-            write(st, &i.dst[0], &[Sv::Const(fold(n, a, b).unwrap())]);
+            write(st, &i.dst[0], &[Sv::Const(fold(n, a, b).unwrap())], k);
         }
         (Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopk, _) if !i.dst.is_empty() => {
             // Patching a fetched descriptor dword keeps its provenance.
@@ -652,18 +952,19 @@ fn transfer(
                             byte,
                             modified: true,
                         }],
+                        k,
                     );
                 }
                 _ => {
                     for d in &i.dst {
-                        clobber(st, d);
+                        clobber(st, d, k);
                     }
                 }
             }
         }
         _ => {
             for d in &i.dst {
-                clobber(st, d);
+                clobber(st, d, k);
             }
         }
     }
@@ -773,7 +1074,7 @@ fn decl_for(accc: &Accc, b: &HwBinding) -> Option<ResourceDecl> {
 /// Runs the analysis on a decoded program.
 pub fn analyze(accc: &Accc, insts: &[Instruction], cfg: &Cfg) -> Report {
     let mut entry = State {
-        s: [Sv::Unknown; NREG],
+        s: core::array::from_fn(|r| Slot::fresh(Sv::Unknown, DefId::Entry(r as u8))),
         lanes: BTreeMap::new(),
     };
     for (u, v) in entry
@@ -782,11 +1083,11 @@ pub fn analyze(accc: &Accc, insts: &[Instruction], cfg: &Cfg) -> Report {
         .enumerate()
         .take(accc.hw.rsrc2.user_sgpr as usize)
     {
-        *v = Sv::User(u as u8);
+        v.val = Sv::User(u as u8);
     }
     for (axis, s) in accc.hw.rsrc2.system_sgprs().tgid.iter().enumerate() {
         if let Some(s) = s {
-            entry.s[*s as usize] = Sv::TgId(axis as u8);
+            entry.s[*s as usize].val = Sv::TgId(axis as u8);
         }
     }
     let n = cfg.blocks.len();
@@ -806,10 +1107,11 @@ pub fn analyze(accc: &Accc, insts: &[Instruction], cfg: &Cfg) -> Report {
             for (k, i) in insts.iter().enumerate().take(blk.last + 1).skip(blk.first) {
                 transfer(&mut st, i, &mut scratch.0, k, &mut scratch.1);
             }
+            st.clear_xors();
             for &(s, _) in &cfg.blocks[b].succs {
                 let new = match &ins[s] {
                     None => st.clone(),
-                    Some(old) => old.join(&st),
+                    Some(old) => old.join(&st, s),
                 };
                 if ins[s].as_ref() != Some(&new) {
                     ins[s] = Some(new);
@@ -1065,6 +1367,167 @@ mod tests {
         );
         assert_eq!(fold("s_bfm_b32", 12, 12), Some(0x00ff_f000));
         assert_eq!(fold("s_lshl_b32", 1, 33), Some(2));
-        assert_eq!(fold("s_nand_b32", 1, 1), None);
+        assert_eq!(fold("s_nand_b32", 1, 1), Some(!1));
+        assert_eq!(fold("s_unknown_op", 1, 1), None);
+    }
+
+    #[test]
+    fn folds_bfm_b64_immediate_sampler_and_tracks_xor_swaps() {
+        // Test 1: immediate S# built with `s_bfm_b64 s[24:25], 2, 54` +
+        // `s_mov_b64 s[26:27], 0x14500000` (seen across ~800 native title CS).
+        let bfm_words: [u32; 18] = [
+            0xbe96_0304,
+            0xbe97_0380,
+            0xf40c_030b,
+            0xfa00_0000,
+            0x9298_b682,
+            0xbe9a_04ff,
+            0x1450_0000,
+            0x7e02_02ff,
+            0x3fa0_0000,
+            0x7e04_02f0,
+            0xbf8c_c07f,
+            0xf09c_0f08,
+            0x00c3_0401,
+            0x7e06_0280,
+            0xbf8c_3f70,
+            0xdc78_8000,
+            0x0002_0403,
+            0xbf81_0000,
+        ];
+        let code: Vec<u8> = bfm_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let cs = crate::fssm::ComputeProgram {
+            record: 0,
+            code: &code,
+            wave32: true,
+            user_sgprs: 12,
+            rsrc2: 0x998,
+            threads: [32, 1, 1],
+            bindings: vec![],
+        };
+        let fe = crate::translator::title_compute_frontend(&cs).unwrap();
+        let samp = fe
+            .resources
+            .uses
+            .iter()
+            .find(|u| u.role == Role::Sampler)
+            .unwrap();
+        assert_eq!(
+            samp.origin,
+            Origin::Immediate(vec![0, 0x00c0_0000, 0x1450_0000, 0])
+        );
+
+        // Test 2: LLVM temp-free XOR-swap of the sampler-heap pointer `s11`
+        // (with an interleaved instruction) AND 64-bit XOR-swap of the fetched
+        // S# registers `s[24:27]` <-> `s[28:31]` (where `s[28:31]` are Unknown).
+        let xor_words: [u32; 30] = [
+            0xbe96_0304,
+            0xbe97_0380,
+            0xf40c_030b,
+            0xfa00_0000,
+            0xbe94_030b,
+            0x8914_0014,
+            0xbe95_0380,
+            0x8900_0014,
+            0x8914_0014,
+            0xbe9e_0300,
+            0xbe9f_0380,
+            0xf408_060f,
+            0xfa00_0020,
+            0x899c_181c,
+            0x8998_181c,
+            0x899c_181c,
+            0x899e_1a1e,
+            0x899a_1a1e,
+            0x899e_1a1e,
+            0x7e02_02ff,
+            0x3f19_999a,
+            0x7e04_02f0,
+            0xbf8c_c07f,
+            0xf09c_0f08,
+            0x00e3_0401,
+            0x7e06_0280,
+            0xbf8c_3f70,
+            0xdc78_8000,
+            0x0002_0403,
+            0xbf81_0000,
+        ];
+        let code2: Vec<u8> = xor_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let cs2 = crate::fssm::ComputeProgram {
+            record: 0,
+            code: &code2,
+            wave32: true,
+            user_sgprs: 12,
+            rsrc2: 0x998,
+            threads: [32, 1, 1],
+            bindings: vec![],
+        };
+        let fe2 = crate::translator::title_compute_frontend(&cs2).unwrap();
+        let samp2 = fe2
+            .resources
+            .uses
+            .iter()
+            .find(|u| u.role == Role::Sampler)
+            .unwrap();
+        assert_eq!(
+            samp2.origin,
+            Origin::Table {
+                user_sgpr: 11,
+                byte_offset: 0x20,
+            }
+        );
+        assert_eq!(fe2.resources.sampler_tables(), Ok(BTreeSet::from([11])));
+    }
+
+    #[test]
+    fn lane_join_and_xor_helpers_are_sound() {
+        // VGPR spill-lane join preserves table provenance (same table,
+        // different offsets -> DynDesc).
+        let mut a = State {
+            s: [Slot::UNKNOWN; NREG],
+            lanes: BTreeMap::new(),
+        };
+        let mut b = a.clone();
+        a.lanes.insert(
+            (10, 3),
+            Slot::fresh(
+                Sv::Desc {
+                    user: 11,
+                    byte: 0x400,
+                    modified: false,
+                },
+                DefId::Inst(1, 0),
+            ),
+        );
+        b.lanes.insert(
+            (10, 3),
+            Slot::fresh(
+                Sv::Desc {
+                    user: 11,
+                    byte: 0x430,
+                    modified: false,
+                },
+                DefId::Inst(2, 0),
+            ),
+        );
+        let j = a.join(&b, 5);
+        assert_eq!(j.lanes[&(10, 3)].val, Sv::DynDesc { user: 11 });
+        assert_eq!(j.lanes[&(10, 3)].id, DefId::LaneJoin(5, 10, 3));
+
+        // Intra-block XOR-swap cancels even when one side is Sv::Unknown, and
+        // `clear_xors` prevents stale cancellation across CFG boundaries.
+        let x = Slot::fresh(Sv::User(11), DefId::Entry(11));
+        let y = Slot::fresh(Sv::Unknown, DefId::Join(7, 20));
+        let xy = xor_slot(x, y, DefId::Inst(10, 0));
+        assert!(xy.xor.is_some());
+        let recovered_x = xor_slot(xy, y, DefId::Inst(11, 0));
+        assert_eq!(recovered_x, x);
+        let recovered_y = xor_slot(xy, recovered_x, DefId::Inst(12, 0));
+        assert_eq!(recovered_y, y);
+        // After clearing XORs at a CFG edge, cancellation must not fire.
+        let mut st = a;
+        st.s[0] = xy;
+        st.clear_xors();
+        assert_eq!(xor_slot(st.s[0], y, DefId::Inst(13, 0)).val, Sv::Unknown);
     }
 }
