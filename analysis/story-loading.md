@@ -1218,3 +1218,14 @@ compute dispatches are still skipped (untranslated), so some data buffers are ne
      N bytes, and loads at offsets below and above N. The read above N returns 0 (no unbounded
      access), on both the CPU interpreter and the GPU.
    - Then run the 1200 s title run and check that frame 6,830-6,980 passes.
+
+**Design caveat (19:35): two push layouts.**
+- The **hybrid** path (`vkx_graphics_begin`) passes user SGPR words at
+  `pc + 4 + stage*GFX_USER_WORDS + reg`. The merged-layout mesh register is host s11 for binding
+  user_sgpr 19, so all 4 words exist and `user[reg+2]` can carry the size.
+- The **vkd3d-lowering** path (`spirv_vkd3d.rs` `Lowering`) gives each raw root parameter only 2
+  push words (`RootData::Address`), so there is no word for the size. `vkd3d_user_word`
+  d == 2/3 returns constants.
+- Before steps 2-4, confirm which path translates slot-86 aa2a (`hybrid` in pso_stream.c, the
+  vr2 modules). Put the size where that path reads s(u+2). For the vkd3d path, the root size
+  would need an extra push word or a buffer-length query on the root descriptor.
