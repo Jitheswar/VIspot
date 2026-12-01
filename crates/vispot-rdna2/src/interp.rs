@@ -60,6 +60,16 @@ pub struct Images {
 pub struct Dispatch {
     pub user_sgprs: [u32; 16],
     pub table_window: u64,
+    /// `abi::PC_TABLE_BYTES`: the table window's byte size (0 = unbounded).
+    /// Descriptor fetches that end past it read 0, as on the GPU.
+    pub table_bytes: u32,
+    /// `abi::PC_SAMPLER_WINDOW` / `abi::PC_SAMPLER_BYTES`: the sampler-heap
+    /// mirror and its size (compute ABI 4). Every fetch must fit the window.
+    pub sampler_window: u64,
+    pub sampler_bytes: u32,
+    /// The host's samplers, indexed by an S# dword 0 fetched from the sampler
+    /// window (set 2 `sampler[]` on the GPU).
+    pub sampler_heap: Vec<SamplerDesc>,
     pub groups: [u32; 3],
     /// Per-workgroup instruction budget (all waves).
     pub budget: u64,
@@ -166,6 +176,8 @@ struct Ctx<'a> {
     by_offset: HashMap<u32, usize>,
     uses: HashMap<usize, Vec<ResourceUse>>,
     window_fetch: HashSet<usize>,
+    /// `s_load` sites the emitter reads from the sampler window.
+    sampler_fetch: HashSet<usize>,
     d: &'a Dispatch,
     hit: Vec<bool>,
     gfx: Option<GfxCtx>,
@@ -234,6 +246,23 @@ fn with_code<T>(fe: &Frontend, mem: &mut Memory, f: impl FnOnce(&mut Memory) -> 
     r
 }
 
+/// `s_load` sites the emitter reads from the sampler window (compute ABI 4):
+/// a descriptor fetch whose base user SGPR is a sampler table or the bindless
+/// sampler heap (`spirv.rs` `sampler_fetch`). Graphics stages use the tagged
+/// hybrid base instead, which is not modelled here yet.
+fn sampler_fetch_sites(fe: &Frontend) -> HashSet<usize> {
+    if fe.graphics.is_some() {
+        return HashSet::new();
+    }
+    let tables = fe.resources.sampler_tables().unwrap_or_default();
+    fe.resources
+        .fetches
+        .iter()
+        .filter(|f| tables.contains(&f.user_sgpr))
+        .map(|f| f.inst)
+        .collect()
+}
+
 fn run_graphics_wave_inner(
     fe: &Frontend,
     mem: &mut Memory,
@@ -246,9 +275,15 @@ fn run_graphics_wave_inner(
     for u in &fe.resources.uses {
         uses.entry(u.inst).or_default().push(u.clone());
     }
+    // Graphics stages use the tagged hybrid base, which is not modelled yet:
+    // no sampler-window fetches, and the table window stays unbounded.
     let d = Dispatch {
         user_sgprs: [0; 16],
         table_window: g.table_window,
+        table_bytes: 0,
+        sampler_window: 0,
+        sampler_bytes: 0,
+        sampler_heap: vec![],
         groups: [1, 1, 1],
         budget: g.budget,
         ftz32: g.ftz32,
@@ -267,6 +302,7 @@ fn run_graphics_wave_inner(
             .collect(),
         uses,
         window_fetch: fe.resources.fetches.iter().map(|f| f.inst).collect(),
+        sampler_fetch: HashSet::new(),
         d: &d,
         hit: vec![false; fe.insts.len()],
         gfx: Some(GfxCtx {
@@ -375,6 +411,7 @@ fn run_inner(fe: &Frontend, mem: &mut Memory, imgs: &mut Images, d: &Dispatch) -
             .collect(),
         uses,
         window_fetch: fe.resources.fetches.iter().map(|f| f.inst).collect(),
+        sampler_fetch: sampler_fetch_sites(fe),
         d,
         hit: vec![false; fe.insts.len()],
         gfx: None,
@@ -1175,16 +1212,39 @@ impl Ctx<'_> {
         let mut vals = vec![];
         if i.name.starts_with("s_load") {
             let lo = w.s[base as usize];
-            let addr = if self.window_fetch.contains(&k) {
-                self.d
-                    .table_window
-                    .wrapping_add(lo as u64)
-                    .wrapping_add(off as u64)
+            if self.sampler_fetch.contains(&k) {
+                // Sampler window (compute ABI 4): the 32-bit table pointer is
+                // a byte offset into the sampler-heap mirror. `spirv.rs` adds
+                // it to the immediate offset in 32 bits, so mirror that.
+                let rel = lo.wrapping_add(off) as u64;
+                let limit = self.d.sampler_bytes as u64;
+                for d in 0..count as u64 {
+                    let at = rel + 4 * d;
+                    vals.push(if at + 4 <= limit {
+                        self.mem.read32(self.d.sampler_window + at)?
+                    } else {
+                        0
+                    });
+                }
+            } else if self.window_fetch.contains(&k) {
+                // Table window (compute ABI 6): bounded by `PC_TABLE_BYTES`
+                // (0 = unbounded), 0 past the end.
+                let rel = lo as u64 + off as u64;
+                let limit = self.d.table_bytes as u64;
+                for d in 0..count as u64 {
+                    let at = rel + 4 * d;
+                    vals.push(if limit == 0 || at + 4 <= limit {
+                        self.mem.read32(self.d.table_window + at)?
+                    } else {
+                        0
+                    });
+                }
             } else {
-                (lo as u64 | (w.s[base as usize + 1] as u64) << 32).wrapping_add(off as u64)
-            };
-            for d in 0..count as u64 {
-                vals.push(self.mem.read32(addr + 4 * d)?);
+                let addr =
+                    (lo as u64 | (w.s[base as usize + 1] as u64) << 32).wrapping_add(off as u64);
+                for d in 0..count as u64 {
+                    vals.push(self.mem.read32(addr + 4 * d)?);
+                }
             }
         } else {
             let (a, stride, num, _) = self.vsharp(w, base);
@@ -1756,15 +1816,39 @@ impl Ctx<'_> {
         };
         let comps: Vec<usize> = (0..4).filter(|c| dmask >> c & 1 != 0).collect();
         let sampler = if n == "image_sample_lz" {
+            // Same policy as `spirv.rs` `compute_sampler`: an immediate S# is a
+            // static sampler; only a compute S# whose origin is a (dynamic)
+            // descriptor table, while the sampler window is in use, may index
+            // the host's sampler heap. Anything else is unsupported, so it is
+            // never silently sampled with the default sampler.
             let Some(su) = uses.iter().find(|u| u.role == Role::Sampler) else {
                 return unsup(i, "sampler");
             };
-            let Origin::Immediate(words) = &su.origin else {
-                return unsup(i, "sampler origin");
-            };
-            Some(SamplerDesc::decode([
-                words[0], words[1], words[2], words[3],
-            ]))
+            match &su.origin {
+                Origin::Immediate(words) => match words.get(..4) {
+                    Some(w) => Some(SamplerDesc::decode([w[0], w[1], w[2], w[3]])),
+                    None => return unsup(i, "sampler origin"),
+                },
+                Origin::Table { .. } | Origin::DynamicTable { .. }
+                    if self.fe.graphics.is_none() && !self.sampler_fetch.is_empty() =>
+                {
+                    let Some(Operand::Sreg { idx, .. }) = i.src.last().copied() else {
+                        return unsup(i, "sampler operand");
+                    };
+                    let Some(&w0) = w.s.get(idx as usize) else {
+                        return unsup(i, "sampler operand");
+                    };
+                    let slot = w0.min(crate::abi::SAMPLER_HEAP_SLOTS - 1);
+                    Some(
+                        self.d
+                            .sampler_heap
+                            .get(slot as usize)
+                            .copied()
+                            .unwrap_or_else(host_default_sampler),
+                    )
+                }
+                origin => return unsup(i, &format!("non-immediate sampler {origin:?}")),
+            }
         } else {
             None
         };
@@ -3063,6 +3147,19 @@ impl Ctx<'_> {
             "t" => true,
             _ => return unsup(i, "icmp"),
         })
+    }
+}
+
+/// Sampler the host binds into unused sampler-heap slots (`vkexec.c`
+/// `g.default_sampler`: point filters, clamp to edge).
+fn host_default_sampler() -> SamplerDesc {
+    SamplerDesc {
+        words: [0; 4],
+        address: [2, 2, 2],
+        mag_linear: false,
+        min_linear: false,
+        mip: 0,
+        force_unnormalized: false,
     }
 }
 
