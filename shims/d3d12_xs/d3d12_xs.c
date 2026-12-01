@@ -891,6 +891,15 @@ static HRESULT WINAPI dev_create_list_x(void *obj, const uint8_t *desc, void *al
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
+/* Element size of a buffer view: the structure stride, 4 for raw views, the
+ * format's size for typed views (4 if unknown). */
+static UINT buffer_view_stride(UINT structure, int raw, DXGI_FORMAT f) {
+    if (structure) return structure;
+    if (raw) return 4;
+    UINT b = vkx_buffer_format_bytes(f);
+    return b ? b : 4;
+}
+
 /* ---- Unidentified Xbox device methods: dump arguments ------------------- */
 /* Device +0x230 (slot 70): CreateShaderResourceViewX(resourceDesc, srvDescX, handle).
  * srvDescX = desktop D3D12_SHADER_RESOURCE_VIEW_DESC (40 B) + u64 GPU VA at +40
@@ -918,15 +927,22 @@ static void WINAPI dev_create_srv_x(void *obj, const D3D12_RESOURCE_DESC *rdesc,
         }
         return;
     }
+    uint64_t extra = 0;
     if (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
-        UINT stride = d.Buffer.StructureByteStride ? d.Buffer.StructureByteStride
-                      : (d.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4 : 0;
-        if (!stride) stride = 4; /* typed: TODO derive from format */
+        /* The view starts at `va`, any number of bytes into its buffer: a
+         * whole number of elements in FirstElement, the rest in `extra`
+         * (the RDNA2 V# base). Truncating it moved structured views of the
+         * title's transient ring up to stride-1 bytes too low, onto other
+         * data (Xid 109: story-loading.md section 12.4). */
+        UINT stride = buffer_view_stride(d.Buffer.StructureByteStride, !!(d.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW),
+                                         d.Format);
         uint64_t delta = 0;
         res = mem_buffer_backing(res, &delta, NULL);
-        d.Buffer.FirstElement += (va - base + delta) / stride;
+        uint64_t off = va - base + delta;
+        d.Buffer.FirstElement += off / stride;
+        extra = off % stride;
     }
-    desc_create_srv(res, &d, h.ptr);
+    desc_create_srv(res, &d, h.ptr, extra);
 }
 
 /* ---- Argument probes for unidentified Xbox device slots ---------------- */
@@ -1189,7 +1205,7 @@ static HRESULT cached_graphics(ID3D12Device *dev, const xbox_gfx_pso *x, uint64_
 /* VISPOT_PSO_DUMP=<id>[,<id>...] (diagnostics): writes the native stages of
  * slot-86 PSOs with those run-stable shader ids (the id DispatchMesh logs) to
  * .cache/pso-dump/<id>-<stage>.bin for offline translation. Small samples only. */
-static int id_listed(const char *var, uint64_t id) {
+int id_listed(const char *var, uint64_t id) {
     char list[512];
     DWORD n = GetEnvironmentVariableA(var, list, sizeof list);
     if (!n || n >= sizeof list) return 0;
@@ -1202,7 +1218,7 @@ static int id_listed(const char *var, uint64_t id) {
     }
     return 0;
 }
-static void pso_dump_stages(const xbox_gfx_pso *x, uint64_t id) {
+void pso_dump_stages(const xbox_gfx_pso *x, uint64_t id) {
     static const char *const kind[XPSO_STAGES] = {"vs", "ps", "ds", "hs", "gs"};
     char dir[MAX_PATH], path[MAX_PATH + 64];
     DWORD n = GetEnvironmentVariableA("VKD3D_SHADER_CACHE_PATH", dir, sizeof dir);
@@ -2130,7 +2146,10 @@ static uint32_t draw_crumb(void *obj, uint32_t kind, UINT x, UINT y, UINT z) {
     const list_draw_state *st = draw_state(obj);
     uint64_t f = vs_meta(obj)->flags;
     if (kind == 5) kind = (f & LIST_FLAG_NATIVE57) ? 1 : (f & LIST_FLAG_GRAPHICS_PSO) ? 2 : 5;
-    uint64_t id = (f & LIST_FLAG_GRAPHICS_PSO) ? st->slot86_id : 0;
+    /* Slot-57 draws name their own programs (ngfx_stable_id), never the
+     * last slot-86 PSO the list had bound. */
+    uint64_t id = (f & LIST_FLAG_NATIVE57) ? ngfx_stable_id(st->native_serial)
+                  : (f & LIST_FLAG_GRAPHICS_PSO) ? st->slot86_id : 0;
     uint32_t serial = (f & LIST_FLAG_NATIVE57) ? st->native_serial : 0;
     return vkx_crumb_begin(obj, vs_real(obj), kind, id, serial, x, y, z);
 }
@@ -2344,11 +2363,12 @@ static void WINAPI dev_create_cbv(void *obj, const D3D12_CONSTANT_BUFFER_VIEW_DE
                                   D3D12_CPU_DESCRIPTOR_HANDLE h) {
     D3D12_CONSTANT_BUFFER_VIEW_DESC d;
     if (desc) { d = *desc; d.BufferLocation = mem_translate_va(d.BufferLocation); }
-    desc_create_cbv(desc ? &d : NULL, h.ptr);
+    desc_create_cbv(desc ? &d : NULL, h.ptr, desc ? desc->BufferLocation : 0);
 }
 static void WINAPI dev_create_srv(void *obj, ID3D12Resource *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *d,
                                   D3D12_CPU_DESCRIPTOR_HANDLE h) {
     D3D12_SHADER_RESOURCE_VIEW_DESC c;
+    uint64_t extra = 0; /* bytes past FirstElement * stride (see dev_create_srv_x) */
     /* Raytracing acceleration-structure SRVs carry a GPU VA. */
     if (d && d->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
         c = *d; c.RaytracingAccelerationStructure.Location = mem_translate_va(c.RaytracingAccelerationStructure.Location);
@@ -2359,32 +2379,37 @@ static void WINAPI dev_create_srv(void *obj, ID3D12Resource *res, const D3D12_SH
         uint64_t delta = 0;
         ID3D12Resource *b = mem_buffer_backing(res, &delta, NULL);
         if (b != res || delta) {
-            UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride : 4;
+            UINT stride = buffer_view_stride(d->Buffer.StructureByteStride,
+                                             !!(d->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW), d->Format);
             c = *d;
             c.Buffer.FirstElement += delta / stride;
+            extra = delta % stride;
             d = &c;
             res = b;
         }
     }
-    desc_create_srv(res, d, h.ptr);
+    desc_create_srv(res, d, h.ptr, extra);
 }
 static void WINAPI dev_create_uav(void *obj, ID3D12Resource *res, ID3D12Resource *ctr,
                                   const D3D12_UNORDERED_ACCESS_VIEW_DESC *d, D3D12_CPU_DESCRIPTOR_HANDLE h) {
     D3D12_UNORDERED_ACCESS_VIEW_DESC c;
+    uint64_t extra = 0; /* bytes past FirstElement * stride (see dev_create_srv_x) */
     if (d && d->ViewDimension == D3D12_UAV_DIMENSION_BUFFER && res) {
         uint64_t delta = 0, cdelta = 0;
         ID3D12Resource *b = mem_buffer_backing(res, &delta, NULL), *cb = mem_buffer_backing(ctr, &cdelta, NULL);
         if (b != res || delta || cb != ctr || cdelta) {
-            UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride : 4;
+            UINT stride = buffer_view_stride(d->Buffer.StructureByteStride,
+                                             !!(d->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW), d->Format);
             c = *d;
             c.Buffer.FirstElement += delta / stride;
+            extra = delta % stride;
             if (ctr) c.Buffer.CounterOffsetInBytes += cdelta;
             d = &c;
             res = b;
             ctr = cb;
         }
     }
-    desc_create_uav(res, ctr, d, h.ptr);
+    desc_create_uav(res, ctr, d, h.ptr, extra);
 }
 static void WINAPI dev_create_rtv(void *obj, ID3D12Resource *res, const D3D12_RENDER_TARGET_VIEW_DESC *d,
                                   D3D12_CPU_DESCRIPTOR_HANDLE h) { desc_create_rtv(res, d, h.ptr); }

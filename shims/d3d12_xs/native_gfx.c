@@ -136,6 +136,15 @@ void ngfx_record(ID3D12Device *dev, uint32_t serial, const uint64_t q[13]) {
 
 const uint64_t *ngfx_desc(uint32_t serial) { return ng && serial < NGFX_MAX && ng[serial] ? ng[serial]->q : NULL; }
 
+uint64_t ngfx_stable_id(uint32_t serial) {
+    const ngfx *g = ng && serial < NGFX_MAX ? ng[serial] : NULL;
+    if (!g || !g->has[0]) return 0;
+    uint64_t h = 1469598103934665603ull;
+    for (int s = 0; s < 2; s++)
+        for (int i = 0; i < 16; i++) h = (h ^ (g->has[s] ? g->digest[s][i] : 0)) * 1099511628211ull;
+    return h;
+}
+
 /* AMD CB_BLEND_CONTROL factor/function -> D3D12. */
 static D3D12_BLEND blend_factor(uint32_t f, int alpha) {
     static const D3D12_BLEND map[21] = {
@@ -387,6 +396,8 @@ ID3D12PipelineState *ngfx_resolve(uint32_t serial, UINT nrt, const DXGI_FORMAT r
     x.dsv = dsv;
     ID3D12PipelineState *pso = NULL;
     const char *reason = "";
+    if (!g->nvar && GetEnvironmentVariableA("VISPOT_PSO_DUMP", NULL, 0) && id_listed("VISPOT_PSO_DUMP", ngfx_stable_id(serial)))
+        pso_dump_stages(&x, ngfx_stable_id(serial));
     HRESULT hr = pso_stream_create_graphics(ng_dev, &x, &pso, &reason);
     AcquireSRWLockExclusive(&g->lk);
     UINT slot = g->nvar < NG_VARIANTS ? g->nvar++ : (UINT)(key % NG_VARIANTS);
@@ -399,8 +410,9 @@ ID3D12PipelineState *ngfx_resolve(uint32_t serial, UINT nrt, const DXGI_FORMAT r
     static volatile LONG made, failed;
     LONG k = InterlockedIncrement(SUCCEEDED(hr) ? &made : &failed);
     if (vs_should_log(k))
-        vs_log("d3d12_xs: native graphics PSO #%u %s #%ld (%u RTs fmt %d, dsv %d, %u inputs): %s", serial,
-               SUCCEEDED(hr) ? "created" : "FAILED", k, nrt, nrt ? rtv[0] : 0, dsv, g->nel, *why);
+        vs_log("d3d12_xs: native graphics PSO #%u id %016llx %s #%ld (%u RTs fmt %d, dsv %d, %u inputs): %s", serial,
+               (unsigned long long)ngfx_stable_id(serial), SUCCEEDED(hr) ? "created" : "FAILED", k, nrt,
+               nrt ? rtv[0] : 0, dsv, g->nel, *why);
     return SUCCEEDED(hr) ? pso : NULL;
 }
 

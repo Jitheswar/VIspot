@@ -26,6 +26,10 @@ typedef struct {
 
 /* Returns 0 if the stream is not the expected 15-tag layout. */
 int pso_stream_decode(const void *stream, size_t size, xbox_gfx_pso *out);
+/* VISPOT_PSO_DUMP helpers (d3d12_xs.c, diagnostics): is `id` in the hex id
+ * list of `var`; write the stages to .cache/pso-dump/<id>-<stage>.bin. */
+int id_listed(const char *var, uint64_t id);
+void pso_dump_stages(const xbox_gfx_pso *x, uint64_t id);
 /* One-line summary (stages, container FourCCs, formats) for logs. */
 void pso_stream_describe(const xbox_gfx_pso *p, char *buf, size_t n);
 int pso_dxil_has_bitcode(const D3D12_SHADER_BYTECODE *b);

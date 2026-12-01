@@ -34,7 +34,7 @@
 #define MAX_HEAP_BINDINGS 8u /* abi.rs ABI 6: VR2_BIND_RESOURCE_HEAP records on top */
 
 /* ---- vispot_rdna2.dll C ABI (crates/vispot-rdna2-capi) ------------------ */
-#define VR2_ABI 6u
+#define VR2_ABI 7u
 /* abi.rs ABI 6: compute table-window size at PC_TABLE_BYTES (pc[23]) and the
  * bindless resource-heap SGPR reported as VR2_BIND_RESOURCE_HEAP.
  * abi.rs ABI 4: push constants, compute sampler heap (set 2), sampler window.
@@ -127,6 +127,8 @@ typedef struct {
     VkImageLayout layout[3];
     uint32_t image_class, image, structured_stride;
     VkSampler sampler; /* sampler views (compute sampler heap, ABI 4) */
+    uint64_t title_va; /* CBVs: the title's BufferLocation (diagnostics: VISPOT_CS_PROBE) */
+    const uint8_t *cpu; /* buffer SRV/UAV: CPU bytes of the view's first element, if mappable (VISPOT_CS_PROBE) */
 } vview;
 #define VCHUNK 65536u
 static vview *vchunk[65536];
@@ -660,6 +662,84 @@ static void encode_buffer(vview *v, uint64_t va, uint64_t size) {
     v->w[3] = 0x31016facu; /* abi.rs RAW_VSHARP_WORD3 */
 }
 
+/* VISPOT_CS_PROBE diagnostics: CPU address of a buffer view's bytes (the
+ * resource's persistent Map pointer: upload/readback heaps and title
+ * placed buffers), NULL for GPU-only memory. Never set without the probe. */
+static const uint8_t *probe_view_cpu(ID3D12Resource *res, uint64_t off) {
+    static int on = -1;
+    if (on < 0) on = GetEnvironmentVariableA("VISPOT_CS_PROBE", NULL, 0) != 0;
+    if (!on || !res) return NULL;
+    void *p = NULL;
+    const D3D12_RANGE none = {0, 0};
+    if (FAILED(ID3D12Resource_Map(res, 0, &none, &p)) || !p) return NULL;
+    ID3D12Resource_Unmap(res, 0, &none);
+    return (const uint8_t *)p + off;
+}
+
+/* gfx10 unified buffer format (V# word 3 FORMAT) of a typed buffer view's
+ * DXGI format; 0 if none. *sel = DST_SEL (identity, or BGRA swizzled). */
+static uint32_t buf_fmt(DXGI_FORMAT f, uint32_t *sel) {
+    *sel = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    switch (f) {
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: return 77;
+    case DXGI_FORMAT_R32G32B32A32_UINT: return 75;
+    case DXGI_FORMAT_R32G32B32A32_SINT: return 76;
+    case DXGI_FORMAT_R32G32B32_FLOAT: return 74;
+    case DXGI_FORMAT_R32G32B32_UINT: return 72;
+    case DXGI_FORMAT_R32G32B32_SINT: return 73;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: return 71;
+    case DXGI_FORMAT_R16G16B16A16_UNORM: return 65;
+    case DXGI_FORMAT_R16G16B16A16_UINT: return 69;
+    case DXGI_FORMAT_R16G16B16A16_SNORM: return 66;
+    case DXGI_FORMAT_R16G16B16A16_SINT: return 70;
+    case DXGI_FORMAT_R32G32_FLOAT: return 64;
+    case DXGI_FORMAT_R32G32_UINT: return 62;
+    case DXGI_FORMAT_R32G32_SINT: return 63;
+    case DXGI_FORMAT_R10G10B10A2_UNORM: return 50;
+    case DXGI_FORMAT_R10G10B10A2_UINT: return 54;
+    case DXGI_FORMAT_R11G11B10_FLOAT: return 36;
+    case DXGI_FORMAT_R8G8B8A8_UNORM: return 56;
+    case DXGI_FORMAT_R8G8B8A8_UINT: return 60;
+    case DXGI_FORMAT_R8G8B8A8_SNORM: return 57;
+    case DXGI_FORMAT_R8G8B8A8_SINT: return 61;
+    case DXGI_FORMAT_B8G8R8A8_UNORM: *sel = 6 | 5 << 3 | 4 << 6 | 7 << 9; return 56;
+    case DXGI_FORMAT_R16G16_FLOAT: return 29;
+    case DXGI_FORMAT_R16G16_UNORM: return 23;
+    case DXGI_FORMAT_R16G16_UINT: return 27;
+    case DXGI_FORMAT_R16G16_SNORM: return 24;
+    case DXGI_FORMAT_R16G16_SINT: return 28;
+    case DXGI_FORMAT_R32_FLOAT: return 22;
+    case DXGI_FORMAT_R32_UINT: return 20;
+    case DXGI_FORMAT_R32_SINT: return 21;
+    case DXGI_FORMAT_R8G8_UNORM: return 14;
+    case DXGI_FORMAT_R8G8_UINT: return 18;
+    case DXGI_FORMAT_R16_FLOAT: return 13;
+    case DXGI_FORMAT_R16_UNORM: return 7;
+    case DXGI_FORMAT_R16_UINT: return 11;
+    case DXGI_FORMAT_R16_SNORM: return 8;
+    case DXGI_FORMAT_R16_SINT: return 12;
+    case DXGI_FORMAT_R8_UNORM: return 1;
+    case DXGI_FORMAT_R8_UINT: return 5;
+    case DXGI_FORMAT_R8_SNORM: return 2;
+    case DXGI_FORMAT_R8_SINT: return 6;
+    default: return 0;
+    }
+}
+
+/* abi.rs ABI 7: a typed buffer view (Buffer<T>, RWBuffer<T>) is the console
+ * V#: stride = element size, num_records = elements, the view's format,
+ * OOB_SELECT 0 (structured: index < num_records). The translator converts
+ * buffer_*_format_* per that format; with the raw V# (stride 0, 32-bit
+ * format) every lane read element 0's dword. Typeless or unknown formats
+ * keep the raw V#. */
+static void encode_typed(vview *v, DXGI_FORMAT f, UINT stride, UINT n) {
+    uint32_t sel, bf = buf_fmt(f, &sel);
+    if (!bf || !stride || stride >= (1u << 14) || !v->w[3]) return;
+    v->w[1] = (v->w[1] & 0xffff) | stride << 16;
+    v->w[2] = n;
+    v->w[3] = sel | bf << 12 | 1u << 24;
+}
+
 static void classify_gfx_image(vview *v, DXGI_FORMAT vf) {
     v->image = 1;
     switch (vf) {
@@ -827,7 +907,14 @@ static VkSampler d3d12_sampler(const D3D12_SAMPLER_DESC *d) {
     return found;
 }
 
-void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const void *c) {
+void vkx_view_set_title_va(uint32_t id, uint64_t va) {
+    vview *v = g.ok ? view_get(id, 0) : NULL;
+    if (v) v->title_va = va;
+}
+
+uint32_t vkx_buffer_format_bytes(DXGI_FORMAT f) { return fmt_bytes(f); }
+
+void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const void *c, uint64_t extra) {
     if (!g.ok) return;
     vview *v = view_get(id, 1);
     if (!v) return;
@@ -848,9 +935,12 @@ void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const
         } else if (d->ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
             UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride
                           : (d->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4 : fmt_bytes(d->Format);
-            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + d->Buffer.FirstElement * stride,
+            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + d->Buffer.FirstElement * stride + extra,
                           (uint64_t)d->Buffer.NumElements * stride);
             v->structured_stride = d->Buffer.StructureByteStride;
+            v->cpu = probe_view_cpu(res, d->Buffer.FirstElement * stride + extra);
+            if (!d->Buffer.StructureByteStride && !(d->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW))
+                encode_typed(v, d->Format, stride, d->Buffer.NumElements);
         } else {
             classify_gfx_image(v, d->Format);
             UINT swz = d->Shader4ComponentMapping;
@@ -887,9 +977,12 @@ void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const
         } else if (d->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
             UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride
                           : (d->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) ? 4 : fmt_bytes(d->Format);
-            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + d->Buffer.FirstElement * stride,
+            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + d->Buffer.FirstElement * stride + extra,
                           (uint64_t)d->Buffer.NumElements * stride);
             v->structured_stride = d->Buffer.StructureByteStride;
+            v->cpu = probe_view_cpu(res, d->Buffer.FirstElement * stride + extra);
+            if (!d->Buffer.StructureByteStride && !(d->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW))
+                encode_typed(v, d->Format, stride, d->Buffer.NumElements);
         } else {
             classify_gfx_image(v, d->Format);
             switch (d->ViewDimension) {
@@ -2283,6 +2376,136 @@ static DWORD WINAPI cb_peek_later(void *arg) {
     return 0;
 }
 
+/* VISPOT_CS_PROBE=<id>[,<id>...] (diagnostics): at record time, for every
+ * buffer descriptor a listed compute program reads, log what the GPU will
+ * read: the V# in the mirror/ring, the title VA it came from, whether a
+ * fresh translation of that VA still gives the same backend address
+ * (STALE if not), and the first 8 dwords of the data. Full detail for the
+ * first 3 dispatches of each program, then only bindings whose V# or data
+ * changed. */
+static int probe_listed(uint64_t id, int *idx) {
+    static char list[512];
+    static uint64_t ids[16];
+    static int n = -1;
+    if (n < 0) {
+        DWORD k = GetEnvironmentVariableA("VISPOT_CS_PROBE", list, sizeof list);
+        int m = 0;
+        for (char *q = list; k && k < sizeof list && *q && m < 16;) {
+            char *end;
+            unsigned long long v = strtoull(q, &end, 16);
+            if (end == q) break;
+            ids[m++] = v;
+            q = *end ? end + 1 : end;
+        }
+        n = m;
+    }
+    for (int i = 0; i < n; i++)
+        if (ids[i] == id) return *idx = i, 1;
+    return 0;
+}
+/* Re-reads one probed descriptor slot later (what the GPU sees when the
+ * dispatch runs: the title may fill a table after recording it). */
+typedef struct { const uint8_t *slot; uint32_t *ids; uint32_t index, raw_id; uint64_t id; LONG k; uint32_t root, off; } probe_later;
+static DWORD WINAPI cs_probe_later(void *arg) {
+    probe_later *q = arg;
+    static const DWORD at[] = {50, 450, 2500};
+    for (int i = 0; i < 3; i++) {
+        Sleep(at[i]);
+        uint32_t w[8];
+        memcpy(w, q->slot, sizeof w);
+        /* Heap slots: the view now in the slot and its bytes (Map pointer). */
+        uint32_t vid = q->ids ? q->ids[q->index] : q->raw_id;
+        const vview *v = vid ? view_get(vid, 0) : NULL;
+        const uint32_t *c = v && !v->image ? (const uint32_t *)(v->cpu ? v->cpu : NULL) : NULL;
+        if (!c && v && v->title_va) c = mem_cpu_view(v->title_va, 32);
+        vs_log("d3d12_xs: cs probe %016llx #%ld root %u +%#x after +%lu ms: view %u V# %08x %08x %08x %08x data%s %08x "
+               "%08x %08x %08x %08x %08x %08x %08x", (unsigned long long)q->id, (long)q->k, q->root, q->off,
+               (unsigned long)at[i], vid, w[0], w[1], w[2], w[3], c ? "" : " (not CPU-visible)", c ? c[0] : 0, c ? c[1] : 0, c ? c[2] : 0, c ? c[3] : 0,
+               c ? c[4] : 0, c ? c[5] : 0, c ? c[6] : 0, c ? c[7] : 0);
+    }
+    HeapFree(GetProcessHeap(), 0, q);
+    return 0;
+}
+static void cs_probe(const vpso *p, const lstate *s, vkx_heap *heap, const uint64_t *raw_off, unsigned x, unsigned y,
+                     unsigned z) {
+    int pi;
+    if (!probe_listed(p->code_id, &pi)) return;
+    static volatile LONG count[16];
+    static uint64_t last[16][40];
+    static volatile LONG lines;
+    LONG k = InterlockedIncrement(&count[pi]);
+    for (uint32_t i = 0; i < p->nb && i < 40; i++) {
+        const vr2_binding *b = &p->b[i];
+        if (b->root_param >= MAX_ROOT || b->kind == VR2_BIND_STATIC_SAMPLER || b->kind == VR2_BIND_SAMPLER_TABLE ||
+            b->kind == VR2_BIND_SAMPLER_HEAP || b->kind == VR2_BIND_RESOURCE_HEAP)
+            continue;
+        uint32_t w[8] = {0}, id = 0, slot = UINT32_MAX;
+        uint64_t title = 0;
+        const uint8_t *mirror = NULL; /* the slot the GPU reads */
+        const uint8_t *vcpu = NULL;   /* the view's bytes (Map pointer), if known */
+        const char *where = "heap";
+        if (b->kind == VR2_BIND_ROOT_CBV || b->kind == VR2_BIND_ROOT_VSHARP) {
+            where = "root";
+            w[0] = (uint32_t)s->cbv[b->root_param];
+            w[1] = (uint32_t)(s->cbv[b->root_param] >> 32);
+            title = s->cbv_title[b->root_param];
+        } else {
+            uint64_t t = s->table[b->root_param];
+            vkx_heap *h = t ? heap_for(t) : NULL;
+            if (h && h->map) {
+                slot = (uint32_t)((t - h->gpu_start) / g.inc) + b->table_byte_offset / SLOT;
+                if (slot >= h->n) continue;
+                mirror = h->map + (uint64_t)slot * SLOT;
+                memcpy(w, mirror, sizeof w);
+                id = h->slot_id[slot];
+            } else if (raw_off[b->root_param] && heap && heap->map) {
+                where = "raw";
+                uint64_t at = raw_off[b->root_param] - 1 + b->table_byte_offset;
+                if (at + SLOT > ((uint64_t)heap->n + RAW_RING_SLOTS) * SLOT) continue;
+                mirror = heap->map + at;
+                memcpy(w, mirror, sizeof w);
+                uint64_t tc = raw_cpu_of(t + b->table_byte_offset, SLOT);
+                uint32_t rec[8];
+                if (tc) {
+                    memcpy(rec, (const void *)(uintptr_t)tc, sizeof rec);
+                    if (!desc_rec_id(rec, &id)) id = 0;
+                }
+            } else {
+                continue;
+            }
+            const vview *v = id ? view_get(id, 0) : NULL;
+            if (v && v->image) continue; /* images: not data the program loops on */
+            if (v) title = v->title_va, vcpu = v->cpu;
+        }
+        uint64_t base = w[0] | (uint64_t)(w[1] & 0xffff) << 32;
+        if (where[0] == 'r' && where[1] == 'o') base = w[0] | (uint64_t)w[1] << 32;
+        uint64_t now = title ? mem_translate_va(title) : 0;
+        /* Never read a device address as a CPU address: backend addresses
+         * overlap title memory numerically (story-loading.md section 10). */
+        const uint32_t *c = vcpu ? (const uint32_t *)vcpu : title ? mem_cpu_view(title, 32) : NULL;
+        uint32_t d[8] = {0};
+        if (c) memcpy(d, c, sizeof d);
+        uint64_t hsh = 1469598103934665603ull;
+        for (int j = 0; j < 8; j++) hsh = (hsh ^ w[j] ^ (uint64_t)d[j] << 32) * 1099511628211ull;
+        if (k > 3 && last[pi][i] == hsh) continue;
+        last[pi][i] = hsh;
+        if (InterlockedIncrement(&lines) > 200000) return;
+        vs_log("d3d12_xs: cs probe %016llx #%ld (%ux%ux%u) root %u +%#x %s slot %d id %u: V# %08x %08x %08x %08x "
+               "title %#llx now %#llx%s data%s %08x %08x %08x %08x %08x %08x %08x %08x",
+               (unsigned long long)p->code_id, (long)k, x, y, z, b->root_param, b->table_byte_offset, where,
+               (int)slot, id, w[0], w[1], w[2], w[3], (unsigned long long)title, (unsigned long long)now,
+               title && now != base ? " STALE" : "", c ? "" : " (not CPU-visible)", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+        probe_later *q = mirror && k <= 4 ? HeapAlloc(GetProcessHeap(), 0, sizeof *q) : NULL;
+        if (q) {
+            vkx_heap *hh = slot != UINT32_MAX ? heap_for(s->table[b->root_param]) : NULL;
+            *q = (probe_later){mirror, hh ? hh->slot_id : NULL, slot, id, p->code_id, k, b->root_param, b->table_byte_offset};
+            HANDLE th = CreateThread(NULL, 0, cs_probe_later, q, 0, NULL);
+            if (th) CloseHandle(th); else HeapFree(GetProcessHeap(), 0, q);
+        }
+    }
+}
+
+static void crumb_diag_pc(uint32_t crumb, uint32_t *pc);
 int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     lstate *s = list_state(list, 0);
     if (!s || !vkx_is_pso(s->pso)) return skip("no translated PSO state", NULL, 0);
@@ -2447,7 +2670,9 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
                            c[r + 3], c[r + 4], c[r + 5], c[r + 6], c[r + 7]);
             }
     }
+    cs_probe(p, s, heap, raw_off, x, y, z);
     uint32_t crumb = vkx_crumb_begin(list, real, 0, p->code_id, p->serial, x, y, z);
+    crumb_diag_pc(crumb, pc);
     VkCommandBuffer cb = VK_NULL_HANDLE;
     if (FAILED(IOP(PFN_IopBegin, IOP_BEGIN_CB)(g.interop, (ID3D12CommandList *)real, &cb)) || !cb) {
         vkx_crumb_end(real, crumb);
@@ -2499,11 +2724,56 @@ static struct {
     int on;
     ID3D12Resource *res;
     uint64_t va;
-    volatile uint32_t *map; /* [2 * slot] = start, [2 * slot + 1] = done (seq) */
+    volatile uint32_t *map; /* [4 * slot] = start, [+1] = done, [+2] = prior work done (seq) */
     crumb_meta *meta;
     volatile LONG next;
+    /* abi.rs PC_DIAG: one 512-byte loop diagnostic record per compute
+     * crumb (ring of DIAG_N), filled by the first invocation that reaches
+     * 2^16 dispatch-loop trips. */
+    ID3D12Resource *diag_res;
+    volatile uint32_t *diag;
+    uint64_t diag_va;
+    uint32_t diag_seen[1u << 12];
 } cr;
+#define DIAG_N (1u << 12)
+#define DIAG_DW 128u /* abi.rs DIAG_RECORD_BYTES / 4 */
+#define DIAG_MAGIC 0x47444956u
+#define DIAG_SGPR_DWORD 8u
 static const char *const crumb_kind[] = {"compute", "draw57", "draw86", "mesh", "indirect", "draw"};
+
+/* Logs the loop diagnostic record of compute crumb `s`, if it was filled. */
+static void diag_log(uint32_t s, const char *why) {
+    if (!cr.diag) return;
+    const volatile uint32_t *d = cr.diag + (s & (DIAG_N - 1)) * DIAG_DW;
+    if (d[1] != s || d[2] != DIAG_MAGIC) return;
+    const crumb_meta *m = &cr.meta[s & (CRUMB_N - 1)];
+    vs_log("gpu loop diag (%s): #%u compute id %016llx serial %u (%u, %u, %u) frame %lld: %u invocation(s) reached "
+           "%u trips, first in ISA block %u", why, s, (unsigned long long)m->id, m->serial, m->x, m->y, m->z,
+           (long long)m->frame, d[0], d[4], d[3]);
+    for (uint32_t r = 0; r < 104; r += 16)
+        vs_log("gpu loop diag:   s%-3u %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", r,
+               d[DIAG_SGPR_DWORD + r], d[DIAG_SGPR_DWORD + r + 1], d[DIAG_SGPR_DWORD + r + 2], d[DIAG_SGPR_DWORD + r + 3],
+               d[DIAG_SGPR_DWORD + r + 4], d[DIAG_SGPR_DWORD + r + 5], d[DIAG_SGPR_DWORD + r + 6],
+               d[DIAG_SGPR_DWORD + r + 7], r + 8 < 104 ? d[DIAG_SGPR_DWORD + r + 8] : 0,
+               r + 9 < 104 ? d[DIAG_SGPR_DWORD + r + 9] : 0, r + 10 < 104 ? d[DIAG_SGPR_DWORD + r + 10] : 0,
+               r + 11 < 104 ? d[DIAG_SGPR_DWORD + r + 11] : 0, r + 12 < 104 ? d[DIAG_SGPR_DWORD + r + 12] : 0,
+               r + 13 < 104 ? d[DIAG_SGPR_DWORD + r + 13] : 0, r + 14 < 104 ? d[DIAG_SGPR_DWORD + r + 14] : 0,
+               r + 15 < 104 ? d[DIAG_SGPR_DWORD + r + 15] : 0);
+}
+/* Every recently filled record, once (completed dispatches too). */
+static void diag_scan(void) {
+    static unsigned logged;
+    if (!cr.diag || logged >= 200) return;
+    for (uint32_t k = 0; k < DIAG_N && logged < 200; k++) {
+        const volatile uint32_t *d = cr.diag + k * DIAG_DW;
+        uint32_t s = d[1];
+        if (s && d[2] == DIAG_MAGIC && cr.diag_seen[k] != s) {
+            cr.diag_seen[k] = s;
+            logged++;
+            diag_log(s, "reached");
+        }
+    }
+}
 
 static DWORD WINAPI crumb_watch(void *arg) {
     (void)arg;
@@ -2515,12 +2785,13 @@ static DWORD WINAPI crumb_watch(void *arg) {
     ULONGLONG since = 0;
     for (;;) {
         Sleep(500);
+        diag_scan();
         uint32_t head = (uint32_t)cr.next;
         uint32_t lo = head > CRUMB_N - 1024 ? head - (CRUMB_N - 1024) : 1;
         uint32_t oldest = 0;
         for (uint32_t s = lo; s < head; s++) {
             uint32_t k = s & (CRUMB_N - 1);
-            if (cr.map[2 * k] == s && cr.map[2 * k + 1] != s) { oldest = s; break; }
+            if (cr.map[4 * k] == s && cr.map[4 * k + 1] != s) { oldest = s; break; }
         }
         ULONGLONG now = GetTickCount64();
         if (!oldest || oldest != oldest_seen) { oldest_seen = oldest; since = now; continue; }
@@ -2530,7 +2801,7 @@ static DWORD WINAPI crumb_watch(void *arg) {
         uint32_t inflight = 0;
         for (uint32_t s = lo; s < head; s++) {
             uint32_t k = s & (CRUMB_N - 1);
-            inflight += cr.map[2 * k] == s && cr.map[2 * k + 1] != s;
+            inflight += cr.map[4 * k] == s && cr.map[4 * k + 1] != s;
         }
         vs_log("gpu crumbs: work started and not completed for %.1f s (%u in flight, %u recorded, frame %lld)",
                (now - since) / 1000.0, inflight, head - 1, (long long)d3d12_present_count);
@@ -2540,7 +2811,7 @@ static DWORD WINAPI crumb_watch(void *arg) {
         uint32_t nl = 0, logged = 0;
         for (uint32_t s = lo; s < head && logged < 48; s++) {
             uint32_t k = s & (CRUMB_N - 1);
-            if (cr.map[2 * k] != s || cr.map[2 * k + 1] == s) continue;
+            if (cr.map[4 * k] != s || cr.map[4 * k + 1] == s) continue;
             const crumb_meta *m = &cr.meta[k];
             uint32_t j = 0;
             while (j < nl && lists[j] != m->list) j++;
@@ -2554,19 +2825,17 @@ static DWORD WINAPI crumb_watch(void *arg) {
                     back++;
                     vs_log("gpu crumbs:   list %p before: #%u %s id %016llx serial %u (%u, %u, %u) start %d done %d",
                            m->list, t, crumb_kind[cr.meta[q].kind % 6], (unsigned long long)cr.meta[q].id,
-                           cr.meta[q].serial, cr.meta[q].x, cr.meta[q].y, cr.meta[q].z, cr.map[2 * q] == t,
-                           cr.map[2 * q + 1] == t);
+                           cr.meta[q].serial, cr.meta[q].x, cr.meta[q].y, cr.meta[q].z, cr.map[4 * q] == t,
+                           cr.map[4 * q + 1] == t);
                 }
             }
-            uint64_t id = m->id;
-            if (m->kind == 1) { /* slot-57: code digest of the native PSO */
-                const uint64_t *q = ngfx_desc(m->serial);
-                uint8_t d[16] = {0};
-                if (q && ngfx_code_digest(q[9], q[10], d)) memcpy(&id, d, 8);
-            }
-            vs_log("gpu crumbs:   list %p %s #%u %s id %016llx serial %u (%u, %u, %u) thread %04x frame %lld",
+            uint64_t id = m->id; /* slot 57: ngfx_stable_id (the VISPOT_PSO_DUMP id) */
+            if (m->kind == 0) diag_log(s, "in flight");
+            vs_log("gpu crumbs:   list %p %s #%u %s id %016llx serial %u (%u, %u, %u) thread %04x frame %lld%s",
                    m->list, first ? "FIRST IN FLIGHT" : "in flight", s, crumb_kind[m->kind % 6],
-                   (unsigned long long)id, m->serial, m->x, m->y, m->z, m->tid, (long long)m->frame);
+                   (unsigned long long)id, m->serial, m->x, m->y, m->z, m->tid, (long long)m->frame,
+                   cr.map[4 * k + 2] == s ? " RUNNING (all earlier work done)"
+                                          : " waiting on earlier work (not this one)");
             logged++;
         }
     }
@@ -2590,7 +2859,7 @@ static DWORD WINAPI crumb_timer(void *arg) {
         uint32_t lo = head > CRUMB_N - 1024 ? head - (CRUMB_N - 1024) : 1;
         if (cur) {
             uint32_t k = cur & (CRUMB_N - 1);
-            if (cr.map[2 * k + 1] == cur || cr.map[2 * k] != cur) { /* completed (or recycled) */
+            if (cr.map[4 * k + 1] == cur || cr.map[4 * k] != cur) { /* completed (or recycled) */
                 QueryPerformanceCounter(&t);
                 double ms = (double)(t.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
                 if (ms >= slow_ms && (logged < 400 || vs_should_log((LONG)++logged))) {
@@ -2607,7 +2876,7 @@ static DWORD WINAPI crumb_timer(void *arg) {
         }
         for (uint32_t s = lo; s < head; s++) {
             uint32_t k = s & (CRUMB_N - 1);
-            if (cr.map[2 * k] == s && cr.map[2 * k + 1] != s) {
+            if (cr.map[4 * k] == s && cr.map[4 * k + 1] != s) {
                 cur = s;
                 QueryPerformanceCounter(&t0);
                 break;
@@ -2621,7 +2890,7 @@ static void crumbs_init(void) {
     char v[4];
     if (GetEnvironmentVariableA("VISPOT_GPU_CRUMBS", v, sizeof v) != 1 || v[0] != '1') return;
     D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_READBACK};
-    D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = CRUMB_N * 8ull, .Height = 1,
+    D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = CRUMB_N * 16ull, .Height = 1,
                               .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
                               .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     void *map = NULL;
@@ -2633,10 +2902,20 @@ static void crumbs_init(void) {
     if (SUCCEEDED(hr)) hr = ID3D12Resource_Map(cr.res, 0, NULL, &map);
     if (FAILED(hr)) { vs_log("d3d12_xs: GPU crumbs unavailable (hr %#lx)", (unsigned long)hr); return; }
     cr.map = map;
-    memset(map, 0, CRUMB_N * 8ull);
+    memset(map, 0, CRUMB_N * 16ull);
     cr.va = ID3D12Resource_GetGPUVirtualAddress(cr.res);
     cr.next = 1;
     cr.on = 1;
+    rd.Width = (UINT64)DIAG_N * DIAG_DW * 4;
+    void *dmap = NULL;
+    if (SUCCEEDED(ID3D12Device_CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                       D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
+                                                       (void **)&cr.diag_res)) &&
+        SUCCEEDED(ID3D12Resource_Map(cr.diag_res, 0, NULL, &dmap))) {
+        memset(dmap, 0, (size_t)rd.Width);
+        cr.diag = dmap;
+        cr.diag_va = ID3D12Resource_GetGPUVirtualAddress(cr.diag_res);
+    }
     HANDLE t = CreateThread(NULL, 0, crumb_watch, NULL, 0, NULL);
     if (t) CloseHandle(t);
     char sv[12];
@@ -2645,10 +2924,23 @@ static void crumbs_init(void) {
         t = CreateThread(NULL, 0, crumb_timer, (void *)(intptr_t)atoi(sv), 0, NULL);
         if (t) CloseHandle(t);
     }
-    vs_log("d3d12_xs: GPU crumbs on (%u-entry ring at %#llx)", CRUMB_N, (unsigned long long)cr.va);
+    vs_log("d3d12_xs: GPU crumbs on (%u-entry ring at %#llx, loop diagnostics %s)", CRUMB_N, (unsigned long long)cr.va,
+           cr.diag ? "on" : "off");
 }
 
 int vkx_crumbs_on(void) { return cr.on; }
+
+/* abi.rs PC_DIAG (push constant words 18..19): the dispatch's loop
+ * diagnostic record, cleared and tagged with its crumb. */
+static void crumb_diag_pc(uint32_t crumb, uint32_t *pc) {
+    if (!crumb || !cr.diag) return;
+    volatile uint32_t *d = cr.diag + (crumb & (DIAG_N - 1)) * DIAG_DW;
+    d[0] = d[2] = 0;
+    d[1] = crumb;
+    uint64_t va = cr.diag_va + (uint64_t)(crumb & (DIAG_N - 1)) * DIAG_DW * 4;
+    pc[18] = (uint32_t)va;
+    pc[19] = (uint32_t)(va >> 32);
+}
 
 uint32_t vkx_crumb_begin(void *list, void *real, uint32_t kind, uint64_t id, uint32_t serial, uint32_t x, uint32_t y,
                          uint32_t z) {
@@ -2656,18 +2948,24 @@ uint32_t vkx_crumb_begin(void *list, void *real, uint32_t kind, uint64_t id, uin
     uint32_t s = (uint32_t)InterlockedIncrement(&cr.next) - 1;
     if (!s) s = (uint32_t)InterlockedIncrement(&cr.next) - 1; /* 0 means none */
     uint32_t k = s & (CRUMB_N - 1);
-    cr.map[2 * k] = cr.map[2 * k + 1] = 0;
+    cr.map[4 * k] = cr.map[4 * k + 1] = cr.map[4 * k + 2] = 0;
     cr.meta[k] = (crumb_meta){id, list, kind, serial, x, y, z, GetCurrentThreadId(), d3d12_present_count};
-    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p = {cr.va + 8ull * k, s};
-    D3D12_WRITEBUFFERIMMEDIATE_MODE m = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN;
-    ID3D12GraphicsCommandList2_WriteBufferImmediate((ID3D12GraphicsCommandList2 *)real, 1, &p, &m);
+    /* MARKER_IN: the command processor reached the work (top of pipe; it
+     * runs ahead of earlier work still executing). MARKER_OUT here: every
+     * earlier command of the queue completed, so the work itself is the
+     * one that runs. A hang whose first in-flight item lacks this word is
+     * stuck in earlier, untracked work. */
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p[2] = {{cr.va + 16ull * k, s}, {cr.va + 16ull * k + 8, s}};
+    D3D12_WRITEBUFFERIMMEDIATE_MODE m[2] = {D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN,
+                                            D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT};
+    ID3D12GraphicsCommandList2_WriteBufferImmediate((ID3D12GraphicsCommandList2 *)real, 2, p, m);
     return s;
 }
 
 void vkx_crumb_end(void *real, uint32_t s) {
     if (!s || !cr.on || !real) return;
     uint32_t k = s & (CRUMB_N - 1);
-    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p = {cr.va + 8ull * k + 4, s};
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p = {cr.va + 16ull * k + 4, s};
     D3D12_WRITEBUFFERIMMEDIATE_MODE m = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
     ID3D12GraphicsCommandList2_WriteBufferImmediate((ID3D12GraphicsCommandList2 *)real, 1, &p, &m);
 }

@@ -467,14 +467,14 @@ void desc_log_views_of(void *res) {
 }
 
 /* Creates the backend view in staging and writes the record into `dst`. */
-static void create_view(view_kind k, const void *a, const void *b, const void *c, uint64_t dst) {
+static uint32_t create_view(view_kind k, const void *a, const void *b, const void *c, uint64_t dst, uint64_t extra) {
     int t = kind_type[k];
     uint32_t id = 0, index = 0;
     AcquireSRWLockExclusive(&lock);
     uint64_t sh = staging_alloc(t, &id);
     dheap_t *h = heap_of(dst, &index);
     ReleaseSRWLockExclusive(&lock);
-    if (!sh) { vs_log("d3d12_xs: descriptor staging exhausted"); return; }
+    if (!sh) { vs_log("d3d12_xs: descriptor staging exhausted"); return 0; }
     D3D12_CPU_DESCRIPTOR_HANDLE s = {(SIZE_T)sh};
     switch (k) {
     case V_CBV: ID3D12Device_CreateConstantBufferView(dev, a, s); break;
@@ -484,8 +484,8 @@ static void create_view(view_kind k, const void *a, const void *b, const void *c
     case V_DSV: ID3D12Device_CreateDepthStencilView(dev, (ID3D12Resource *)a, b, s); break;
     case V_SAMPLER: ID3D12Device_CreateSampler(dev, a, s); break;
     }
-    if (k <= V_UAV) vkx_view_created(id, (int)k, a, b, c);
-    if (k == V_SAMPLER) vkx_view_created(id, 3, a, NULL, NULL); /* compute sampler heap (abi.rs ABI 4) */
+    if (k <= V_UAV) vkx_view_created(id, (int)k, a, b, c, extra);
+    if (k == V_SAMPLER) vkx_view_created(id, 3, a, NULL, NULL, 0); /* compute sampler heap (abi.rs ABI 4) */
     if (k == V_SRV || k == V_UAV || k == V_RTV || k == V_DSV) {
         /* RTV/DSV: the view format (or the resource's), for draw-time pipelines. */
         uint32_t fmt = 0;
@@ -503,7 +503,7 @@ static void create_view(view_kind k, const void *a, const void *b, const void *c
         static volatile LONG n;
         if (InterlockedIncrement(&n) <= 8)
             vs_log("d3d12_xs: view created at unknown handle %#llx (not a VIspot heap)", (unsigned long long)dst);
-        return;
+        return id;
     }
     rec_t r = {REC_MAGIC, id, (uint32_t)t, ~id, {0}};
     memcpy((void *)(uintptr_t)dst, &r, sizeof r);
@@ -512,25 +512,32 @@ static void create_view(view_kind k, const void *a, const void *b, const void *c
         shadow_update(h, index, id);
         ReleaseSRWLockExclusive(&lock);
     }
+    return id;
 }
 
-void desc_create_cbv(const D3D12_CONSTANT_BUFFER_VIEW_DESC *d, uint64_t h) { create_view(V_CBV, d, NULL, NULL, h); }
+void desc_create_cbv(const D3D12_CONSTANT_BUFFER_VIEW_DESC *d, uint64_t h, uint64_t title_va) {
+    uint32_t id = create_view(V_CBV, d, NULL, NULL, h, 0);
+    if (id) vkx_view_set_title_va(id, title_va);
+}
 /* View descs start with their DXGI_FORMAT; Xbox-only formats map to desktop ones. */
 #define XFMT(T, d, tmp) do { if ((d) && (unsigned)(d)->Format >= 118 && (unsigned)(d)->Format <= 120) { \
     tmp = *(d); tmp.Format = mem_format_to_desktop(tmp.Format); (d) = &tmp; } } while (0)
-void desc_create_srv(void *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *d, uint64_t h) {
-    D3D12_SHADER_RESOURCE_VIEW_DESC t; XFMT(SRV, d, t); create_view(V_SRV, res, d, NULL, h);
+/* `extra`: bytes past FirstElement * stride where a buffer view really
+ * starts (a VA that is not a whole number of elements into its backend
+ * buffer); only the RDNA2 V# can express it (vkexec.c). */
+void desc_create_srv(void *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *d, uint64_t h, uint64_t extra) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC t; XFMT(SRV, d, t); create_view(V_SRV, res, d, NULL, h, extra);
 }
-void desc_create_uav(void *res, void *ctr, const D3D12_UNORDERED_ACCESS_VIEW_DESC *d, uint64_t h) {
-    create_view(V_UAV, res, ctr, d, h);
+void desc_create_uav(void *res, void *ctr, const D3D12_UNORDERED_ACCESS_VIEW_DESC *d, uint64_t h, uint64_t extra) {
+    create_view(V_UAV, res, ctr, d, h, extra);
 }
 void desc_create_rtv(void *res, const D3D12_RENDER_TARGET_VIEW_DESC *d, uint64_t h) {
-    D3D12_RENDER_TARGET_VIEW_DESC t; XFMT(RTV, d, t); create_view(V_RTV, res, d, NULL, h);
+    D3D12_RENDER_TARGET_VIEW_DESC t; XFMT(RTV, d, t); create_view(V_RTV, res, d, NULL, h, 0);
 }
 void desc_create_dsv(void *res, const D3D12_DEPTH_STENCIL_VIEW_DESC *d, uint64_t h) {
-    D3D12_DEPTH_STENCIL_VIEW_DESC t; XFMT(DSV, d, t); create_view(V_DSV, res, d, NULL, h);
+    D3D12_DEPTH_STENCIL_VIEW_DESC t; XFMT(DSV, d, t); create_view(V_DSV, res, d, NULL, h, 0);
 }
-void desc_create_sampler(const D3D12_SAMPLER_DESC *d, uint64_t h) { create_view(V_SAMPLER, d, NULL, NULL, h); }
+void desc_create_sampler(const D3D12_SAMPLER_DESC *d, uint64_t h) { create_view(V_SAMPLER, d, NULL, NULL, h, 0); }
 
 /* CPU handle in a title heap -> backend staging handle (0 if no view there). */
 uint64_t desc_resolve_cpu(uint64_t h) {
