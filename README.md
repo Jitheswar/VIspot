@@ -1,7 +1,7 @@
 # VIspot
 
 VIspot runs an Xbox Series X|S game natively on Linux. The game is your own
-legally dumped copy of *Grand Theft Auto VI* (`game_scarlett_master.exe`, a
+legally dumped copy of *Game* (`game_scarlett_master.exe`, a
 Microsoft GDK title).
 
 The Xbox Series CPU is an ordinary x86-64 (AMD Zen 2) chip, so VIspot does not
