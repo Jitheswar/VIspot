@@ -2368,3 +2368,45 @@ Source: https://github.com/lobomfz/VIctory-xmem (README; `crates/victory-hle/src
   - Its implementation completes every command at submit time. It does not compute the DSP transforms (the hardware's partitioned frequency-domain impulse-response layout is unknown): short convolutions (e.g. the phone-speaker voice effect) pass the input through, amplified; other outputs are silence, so reverb returns are dry.
   - Relevance: our `XDspSubmitCommand` stub returned success without completing anything; the title then read a NULL completion at the first story cutscene (analysis/story-loading.md section 12.5).
 - **Other settings worth noting:** prepares every pipeline from the dump before the first launch (~6 GiB cache, resumable); optional skipping of one-shot Bink movies (off by default).
+
+## S. ImTaneax/VIctory-RTX3050-4gb (GPL-3.0-or-later, read 2026-12-01; facts only, no code copied)
+
+Source: https://github.com/ImTaneax/VIctory-RTX3050-4gb. Read: the README, the commit list,
+`docs/FORKS.md`, `victory.example.toml`, and part of `bench/nightlog.md` (German). The tree is a
+snapshot of trustno1-coder/VIctory-NVIDIA from 2026-11-28 (itself a fork of Marvisak/VIctory),
+with ports from Whiplash-NVIDIA, foxhound and others. It is Windows-native D3D12 (DLSS), not
+Linux.
+
+- **How far it gets (closest to our hardware).** RTX 3050 Laptop 4 GB, i5-12450H, 16 GB RAM.
+  - It reaches open-world walking (parking lot, beach, harbour, streets).
+  - 7-13 fps in the world at 1,400-3,500 draws/frame. The limit is CPU-bound command submission:
+    descriptor sync, page mapping and the submit path.
+  - Settings: Series S profile, DLSS Balanced (1113x626 -> 1080p).
+  - Menus and loading run at 30 fps.
+  - First start shows 1-2 fps and a black window for minutes while ~25,800 shaders translate.
+  - For our goal: a mature D3D12 port on the same GPU class is CPU-bound far below 30 fps in the
+    world. Our submit and descriptor path needs the same profiling before frame-rate claims.
+- **Ray tracing** is off by default (`scripts\rt_off_hashes.txt`, `VICTORY_BVH_MISS=1`, opt-in
+  with `-RayTracing`). Compare our 62 skipped `image_bvh*_intersect_ray` dispatches: they keep it
+  off and do not emulate it.
+- **Wave size.** WaveSize-64 compute PSOs were rejected by the NVIDIA driver (32-lane hardware).
+  Upstream translates to wave32 (`VICTORY_HOST_WAVE=32`). Our translator already handles wave64
+  by emulation; keep it.
+- **Black faces and walls** were fixed by keeping the previous texture view until the new upload
+  lands (`VICTORY_KEEP_SHOWN=2`, `VICTORY_KEEP_FULL`). Relevant to our texture residency path.
+- **Dropped draws went to 0** once compute pipelines were built from precompiled console code
+  (device method 0x218, from Whiplash-NVIDIA), i.e. that create path must be handled.
+- **Memory.** With a 3.37 GB budget, the process held 14-18 GB (shared 5.3-6.1 GB) and paged.
+  - Upload and scratch pooling (`VICTORY_SCRATCH_KEEP` 256 MB, `VICTORY_UPLOAD_POOL` max 128 MB)
+    helped.
+  - A spare-memory reserve under pressure (`VICTORY_SPARE_FLOOR`) gave the largest gain
+    (median 6.8 -> 8.1 fps).
+  - Several memory options caused device loss (`VICTORY_LEVELS_ON_DEMAND=1`,
+    `VICTORY_KEEP_RAM_GB=8`) and were left off.
+- **Submission.** Joining at most 4 submissions as one, signalling the title sooner when the GPU
+  finishes, and letting it run 3 frames ahead were each kept as small gains.
+- **Root constants.** Putting constants in 256-byte CBVs (`PORT_CBV=1`) broke the scene (only
+  671 of 14k fit) and was rejected.
+- **Not mentioned anywhere:** GPU timeouts (TDR/Xid), robustness, or unbounded mesh-shader reads.
+  On Windows the title's D3D12 shaders run as the console compiled them, with no translator, so
+  our translator-specific hangs (unbounded V#/FLAT addresses) have no counterpart there.
