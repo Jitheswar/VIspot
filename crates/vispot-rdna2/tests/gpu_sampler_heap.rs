@@ -932,3 +932,102 @@ fn unresolved_sampler_is_unsupported_on_the_cpu() {
         "expected Unsupported for an unresolved sampler, got {err:?}"
     );
 }
+
+/// CPU interpreter honours `SamplerDesc::address` (`SQ_TEX_CLAMP` 0..=3) per
+/// axis and rejects unmodelled border modes (4..=7).
+#[test]
+fn sampler_address_modes_on_the_cpu() {
+    let run_mode =
+        |u: f32, addr_x: u8, addr_y: u8, linear: bool| -> Result<[f32; 4], interp::InterpError> {
+            let mut prog = PROG;
+            // Replace the `v_mov_b32 v1, <literal>` coordinate u.
+            prog[14] = u.to_bits();
+            let code: Vec<u8> = prog.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let cs = ComputeProgram {
+                record: 0,
+                code: &code,
+                wave32: true,
+                user_sgprs: 12,
+                rsrc2: 0x998,
+                threads: [32, 1, 1],
+                bindings: vec![],
+            };
+            let fe = title_compute_frontend(&cs).unwrap();
+            let smp = abi::SamplerDesc {
+                words: [0; 4],
+                address: [addr_x, addr_y, 2],
+                mag_linear: linear,
+                min_linear: linear,
+                mip: 0,
+                force_unnormalized: false,
+            };
+            let mut window = vec![0u8; 3 * abi::SAMPLER_SLOT_BYTES as usize];
+            for k in 0..3u32 {
+                let at = (k * abi::SAMPLER_SLOT_BYTES) as usize;
+                window[at..at + 4].copy_from_slice(&k.to_le_bytes());
+            }
+            let out = 0x10_0000_0000u64;
+            let mut mem = interp::Memory::default();
+            mem.regions.push((out, vec![0u8; 16]));
+            mem.regions
+                .push((0x7f_0000_0000, vec![0u8; abi::SLOT_BYTES as usize]));
+            mem.regions.push((0x7f_0001_0000, window));
+            let mut user = [0u32; 16];
+            user[0] = 0; // selects S# at +0x10 -> heap slot 1
+            user[2] = out as u32;
+            user[3] = (out >> 32) as u32;
+            let d = interp::Dispatch {
+                user_sgprs: user,
+                table_window: 0x7f_0000_0000,
+                table_bytes: abi::SLOT_BYTES,
+                sampler_window: 0x7f_0001_0000,
+                sampler_bytes: 3 * abi::SAMPLER_SLOT_BYTES,
+                sampler_heap: vec![smp, smp, smp],
+                groups: [1, 1, 1],
+                budget: 100_000,
+                ftz32: false,
+            };
+            let mut imgs = interp::Images::default();
+            imgs.by_slot.insert(
+                0,
+                interp::Image {
+                    width: 2,
+                    height: 1,
+                    float: vec![[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]],
+                    uint: vec![],
+                },
+            );
+            interp::run(&fe, &mut mem, &mut imgs, &d)?;
+            let b = &mem.regions[0].1;
+            Ok(std::array::from_fn(|k| {
+                f32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap())
+            }))
+        };
+    let red = [1.0, 0.0, 0.0, 1.0];
+    let green = [0.0, 1.0, 0.0, 1.0];
+    // 2x1 point sampling at u = 1.25 (texel index 2):
+    // WRAP (0): 2 % 2 = 0 (red).
+    assert_eq!(run_mode(1.25, 0, 2, false).unwrap(), red);
+    // MIRROR (1): r = 2 % 4 = 2 -> 4 - 1 - 2 = 1 (green); at u = 1.75 (idx 3) -> 0 (red).
+    assert_eq!(run_mode(1.25, 1, 2, false).unwrap(), green);
+    assert_eq!(run_mode(1.75, 1, 2, false).unwrap(), red);
+    // CLAMP_LAST_TEXEL (2): clamp(2, 0, 1) = 1 (green).
+    assert_eq!(run_mode(1.25, 2, 2, false).unwrap(), green);
+    // MIRROR_ONCE_LAST_TEXEL (3): u = -0.25 (idx -1 -> 0 red), u = -0.75 (idx -2 -> 1 green).
+    assert_eq!(run_mode(-0.25, 3, 2, false).unwrap(), red);
+    assert_eq!(run_mode(-0.75, 3, 2, false).unwrap(), green);
+    // Bilinear WRAP across the seam at u = 1.0 (x = 1.5 -> 50% texel 1, 50% texel 0).
+    let mix = run_mode(1.0, 0, 2, true).unwrap();
+    assert!((mix[0] - 0.5).abs() < 1e-5 && (mix[1] - 0.5).abs() < 1e-5);
+    // Border modes 4..=7 are unsupported on the CPU interpreter.
+    for mode in 4..=7 {
+        assert!(matches!(
+            run_mode(0.5, mode, 2, false),
+            Err(interp::InterpError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            run_mode(0.5, 2, mode, false),
+            Err(interp::InterpError::Unsupported { .. })
+        ));
+    }
+}

@@ -1852,6 +1852,14 @@ impl Ctx<'_> {
         } else {
             None
         };
+        if let Some(s) = sampler
+            && (s.address[0] > 3 || s.address[1] > 3)
+        {
+            return unsup(
+                i,
+                &format!("sampler address mode ({}, {})", s.address[0], s.address[1]),
+            );
+        }
         let img = self
             .imgs
             .by_slot
@@ -3163,12 +3171,38 @@ fn host_default_sampler() -> SamplerDesc {
     }
 }
 
-/// Bilinear, normalised-coordinate, clamp-to-edge sample at LOD 0.
+/// Wraps one texel coordinate per `SQ_TEX_CLAMP_*` (0 WRAP, 1 MIRROR,
+/// 2 CLAMP_LAST_TEXEL, 3 MIRROR_ONCE_LAST_TEXEL). Border modes 4..=7 are
+/// rejected before calling `sample_bilinear`.
+fn wrap_texel(i: i64, size: u32, mode: u8) -> u32 {
+    let n = size as i64;
+    let w = match mode {
+        // SQ_TEX_WRAP
+        0 => i.rem_euclid(n),
+        // SQ_TEX_MIRROR
+        1 => {
+            let r = i.rem_euclid(2 * n);
+            if r < n { r } else { 2 * n - 1 - r }
+        }
+        // SQ_TEX_CLAMP_LAST_TEXEL
+        2 => i.clamp(0, n - 1),
+        // SQ_TEX_MIRROR_ONCE_LAST_TEXEL
+        3 => {
+            let m = if i >= 0 { i } else { -(1 + i) };
+            m.clamp(0, n - 1)
+        }
+        _ => i.clamp(0, n - 1),
+    };
+    w as u32
+}
+
+/// Bilinear or point, normalised-coordinate sample at LOD 0, honouring
+/// `SamplerDesc::address` per axis (modes 0..=3).
 fn sample_bilinear(img: &Image, u: f32, v: f32, s: &SamplerDesc) -> [f32; 4] {
     let (w, h) = (img.width as f32, img.height as f32);
     let fetch = |x: i64, y: i64| {
-        let x = x.clamp(0, img.width as i64 - 1) as u32;
-        let y = y.clamp(0, img.height as i64 - 1) as u32;
+        let x = wrap_texel(x, img.width, s.address[0]);
+        let y = wrap_texel(y, img.height, s.address[1]);
         img.float[(y * img.width + x) as usize]
     };
     if !s.mag_linear {
