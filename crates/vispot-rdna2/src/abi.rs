@@ -66,13 +66,23 @@
 //!   `VR2_BIND_RESOURCE_HEAP` after every other binding; the host writes 0
 //!   (the window base) there, so a 4-SGPR root V# span covering it cannot
 //!   leave `0xffffffff` in it.
+//! * **Typed buffer views** (ABI 7): `buffer_*_format_*` convert per the V#
+//!   word 3 `FORMAT` (bits 12..18, gfx10 unified `BUF_FMT_*`) and apply its
+//!   `DST_SEL`, as GFX10 does; sub-dword elements may sit at any byte
+//!   address (`abi::MubufShape`). Hosts therefore write typed buffer views
+//!   (Buffer<T>/RWBuffer<T>) as the console does: stride = element size in
+//!   word 1, num_records = elements, the view's format, OOB_SELECT 0. Raw
+//!   and structured views keep [`RAW_VSHARP_WORD3`] (FORMAT 32_FLOAT), which
+//!   only dword loads use. Before ABI 7 the emitter read raw dwords for
+//!   format ops and hosts wrote typed views with stride 0: every lane read
+//!   element 0's dword (garbage loop counts: Xid 109, story-loading.md §12).
 //! * **Address translation hook**: addresses read from title memory (not from
 //!   user SGPRs or V# words) would still be title VAs. None occur in the
 //!   FidelityFX corpus; the emitter rejects nothing on that basis, but the
 //!   contract reserves push-constant bytes 72..80 for a future
 //!   translation-table BDA (`va_map`, sorted `{title_va, size, device_addr}`).
 
-pub const TRANSLATOR_ABI: u32 = 6;
+pub const TRANSLATOR_ABI: u32 = 7;
 
 /// Device address `s_getpc_b64` reports for byte 0 of a program's code image
 /// (within the 48-bit V# base range, far from any real allocation). Loads
@@ -84,6 +94,16 @@ pub const PC_USER_SGPRS: u32 = 0;
 pub const MAX_USER_SGPRS: usize = 16;
 pub const PC_TABLE_WINDOW: u32 = 64;
 pub const PC_VA_MAP: u32 = 72;
+/// Compute loop diagnostics (diagnostics only, 0 = off): the reserved
+/// `va_map` u64 is the device address of a record that the first
+/// invocation reaching 2^16 dispatch-loop trips fills: dword 0 = number of
+/// invocations that reached it (atomic), 1 = host tag, 2 = [`DIAG_MAGIC`],
+/// 3 = block (pc), 4 = trips, from [`DIAG_SGPR_DWORD`] s0..s103. Results
+/// never change; a loop that ends by itself is only recorded.
+pub const PC_DIAG: u32 = PC_VA_MAP;
+pub const DIAG_MAGIC: u32 = 0x4744_4956; // "VIDG"
+pub const DIAG_SGPR_DWORD: u32 = 8;
+pub const DIAG_RECORD_BYTES: u32 = 512;
 /// Compute sampler window (ABI 4): u64 device address, then its byte size.
 pub const PC_SAMPLER_WINDOW: u32 = 80;
 pub const PC_SAMPLER_BYTES: u32 = 88;
@@ -184,12 +204,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn buffer_formats() {
+        use BufNum::*;
+        // gfx10 unified formats (LLVM AMDGPUAsmUtils.cpp names).
+        for (f, bits, num) in [
+            (1, [8, 0, 0, 0], Unorm),
+            (6, [8, 0, 0, 0], Sint),
+            (11, [16, 0, 0, 0], Uint),
+            (13, [16, 0, 0, 0], Float),
+            (18, [8, 8, 0, 0], Uint),
+            (20, [32, 0, 0, 0], Uint),
+            (22, [32, 0, 0, 0], Float),
+            (29, [16, 16, 0, 0], Float),
+            (36, [11, 11, 10, 0], Float),
+            (43, [10, 11, 11, 0], Float),
+            (48, [2, 10, 10, 10], Uint),
+            (50, [10, 10, 10, 2], Unorm),
+            (56, [8, 8, 8, 8], Unorm),
+            (59, [8, 8, 8, 8], Sscaled),
+            (64, [32, 32, 0, 0], Float),
+            (71, [16, 16, 16, 16], Float),
+            (74, [32, 32, 32, 0], Float),
+            (77, [32, 32, 32, 32], Float),
+        ] {
+            assert_eq!(buf_format(f), Some((bits, num)), "format {f}");
+        }
+        for f in [0, 49 + 7, 78, 127] {
+            if f != 56 {
+                assert_eq!(buf_format(f), None, "format {f}");
+            }
+        }
+        assert_eq!(buf_format_word(0), 0);
+        assert_eq!(buf_format_word(11), 16 | 5 << 24);
+        // Conversions.
+        assert_eq!(buf_load_convert(0xff, 8, Unorm), 1.0f32.to_bits());
+        assert_eq!(buf_load_convert(0x80, 8, Snorm), (-1.0f32).to_bits());
+        assert_eq!(buf_load_convert(0xffff, 16, Sint), u32::MAX);
+        assert_eq!(buf_load_convert(0x3c00, 16, Float), 1.0f32.to_bits());
+        assert_eq!(buf_load_convert(0x3c0, 11, Float), 1.0f32.to_bits());
+        assert_eq!(buf_load_convert(0x1e0, 10, Float), 1.0f32.to_bits());
+        assert_eq!(buf_store_convert(1.0f32.to_bits(), 8, Unorm), 0xff);
+        assert_eq!(buf_store_convert(0.5f32.to_bits(), 8, Unorm), 0x80);
+        assert_eq!(buf_store_convert((-1.0f32).to_bits(), 8, Snorm), 0x81);
+        assert_eq!(buf_store_convert(0x1_2345, 16, Uint), 0x2345);
+        assert_eq!(buf_store_convert(1.0f32.to_bits(), 16, Float), 0x3c00);
+        assert_eq!(buf_store_convert(1.0f32.to_bits(), 11, Float), 0x3c0);
+        assert_eq!(buf_store_convert((-3.0f32).to_bits(), 16, Sscaled), 0xfffd);
+    }
+
+    #[test]
     fn vsharp_and_sampler() {
         assert_eq!(
             raw_vsharp(0x1234_5678_9abc, 64),
             [0x5678_9abc, 0x1234, 64, RAW_VSHARP_WORD3]
         );
         assert_eq!(RAW_VSHARP_WORD3 >> 28 & 3, 3);
+        assert_eq!(vsharp_format(RAW_VSHARP_WORD3), 22);
         // The FidelityFX prepass static sampler.
         let s = SamplerDesc::decode([0x3092, 0x00ff_f000, 0x1850_0000, 0]);
         assert_eq!(s.address, [2, 2, 2]);
@@ -254,44 +324,407 @@ pub fn sampler_heap_binding() -> (u32, u32) {
 pub enum BufNum {
     Unorm,
     Snorm,
+    Uscaled,
+    Sscaled,
     Uint,
     Sint,
     Float,
 }
 
-/// gfx10 unified `BUF_FMT_*` (MTBUF `format`): component bit widths and numeric
-/// conversion; `None` for formats the translator does not implement.
-pub fn buf_format(f: u8) -> Option<(&'static [u32], BufNum)> {
-    use BufNum::*;
-    Some(match f {
-        20 => (&[32], Uint),
-        21 => (&[32], Sint),
-        22 => (&[32], Float),
-        23 => (&[16, 16], Unorm),
-        24 => (&[16, 16], Snorm),
-        27 => (&[16, 16], Uint),
-        28 => (&[16, 16], Sint),
-        29 => (&[16, 16], Float),
-        50 => (&[10, 10, 10, 2], Unorm),
-        54 => (&[10, 10, 10, 2], Uint),
-        56 => (&[8, 8, 8, 8], Unorm),
-        57 => (&[8, 8, 8, 8], Snorm),
-        60 => (&[8, 8, 8, 8], Uint),
-        61 => (&[8, 8, 8, 8], Sint),
-        62 => (&[32, 32], Uint),
-        63 => (&[32, 32], Sint),
-        64 => (&[32, 32], Float),
-        65 => (&[16, 16, 16, 16], Unorm),
-        66 => (&[16, 16, 16, 16], Snorm),
-        69 => (&[16, 16, 16, 16], Uint),
-        70 => (&[16, 16, 16, 16], Sint),
-        71 => (&[16, 16, 16, 16], Float),
-        72 => (&[32, 32, 32], Uint),
-        73 => (&[32, 32, 32], Sint),
-        74 => (&[32, 32, 32], Float),
-        75 => (&[32, 32, 32, 32], Uint),
-        76 => (&[32, 32, 32, 32], Sint),
-        77 => (&[32, 32, 32, 32], Float),
-        _ => return None,
+const BUF_NUMS: [BufNum; 7] = [
+    BufNum::Unorm,
+    BufNum::Snorm,
+    BufNum::Uscaled,
+    BufNum::Sscaled,
+    BufNum::Uint,
+    BufNum::Sint,
+    BufNum::Float,
+];
+
+/// gfx10 unified `BUF_FMT_*` (V# word 3 `FORMAT`, MTBUF `format`): component
+/// bit widths from the lowest bits up (0 = absent component) and the numeric
+/// conversion; `None` for `BUF_FMT_INVALID` and unassigned values. Groups
+/// list their numeric formats in the order UNORM, SNORM, USCALED, SSCALED,
+/// UINT, SINT, FLOAT (LLVM `SIDefines.h` / `AMDGPUAsmUtils.cpp`, gfx10).
+/// `10_11_11` is X 11, Y 11, Z 10 bits; `2_10_10_10` is X..Z 10, W 2.
+/// Small floats (11 and 10 bits) are unsigned, 5-bit exponent like f16.
+pub fn buf_format(f: u8) -> Option<([u32; 4], BufNum)> {
+    // (first format, component widths, numeric formats in the group)
+    const GROUPS: [(u8, [u32; 4], u8); 14] = [
+        (1, [8, 0, 0, 0], 6),
+        (7, [16, 0, 0, 0], 7),
+        (14, [8, 8, 0, 0], 6),
+        (20, [32, 0, 0, 0], 0), // 32_UINT, 32_SINT, 32_FLOAT
+        (23, [16, 16, 0, 0], 7),
+        (30, [11, 11, 10, 0], 7),
+        (37, [10, 11, 11, 0], 7),
+        (44, [2, 10, 10, 10], 6),
+        (50, [10, 10, 10, 2], 6),
+        (56, [8, 8, 8, 8], 6),
+        (62, [32, 32, 0, 0], 0),
+        (65, [16, 16, 16, 16], 7),
+        (72, [32, 32, 32, 0], 0),
+        (75, [32, 32, 32, 32], 0),
+    ];
+    for &(first, bits, n) in &GROUPS {
+        if n == 0 {
+            // 32-bit groups: UINT, SINT, FLOAT only.
+            if (first..first + 3).contains(&f) {
+                let num = [BufNum::Uint, BufNum::Sint, BufNum::Float][(f - first) as usize];
+                return Some((bits, num));
+            }
+        } else if (first..first + n).contains(&f) {
+            return Some((bits, BUF_NUMS[(f - first) as usize]));
+        }
+    }
+    None
+}
+
+/// [`buf_format`] packed for a run-time lookup table: widths in 6-bit fields
+/// (bits 0, 6, 12, 18), numeric format + 1 in bits 24..27 (0 = invalid).
+pub fn buf_format_word(f: u8) -> u32 {
+    let Some((bits, num)) = buf_format(f) else {
+        return 0;
+    };
+    let k = BUF_NUMS.iter().position(|&n| n == num).unwrap() as u32;
+    bits[0] | bits[1] << 6 | bits[2] << 12 | bits[3] << 18 | (k + 1) << 24
+}
+
+/// V# word 3 `FORMAT` field (bits 12..18, gfx10).
+pub fn vsharp_format(word3: u32) -> u8 {
+    (word3 >> 12 & 0x7f) as u8
+}
+
+/// V# word 3 `DST_SEL_X/Y/Z/W` (3 bits each from bit 0): 0 -> 0, 1 -> 1,
+/// 4..7 -> component X..W.
+pub fn vsharp_dst_sel(word3: u32, c: usize) -> u32 {
+    word3 >> (3 * c) & 7
+}
+
+/// One loaded component (`x` = its `width` bits) as the 32-bit VGPR value a
+/// `buffer_load_format` returns: integers zero/sign extended, the rest f32.
+pub fn buf_load_convert(x: u32, width: u32, num: BufNum) -> u32 {
+    let sx = |x: u32| -> i32 {
+        if width == 32 {
+            x as i32
+        } else {
+            ((x << (32 - width)) as i32) >> (32 - width)
+        }
+    };
+    let max = |w: u32| ((1u64 << w) - 1) as f32;
+    match num {
+        BufNum::Uint => x,
+        BufNum::Sint => sx(x) as u32,
+        BufNum::Unorm => (x as f32 * (1.0 / max(width))).to_bits(),
+        BufNum::Snorm => (sx(x) as f32 * (1.0 / max(width - 1))).max(-1.0).to_bits(),
+        BufNum::Uscaled => (x as f32).to_bits(),
+        BufNum::Sscaled => (sx(x) as f32).to_bits(),
+        BufNum::Float => match width {
+            32 => x,
+            16 => f16_bits_to_f32(x as u16).to_bits(),
+            11 => f16_bits_to_f32((x << 4) as u16).to_bits(),
+            10 => f16_bits_to_f32((x << 5) as u16).to_bits(),
+            _ => 0,
+        },
+    }
+}
+
+/// A 32-bit VGPR value converted to a stored component of `width` bits
+/// (`buffer_store_format`): integers truncated, normalized formats clamped
+/// and rounded to nearest, floats rounded to nearest even.
+pub fn buf_store_convert(v: u32, width: u32, num: BufNum) -> u32 {
+    let mask = if width == 32 {
+        u32::MAX
+    } else {
+        (1u32 << width) - 1
+    };
+    let f = f32::from_bits(v);
+    let max = |w: u32| ((1u64 << w) - 1) as f32;
+    let r = match num {
+        BufNum::Uint | BufNum::Sint => v,
+        BufNum::Unorm => {
+            let c = if f.is_nan() { 0.0 } else { f.clamp(0.0, 1.0) };
+            (c * max(width) + 0.5) as u32
+        }
+        BufNum::Snorm => {
+            let c = if f.is_nan() { 0.0 } else { f.clamp(-1.0, 1.0) };
+            let m = max(width - 1);
+            let x = c * m;
+            (if x < 0.0 { x - 0.5 } else { x + 0.5 }) as i32 as u32
+        }
+        BufNum::Uscaled => f as u32,
+        BufNum::Sscaled => f as i32 as u32,
+        BufNum::Float => match width {
+            32 => v,
+            16 => f32_bits_to_f16(f) as u32,
+            11 | 10 => {
+                let h = if f > 0.0 || f.is_nan() {
+                    f32_bits_to_f16(f) as u32
+                } else {
+                    0
+                };
+                h >> (15 - width)
+            }
+            _ => 0,
+        },
+    };
+    r & mask
+}
+
+/// Value of an absent format component: 0, or 1 for W (1.0 for formats
+/// that read as floats).
+pub fn buf_default(c: usize, num: BufNum) -> u32 {
+    match (c, num) {
+        (3, BufNum::Uint | BufNum::Sint) => 1,
+        (3, _) => 1.0f32.to_bits(),
+        _ => 0,
+    }
+}
+
+/// Whether a format's components read as floats (not raw integers).
+pub fn buf_is_float(num: BufNum) -> bool {
+    !matches!(num, BufNum::Uint | BufNum::Sint)
+}
+
+/// Applies V# `DST_SEL` to the converted components.
+pub fn apply_dst_sel(comp: [u32; 4], word3: u32, num: BufNum) -> [u32; 4] {
+    let one = if buf_is_float(num) {
+        1.0f32.to_bits()
+    } else {
+        1
+    };
+    std::array::from_fn(|c| match vsharp_dst_sel(word3, c) {
+        1 => one,
+        s @ 4..=7 => comp[s as usize - 4],
+        _ => 0,
     })
+}
+
+/// Where a MUBUF/MTBUF typed or sub-dword access takes its element format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MubufFormat {
+    /// `buffer_*_format_*`: the V# word 3 `FORMAT` (and `DST_SEL`).
+    Vsharp,
+    /// `tbuffer_*_format_*`: the instruction's `format` (V# `DST_SEL`).
+    Instruction,
+    /// `buffer_load_ubyte` ... `buffer_store_short_d16_hi`: one unsigned
+    /// integer component of this many bits, no swizzle.
+    Fixed(u32),
+}
+
+/// Shape of a MUBUF/MTBUF access that is not plain dwords: typed
+/// (`*_format_*`) and sub-dword ops. GFX10 semantics: the element is
+/// `bits` wide at any byte address (`base + index * stride + offset`),
+/// range-checked as a whole; `d16` data is 16 bits per component, packed
+/// two per VGPR (`hi`: the high half of one VGPR, the low half kept).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MubufShape {
+    pub format: MubufFormat,
+    pub comps: usize,
+    pub d16: bool,
+    pub hi: bool,
+    /// Sub-dword loads: sign extension (`sbyte`, `sshort`).
+    pub signed: bool,
+}
+
+impl MubufShape {
+    pub fn of(name: &str) -> Option<Self> {
+        let d16 = name.contains("_d16");
+        let hi = name.contains("d16_hi");
+        if let Some(rest) = name
+            .strip_prefix("buffer_load_format_")
+            .or_else(|| name.strip_prefix("buffer_store_format_"))
+            .map(|r| (MubufFormat::Vsharp, r))
+            .or_else(|| {
+                name.strip_prefix("tbuffer_load_format_")
+                    .or_else(|| name.strip_prefix("tbuffer_store_format_"))
+                    .map(|r| (MubufFormat::Instruction, r))
+            })
+        {
+            let (format, rest) = rest;
+            let comps = rest.rsplit('_').next().map_or(1, str::len).clamp(1, 4);
+            return Some(Self {
+                format,
+                comps,
+                d16,
+                hi,
+                signed: false,
+            });
+        }
+        let (bits, signed) = match name {
+            "buffer_load_ubyte"
+            | "buffer_load_ubyte_d16"
+            | "buffer_load_ubyte_d16_hi"
+            | "buffer_store_byte"
+            | "buffer_store_byte_d16_hi" => (8, false),
+            "buffer_load_sbyte" | "buffer_load_sbyte_d16" | "buffer_load_sbyte_d16_hi" => (8, true),
+            "buffer_load_ushort"
+            | "buffer_load_short_d16"
+            | "buffer_load_short_d16_hi"
+            | "buffer_store_short"
+            | "buffer_store_short_d16_hi" => (16, false),
+            "buffer_load_sshort" => (16, true),
+            _ => return None,
+        };
+        Some(Self {
+            format: MubufFormat::Fixed(bits),
+            comps: 1,
+            d16,
+            hi,
+            signed,
+        })
+    }
+
+    /// Component widths and numeric format; `None` for an invalid format
+    /// (the access reads zeros and writes nothing).
+    pub fn element(
+        &self,
+        vsharp_word3: u32,
+        instruction_format: Option<u8>,
+    ) -> Option<([u32; 4], BufNum)> {
+        match self.format {
+            MubufFormat::Fixed(b) => Some(([b, 0, 0, 0], BufNum::Uint)),
+            MubufFormat::Instruction => buf_format(instruction_format?),
+            MubufFormat::Vsharp => buf_format(vsharp_format(vsharp_word3)),
+        }
+    }
+
+    /// The 32-bit value a store converts for component `c` (`vgpr(k)` =
+    /// VGPR vdata+k of the lane).
+    pub fn store_value(&self, vgpr: impl Fn(usize) -> u32, c: usize, num: BufNum) -> u32 {
+        if !self.d16 {
+            return vgpr(c);
+        }
+        let h = if self.hi {
+            vgpr(0) >> 16
+        } else {
+            vgpr(c / 2) >> (16 * (c % 2)) & 0xffff
+        };
+        match self.format {
+            MubufFormat::Fixed(_) => h,
+            _ if buf_is_float(num) => f16_bits_to_f32(h as u16).to_bits(),
+            _ if num == BufNum::Sint => h as u16 as i16 as i32 as u32,
+            _ => h,
+        }
+    }
+
+    /// The VGPR writes of a load, as (vdata offset, value); `old(k)` is the
+    /// current VGPR vdata+k (d16 writes keep the other half).
+    pub fn load_result(
+        &self,
+        comp: [u32; 4],
+        num: BufNum,
+        old: impl Fn(usize) -> u32,
+    ) -> Vec<(usize, u32)> {
+        if let MubufFormat::Fixed(b) = self.format {
+            let x = comp[0];
+            let x = if self.signed {
+                (((x << (32 - b)) as i32) >> (32 - b)) as u32
+            } else {
+                x
+            };
+            if !self.d16 {
+                return vec![(0, x)];
+            }
+            let h = x & 0xffff;
+            return vec![(
+                0,
+                if self.hi {
+                    old(0) & 0xffff | h << 16
+                } else {
+                    old(0) & 0xffff_0000 | h
+                },
+            )];
+        }
+        if !self.d16 {
+            return (0..self.comps).map(|c| (c, comp[c])).collect();
+        }
+        let half = |v: u32| -> u32 {
+            if buf_is_float(num) {
+                f32_bits_to_f16(f32::from_bits(v)) as u32
+            } else {
+                v & 0xffff
+            }
+        };
+        if self.hi {
+            return vec![(0, old(0) & 0xffff | half(comp[0]) << 16)];
+        }
+        (0..self.comps.div_ceil(2))
+            .map(|k| {
+                let lo = half(comp[2 * k]);
+                let hi = if 2 * k + 1 < self.comps {
+                    half(comp[2 * k + 1]) << 16
+                } else {
+                    old(k) & 0xffff_0000
+                };
+                (k, lo | hi)
+            })
+            .collect()
+    }
+}
+
+/// f16 bits -> f32 (exact).
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if man == 0 {
+            sign
+        } else {
+            let mut e = 127 - 15 + 1;
+            let mut m = man;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (man << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (man << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// f32 -> f16 bits, round to nearest even (subnormals, inf, NaN).
+pub fn f32_bits_to_f16(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let man = b & 0x7f_ffff;
+    if exp == 0xff {
+        return sign
+            | 0x7c00
+            | if man != 0 {
+                0x200 | (man >> 13) as u16
+            } else {
+                0
+            };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = man | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let rem = m & ((1 << shift) - 1);
+        let mut r = m >> shift;
+        if rem > half || (rem == half && r & 1 == 1) {
+            r += 1;
+        }
+        return sign | r as u16;
+    }
+    let mut r = ((e as u32) << 10) | (man >> 13);
+    let rem = man & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && r & 1 == 1) {
+        r += 1;
+    }
+    sign | r as u16
 }

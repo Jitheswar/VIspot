@@ -1540,6 +1540,7 @@ impl Ctx<'_> {
             return unsup(i, "vdata");
         };
         let (base, stride, num, oob) = self.vsharp(w, rs);
+        let w3 = w.s[rs as usize + 3];
         let soff = self.cval(w, &rest[2], 0, 0, false);
         let dwords = crate::isa::mem_dwords(n) as u32;
         let aop = |old: u32, v: u32| -> Option<u32> {
@@ -1575,63 +1576,79 @@ impl Ctx<'_> {
                 off = off.wrapping_add(self.cval(w, &rest[0], idxen as u8, l, false));
             }
             let b = base.wrapping_add(index.wrapping_mul(stride) as u64);
-            if n.starts_with("tbuffer_load_format") {
-                let Extra::Mubuf {
-                    format: Some(f), ..
-                } = i.extra
-                else {
-                    return unsup(i, "tbuffer format");
+            if let Some(shape) = crate::abi::MubufShape::of(n) {
+                // Typed (format) and sub-dword accesses: the element's bytes
+                // at any byte address, converted per the format (abi.rs).
+                let ifmt = match i.extra {
+                    Extra::Mubuf { format, .. } => format,
+                    _ => None,
                 };
-                let Some((bits, numk)) = crate::abi::buf_format(f) else {
-                    return unsup(i, "tbuffer format");
-                };
+                let (bits, numk) = shape
+                    .element(w3, ifmt)
+                    .unwrap_or(([0; 4], crate::abi::BufNum::Uint));
                 let total: u32 = bits.iter().sum();
-                let elem_dw = total.div_ceil(32);
-                let ok = Self::in_range(off, index, stride, num, oob)
-                    && Self::in_range(off.wrapping_add(4 * elem_dw - 1), index, stride, num, oob);
-                let mut raw = vec![0u32; elem_dw as usize];
-                if ok {
-                    for (d, r) in raw.iter_mut().enumerate() {
-                        *r = self
-                            .mem
-                            .read32(b.wrapping_add(off.wrapping_add(4 * d as u32) as u64))?;
+                let bytes = total.div_ceil(8).max(1);
+                let ok = total > 0
+                    && Self::in_range(off, index, stride, num, oob)
+                    && Self::in_range(off.wrapping_add(bytes - 1), index, stride, num, oob);
+                let a = b.wrapping_add(off as u64);
+                let (a0, sh) = (a & !3, (a & 3) as u32 * 8);
+                let words = (sh + total).div_ceil(32) as u64;
+                let vg = |k: usize| w.v[vd as usize + k][l];
+                if store {
+                    let (mut data, mut mask, mut at) = (0u128, 0u128, 0u32);
+                    for (c, &wc) in bits.iter().enumerate() {
+                        if wc > 0 && c < shape.comps {
+                            let v = shape.store_value(vg, c, numk);
+                            data |= (crate::abi::buf_store_convert(v, wc, numk) as u128) << at;
+                            mask |= ((u32::MAX >> (32 - wc)) as u128) << at;
+                        }
+                        at += wc;
                     }
-                }
-                let mut at = 0u32;
-                for c in 0..dwords.min(count as u32) {
-                    let v = if (c as usize) < bits.len() {
-                        let wbits = bits[c as usize];
-                        let word = raw[(at / 32) as usize];
-                        let x = if wbits == 32 {
-                            word
-                        } else {
-                            word >> (at % 32) & ((1u32 << wbits) - 1)
-                        };
-                        at += wbits;
-                        let sx = |x: u32| ((x << (32 - wbits)) as i32) >> (32 - wbits);
-                        match numk {
-                            crate::abi::BufNum::Uint => x,
-                            crate::abi::BufNum::Sint => sx(x) as u32,
-                            crate::abi::BufNum::Float if wbits == 32 => x,
-                            crate::abi::BufNum::Float => f16_to_f32(x as u16).to_bits(),
-                            crate::abi::BufNum::Unorm => {
-                                (x as f32 * (1.0 / ((1u64 << wbits) - 1) as f32)).to_bits()
+                    if ok {
+                        let (data, mask) = (data << sh, mask << sh);
+                        for d in 0..words {
+                            let m = (mask >> (32 * d)) as u32;
+                            if m != 0 {
+                                let ad = a0.wrapping_add(4 * d);
+                                let old = self.mem.read32(ad)?;
+                                self.mem
+                                    .write32(ad, old & !m | (data >> (32 * d)) as u32 & m)?;
                             }
-                            crate::abi::BufNum::Snorm => (sx(x) as f32
-                                * (1.0 / ((1u64 << (wbits - 1)) - 1) as f32))
-                                .max(-1.0)
-                                .to_bits(),
                         }
-                    } else if c == 3 {
-                        if matches!(numk, crate::abi::BufNum::Uint | crate::abi::BufNum::Sint) {
-                            1
-                        } else {
-                            1.0f32.to_bits()
-                        }
-                    } else {
+                    }
+                    continue;
+                }
+                let mut data = 0u128;
+                if ok {
+                    for d in 0..words {
+                        data |= (self.mem.read32(a0.wrapping_add(4 * d))? as u128) << (32 * d);
+                    }
+                    data >>= sh;
+                }
+                let mut comp = [0u32; 4];
+                let mut at = 0u32;
+                for (c, &wc) in bits.iter().enumerate() {
+                    comp[c] = if !ok {
                         0
+                    } else if wc == 0 {
+                        crate::abi::buf_default(c, numk)
+                    } else {
+                        crate::abi::buf_load_convert(
+                            (data >> at) as u32 & u32::MAX >> (32 - wc),
+                            wc,
+                            numk,
+                        )
                     };
-                    w.v[vd as usize + c as usize][l] = v;
+                    at += wc;
+                }
+                if !matches!(shape.format, crate::abi::MubufFormat::Fixed(_)) {
+                    comp = crate::abi::apply_dst_sel(comp, w3, numk);
+                }
+                for (k, v) in shape.load_result(comp, numk, vg) {
+                    if k < count as usize {
+                        w.v[vd as usize + k][l] = v;
+                    }
                 }
                 continue;
             }

@@ -147,6 +147,11 @@ const GFX_TRIP_MAX: u64 = 1 << 16;
 /// workgroup that ends by itself, so a runaway loop (garbage inputs) ends
 /// before the driver kills the context.
 const CS_TRIP_MAX: u64 = 1 << 22;
+/// Compute loop diagnostics (`abi::PC_DIAG`): the first invocation of a
+/// dispatch that reaches this many dispatch-loop trips writes a record.
+const CS_DIAG_TRIPS: u32 = 1 << 16;
+/// SGPRs a loop diagnostic record holds (s0..).
+const CS_DIAG_SGPRS: usize = 104;
 const MESH_TRIP_MIN: u64 = 1 << 16;
 const MESH_TRIP_MAX: u64 = 1 << 30;
 
@@ -206,6 +211,23 @@ struct Ty {
     sampler: Word,
     sampled_img: Word,
     ptr_img_u32_texel: Word,
+}
+
+/// One typed or sub-dword MUBUF/MTBUF access (`abi::MubufShape`): `base`
+/// already includes `index * stride`.
+struct Mb {
+    shape: abi::MubufShape,
+    w3: Word,
+    ifmt: Option<u8>,
+    vd: u32,
+    count: u32,
+    base: Word,
+    off: Word,
+    index: Word,
+    stride: Word,
+    num: Word,
+    oob: Word,
+    act: Word,
 }
 
 struct E<'a> {
@@ -283,6 +305,11 @@ struct E<'a> {
     /// Code image for code-relative loads (`s_getpc_b64` programs):
     /// (Private u32 array variable, pointer-to-element type, bytes).
     code_table: Option<(Vec<Word>, Word, u64)>,
+    /// `abi::buf_format_word` for every 7-bit V# `FORMAT` (Private u32[128],
+    /// pointer-to-element type): run-time formats of `buffer_*_format_*`.
+    fmt_table: Option<(Word, Word)>,
+    /// Typed MUBUF helper functions (load, store), once used.
+    mb_fn: Option<(Word, Word)>,
 }
 
 /// Words per code-image constant array (SPIR-V instructions hold < 65,536 words).
@@ -1251,6 +1278,640 @@ impl<'a> E<'a> {
         let (c28, c2) = (self.u(28), self.u(2));
         let oob = self.op(Op::BitFieldUExtract, self.t.u32, &[w3, c28, c2])?;
         Ok((a, stride, w2, oob))
+    }
+
+    // ------------------------------------------------- typed / sub-dword MUBUF
+    // GFX10: `buffer_*_format_*` convert per the V# word 3 FORMAT and
+    // DST_SEL (run time), `tbuffer_*` per the instruction's format, and
+    // `buffer_load_ubyte` ... `buffer_store_short_d16_hi` access one 8/16-bit
+    // integer. The element sits at any byte address and is range-checked as
+    // a whole (abi::MubufShape; the CPU interpreter is the reference).
+
+    /// Element description: component widths and numeric format
+    /// (`BUF_NUMS` index + 1; 0 = invalid format).
+    /// The packed element word (`abi::buf_format_word`) of an access.
+    fn mb_fword(&mut self, m: &Mb) -> R<Word> {
+        Ok(match m.shape.format {
+            abi::MubufFormat::Fixed(bits) => self.u(bits | 5 << 24), // Uint
+            abi::MubufFormat::Instruction => {
+                let w = m.ifmt.map_or(0, abi::buf_format_word);
+                self.u(w)
+            }
+            abi::MubufFormat::Vsharp => {
+                let Some((var, elem)) = self.fmt_table else {
+                    return Err(EmitError::Builder("format table missing".into()));
+                };
+                let (c12, c7) = (self.u(12), self.u(7));
+                let f = self.op(Op::BitFieldUExtract, self.t.u32, &[m.w3, c12, c7])?;
+                let p = self.b.access_chain(elem, None, var, [f]).map_err(berr)?;
+                self.ld(p)?
+            }
+        })
+    }
+
+    /// Component widths and numeric format (`BUF_NUMS` index + 1; 0 =
+    /// invalid format) of a packed element word.
+    fn mb_element(&mut self, word: Word) -> R<([Word; 4], Word)> {
+        let mut wid = [0; 4];
+        for (c, w) in wid.iter_mut().enumerate() {
+            let (o, six) = (self.u(6 * c as u32), self.u(6));
+            *w = self.op(Op::BitFieldUExtract, self.t.u32, &[word, o, six])?;
+        }
+        let (c24, c4) = (self.u(24), self.u(4));
+        let kind = self.op(Op::BitFieldUExtract, self.t.u32, &[word, c24, c4])?;
+        Ok((wid, kind))
+    }
+
+    /// Function ids of the typed load / store helpers (emitted after main
+    /// by `emit_mb_functions`: one body per module, a call per access).
+    fn mb_fns(&mut self) -> (Word, Word) {
+        if let Some(f) = self.mb_fn {
+            return f;
+        }
+        let f = (self.b.id(), self.b.id());
+        self.mb_fn = Some(f);
+        f
+    }
+
+    /// Parameter types of the helpers: base u64, off, index, stride, num,
+    /// oob, w3, element word, act (bool), then load: dst_sel flag; store:
+    /// four 32-bit values and the component count.
+    fn mb_fn_types(&mut self) -> (Word, Word, Vec<Word>, Vec<Word>) {
+        let (u, b, u64t) = (self.t.u32, self.t.bool_, self.t.u64);
+        let common = vec![u64t, u, u, u, u, u, u, u, b];
+        let mut lp = common.clone();
+        lp.push(u);
+        let mut sp = common;
+        sp.extend([u, u, u, u, u]);
+        let void = self.b.type_void();
+        let lt = self.b.type_function(self.t.v4u32, lp.clone());
+        let st = self.b.type_function(void, sp.clone());
+        (lt, st, lp, sp)
+    }
+
+    /// `kind == BUF_NUMS index + 1` of `n`.
+    fn mb_is(&mut self, kind: Word, n: abi::BufNum) -> R<Word> {
+        let k = [
+            abi::BufNum::Unorm,
+            abi::BufNum::Snorm,
+            abi::BufNum::Uscaled,
+            abi::BufNum::Sscaled,
+            abi::BufNum::Uint,
+            abi::BufNum::Sint,
+            abi::BufNum::Float,
+        ]
+        .iter()
+        .position(|&x| x == n)
+        .unwrap() as u32
+            + 1;
+        let kc = self.u(k);
+        self.bin(Op::IEqual, kind, kc)
+    }
+
+    /// Formats that read as floats (not Uint/Sint).
+    fn mb_float(&mut self, kind: Word) -> R<Word> {
+        let a = self.mb_is(kind, abi::BufNum::Uint)?;
+        let b = self.mb_is(kind, abi::BufNum::Sint)?;
+        let i = self.bin(Op::LogicalOr, a, b)?;
+        self.op(Op::LogicalNot, self.t.bool_, &[i])
+    }
+
+    /// 1 / (2^w - 1) for the normalized widths (2, 8, 10, 11, 16; else 1).
+    fn mb_rcp(&mut self, w: Word) -> R<Word> {
+        let mut r = self.fc(1.0);
+        for b in [2u32, 7, 8, 9, 10, 11, 15, 16] {
+            let wc = self.u(b);
+            let is = self.bin(Op::IEqual, w, wc)?;
+            let v = self.fc(1.0 / ((1u64 << b) - 1) as f32);
+            r = self.sel(self.t.f32, is, v, r)?;
+        }
+        Ok(r)
+    }
+
+    /// `abi::buf_load_convert` of the `w`-bit value `x`.
+    fn mb_load_convert(&mut self, x: Word, w: Word, kind: Word) -> R<Word> {
+        let (z, one) = (self.u(0), self.u(1));
+        let xi = self.op(Op::Bitcast, self.t.i32, &[x])?;
+        let sxi = self.op(Op::BitFieldSExtract, self.t.i32, &[xi, z, w])?;
+        let sx = self.bc_u(sxi)?;
+        let fu = self.op(Op::ConvertUToF, self.t.f32, &[x])?;
+        let fs = self.op(Op::ConvertSToF, self.t.f32, &[sxi])?;
+        let rcp = self.mb_rcp(w)?;
+        let unorm = self.bin(Op::FMul, fu, rcp)?;
+        let wm1 = self.bin(Op::ISub, w, one)?;
+        let rcps = self.mb_rcp(wm1)?;
+        let sn = self.bin(Op::FMul, fs, rcps)?;
+        let m1 = self.fc(-1.0);
+        let snorm = self.ext(self.t.f32, GLOp::NMax, &[sn, m1])?;
+        // Small floats: f16 bit patterns (5-bit exponent, no sign).
+        let (c16, c11, c4, c5) = (self.u(16), self.u(11), self.u(4), self.u(5));
+        let is16 = self.bin(Op::IEqual, w, c16)?;
+        let is11 = self.bin(Op::IEqual, w, c11)?;
+        let s = self.sel(self.t.u32, is11, c4, c5)?;
+        let s = self.sel(self.t.u32, is16, z, s)?;
+        let h = self.bin(Op::ShiftLeftLogical, x, s)?;
+        let hf = self.h2f(h, false)?;
+        let hf = self.bc_u(hf)?;
+        let c32 = self.u(32);
+        let is32 = self.bin(Op::IEqual, w, c32)?;
+        let float = self.sel(self.t.u32, is32, x, hf)?;
+        let mut r = x;
+        for (n, v) in [
+            (abi::BufNum::Sint, sx),
+            (abi::BufNum::Unorm, self.bc_u(unorm)?),
+            (abi::BufNum::Snorm, self.bc_u(snorm)?),
+            (abi::BufNum::Uscaled, self.bc_u(fu)?),
+            (abi::BufNum::Sscaled, self.bc_u(fs)?),
+            (abi::BufNum::Float, float),
+        ] {
+            let is = self.mb_is(kind, n)?;
+            r = self.sel(self.t.u32, is, v, r)?;
+        }
+        Ok(r)
+    }
+
+    /// `abi::buf_store_convert` of the 32-bit value `v` to `w` bits.
+    fn mb_store_convert(&mut self, v: Word, w: Word, kind: Word) -> R<Word> {
+        let f = self.bc_f(v)?;
+        let (z, one) = (self.u(0), self.u(1));
+        let (f0, f1, fm1, half, mhalf) = (
+            self.fc(0.0),
+            self.fc(1.0),
+            self.fc(-1.0),
+            self.fc(0.5),
+            self.fc(-0.5),
+        );
+        // 2^w - 1 and 2^(w-1) - 1 as floats (normalized widths < 32).
+        let c31_ = self.u(31);
+        let wm = self.ext(self.t.u32, GLOp::UMin, &[w, c31_])?;
+        let p = self.bin(Op::ShiftLeftLogical, one, wm)?;
+        let max = self.bin(Op::ISub, p, one)?;
+        let maxf = self.op(Op::ConvertUToF, self.t.f32, &[max])?;
+        let wm1 = self.bin(Op::ISub, wm, one)?;
+        let ps = self.bin(Op::ShiftLeftLogical, one, wm1)?;
+        let maxs = self.bin(Op::ISub, ps, one)?;
+        let maxsf = self.op(Op::ConvertUToF, self.t.f32, &[maxs])?;
+        let c = self.ext(self.t.f32, GLOp::NClamp, &[f, f0, f1])?;
+        let x = self.bin(Op::FMul, c, maxf)?;
+        let x = self.bin(Op::FAdd, x, half)?;
+        let unorm = self.op(Op::ConvertFToU, self.t.u32, &[x])?;
+        let c = self.ext(self.t.f32, GLOp::NClamp, &[f, fm1, f1])?;
+        let x = self.bin(Op::FMul, c, maxsf)?;
+        let neg = self.bin(Op::FOrdLessThan, x, f0)?;
+        let r = self.sel(self.t.f32, neg, mhalf, half)?;
+        let x = self.bin(Op::FAdd, x, r)?;
+        let snorm = self.op(Op::ConvertFToS, self.t.i32, &[x])?;
+        let snorm = self.bc_u(snorm)?;
+        let uscaled = self.op(Op::ConvertFToU, self.t.u32, &[f])?;
+        let sscaled = self.op(Op::ConvertFToS, self.t.i32, &[f])?;
+        let sscaled = self.bc_u(sscaled)?;
+        // Floats: 32 bits as is; 16 -> f16; 11/10 -> f16 >> 4/5 (negative -> 0).
+        let h = self.f2h(f)?;
+        let m16 = self.u(0xffff);
+        let h = self.bin(Op::BitwiseAnd, h, m16)?;
+        let pos = self.bin(Op::FUnordGreaterThan, f, f0)?;
+        let hp = self.sel(self.t.u32, pos, h, z)?;
+        let c15 = self.u(15);
+        let sh = self.bin(Op::ISub, c15, wm)?;
+        let sh = self.ext(self.t.u32, GLOp::UMin, &[sh, c15])?;
+        let small = self.bin(Op::ShiftRightLogical, hp, sh)?;
+        let (c32, c16b) = (self.u(32), self.u(16));
+        let is32 = self.bin(Op::IEqual, w, c32)?;
+        let is16 = self.bin(Op::IEqual, w, c16b)?;
+        let fl = self.sel(self.t.u32, is16, h, small)?;
+        let float = self.sel(self.t.u32, is32, v, fl)?;
+        let mut r = v;
+        for (n, x) in [
+            (abi::BufNum::Unorm, unorm),
+            (abi::BufNum::Snorm, snorm),
+            (abi::BufNum::Uscaled, uscaled),
+            (abi::BufNum::Sscaled, sscaled),
+            (abi::BufNum::Float, float),
+        ] {
+            let is = self.mb_is(kind, n)?;
+            r = self.sel(self.t.u32, is, x, r)?;
+        }
+        let mask = self.mb_mask(w)?;
+        self.bin(Op::BitwiseAnd, r, mask)
+    }
+
+    /// Low `w` bits set (0..=32).
+    fn mb_mask(&mut self, w: Word) -> R<Word> {
+        let (z, c32, all) = (self.u(0), self.u(32), self.u(u32::MAX));
+        let s = self.bin(Op::ISub, c32, w)?;
+        let c31_ = self.u(31);
+        let s31 = self.ext(self.t.u32, GLOp::UMin, &[s, c31_])?;
+        let m = self.bin(Op::ShiftRightLogical, all, s31)?;
+        let is0 = self.bin(Op::IEqual, w, z)?;
+        self.sel(self.t.u32, is0, z, m)
+    }
+
+    /// Shared address part: (in range and active, aligned u64 address,
+    /// bit shift within the first dword, component bit offsets, total bits).
+    #[allow(clippy::too_many_arguments)]
+    fn mb_place(
+        &mut self,
+        base: Word,
+        off: Word,
+        index: Word,
+        stride: Word,
+        num: Word,
+        oob: Word,
+        act: Word,
+        wid: &[Word; 4],
+        kind: Word,
+    ) -> R<(Word, Word, Word, [Word; 4], Word)> {
+        let z = self.u(0);
+        let mut offs = [z; 4];
+        let mut total = z;
+        for c in 0..4 {
+            offs[c] = total;
+            total = self.bin(Op::IAdd, total, wid[c])?;
+        }
+        let (c7, c3) = (self.u(7), self.u(3));
+        let b = self.bin(Op::IAdd, total, c7)?;
+        let bytes = self.bin(Op::ShiftRightLogical, b, c3)?;
+        let one = self.u(1);
+        let bytes = self.ext(self.t.u32, GLOp::UMax, &[bytes, one])?;
+        let last = self.bin(Op::ISub, bytes, one)?;
+        let olast = self.bin(Op::IAdd, off, last)?;
+        let ok0 = self.vs_in_range(off, index, stride, num, oob)?;
+        let ok1 = self.vs_in_range(olast, index, stride, num, oob)?;
+        let valid = self.bin(Op::INotEqual, kind, z)?;
+        let ok = self.bin(Op::LogicalAnd, ok0, ok1)?;
+        let ok = self.bin(Op::LogicalAnd, ok, valid)?;
+        let ok = self.bin(Op::LogicalAnd, ok, act)?;
+        let addr = self.add64(base, off)?;
+        let lo = self.op(Op::UConvert, self.t.u32, &[addr])?;
+        let c3m = self.u(3);
+        let lo3 = self.bin(Op::BitwiseAnd, lo, c3m)?;
+        let sh = self.bin(Op::ShiftLeftLogical, lo3, c3)?;
+        let mask = self.c(self.t.u64, !3u64);
+        let a0 = self.op(Op::BitwiseAnd, self.t.u64, &[addr, mask])?;
+        Ok((ok, a0, sh, offs, total))
+    }
+
+    fn mubuf_load(&mut self, m: &Mb) -> R<()> {
+        let fword = self.mb_fword(m)?;
+        let (lf, _) = self.mb_fns();
+        let sel = self.u(!matches!(m.shape.format, abi::MubufFormat::Fixed(_)) as u32);
+        let args = [
+            m.base, m.off, m.index, m.stride, m.num, m.oob, m.w3, fword, m.act, sel,
+        ];
+        let r = self
+            .b
+            .function_call(self.t.v4u32, None, lf, args)
+            .map_err(berr)?;
+        let mut comp = [0; 4];
+        for (c, x) in comp.iter_mut().enumerate() {
+            *x = self
+                .b
+                .composite_extract(self.t.u32, None, r, [c as u32])
+                .map_err(berr)?;
+        }
+        let (_, kind) = self.mb_element(fword)?;
+        let float = self.mb_float(kind)?;
+        let z = self.u(0);
+        let sh_ = m.shape;
+        let vd = m.vd;
+        if let abi::MubufFormat::Fixed(bits) = sh_.format {
+            let x = if sh_.signed {
+                let xi = self.op(Op::Bitcast, self.t.i32, &[comp[0]])?;
+                let bc = self.u(bits);
+                let r = self.op(Op::BitFieldSExtract, self.t.i32, &[xi, z, bc])?;
+                self.bc_u(r)?
+            } else {
+                comp[0]
+            };
+            if !sh_.d16 {
+                return self.wr_v_pred(vd, x, m.act);
+            }
+            let old = self.rd_v(vd)?;
+            let v = self.mb_half_into(old, x, sh_.hi)?;
+            return self.wr_v_pred(vd, v, m.act);
+        }
+        if !sh_.d16 {
+            for (c, &v) in comp
+                .iter()
+                .enumerate()
+                .take(sh_.comps.min(m.count as usize))
+            {
+                self.wr_v_pred(vd + c as u32, v, m.act)?;
+            }
+            return Ok(());
+        }
+        // d16: f16 (float formats) or the low 16 bits, two per VGPR.
+        let mut half = [z; 4];
+        let m16 = self.u(0xffff);
+        for c in 0..4 {
+            let f = self.bc_f(comp[c])?;
+            let h = self.f2h(f)?;
+            let h = self.bin(Op::BitwiseAnd, h, m16)?;
+            let i = self.bin(Op::BitwiseAnd, comp[c], m16)?;
+            half[c] = self.sel(self.t.u32, float, h, i)?;
+        }
+        if sh_.hi {
+            let old = self.rd_v(vd)?;
+            let v = self.mb_half_into(old, half[0], true)?;
+            return self.wr_v_pred(vd, v, m.act);
+        }
+        for k in 0..sh_.comps.div_ceil(2) {
+            if k as u32 >= m.count {
+                break;
+            }
+            let lo = half[2 * k];
+            let v = if 2 * k + 1 < sh_.comps {
+                let c16 = self.u(16);
+                let hi = self.bin(Op::ShiftLeftLogical, half[2 * k + 1], c16)?;
+                self.bin(Op::BitwiseOr, lo, hi)?
+            } else {
+                let old = self.rd_v(vd + k as u32)?;
+                self.mb_half_into(old, lo, false)?
+            };
+            self.wr_v_pred(vd + k as u32, v, m.act)?;
+        }
+        Ok(())
+    }
+
+    /// Body of the typed load helper: the converted components, after
+    /// DST_SEL when `sel` != 0, zeros when out of range or inactive.
+    #[allow(clippy::too_many_arguments)]
+    fn mb_load_body(
+        &mut self,
+        base: Word,
+        off: Word,
+        index: Word,
+        stride: Word,
+        num: Word,
+        oob: Word,
+        w3: Word,
+        fword: Word,
+        act: Word,
+        sel: Word,
+    ) -> R<Word> {
+        let (wid, kind) = self.mb_element(fword)?;
+        let (ok, a0, sh, offs, total) =
+            self.mb_place(base, off, index, stride, num, oob, act, &wid, kind)?;
+        let z = self.u(0);
+        let span = self.bin(Op::IAdd, sh, total)?;
+        // Aligned dwords 0..5, each loaded only if the element reaches it.
+        let mut words = vec![];
+        for d in 0..5u32 {
+            let start = self.u(32 * d);
+            let need = self.bin(Op::ULessThan, start, span)?;
+            let need = self.bin(Op::LogicalAnd, need, ok)?;
+            let v = self.if_load(need, 1, |e| {
+                let c = e.u(4 * d);
+                let ad = e.add64(a0, c)?;
+                Ok(vec![e.psb_load(ad)?])
+            })?[0];
+            words.push(v);
+        }
+        // Element dwords: shifted right by `sh` across the aligned words.
+        let c32 = self.u(32);
+        let inv = self.bin(Op::ISub, c32, sh)?;
+        let c31_ = self.u(31);
+        let inv31 = self.ext(self.t.u32, GLOp::UMin, &[inv, c31_])?;
+        let sh0 = self.bin(Op::IEqual, sh, z)?;
+        let mut el = [z; 4];
+        for d in 0..4 {
+            let a = self.bin(Op::ShiftRightLogical, words[d], sh)?;
+            let b = self.bin(Op::ShiftLeftLogical, words[d + 1], inv31)?;
+            let ab = self.bin(Op::BitwiseOr, a, b)?;
+            el[d] = self.sel(self.t.u32, sh0, words[d], ab)?;
+        }
+        let float = self.mb_float(kind)?;
+        let fone = self.u(1.0f32.to_bits());
+        let one = self.u(1);
+        let one_k = self.sel(self.t.u32, float, fone, one)?;
+        let mut comp = [z; 4];
+        for c in 0..4 {
+            let (c5, c31) = (self.u(5), self.u(31));
+            let wi = self.bin(Op::ShiftRightLogical, offs[c], c5)?;
+            let mut word = el[0];
+            for (j, &e) in el.iter().enumerate().skip(1) {
+                let jc = self.u(j as u32);
+                let is = self.bin(Op::IEqual, wi, jc)?;
+                word = self.sel(self.t.u32, is, e, word)?;
+            }
+            let bo = self.bin(Op::BitwiseAnd, offs[c], c31)?;
+            let x = self.op(Op::BitFieldUExtract, self.t.u32, &[word, bo, wid[c]])?;
+            let v = self.mb_load_convert(x, wid[c], kind)?;
+            let absent = self.bin(Op::IEqual, wid[c], z)?;
+            let dflt = if c == 3 { one_k } else { z };
+            let v = self.sel(self.t.u32, absent, dflt, v)?;
+            comp[c] = self.sel(self.t.u32, ok, v, z)?;
+        }
+        // DST_SEL: 0 -> 0, 1 -> 1, 4..7 -> X..W (format ops only).
+        let use_sel = self.bin(Op::INotEqual, sel, z)?;
+        let mut out = [z; 4];
+        for (c, o) in out.iter_mut().enumerate() {
+            let (oc, c3) = (self.u(3 * c as u32), self.u(3));
+            let s = self.op(Op::BitFieldUExtract, self.t.u32, &[w3, oc, c3])?;
+            let mut r = z;
+            let is1 = self.bin(Op::IEqual, s, one)?;
+            r = self.sel(self.t.u32, is1, one_k, r)?;
+            for (k, &v) in comp.iter().enumerate() {
+                let kc = self.u(4 + k as u32);
+                let is = self.bin(Op::IEqual, s, kc)?;
+                r = self.sel(self.t.u32, is, v, r)?;
+            }
+            *o = self.sel(self.t.u32, use_sel, r, comp[c])?;
+        }
+        self.b
+            .composite_construct(self.t.v4u32, None, out)
+            .map_err(berr)
+    }
+
+    /// `old` with its low (`hi` false) or high 16 bits replaced by `h`.
+    fn mb_half_into(&mut self, old: Word, h: Word, hi: bool) -> R<Word> {
+        let (o, c16) = (self.u(if hi { 16 } else { 0 }), self.u(16));
+        self.op(Op::BitFieldInsert, self.t.u32, &[old, h, o, c16])
+    }
+
+    fn mubuf_store(&mut self, m: &Mb) -> R<()> {
+        let fword = self.mb_fword(m)?;
+        let (_, kind) = self.mb_element(fword)?;
+        let z = self.u(0);
+        let sh_ = m.shape;
+        let float = self.mb_float(kind)?;
+        let is_sint = self.mb_is(kind, abi::BufNum::Sint)?;
+        // The 32-bit value each component converts (d16: from its half).
+        let mut vals = [z; 4];
+        for (c, val) in vals.iter_mut().enumerate().take(sh_.comps.min(4)) {
+            *val = if !sh_.d16 {
+                self.rd_v(m.vd + c as u32)?
+            } else {
+                let (src, shift) = if sh_.hi {
+                    (m.vd, 16)
+                } else {
+                    (m.vd + c as u32 / 2, 16 * (c as u32 % 2))
+                };
+                let r = self.rd_v(src)?;
+                let (o, c16) = (self.u(shift), self.u(16));
+                let h = self.op(Op::BitFieldUExtract, self.t.u32, &[r, o, c16])?;
+                if matches!(sh_.format, abi::MubufFormat::Fixed(_)) {
+                    h
+                } else {
+                    let f = self.h2f(h, false)?;
+                    let f = self.bc_u(f)?;
+                    let hi_ = self.op(Op::Bitcast, self.t.i32, &[h])?;
+                    let sx = self.op(Op::BitFieldSExtract, self.t.i32, &[hi_, z, c16])?;
+                    let sx = self.bc_u(sx)?;
+                    let iv = self.sel(self.t.u32, is_sint, sx, h)?;
+                    self.sel(self.t.u32, float, f, iv)?
+                }
+            };
+        }
+        let (_, sf) = self.mb_fns();
+        let void = self.b.type_void();
+        let n = self.u(sh_.comps.min(4) as u32);
+        let args = [
+            m.base, m.off, m.index, m.stride, m.num, m.oob, m.w3, fword, m.act, vals[0], vals[1],
+            vals[2], vals[3], n,
+        ];
+        self.b.function_call(void, None, sf, args).map_err(berr)?;
+        self.subgroup_barrier()
+    }
+
+    /// Body of the typed store helper: converts the first `n` values and
+    /// writes them (masked partial dwords: other lanes may own the rest).
+    #[allow(clippy::too_many_arguments)]
+    fn mb_store_body(
+        &mut self,
+        base: Word,
+        off: Word,
+        index: Word,
+        stride: Word,
+        num: Word,
+        oob: Word,
+        fword: Word,
+        act: Word,
+        vals: [Word; 4],
+        n: Word,
+    ) -> R<()> {
+        let (wid, kind) = self.mb_element(fword)?;
+        let (ok, a0, sh, offs, _) =
+            self.mb_place(base, off, index, stride, num, oob, act, &wid, kind)?;
+        let z = self.u(0);
+        let mut el = [z; 4];
+        let mut mk = [z; 4];
+        for c in 0..4 {
+            let bits = self.mb_store_convert(vals[c], wid[c], kind)?;
+            let mask = self.mb_mask(wid[c])?;
+            let cc = self.u(c as u32);
+            let given = self.bin(Op::ULessThan, cc, n)?;
+            let mask = self.sel(self.t.u32, given, mask, z)?;
+            let bits = self.bin(Op::BitwiseAnd, bits, mask)?;
+            let (c5, c31) = (self.u(5), self.u(31));
+            let wi = self.bin(Op::ShiftRightLogical, offs[c], c5)?;
+            let bo = self.bin(Op::BitwiseAnd, offs[c], c31)?;
+            let bits = self.bin(Op::ShiftLeftLogical, bits, bo)?;
+            let mask = self.bin(Op::ShiftLeftLogical, mask, bo)?;
+            for j in 0..4 {
+                let jc = self.u(j as u32);
+                let is = self.bin(Op::IEqual, wi, jc)?;
+                let b = self.sel(self.t.u32, is, bits, z)?;
+                let mm = self.sel(self.t.u32, is, mask, z)?;
+                el[j] = self.bin(Op::BitwiseOr, el[j], b)?;
+                mk[j] = self.bin(Op::BitwiseOr, mk[j], mm)?;
+            }
+        }
+        // Aligned dwords: shifted left by `sh`.
+        let c32 = self.u(32);
+        let inv = self.bin(Op::ISub, c32, sh)?;
+        let c31_ = self.u(31);
+        let inv31 = self.ext(self.t.u32, GLOp::UMin, &[inv, c31_])?;
+        let sh0 = self.bin(Op::IEqual, sh, z)?;
+        let all = self.u(u32::MAX);
+        for j in 0..5usize {
+            let (d, dm) = {
+                let cur = if j < 4 { (el[j], mk[j]) } else { (z, z) };
+                let a = self.bin(Op::ShiftLeftLogical, cur.0, sh)?;
+                let am = self.bin(Op::ShiftLeftLogical, cur.1, sh)?;
+                if j == 0 {
+                    (a, am)
+                } else {
+                    let b = self.bin(Op::ShiftRightLogical, el[j - 1], inv31)?;
+                    let bm = self.bin(Op::ShiftRightLogical, mk[j - 1], inv31)?;
+                    let b = self.sel(self.t.u32, sh0, z, b)?;
+                    let bm = self.sel(self.t.u32, sh0, z, bm)?;
+                    (
+                        self.bin(Op::BitwiseOr, a, b)?,
+                        self.bin(Op::BitwiseOr, am, bm)?,
+                    )
+                }
+            };
+            let full = self.bin(Op::IEqual, dm, all)?;
+            let some = self.bin(Op::INotEqual, dm, z)?;
+            let wr = self.bin(Op::LogicalAnd, some, ok)?;
+            self.if_then(wr, |e| {
+                let c = e.u(4 * j as u32);
+                let ad = e.add64(a0, c)?;
+                e.if_else(
+                    full,
+                    |e| {
+                        e.psb_store(ad, d)?;
+                        Ok(e.u(0))
+                    },
+                    |e| {
+                        let p = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[ad])?;
+                        let sc = e.u(spirv::Scope::Device as u32);
+                        let sem = e.u(0);
+                        let keep = e.not(dm)?;
+                        e.op(Op::AtomicAnd, e.t.u32, &[p, sc, sem, keep])?;
+                        let v = e.bin(Op::BitwiseAnd, d, dm)?;
+                        e.op(Op::AtomicOr, e.t.u32, &[p, sc, sem, v])
+                    },
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Emits the bodies of the typed load / store helpers (after main).
+    fn emit_mb_functions(&mut self) -> R<()> {
+        let Some((lf, sf)) = self.mb_fn else {
+            return Ok(());
+        };
+        let (lt, st, lp, sp) = self.mb_fn_types();
+        self.b
+            .begin_function(self.t.v4u32, Some(lf), FunctionControl::NONE, lt)
+            .map_err(berr)?;
+        let p: Vec<Word> = lp
+            .iter()
+            .map(|&t| self.b.function_parameter(t).map_err(berr))
+            .collect::<R<_>>()?;
+        let l = self.label();
+        self.block(l)?;
+        let r = self.mb_load_body(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9])?;
+        self.b.ret_value(r).map_err(berr)?;
+        self.b.end_function().map_err(berr)?;
+        let void = self.b.type_void();
+        self.b
+            .begin_function(void, Some(sf), FunctionControl::NONE, st)
+            .map_err(berr)?;
+        let p: Vec<Word> = sp
+            .iter()
+            .map(|&t| self.b.function_parameter(t).map_err(berr))
+            .collect::<R<_>>()?;
+        let l = self.label();
+        self.block(l)?;
+        self.mb_store_body(
+            p[0],
+            p[1],
+            p[2],
+            p[3],
+            p[4],
+            p[5],
+            p[7],
+            p[8],
+            [p[9], p[10], p[11], p[12]],
+            p[13],
+        )?;
+        self.b.ret().map_err(berr)?;
+        self.b.end_function().map_err(berr)
     }
 
     /// In-range test for dword at byte `off` with structured `index` (raw: OOB_SELECT 3).
@@ -2801,93 +3462,31 @@ impl<'a> E<'a> {
         let istr64 = self.op(Op::UConvert, self.t.u64, &[istr])?;
         let base = self.op(Op::IAdd, self.t.u64, &[base, istr64])?;
         let dwords = crate::isa::mem_dwords(n) as u32;
-        if n.starts_with("tbuffer_load_format") {
-            let Extra::Mubuf {
-                format: Some(f), ..
-            } = i.extra
-            else {
-                return unsup(i, "tbuffer format");
+        if let Some(shape) = abi::MubufShape::of(n) {
+            let w3 = self.rd_s(rs + 3)?;
+            let ifmt = match i.extra {
+                Extra::Mubuf { format, .. } => format,
+                _ => None,
             };
-            let Some((bits, numk)) = abi::buf_format(f) else {
-                return unsup(i, "tbuffer format");
+            let mb = Mb {
+                shape,
+                w3,
+                ifmt,
+                vd: vd as u32,
+                count: count as u32,
+                base,
+                off,
+                index,
+                stride,
+                num,
+                oob,
+                act,
             };
-            let total: u32 = bits.iter().sum();
-            let elem_dw = total.div_ceil(32);
-            let last = self.u(4 * elem_dw - 1);
-            let olast = self.bin(Op::IAdd, off, last)?;
-            let ok0 = self.vs_in_range(off, index, stride, num, oob)?;
-            let ok1 = self.vs_in_range(olast, index, stride, num, oob)?;
-            let ok = self.bin(Op::LogicalAnd, ok0, ok1)?;
-            let ok = self.bin(Op::LogicalAnd, ok, act)?;
-            let raw = self.if_load(ok, elem_dw as usize, |e| {
-                let mut v = vec![];
-                for d in 0..elem_dw {
-                    let c = e.u(4 * d);
-                    let o = e.bin(Op::IAdd, off, c)?;
-                    let ad = e.add64(base, o)?;
-                    v.push(e.psb_load(ad)?);
-                }
-                Ok(v)
-            })?;
-            let mut at = 0u32;
-            for c in 0..dwords.min(count as u32) {
-                let val = if (c as usize) < bits.len() {
-                    let w = bits[c as usize];
-                    let word = raw[(at / 32) as usize];
-                    let (o, wd) = (self.u(at % 32), self.u(w));
-                    at += w;
-                    let x = if w == 32 {
-                        word
-                    } else {
-                        self.op(Op::BitFieldUExtract, self.t.u32, &[word, o, wd])?
-                    };
-                    let max = ((1u64 << w) - 1) as f32;
-                    match numk {
-                        abi::BufNum::Uint | abi::BufNum::Float if w == 32 => x,
-                        abi::BufNum::Uint => x,
-                        abi::BufNum::Sint => {
-                            if w == 32 {
-                                x
-                            } else {
-                                let xi = self.op(Op::Bitcast, self.t.i32, &[word])?;
-                                let r = self.op(Op::BitFieldSExtract, self.t.i32, &[xi, o, wd])?;
-                                self.bc_u(r)?
-                            }
-                        }
-                        abi::BufNum::Float => {
-                            let f = self.h2f(x, false)?;
-                            self.bc_u(f)?
-                        }
-                        abi::BufNum::Unorm => {
-                            let f = self.op(Op::ConvertUToF, self.t.f32, &[x])?;
-                            let k = self.fc(1.0 / max);
-                            let r = self.bin(Op::FMul, f, k)?;
-                            self.bc_u(r)?
-                        }
-                        abi::BufNum::Snorm => {
-                            let xi = self.op(Op::Bitcast, self.t.i32, &[word])?;
-                            let si = self.op(Op::BitFieldSExtract, self.t.i32, &[xi, o, wd])?;
-                            let f = self.op(Op::ConvertSToF, self.t.f32, &[si])?;
-                            let k = self.fc(1.0 / (((1u64 << (w - 1)) - 1) as f32));
-                            let r = self.bin(Op::FMul, f, k)?;
-                            let m1 = self.fc(-1.0);
-                            let r = self.ext(self.t.f32, GLOp::NMax, &[r, m1])?;
-                            self.bc_u(r)?
-                        }
-                    }
-                } else if c == 3 {
-                    // Missing alpha reads as 1.
-                    if matches!(numk, abi::BufNum::Uint | abi::BufNum::Sint) {
-                        self.u(1)
-                    } else {
-                        self.u(1.0f32.to_bits())
-                    }
-                } else {
-                    self.u(0)
-                };
-                self.wr_v_pred(vd as u32 + c, val, act)?;
-            }
-            return Ok(());
+            return if store {
+                self.mubuf_store(&mb)
+            } else {
+                self.mubuf_load(&mb)
+            };
         }
         if atomic {
             let aop = match n {
@@ -5861,6 +6460,29 @@ fn emit_impl<'a>(
     } else {
         None
     };
+    let fmt_table =
+        if fe.insts.iter().any(|i| {
+            abi::MubufShape::of(i.name).is_some_and(|s| s.format == abi::MubufFormat::Vsharp)
+        }) {
+            let words: Vec<Word> = (0..128u8)
+                .map(|f| b.constant_bit32(t.u32, abi::buf_format_word(f)))
+                .collect();
+            let len = b.constant_bit32(t.u32, 128);
+            let arr = b.type_array(t.u32, len);
+            let init = b.constant_composite(arr, words);
+            let ptr = b.type_pointer(None, StorageClass::Private, arr);
+            let elem = b.type_pointer(None, StorageClass::Private, t.u32);
+            let var = b.id();
+            b.module_mut().types_global_values.push(SInst::new(
+                Op::Variable,
+                Some(ptr),
+                Some(var),
+                vec![SOp::StorageClass(StorageClass::Private), SOp::IdRef(init)],
+            ));
+            Some((var, elem))
+        } else {
+            None
+        };
     let mut e = E {
         b,
         fe,
@@ -5914,6 +6536,8 @@ fn emit_impl<'a>(
         phase_end: None,
         code_pc0: fe.accc.program_start as u32,
         code_table,
+        fmt_table,
+        mb_fn: None,
     };
 
     // Entry: load built-ins / push constants, initialise registers.
@@ -5989,12 +6613,21 @@ fn emit_impl<'a>(
             e.st(e.s[k + reg_base], val)?;
         }
     }
+    let mut diag_addr: Option<Word> = None;
     if e.vkd3d.is_none() {
         let c1 = e.u(m_window);
         let pw =
             e.b.access_chain(e.t.ptr_pc_u64, None, pcv, [c1])
                 .map_err(berr)?;
         e.window = e.b.load(u64t, None, pw, None, vec![]).map_err(berr)?;
+        if !graphics && !hybrid {
+            // abi::PC_DIAG: loop diagnostic record address (0 = off).
+            let m2 = e.u(2);
+            let pd =
+                e.b.access_chain(e.t.ptr_pc_u64, None, pcv, [m2])
+                    .map_err(berr)?;
+            diag_addr = Some(e.b.load(u64t, None, pd, None, vec![]).map_err(berr)?);
+        }
         if !graphics && !hybrid && !e.window_fetch.is_empty() {
             let m5 = e.u(5);
             let pb = e.b.access_chain(pc_u32, None, pcv, [m5]).map_err(berr)?;
@@ -6157,6 +6790,41 @@ fn emit_impl<'a>(
             .map_err(berr)?;
         e.b.branch(body).map_err(berr)?;
         e.block(body)?;
+        if let (Some(t), Some(da)) = (trips, diag_addr) {
+            // Loop diagnostics: the first invocation at CS_DIAG_TRIPS trips
+            // records its block, trip count and SGPRs (results unchanged).
+            let n = e.ld(t)?;
+            let th = e.u(CS_DIAG_TRIPS);
+            let hit = e.bin(Op::IEqual, n, th)?;
+            let z64 = e.c(e.t.u64, 0);
+            let on = e.bin(Op::INotEqual, da, z64)?;
+            let cond = e.bin(Op::LogicalAnd, hit, on)?;
+            let svars: Vec<Word> = e.s[..CS_DIAG_SGPRS].to_vec();
+            let pcvar = e.pc;
+            e.if_then(cond, |e| {
+                let p = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[da])?;
+                let sc = e.u(spirv::Scope::Device as u32);
+                let (sem, one, z) = (e.u(0), e.u(1), e.u(0));
+                let old = e.op(Op::AtomicIAdd, e.t.u32, &[p, sc, sem, one])?;
+                let first = e.bin(Op::IEqual, old, z)?;
+                e.if_then(first, |e| {
+                    let pcv_ = e.ld(pcvar)?;
+                    let magic = e.u(abi::DIAG_MAGIC);
+                    for (dw, v) in [(2u32, magic), (3, pcv_), (4, n)] {
+                        let o = e.u(4 * dw);
+                        let a = e.add64(da, o)?;
+                        e.psb_store(a, v)?;
+                    }
+                    for (k, &sv) in svars.iter().enumerate() {
+                        let v = e.ld(sv)?;
+                        let o = e.u(4 * (abi::DIAG_SGPR_DWORD + k as u32));
+                        let a = e.add64(da, o)?;
+                        e.psb_store(a, v)?;
+                    }
+                    Ok(())
+                })
+            })?;
+        }
         let pcv_now = e.ld(e.pc)?;
         let labels: Vec<(usize, Word)> = reach.iter().map(|&k| (k, e.label())).collect();
         e.b.selection_merge(sw_merge, SelectionControl::NONE)
@@ -6223,6 +6891,7 @@ fn emit_impl<'a>(
     }
     e.b.ret().map_err(berr)?;
     e.b.end_function().map_err(berr)?;
+    e.emit_mb_functions()?;
 
     let local = if graphics && !mesh {
         hw.threads[0] as u32
@@ -6234,6 +6903,9 @@ fn emit_impl<'a>(
     let mut iface = vec![pcv, bi_sid];
     if let Some((vars, _, _)) = &e.code_table {
         iface.extend(vars.iter().copied());
+    }
+    if let Some((var, _)) = e.fmt_table {
+        iface.push(var);
     }
     if e.vkd3d.is_none() && !hybrid {
         iface.push(samplers_var);
