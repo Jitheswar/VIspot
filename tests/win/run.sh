@@ -49,6 +49,7 @@ run d3d12_stale_placement_detect 'PASS d3d12 stale placement \(detect only\)' $R
 run d3d12_backend_va 'PASS d3d12 backend VA' $R "$t/d3d12_backend_va.exe"
 run xcrdapi_pages 'PASS XCRDAPI destination pages' $R "$t/xcrdapi_pages.exe"
 run xapu_opus 'PASS xapu opus' $R "$t/xapu_opus.exe"
+run xdsp 'PASS xdsp' $R "$t/xdsp.exe"
 run d3d12_frame_events 'PASS D3D12.X frame events' $R "$t/d3d12_present.exe" --timing-only
 if [ -n "${WAYLAND_DISPLAY:-}" ]; then
   run d3d12_present 'PASS D3D12.X PresentX' "$root/scripts/run.sh" --timeout 90 -- "$t/d3d12_present.exe"
