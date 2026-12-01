@@ -1210,3 +1210,41 @@ VCC from VOP3b in one instruction.
 **Results.** `isa_conformance`: 384 runs, 146,186 dwords match the references, and 147,456
 dwords match CPU vs GPU (RTX 3050, wave32 and wave64), with 152 known divergences.
 `gpu_ops`: unchanged, passing.
+
+### Handoff (2026-12-01, branch `t3/isa-conformance`)
+
+- **Covered by spec-driven tests** (`tests/isa_conformance.rs`, 64 cases; plus `gpu_ops.rs`):
+  - SALU: SOP1, SOP2, SOPC, SOPK, saveexec/wrexec, 64-bit ops;
+  - VALU int: add/sub/carry/clamp, mul, shifts, bitfields, min/max/med3, VOPC;
+  - VALU f32: arithmetic, modifiers, rounding, transcendentals, conversions, compares/class;
+  - f16 and packed f16;
+  - DPP16, lane ops, EXEC-driven control flow;
+  - MUBUF raw/structured OOB, MTBUF formats, SMEM ranges, GLOBAL, LDS.
+  - Census of all opcodes: `tests/isa_census.rs`. Coverage table and findings: §17 above.
+- **Passing on the GPU** (RTX 3050, wave32 and wave64):
+  - `isa_conformance::isa_conformance_reference_interpreter_gpu`, with 152 known FTZ divergences;
+  - `gpu_ops::new_ops_match_reference_interpreter_and_gpu`;
+  - `gpu_ops::loop_diagnostic_record_on_gpu`.
+  - `isa_census`, lib tests, clippy and fmt also pass.
+  - **Unverified:** the full `cargo test --workspace -- --include-ignored` run (title corpus,
+    graphics, mesh, differential) was still running at handoff.
+- **Translator bugs found** (§17 table), all **fixed** in emitter revision 8:
+  - `s_cmp_eq/lg_u64` compared only the low dword (220 wave64 title programs);
+  - VOP3 integer `clamp` was ignored;
+  - `v_cvt_pkrtz` rounded to nearest, not toward zero (10,500 programs);
+  - DPP `bank_mask` used the wrong lanes;
+  - `pknorm_i16(NaN)` gave -32767, not 0;
+  - 10 instructions panicked instead of returning `Unsupported`;
+  - interpreter gaps and errors (see §17).
+  - **Not fixed (open):** the GPU does not flush denormal inputs of floor/ceil/fract/min/max/
+    med3/float→int/ldexp under `DenormFlushToZero`.
+- **Next steps:**
+  1. Run `flock -w 3600 .cache/run/run.lock cargo test --workspace -- --include-ignored`,
+     confirm it passes (title_corpus spirv-val with revision 8), then drop "WIP" from the
+     commit notes.
+  2. Rebuild `vispot_rdna2.dll` and re-run the story cutscene. The `s_cmp_eq_u64` fix changes
+     branch direction in 220 wave64 programs: check whether eb53b2 or other Xid 109 victims are
+     among them (`examples/conformance_usage.rs`, extended to print program ids).
+  3. Extend the conformance suite to images (sample/load/store per dim and format), DS atomics
+     beyond add/cmpst, SDWA integer forms and DPP8 with inactive lanes. Decide on an explicit
+     denormal input flush for the FTZ-divergent ops (§17).
