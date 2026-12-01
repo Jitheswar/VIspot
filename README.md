@@ -23,9 +23,10 @@ laptop GPU, 13th-gen Intel i5, 15 GB RAM, Series S profile at 1080p):
 
 | Stage | State |
 |---|---|
-| Boot, Rockstar intro, menus, legal screens | Working, 30 fps, correct picture. Some slow stretches in the intro (under investigation) |
-| Story loading | Gets through; earlier crashes and runaway RAM are fixed |
-| Open world | Not seen yet. The game starts drawing the world behind the loading screen, then runs out of graphics memory before the loading screen clears (being fixed) |
+| Boot, Rockstar intro, menus, legal screens | Working, 30 fps, correct picture |
+| Story loading | Gets through in most runs; an intermittent crash in the game's own code during loading is still being tracked down |
+| First story cutscene | Reached; the GPU still stalls there in most runs (being fixed), and the scene renders dark because some shaders are not translated yet |
+| Open world | Not seen yet |
 
 What's being worked on, and the measured results so far, is in
 [`analysis/`](analysis/); start with
