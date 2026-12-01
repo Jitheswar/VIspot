@@ -483,6 +483,18 @@ fn transfer(
             };
             write(st, &i.dst[0], &[Sv::Const(v)]);
         }
+        (Encoding::Sop1, "s_brev_b64") => {
+            let v = match (i.src[0], src(0)) {
+                (Operand::Sreg { .. }, _) => read_n(st, &i.src[0], 2),
+                (_, Sv::Const(c)) if c >> 31 == 0 => vec![Sv::Const(c), Sv::Const(0)],
+                (_, c) => vec![c, Sv::Unknown],
+            };
+            let rev = |x: Sv| match x {
+                Sv::Const(c) => Sv::Const(c.reverse_bits()),
+                _ => Sv::Unknown,
+            };
+            write(st, &i.dst[0], &[rev(v[1]), rev(v[0])]);
+        }
         (Encoding::Sop2, "s_add_u32" | "s_add_i32" | "s_sub_u32" | "s_sub_i32") => {
             let sub = i.name.starts_with("s_sub");
             let v = match (src(0), src(1)) {
@@ -746,7 +758,11 @@ fn resolve_binding(accc: &Accc, origin: &Origin, role: Role) -> Option<HwBinding
             .copied(),
         Origin::RootVa { user_sgpr, .. } => hw
             .iter()
-            .find(|b| b.user_sgpr == user_sgpr && b.class() == BindingClass::RootCbv)
+            .find(|b| {
+                b.user_sgpr == user_sgpr
+                    && (b.class() == BindingClass::RootCbv
+                        || (matches!(b.kind, 0x100 | 0x103) && b.dwords == 2))
+            })
             .copied()
             .copied(),
         Origin::Immediate(_) if role == Role::Sampler => hw

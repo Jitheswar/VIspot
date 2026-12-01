@@ -32,7 +32,12 @@ use std::path::{Path, PathBuf};
 /// 8: a table pointer advanced by a run-time value with the carry in the high
 /// half (`s_add_u32 lo, s_heap, s_idx` / `s_add_u32 hi, 0, src_scc`) is a
 /// bounded table-window fetch, not a raw device address.
-pub const EMITTER_REVISION: u32 = 8;
+/// 9: cube `image_sample_d*` 2D face gradients (`deriv_count = 2`, `cube_grad`),
+/// `g16`/`a16` separation, non-prefix `image_store` dmasks, non-2D compute
+/// image atomics + `image_atomic_cmpswap`, multi-wave partial groups,
+/// `ds_bpermute_b32`, `s_brev_b64`, `v_xnor_b32`, and
+/// `v_add_nc_u16`/`v_sub_nc_u16`/`v_mul_lo_u16`.
+pub const EMITTER_REVISION: u32 = 9;
 
 pub struct ShaderCache {
     dir: PathBuf,

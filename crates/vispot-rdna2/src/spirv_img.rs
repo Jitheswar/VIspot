@@ -40,12 +40,15 @@ fn spv_dim(d: ImageDim) -> (Dim, u32) {
     }
 }
 
-/// Derivative components per axis for `_d` variants.
+/// Derivative components per axis in hardware MIMG address VGPRs for `_d`
+/// variants. Cube coordinates are already projected onto a 2D face `(s, t, face)`,
+/// so cube gradients carry 2 components per axis `(ds, dt)` (4 dwords total),
+/// matching `isa::decode::mimg_addr_words` and `llvm-mc -mcpu=gfx1030`.
 fn deriv_count(d: ImageDim) -> u32 {
     match d {
         ImageDim::D1 | ImageDim::D1Array => 1,
-        ImageDim::D3 | ImageDim::Cube => 3,
-        _ => 2,
+        ImageDim::D3 => 3,
+        ImageDim::D2 | ImageDim::D2Array | ImageDim::Cube => 2,
     }
 }
 
@@ -355,16 +358,20 @@ impl<'a> E<'a> {
             } else {
                 None
             };
-            // 16-bit packed part: derivatives, coords, lod/clamp.
-            let packed = |e: &mut Self, c: &mut usize, h: &mut u32| -> R<Word> {
-                if !a16 {
+            // 16-bit packed reader (`use_f16`: `g16` for derivatives, `a16` for
+            // coordinates and lod/clamp).
+            let packed = |e: &mut Self, c: &mut usize, h: &mut u32, use_f16: bool| -> R<Word> {
+                if !use_f16 {
                     let w = take32(e, c)?;
                     return e.bc_f(w);
                 }
                 if *c >= avail {
                     return Err(EmitError::Unsupported {
                         offset: off,
-                        what: format!("image address layout ({avail} address dwords, a16)"),
+                        what: format!(
+                            "image address layout ({avail} address dwords, f16): {}",
+                            i.name
+                        ),
                     });
                 }
                 let w = if nsa {
@@ -381,23 +388,28 @@ impl<'a> E<'a> {
                 }
                 Ok(x)
             };
+            let g16 = has("g16");
             let nd = deriv_count(idim);
             let mut derivs = vec![];
             if has("d") {
-                for _ in 0..2 * nd {
-                    derivs.push(packed(self, &mut cursor, &mut half)?);
-                }
-                if a16 && half == 1 {
-                    cursor += 1;
-                    half = 0;
+                // In RDNA2 MIMG `_d`, each derivative axis (`dh`, `dv`) holds
+                // `nd` components; with `g16` each axis starts on its own dword.
+                for _axis in 0..2 {
+                    for _ in 0..nd {
+                        derivs.push(packed(self, &mut cursor, &mut half, g16)?);
+                    }
+                    if g16 && half == 1 {
+                        cursor += 1;
+                        half = 0;
+                    }
                 }
             }
             let mut coords = vec![];
             for _ in 0..ncoord {
-                coords.push(packed(self, &mut cursor, &mut half)?);
+                coords.push(packed(self, &mut cursor, &mut half, a16)?);
             }
             let lod = if has("l") || has("cl") {
-                Some(packed(self, &mut cursor, &mut half)?)
+                Some(packed(self, &mut cursor, &mut half, a16)?)
             } else {
                 None
             };
@@ -450,7 +462,12 @@ impl<'a> E<'a> {
                 }
                 let explicit = has("lz") || has("l") || has("d") || !fragment;
                 let (mask, args): (spirv::ImageOperands, Vec<Word>) = if has("d") {
-                    let (dx, dy) = if nd == 1 {
+                    let (dx, dy) = if idim == ImageDim::Cube {
+                        (
+                            self.cube_grad(derivs[0], derivs[1], coords[2])?,
+                            self.cube_grad(derivs[2], derivs[3], coords[2])?,
+                        )
+                    } else if nd == 1 {
                         (derivs[0], derivs[1])
                     } else {
                         let vt = self.b.type_vector(f32t, nd);
@@ -703,19 +720,33 @@ impl<'a> E<'a> {
                 let sem = self.u(0);
                 let op = match n {
                     "image_atomic_add" => Op::AtomicIAdd,
+                    "image_atomic_sub" => Op::AtomicISub,
                     "image_atomic_or" => Op::AtomicOr,
                     "image_atomic_and" => Op::AtomicAnd,
                     "image_atomic_xor" => Op::AtomicXor,
                     "image_atomic_umin" => Op::AtomicUMin,
                     "image_atomic_umax" => Op::AtomicUMax,
+                    "image_atomic_smin" => Op::AtomicSMin,
+                    "image_atomic_smax" => Op::AtomicSMax,
                     "image_atomic_swap" => Op::AtomicExchange,
+                    "image_atomic_cmpswap" => Op::AtomicCompareExchange,
                     _ => return unsup(i, "image atomic"),
+                };
+                let cmp = if op == Op::AtomicCompareExchange {
+                    Some(self.rd_v(vd as u32 + 1)?)
+                } else {
+                    None
                 };
                 let r = self.if_load(act, 1, |e| {
                     let p =
                         e.b.image_texel_pointer(pt, None, ptr, xy, z)
                             .map_err(berr)?;
-                    Ok(vec![e.op(op, u32t, &[p, sc, sem, val])?])
+                    let v = if let Some(cmp) = cmp {
+                        e.op(op, u32t, &[p, sc, sem, sem, val, cmp])?
+                    } else {
+                        e.op(op, u32t, &[p, sc, sem, val])?
+                    };
+                    Ok(vec![v])
                 })?;
                 if glc {
                     self.wr_v_pred(vd as u32, r[0], act)?;
@@ -724,17 +755,24 @@ impl<'a> E<'a> {
             }
             let img = self.b.load(it, None, ptr, None, vec![]).map_err(berr)?;
             if store {
-                let nc = dmask.count_ones();
+                if dmask == 0 {
+                    return unsup(i, "zero image store dmask");
+                }
+                let mut src_idx = 0u32;
                 let mut c = vec![];
                 for d in 0..4u32 {
-                    let f = if d >= nc {
+                    let f = if (dmask >> d) & 1 == 0 {
                         self.fc(0.0)
-                    } else if d16 {
-                        let v = self.rd_v(vd as u32 + d / 2)?;
-                        self.h2f(v, d % 2 == 1)?
                     } else {
-                        let v = self.rd_v(vd as u32 + d)?;
-                        self.bc_f(v)?
+                        let v = if d16 {
+                            let w = self.rd_v(vd as u32 + src_idx / 2)?;
+                            self.h2f(w, src_idx % 2 == 1)?
+                        } else {
+                            let w = self.rd_v(vd as u32 + src_idx)?;
+                            self.bc_f(w)?
+                        };
+                        src_idx += 1;
+                        v
                     };
                     c.push(f);
                 }
@@ -875,6 +913,43 @@ impl<'a> E<'a> {
             [nsc, ntc, m1],
         ];
         let mut out = [table[0][0], table[0][1], table[0][2]];
+        for (fi, row) in table.iter().enumerate().skip(1) {
+            let c = self.u(fi as u32);
+            let is = self.bin(Op::IEqual, fu, c)?;
+            for a in 0..3 {
+                out[a] = self.sel(f, is, row[a], out[a])?;
+            }
+        }
+        let v3 = self.b.type_vector(f, 3);
+        self.b.composite_construct(v3, None, out).map_err(berr)
+    }
+
+    /// Maps hardware cube-face derivatives `(ds, dt)` on `face` into the
+    /// 3-component cube direction gradient expected by SPIR-V `Grad`: the
+    /// Jacobian of [`Self::cube_dir`] (`sc = 2*(s - 1.5)`, `tc = 2*(t - 1.5)`,
+    /// constant major axis `|ma| = 1`), so Vulkan's `0.5 * d(sc, tc) / |ma|`
+    /// recovers `(ds, dt)` identically on all 6 faces.
+    fn cube_grad(&mut self, ds: Word, dt: Word, face: Word) -> R<Word> {
+        let f = self.t.f32;
+        let c2 = self.fc(2.0);
+        let z = self.fc(0.0);
+        let dsc = self.bin(Op::FMul, ds, c2)?;
+        let dtc = self.bin(Op::FMul, dt, c2)?;
+        let ndsc = self.op(Op::FNegate, f, &[dsc])?;
+        let ndtc = self.op(Op::FNegate, f, &[dtc])?;
+        let fr = self.ext(f, GLOp::RoundEven, &[face])?;
+        let fu = self.op(Op::ConvertFToU, self.t.u32, &[fr])?;
+        let c7 = self.u(7);
+        let fu = self.bin(Op::BitwiseAnd, fu, c7)?;
+        let table: [[Word; 3]; 6] = [
+            [z, ndtc, ndsc],
+            [z, ndtc, dsc],
+            [dsc, z, dtc],
+            [dsc, z, ndtc],
+            [dsc, ndtc, z],
+            [ndsc, ndtc, z],
+        ];
+        let mut out = table[0];
         for (fi, row) in table.iter().enumerate().skip(1) {
             let c = self.u(fi as u32);
             let is = self.bin(Op::IEqual, fu, c)?;

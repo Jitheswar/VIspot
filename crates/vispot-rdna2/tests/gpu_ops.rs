@@ -1004,6 +1004,143 @@ fn cases() -> Vec<Case> {
             }),
             lds: false,
         },
+        Case {
+            name: "s_brev_b64",
+            body: "
+  s_brev_b64 s[30:31], s[16:17]
+  s_brev_b64 s[32:33], 0x50ebc4bc
+  s_brev_b64 s[34:35], -1
+  s_brev_b64 s[36:37], 1
+  v_mov_b32 v10, s30
+  v_mov_b32 v11, s31
+  v_mov_b32 v12, s32
+  v_mov_b32 v13, s33
+  v_mov_b32 v14, s34
+  v_mov_b32 v15, s35
+  v_mov_b32 v16, s36
+  v_mov_b32 v17, s37",
+            check: Check::Exact,
+            reference: Some(|lv, sc, _| {
+                let r0 = (sc[0] as u64 | ((sc[1] as u64) << 32)).reverse_bits();
+                let r1 = (0x50eb_c4bc_u64).reverse_bits();
+                let r2 = u64::MAX.reverse_bits();
+                let r3 = 1u64.reverse_bits();
+                each(lv, |_, _| {
+                    all([
+                        r0 as u32,
+                        (r0 >> 32) as u32,
+                        r1 as u32,
+                        (r1 >> 32) as u32,
+                        r2 as u32,
+                        (r2 >> 32) as u32,
+                        r3 as u32,
+                        (r3 >> 32) as u32,
+                    ])
+                })
+            }),
+            lds: false,
+        },
+        Case {
+            name: "u16_nc_arith",
+            body: "
+  v_add_nc_u16 v10, v1, v2
+  v_add_nc_u16_e64 v11, v1, v2 op_sel:[1,0,1]
+  v_add_nc_u16_e64 v12, v1, v2 clamp
+  v_sub_nc_u16_e64 v13, v1, v2 op_sel:[0,1,0] clamp
+  v_mul_lo_u16 v14, v1, v2
+  v_mul_lo_u16 v15, v1, v2 op_sel:[1,1,1]
+  v_sub_nc_u16 v16, v3, v4
+  v_add_nc_u16_e64 v17, v3, 0xffff clamp",
+            check: Check::Exact,
+            reference: Some(|lv, _, _| {
+                each(lv, |_, v| {
+                    let lo = |x: u32| (x & 0xffff) as u16;
+                    let hi = |x: u32| (x >> 16) as u16;
+                    let put_lo = |old: u32, x: u16| (old & 0xffff_0000) | x as u32;
+                    let put_hi = |old: u32, x: u16| (old & 0x0000_ffff) | ((x as u32) << 16);
+                    // Frame initializes v10..v17 from v1..v8 = v[0..8].
+                    all([
+                        put_lo(v[0], lo(v[0]).wrapping_add(lo(v[1]))),
+                        put_hi(v[1], hi(v[0]).wrapping_add(lo(v[1]))),
+                        put_lo(v[2], lo(v[0]).saturating_add(lo(v[1]))),
+                        put_lo(v[3], lo(v[0]).saturating_sub(hi(v[1]))),
+                        put_lo(v[4], lo(v[0]).wrapping_mul(lo(v[1]))),
+                        put_hi(v[5], hi(v[0]).wrapping_mul(hi(v[1]))),
+                        put_lo(v[6], lo(v[2]).wrapping_sub(lo(v[3]))),
+                        put_lo(v[7], lo(v[2]).saturating_add(0xffff)),
+                    ])
+                })
+            }),
+            lds: false,
+        },
+        Case {
+            name: "v_xnor_b32",
+            body: "
+  v_xnor_b32 v10, v1, v2
+  v_xnor_b32 v11, s16, v2
+  v_xnor_b32 v12, 0xa5a55a5a, v3",
+            check: Check::Exact,
+            reference: Some(|lv, sc, _| {
+                each(lv, |_, v| {
+                    [
+                        Some(!(v[0] ^ v[1])),
+                        Some(!(sc[0] ^ v[1])),
+                        Some(!(0xa5a5_5a5a ^ v[2])),
+                        Some(v[3]),
+                        Some(v[4]),
+                        Some(v[5]),
+                        Some(v[6]),
+                        Some(v[7]),
+                    ]
+                })
+            }),
+            lds: false,
+        },
+        Case {
+            name: "ds_bpermute_b32",
+            body: "
+  // Target lane = (v1 ^ v0) * 4 (tests dynamic cross-lane + wave64 cross-half pulls).
+  v_xor_b32 v20, v1, v0
+  v_lshlrev_b32 v20, 2, v20
+  ds_bpermute_b32 v10, v20, v1
+  ds_bpermute_b32 v11, v20, v2 offset:16
+  ds_bpermute_b32 v12, v20, v12
+  // Partial EXEC mask: inactive source lanes must return 0, inactive dst lanes keep old v13.
+  s_mov_bM EXEC, SM20
+  ds_bpermute_b32 v13, v20, v4
+  s_mov_bM EXEC, -1",
+            check: Check::Exact,
+            reference: Some(|lv, sc, ws| {
+                let exec = if ws == 64 {
+                    sc[4] as u64 | ((sc[5] as u64) << 32)
+                } else {
+                    sc[4] as u64
+                };
+                each(lv, |l, v| {
+                    let addr = (v[0] ^ l as u32).wrapping_mul(4);
+                    let src0 = ((addr >> 2) as usize) & (ws - 1);
+                    let src1 = ((addr.wrapping_add(16) >> 2) as usize) & (ws - 1);
+                    let active = (exec >> l) & 1 != 0;
+                    let src_active = (exec >> src0) & 1 != 0;
+                    let v13 = if active {
+                        if src_active { lv[src0][3] } else { 0 }
+                    } else {
+                        v[3]
+                    };
+                    [
+                        Some(lv[src0][0]),
+                        Some(lv[src1][1]),
+                        Some(lv[src0][2]),
+                        Some(v13),
+                        Some(v[4]),
+                        Some(v[5]),
+                        Some(v[6]),
+                        Some(v[7]),
+                    ]
+                })
+            }),
+            lds: false,
+        },
     ]
 }
 
@@ -1532,4 +1669,138 @@ fn loop_diagnostic_record_on_gpu() {
     assert_eq!(d(abi::DIAG_SGPR_DWORD + 41), 0x5eed, "s41");
     let s40 = d(abi::DIAG_SGPR_DWORD + 40);
     assert!(s40 > 0 && s40 < 0x30000, "s40 mid-loop: {s40:#x}");
+}
+
+/// Multi-wave partial workgroup (`[9, 9, 1]` = 81 threads, wave32 and wave64):
+/// verifies `tidig_comp_cnt = 1` 2D thread IDs, `s_barrier` + LDS across waves
+/// without hanging on padded lanes, and that tail lanes (81..padded) stay
+/// masked out of `EXEC` and never write to LDS or output memory.
+#[test]
+fn multi_wave_partial_group_matches_interpreter() {
+    let (Some(mc), Some(objcopy)) = (tool("llvm-mc"), tool("llvm-objcopy")) else {
+        eprintln!("SKIP: llvm-mc / llvm-objcopy not found");
+        return;
+    };
+    let gpu = Gpu::new();
+    let src = "
+.text
+  v_mul_lo_u32 v2, v1, 9
+  v_add_nc_u32 v2, v2, v0
+  v_lshlrev_b32 v3, 2, v2
+  v_xor_b32 v4, v2, 0x55aa
+  ds_write_b32 v3, v4
+  s_waitcnt lgkmcnt(0)
+  s_barrier
+  v_sub_nc_u32 v5, 80, v2
+  v_lshlrev_b32 v6, 2, v5
+  ds_read_b32 v7, v6
+  s_waitcnt lgkmcnt(0)
+  v_lshlrev_b32 v8, 4, v2
+  v_mov_b32 v10, v0
+  v_mov_b32 v11, v1
+  v_mov_b32 v12, v2
+  v_mov_b32 v13, v7
+  global_store_dwordx4 v8, v[10:13], s[2:3]
+  s_endpgm
+";
+    for wave64 in [false, true] {
+        let d = tmp_dir();
+        let (s, o, b) = (d.join("pw.s"), d.join("pw.o"), d.join("pw.bin"));
+        std::fs::write(&s, src).unwrap();
+        let attr = if wave64 {
+            "+wavefrontsize64"
+        } else {
+            "+wavefrontsize32"
+        };
+        let r = std::process::Command::new(&mc)
+            .args(["-arch=amdgcn", "-mcpu=gfx1030", &format!("-mattr={attr}")])
+            .args(["-filetype=obj", "-o"])
+            .arg(&o)
+            .arg(&s)
+            .output()
+            .unwrap();
+        assert!(
+            r.status.success(),
+            "llvm-mc:\n{}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        let r = std::process::Command::new(&objcopy)
+            .args(["-O", "binary", "--only-section=.text"])
+            .arg(&o)
+            .arg(&b)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "objcopy failed");
+        let code = std::fs::read(&b).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+
+        let cp = ComputeProgram {
+            record: 0,
+            code: frontend_bytes(&code),
+            wave32: !wave64,
+            user_sgprs: 4,
+            // 4 user SGPRs, tidig_comp_cnt = 1 (v0=x, v1=y), 1024 bytes LDS (2 * 512).
+            rsrc2: (4 << 1) | (1 << 11) | (2 << 15),
+            threads: [9, 9, 1],
+            bindings: [0u8, 2]
+                .iter()
+                .map(|&u| vispot_rdna2::accc::HwBinding {
+                    kind: 0x102,
+                    table_dword_offset: 0,
+                    register: u as u32,
+                    dimension: 0,
+                    dwords: 2,
+                    user_sgpr: u,
+                    root_param: u / 2,
+                })
+                .collect(),
+        };
+        let fe = vispot_rdna2::translator::title_compute_frontend(&cp).expect("frontend");
+        let m = emit(&fe, EmitOptions::default()).expect("emit");
+        assert_eq!(
+            m.local_size,
+            [if wave64 { 64 } else { 96 }, 1, 1],
+            "padded local_size"
+        );
+        spirv_val(&m.words).expect("spirv-val");
+        let input = vec![0u8; IN_BYTES];
+        let cpu = run_cpu(&fe, &input).expect("cpu run");
+        let check_out = |out: &[u8], who: &str| {
+            let rd = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+            for tid in 0..81usize {
+                let want = [
+                    (tid % 9) as u32,
+                    (tid / 9) as u32,
+                    tid as u32,
+                    (80 - tid as u32) ^ 0x55aa,
+                ];
+                let got = [
+                    rd(tid * 16),
+                    rd(tid * 16 + 4),
+                    rd(tid * 16 + 8),
+                    rd(tid * 16 + 12),
+                ];
+                assert_eq!(got, want, "{who} wave64={wave64} tid {tid}");
+            }
+            for tail in 81..128usize {
+                for k in 0..4 {
+                    assert_eq!(
+                        rd(tail * 16 + k * 4),
+                        0,
+                        "{who} wave64={wave64} tail lane {tail} wrote memory"
+                    );
+                }
+            }
+        };
+        check_out(&cpu, "cpu");
+        if let Some(g) = &gpu {
+            let g_out = g.run(&m, &input).expect("gpu run");
+            check_out(&g_out, "gpu");
+            assert_eq!(
+                &cpu[..128 * 16],
+                &g_out[..128 * 16],
+                "wave64={wave64} CPU vs GPU mismatch"
+            );
+        }
+    }
 }
