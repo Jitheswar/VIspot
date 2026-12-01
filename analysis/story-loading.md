@@ -1305,3 +1305,60 @@ VISPOT_MESH_TRACE=aa2a2ee0d26579bf`).
   game+0x23cf683).
 - No `gpu loop diag` record was logged, so no dispatch loop of 07e8 reached 2^16 trips.
 - Pictures were not judged (cold cache).
+
+**Handoff (2026-12-01 ~20:15, branch t3/aa2a-bound).**
+- **Verified (aa2a fix, 0347f03).**
+  - `cargo fmt --check`, `clippy -D warnings`, and `cargo test --release --workspace` pass.
+  - `--include-ignored` under the run lock: 107/107, including the new
+    `tests/gpu_root_bound.rs`, which checks the interpreter, the GPU and spirv-val.
+  - `shims/build.sh`: OK. `tests/win/run.sh`: 28/28.
+  - Run aa2a1 (cold cache) passed the aa2a hang window and reached frame 9,534.
+  - Run aa2a2 (warm cache) also passed it: aa2a no longer hangs, and the pictures up to the
+    hang were normal (the report's Picture verdict is PASS).
+- **Unverified.**
+  - The vkd3d backend path (`VISPOT_GFX_BACKEND=1`) is not bounded. Its d == 2 word is still a
+    constant.
+  - Graphics root CBVs with an unknown backing keep a 64 KiB bound. Inline V#s through them
+    now inherit it; I found no case that reads past it.
+  - No warm-cache in-world picture comparison yet: both runs stopped at the next hang.
+- **Next hang: the 07e8dcfdd420edb4 / e24ef9a85ad032b4 compute family.**
+  - The two are sibling programs: same 19,904 B code size but different code, wave64, 64
+    threads, about 315k SPIR-V words.
+  - aa2a1 stalled on 07e8 (4586 groups, frame 9,534): `VK_ERROR_DEVICE_LOST` and **no Xid**.
+  - aa2a2 stalled on e24ef (458 groups, frame 6,857): **Xid 109** at 20:03:08. In that run 07e8
+    itself had completed earlier with 1143 groups.
+  - Neither run logged a `gpu loop diag` record, so no dispatch loop reached 2^16 trips. A long
+    loop is therefore unlikely, and an unmapped access through a descriptor is the lead.
+  - Dumps: `.cache/pso-dump/{07e8dcfdd420edb4,e24ef9a85ad032b4}-cs-{hw,id,code,bind}.bin`.
+    `examples/cs_dump` translates both.
+  - Analysis (07e8 / e24ef):
+    - 137 / 169 accesses use the s4 heap table, 12 / 10 the s5 raw table (title memory) and
+      42 / 41 the bindless heap s7 (`DynamicTable`).
+    - There are no raw SMEM/FLAT pointers and no unknown V#s (`smem_pointer_report`), so every
+      access is bounded by its descriptor's num_records.
+    - The loops are frustum/plane loops (`s_cmp_eq_i32 counter, <count read from s4-table
+      data>`) plus waterfall loops.
+  - `VISPOT_CS_PROBE=07e8dcfdd420edb4` (aa2a2, 1143-group dispatch):
+    - **Every s4 (root 0) heap-table slot is empty** (slots 327680..327865: `id 0`, V# all
+      zero), so 137 accesses read 0.
+    - The s5 raw table +0 and +0x80 are valid views (ids 142283, 9539).
+    - The s5 raw table +0xa0 holds the raw V# `0c7cfd00 00100000 0000001e 0002403c` (stride
+      16, 30 records, no view id; it went through `raw_vsharp`), read by s_buffer_load only.
+  - Run aa2a3 (dump e24ef, probe both) was stopped for the handoff before either program was
+    dispatched.
+  - **Suspects:**
+    1. A bindless (s7) heap V# whose buffer was freed or remapped (§12.8).
+    2. A raw-table V# that `raw_vsharp` translated but could not size (`avail == 0` leaves
+       num_records as is).
+    3. The empty s4 table itself: the title (or a skipped producer dispatch) never wrote those
+       slots, so the culling inputs are zeros. 1,514 "untranslated" events per run are
+       still skipped.
+- **Next 3 steps:**
+  1. Run with `VISPOT_CS_PROBE=07e8dcfdd420edb4,e24ef9a85ad032b4` and
+     `VISPOT_RAW_TABLE_TRACE=1` up to the hang. Log, for the bindless s7 slots and the raw-table
+     V#s of the hanging dispatch: base, size, `mem_backing_bytes`, and whether the view's
+     resource is still alive.
+  2. Find who writes heap slots 327680.. (CreateShaderResourceView / CopyDescriptors to that
+     range, or a GPU copy). If it is a skipped or untranslated producer, translate it.
+  3. Reproduce the faulting descriptor in a gpu_*.rs test and fix it in the host
+     (view/raw_vsharp sizing or translation) or in the translator, whichever is at fault.
