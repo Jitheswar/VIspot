@@ -181,6 +181,26 @@ if [ "$headless" = 0 ]; then
 fi
 
 ulimit -c 0
+# A GPU hang (NVIDIA Xid) ends the run. The device is lost, so nothing after
+# it is useful. The lost device also floods the log with vkd3d shared-fence
+# errors (1.4 GB in 10 min), and the run would hold the GPU lock until its
+# timeout. Allow VISPOT_XID_GRACE seconds (default 30) for the hang report
+# (GPU crumbs), then stop the title. VISPOT_XID_STOP=0 disables this.
+if [ "${VISPOT_XID_STOP:-1}" = 1 ] && command -v journalctl >/dev/null; then
+  (
+    t0=$(date +%s) run_sh=$$
+    while kill -0 "$run_sh" 2>/dev/null; do
+      if journalctl -k -q -o cat --since "@$t0" 2>/dev/null | grep -q 'NVRM: Xid .*name=game_scarlett_m'; then
+        echo "run.sh: GPU hang (NVIDIA Xid) in the kernel log; stopping the title in ${VISPOT_XID_GRACE:-30} s" >&2
+        sleep "${VISPOT_XID_GRACE:-30}"
+        pkill -TERM -P "$run_sh" -x timeout 2>/dev/null
+        pkill -TERM -P "$run_sh" -x bwrap 2>/dev/null
+        exit 0
+      fi
+      sleep 5
+    done
+  ) 9>&- &
+fi
 cmd=(bwrap --dev-bind / / --ro-bind "$game" "$game" --unshare-net --die-with-parent
      --chdir "$c/run" wine "$@")
 if [ "$timeout_s" != 0 ]; then cmd=(timeout -k 5 "$timeout_s" "${cmd[@]}"); fi
