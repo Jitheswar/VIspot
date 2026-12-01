@@ -1000,3 +1000,68 @@ The first story cutscene is the first time this program runs.
     those words.
   - A root CBV/SRV/UAV still gives the VA V#.
   - Two-dword root CBVs (`0x102`) keep the upload path.
+
+### 12.10 Handoff (2026-12-01, branch t3/hang-eb53b2)
+
+**Fixed and verified.**
+- **eb53b2 (12.8), commit f2b99a3.**
+  - Unit test and GPU test `pointer_plus_index_with_carry_is_a_bounded_window_fetch` pass.
+  - The full `cargo test --release --workspace` passes, with `--ignored` (all GPU suites,
+    title corpus) under the run lock.
+  - clippy `-D warnings`, fmt and `shims/build.sh` (-Werror) pass.
+  - Run q-e8b (`VISPOT_GPU_CRUMBS=1 VISPOT_XDSP_SUBMIT_FAIL=1 scripts/quality-run.sh e8b 1200 120`)
+    passed the old eb53b2 window (frames 6,830-6,920) and reached frame 7,967. Xid 109 is
+    **not** gone: it moved to 79dd6fcaf1200e1f.
+
+**Fixed, not verified by a run.**
+- **Graphics root constants (12.9), commit a63f022.**
+  - It builds, and the corpus evidence is in `examples/root_binding_use.rs`.
+  - q-e8b ran with it: 15,458 slot-57 draws, 0 skipped, picture not black. The skip2 frame-11,165
+    slot-57 draw was never reached, so its `ngfx_stable_id` is still unknown.
+
+**79dd6fcaf1200e1f (open; WIP commit a1a458e, unverified).**
+- **The hang in q-e8b.**
+  - Kernel log: Xid 109 at 15:00:16, frame 7,967.
+  - The crumbs show `FIRST IN FLIGHT #43425 compute 79dd6fcaf1200e1f serial 196 (803,1,1)
+    RUNNING`, with no loop record.
+  - The PSO: native cs 17,984 B, 32x1x1 wave32, 11 bindings, 228,129 SPIR-V words.
+  - It ran without hanging in more than 20 earlier runs (all*, bis*, hrI). It was not dispatched
+    in a hanging state before frame ~7,900.
+- **The dump.** Run dump79, with
+  `VISPOT_PSO_DUMP=79dd6fcaf1200e1f VISPOT_XDSP_SUBMIT_FAIL=1 scripts/quality-run.sh dump79 240 240`.
+  - It wrote `.cache/pso-dump/79dd6fcaf1200e1f-cs-{hw,id,code,bind}.bin`.
+  - Disassemble with `cargo run --release -p vispot-rdna2 --example cs_dump -- .cache/pso-dump/79dd6fcaf1200e1f-cs`.
+- **What f2b99a3 changed in it** (old/new resources.rs, cs_dump diff). 16 heap-V# `s_load`s
+  (`s_add_u32 lo, s10, idx` + `src_scc` carry) went from raw addresses to `DynamicTable{s10}`.
+  That is the intended change. After it, every `s_load` is a table fetch.
+- **The suspect: the one remaining unbounded access.** Block 107:
+  `v_lshlrev_b32 v2, 5, v2; v_mov_b32 v35, 0; v_add_nc_u32 v34, s10, v2;
+  global_load_dword v4, v[34:35], off offset:8`.
+  - It reads dword 2 (`num_records`) of the heap V# at index `buf[v1+136]`.
+  - The host writes 0 into s10 (`VR2_BIND_RESOURCE_HEAP`), so the raw address is
+    `index*32+8`. That address is unmapped, and the load never completes.
+  - Same defect as eb53b2, on the VGPR path. The block runs only when the float at
+    `+136` is non-zero, which explains why it first hit late.
+- **WIP a1a458e** (cargo check at commit: error[E0308]: mismatched types
+error[E0502]: cannot borrow `st.v` as mutable because it is also borrowed as immutable
+error: could not compile `vispot-rdna2` (lib) due to 2 previous errors).
+  - resources.rs tracks VGPR provenance (`Vv::Const`, `Vv::TablePlus`) and reports that load
+    as a run-time table fetch.
+  - spirv.rs `flat_table_load` reads it from the bounded table window.
+  - Missing: the interpreter (interp.rs `flat()` still takes the raw address; pass `k` and use
+    `table_window + lo + offset` when `window_fetch.contains(&k)`), tests, and
+    EMITTER_REVISION 9.
+
+**Next steps.**
+1. Finish the WIP: the interp.rs `flat` window path, and `EMITTER_REVISION` 9.
+   - Add a GPU test in `tests/gpu_table_window.rs` (`v_mov v35, 0; v_add_nc_u32 v34, s4, v1;
+     global_load_dword ... v[34:35], off`): assert the load is a run-time table fetch, then that
+     the window reads are bounded.
+   - Re-run cs_dump on 79dd6f: the `1ad4` load must appear as `fetch ... user_sgpr: 10`.
+   - Then run `cargo test --release --workspace` (and `-- --ignored` under the lock), clippy and
+     `shims/build.sh`.
+2. Corpus sweep for the same class: extend `examples/smem_pointer_report.rs` to FLAT/GLOBAL
+   loads whose address pair is not classified, over `.cache/pso-dump` and `shaders.rpf`.
+3. Validate with `VISPOT_GPU_CRUMBS=1 VISPOT_XDSP_SUBMIT_FAIL=1 scripts/quality-run.sh <name>
+   1200 120` and report the furthest frame and Xid status. If a slot-57 draw hangs, dump it with
+   `VISPOT_PSO_DUMP=<ngfx_stable_id>` and check its root-constant SGPRs (12.9).
