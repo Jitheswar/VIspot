@@ -1864,18 +1864,18 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
             else if (k == VR2_BIND_SAMPLER_TABLE && p->b[i].root_param >= MAX_ROOT)
                 why = "root parameter index out of range";
             else if (!g.layout_sh) why = "no sampler heap layout";
-            /* Bisect 2026-11-30 (runs bis2/bis3): with the ~131 compute
-             * programs that read S# through the sampler heap enabled, the
-             * title's CPU data was corrupted during story loading (crashes at
-             * varying title sites); with them as placeholders it was not.
-             * They stay placeholders (as before ABI 4) until the cause is
-             * found; VISPOT_CS_SAMPLER_HEAP=1 enables them. Offline analysis
-             * (analysis/rdna2-translator.md section 14): they write only
-             * through recorded s4/s5 table descriptors, bounded by those
-             * V#s; ABI 6 fixed two read-side defects (heap SGPR under a root
-             * V# span, unbounded table window) but no stray-write path. */
-            else if (!GetEnvironmentVariableA("VISPOT_CS_SAMPLER_HEAP", NULL, 0))
-                why = "sampler-heap compute disabled (VISPOT_CS_SAMPLER_HEAP=1 enables)";
+            /* Sampler-heap compute is enabled by default; VISPOT_CS_SAMPLER_HEAP=0
+             * disables it for bisect/A-B. The earlier bis2/bis3 CPU corruption
+             * predated xmem keeping mapped pages (2c53a55), stale-placement
+             * remapping, ABI 6 bounded table windows, and ABI 7 typed buffers;
+             * post-fix title runs (q-sheap, q-sampler-sh1) passed story loading
+             * with zero CPU corruption crashes and zero sampler-heap Xids. */
+            else {
+                char off[4];
+                DWORD m = GetEnvironmentVariableA("VISPOT_CS_SAMPLER_HEAP", off, sizeof off);
+                if (m == 1 && off[0] == '0')
+                    why = "sampler-heap compute disabled (VISPOT_CS_SAMPLER_HEAP=0)";
+            }
             continue;
         }
         if (k != VR2_BIND_SRV_TABLE && k != VR2_BIND_UAV_TABLE && k != VR2_BIND_CBV_TABLE && k != VR2_BIND_ROOT_CBV &&
