@@ -21,6 +21,7 @@ run xmem_phys 'PASS xmem physical pages' $R "$t/xmem_phys.exe"
 run xmem_sse4a 'PASS xmem sse4a' $R "$t/xmem_sse4a.exe"
 run xmem_amd 'PASS xmem amd' $R "$t/xmem_amd.exe"
 run xmem_amd_fast 'PASS xmem amd' env VISPOT_AMD_FAST=1 $R "$t/xmem_amd.exe"
+run xmem_stall_dump 'PASS xmem stall dump' $R "$t/xmem_stall_dump.exe"
 run d3d12_smoke 'PASS d3d12 smoke' $R "$t/d3d12_smoke.exe"
 run d3d12_smoke_xbox 'PASS title-ABI' $R "$t/d3d12_smoke.exe" --xbox
 # Next-submission upload semantics; the default rescan rotation (8) would defer it.
