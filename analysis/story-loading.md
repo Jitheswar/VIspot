@@ -1362,3 +1362,29 @@ VISPOT_MESH_TRACE=aa2a2ee0d26579bf`).
      range, or a GPU copy). If it is a skipped or untranslated producer, translate it.
   3. Reproduce the faulting descriptor in a gpu_*.rs test and fix it in the host
      (view/raw_vsharp sizing or translation) or in the translator, whichever is at fault.
+
+### 12.15 Run csprobe2: heap descriptors are written AFTER the dispatch is recorded (2026-12-01 23:32)
+
+Run csprobe2 was on master c4c6272 with `VISPOT_CS_PROBE=07e8dcfdd420edb4,e24ef9a85ad032b4,15610435fedb6f03`,
+`VISPOT_RAW_TABLE_TRACE=1` and `VISPOT_GPU_CRUMBS=1`. Log: `.cache/logs/q-csprobe2.log`.
+
+- **e24ef9a85ad032b4 #1 (458 groups) at record time.** Root 0 heap slots 327896, 327903,
+  327909, 327940, 327959, 327966 and 327969 all show `id 0: V# 00000000 ...` (empty).
+- **The same slots 50 ms later** (`after +50 ms`) hold valid views: 141684, 141681, 141653,
+  141662, 5836, 11 and 141670, with real V#s and data.
+- **15610435fedb6f03 and 07e8dcfdd420edb4**, recorded later, already see those views at record
+  time.
+- **So the title writes shader-visible heap descriptors after recording the dispatch and before
+  ExecuteCommandLists.** D3D12 (and D3D12.X) allows this: a descriptor table is read when the
+  GPU executes, not at record. Any path that snapshots heap descriptors at record time (the
+  hybrid/vkexec descriptor-set fill, raw-table copies) gives the shader zeros, the same root
+  cause as the empty s4 table in §12.14.
+- **Fix direction:**
+  1. Resolve heap-table descriptors at submit time, or have the shader read the live heap.
+  2. Re-sync dirty heap ranges between record and submit (memory.c / vkexec.c descriptor sync,
+     GetWriteWatch-based rescans exist).
+  3. Add a tests/win test that writes a descriptor after recording a dispatch and checks that
+     the dispatch sees it.
+  4. Check the GDKX docs for the D3D12.X descriptor-heap lifetime rules first.
+- **This run's hang** was elsewhere: Xid 109 at frame 6,722, on `FIRST IN FLIGHT indirect id
+  5e17e686f0db9f84 (1,1,0)` (ExecuteIndirect).
