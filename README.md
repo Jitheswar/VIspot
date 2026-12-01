@@ -187,9 +187,21 @@ drivers on AMD cards. VIspot targets NVIDIA as well, where that driver route
 does not exist. Notes on what each reference project found:
 [`analysis/victory-reference.md`](analysis/victory-reference.md).
 
-## Licensing
+## License
 
-VIspot's own code is MIT / Apache-2.0. Wine and vkd3d-proton are LGPL-2.1+ and
-are used as separate components; Mesa addrlib is MIT. No GPL emulator code
-(such as shadPS4) is copied into VIspot. Licensed Xbox SDK (GDKX) tools can be
-used locally if you have them. They are never committed.
+VIspot's own code is dual-licensed under your choice of the
+[MIT license](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE). Anyone
+may use, modify and redistribute it, including in other projects, under either
+license.
+
+This covers VIspot's code only. It does not cover the game, its files or any
+data derived from them (shader dumps, caches, screenshots), which belong to
+their owners and are never part of this repository. Licensed Xbox SDK (GDKX)
+tools can be used locally if you have them; they are never committed.
+
+Third-party components keep their own licenses: Wine and vkd3d-proton are
+LGPL-2.1+ and are used as separate components; Mesa addrlib is MIT. No GPL
+emulator code (such as shadPS4 or VIctory) is copied into VIspot.
+
+Unless you state otherwise, any contribution you submit for inclusion is
+dual-licensed as above, without additional terms.
