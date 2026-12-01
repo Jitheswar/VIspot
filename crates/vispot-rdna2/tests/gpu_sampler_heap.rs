@@ -9,6 +9,8 @@
 use ash::vk;
 use vispot_rdna2::abi;
 use vispot_rdna2::fssm::ComputeProgram;
+use vispot_rdna2::interp;
+use vispot_rdna2::resources::{Origin, Role};
 use vispot_rdna2::spirv::{EmitOptions, emit};
 use vispot_rdna2::translator::title_compute_frontend;
 
@@ -778,4 +780,196 @@ fn table_window_fetches_are_bounded() {
         )
     };
     assert_eq!(r, [0x1234_5678, 0x1234_5678, 0, 0, 0]);
+}
+
+/// The CPU reference interpreter models the same compute ABI 4 path as the
+/// GPU: the S# comes from the sampler window and its dword 0 indexes the
+/// host's sampler heap. No Vulkan device needed, so this runs everywhere.
+#[test]
+fn sampler_heap_selects_samplers_on_the_cpu() {
+    let code: Vec<u8> = PROG.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let cs = ComputeProgram {
+        record: 0,
+        code: &code,
+        wave32: true,
+        user_sgprs: 12,
+        rsrc2: 0x998,
+        threads: [32, 1, 1],
+        bindings: vec![],
+    };
+    let fe = title_compute_frontend(&cs).unwrap();
+    let pt = abi::SamplerDesc {
+        words: [1, 0, 0, 0],
+        address: [2, 2, 2],
+        mag_linear: false,
+        min_linear: false,
+        mip: 0,
+        force_unnormalized: false,
+    };
+    let lin = abi::SamplerDesc {
+        mag_linear: true,
+        min_linear: true,
+        ..pt
+    };
+    // Sampler window: 3 slots of 16 B, dword 0 = the host sampler slot.
+    let mut window = vec![0u8; 3 * abi::SAMPLER_SLOT_BYTES as usize];
+    for k in 0..3u32 {
+        let at = (k * abi::SAMPLER_SLOT_BYTES) as usize;
+        window[at..at + 4].copy_from_slice(&k.to_le_bytes());
+    }
+    let run = |fe: &_, selector: u32, sampler_bytes: u32, sampler: abi::SamplerDesc| {
+        let out = 0x10_0000_0000u64;
+        let mut mem = interp::Memory::default();
+        mem.regions.push((out, vec![0u8; 16]));
+        mem.regions
+            .push((0x7f_0000_0000, vec![0u8; abi::SLOT_BYTES as usize]));
+        mem.regions.push((0x7f_0001_0000, window.clone()));
+        let mut user = [0u32; 16];
+        user[0] = selector;
+        user[2] = out as u32;
+        user[3] = (out >> 32) as u32;
+        let d = interp::Dispatch {
+            user_sgprs: user,
+            table_window: 0x7f_0000_0000,
+            table_bytes: abi::SLOT_BYTES,
+            sampler_window: 0x7f_0001_0000,
+            sampler_bytes,
+            // Slot 0 is the point/clamp sampler the host leaves in unused slots.
+            sampler_heap: vec![pt, sampler, lin],
+            groups: [1, 1, 1],
+            budget: 100_000,
+            ftz32: false,
+        };
+        let mut imgs = interp::Images::default();
+        imgs.by_slot.insert(
+            0,
+            interp::Image {
+                width: 2,
+                height: 1,
+                float: vec![[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]],
+                uint: vec![],
+            },
+        );
+        interp::run(fe, &mut mem, &mut imgs, &d)?;
+        let b = &mem.regions[0].1;
+        Ok::<_, interp::InterpError>(std::array::from_fn(|k| {
+            f32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap())
+        }))
+    };
+    let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.02);
+    // s0 == 0 -> S# at +0x10 -> heap slot 1 (point): u = 0.6 -> texel 1.
+    assert!(
+        near(
+            run(&fe, 0, 3 * abi::SAMPLER_SLOT_BYTES, pt).unwrap(),
+            [0.0, 1.0, 0.0, 1.0]
+        ),
+        "S# from sampler window slot 1 must select the point sampler"
+    );
+    // s0 != 0 -> S# at +0x20 -> heap slot 2 (linear): 0.3 / 0.7.
+    assert!(
+        near(
+            run(&fe, 1, 3 * abi::SAMPLER_SLOT_BYTES, pt).unwrap(),
+            [0.3, 0.7, 0.0, 1.0]
+        ),
+        "S# from sampler window slot 2 must select the linear sampler"
+    );
+    // A fetch past `PC_SAMPLER_BYTES` reads 0 -> host heap slot 0 (point).
+    assert!(
+        near(
+            run(&fe, 1, abi::SAMPLER_SLOT_BYTES, pt).unwrap(),
+            [0.0, 1.0, 0.0, 1.0]
+        ),
+        "an S# fetch past the sampler window must read 0"
+    );
+
+    // At u = 1.25, WRAP would pick texel 0, not the clamped texel 1.
+    let mut wrap_code = code.clone();
+    wrap_code[14 * 4..15 * 4].copy_from_slice(&1.25f32.to_le_bytes());
+    let mut fe = title_compute_frontend(&ComputeProgram {
+        code: &wrap_code,
+        ..cs
+    })
+    .unwrap();
+    let wrap = abi::SamplerDesc {
+        address: [0, 2, 2],
+        ..pt
+    };
+    let assert_unsupported = |fe: &_| {
+        let err = run(fe, 0, 3 * abi::SAMPLER_SLOT_BYTES, wrap).unwrap_err();
+        assert!(
+            matches!(&err, interp::InterpError::Unsupported { what, .. }
+                if what.starts_with("sampler address mode:")),
+            "{err:?}"
+        );
+    };
+    assert_unsupported(&fe);
+    // Exercise the same guard with a resolved immediate S# (U=0, V=W=2).
+    fe.resources
+        .uses
+        .iter_mut()
+        .find(|u| u.role == Role::Sampler)
+        .unwrap()
+        .origin = Origin::Immediate(vec![(2 << 3) | (2 << 6), 0, 0, 0]);
+    assert_unsupported(&fe);
+}
+
+/// An S# whose origin the resource analysis does not resolve to a descriptor
+/// table must be reported as unsupported, never sampled with the host's
+/// default sampler. Only compute table/heap S# may index the sampler heap,
+/// matching `spirv.rs` `compute_sampler`.
+#[test]
+fn unresolved_sampler_is_unsupported_on_the_cpu() {
+    // `s[24:27] = {s0, 0, 0, 0}`: a root-VA-shaped S#, so the sampler use has
+    // an `Origin::RootVa` and no sampler window is in use.
+    let mut prog = PROG.to_vec();
+    prog.splice(4..13, [0xbe98_0300, 0xbe99_0380, 0xbe9a_0380, 0xbe9b_0380]);
+    let code: Vec<u8> = prog.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let cs = ComputeProgram {
+        record: 0,
+        code: &code,
+        wave32: true,
+        user_sgprs: 12,
+        rsrc2: 0x998,
+        threads: [32, 1, 1],
+        bindings: vec![],
+    };
+    let fe = title_compute_frontend(&cs).unwrap();
+    let su = fe
+        .resources
+        .uses
+        .iter()
+        .find(|u| u.role == Role::Sampler)
+        .expect("the image_sample_lz must have a sampler use");
+    assert!(
+        !matches!(
+            su.origin,
+            Origin::Immediate(_) | Origin::Table { .. } | Origin::DynamicTable { .. }
+        ),
+        "fixture must leave the sampler unresolved: {:?}",
+        su.origin
+    );
+    let out = 0x10_0000_0000u64;
+    let mut mem = interp::Memory::default();
+    mem.regions.push((out, vec![0u8; 16]));
+    mem.regions
+        .push((0x7f_0000_0000, vec![0u8; abi::SLOT_BYTES as usize]));
+    let mut user = [0u32; 16];
+    user[2] = out as u32;
+    user[3] = (out >> 32) as u32;
+    let d = interp::Dispatch {
+        user_sgprs: user,
+        table_window: 0x7f_0000_0000,
+        table_bytes: abi::SLOT_BYTES,
+        sampler_window: 0,
+        sampler_bytes: 0,
+        sampler_heap: vec![],
+        groups: [1, 1, 1],
+        budget: 100_000,
+        ftz32: false,
+    };
+    let err = interp::run(&fe, &mut mem, &mut interp::Images::default(), &d).unwrap_err();
+    assert!(
+        matches!(err, interp::InterpError::Unsupported { .. }),
+        "expected Unsupported for an unresolved sampler, got {err:?}"
+    );
 }
