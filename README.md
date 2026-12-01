@@ -23,7 +23,7 @@ laptop GPU, 13th-gen Intel i5, 15 GB RAM, Series S profile at 1080p):
 
 | Stage | State |
 |---|---|
-| Boot, Rockstar intro, menus, legal screens | Working, 30 fps, correct picture |
+| Boot, intro, menus, legal screens | Working, 30 fps, correct picture |
 | Story loading | Gets through in most runs; an intermittent crash in the game's own code during loading is still being tracked down |
 | First story cutscene | Reached. Two GPU stalls at its start are fixed; the next one is about 20 s further in (a mesh shader, being fixed). Parts of the scene still render dark, because about 1,500 compute shaders are not translated yet |
 | Audio | The cutscene's reverb (Xbox XDsp) runs on the CPU; the game sets it up without crashing |
