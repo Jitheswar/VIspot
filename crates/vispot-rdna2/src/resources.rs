@@ -241,12 +241,23 @@ impl Report {
 
 const NREG: usize = 108; // s0..s105 + vcc_lo/vcc_hi (used as scalar temporaries)
 
+/// Abstract value of one VGPR (all lanes), tracked only for 64-bit FLAT /
+/// GLOBAL addresses built from a 32-bit table pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Vv {
+    Const(u32),
+    /// Table pointer `User(n)` plus a per-lane value (e.g. `index << 5`).
+    TablePlus(u8),
+}
+
 /// Abstract machine state: SGPR provenance plus SGPR values spilled into
-/// VGPR lanes with `v_writelane_b32` (restored by `v_readlane_b32`).
+/// VGPR lanes with `v_writelane_b32` (restored by `v_readlane_b32`), plus the
+/// VGPRs that hold table addresses or constants ([`Vv`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct State {
     s: [Sv; NREG],
     lanes: BTreeMap<(u8, u8), Sv>,
+    v: BTreeMap<u8, Vv>,
 }
 
 impl std::ops::Index<usize> for State {
@@ -268,6 +279,12 @@ impl State {
                 .lanes
                 .iter()
                 .filter(|(k, v)| o.lanes.get(k) == Some(v))
+                .map(|(k, v)| (*k, *v))
+                .collect(),
+            v: self
+                .v
+                .iter()
+                .filter(|(k, v)| o.v.get(k) == Some(v))
                 .map(|(k, v)| (*k, *v))
                 .collect(),
         }
@@ -333,7 +350,76 @@ fn clobber(st: &mut State, o: &Operand) {
     if let Operand::Vreg { idx, count } = *o {
         st.lanes
             .retain(|&(v, _), _| v < idx || v >= idx.saturating_add(count));
+        st.v.retain(|&v, _| v < idx || v >= idx.saturating_add(count));
     }
+}
+
+/// Table user SGPR of a scalar operand that is a 32-bit table pointer (with
+/// or without a constant or run-time offset).
+fn table_sgpr(v: Sv) -> Option<u8> {
+    match v {
+        Sv::User(u) | Sv::Ptr { user: u, .. } | Sv::DynPtr { user: u } => Some(u),
+        _ => None,
+    }
+}
+
+/// VALU ops that can build a FLAT/GLOBAL table address: `v_mov_b32 vD, 0`
+/// (high half) and `vD = s_table + vX` (low half; `v_add_nc_u32`,
+/// `v_add_u32`, `v_lshl_add_u32 vD, vX, n, s_table`). `None`: not such an op.
+fn vector_address(st: &State, i: &Instruction) -> Option<Option<Vv>> {
+    let vread = |o: &Operand| match *o {
+        Operand::Vreg { idx, count: 1 } => st.v.get(&idx).copied(),
+        Operand::Sreg { count: 1, .. } => match read(st, o) {
+            Sv::Const(c) => Some(Vv::Const(c)),
+            _ => None,
+        },
+        _ => o.const_u32().map(Vv::Const),
+    };
+    // Second operand of an add: a per-lane value, not another pointer.
+    let offset = |o: &Operand| match *o {
+        Operand::Vreg { idx, .. } => !matches!(st.v.get(&idx), Some(Vv::TablePlus(_))),
+        Operand::Sreg { .. } => is_offset(read(st, o)),
+        _ => o.const_u32().is_some(),
+    };
+    let sgpr_table = |o: &Operand| match *o {
+        Operand::Sreg { count: 1, .. } => table_sgpr(read(st, o)),
+        _ => None,
+    };
+    let plain = i.mods.iter().all(|m| *m == crate::isa::SrcMods::default())
+        && match i.extra {
+            crate::isa::Extra::None => true,
+            crate::isa::Extra::Valu {
+                clamp,
+                omod,
+                op_sel,
+                dpp,
+                sdwa,
+            } => !clamp && omod == 0 && op_sel == 0 && dpp.is_none() && sdwa.is_none(),
+            _ => false,
+        };
+    if !plain {
+        return matches!(
+            i.name,
+            "v_mov_b32" | "v_add_nc_u32" | "v_add_u32" | "v_lshl_add_u32"
+        )
+        .then_some(None);
+    }
+    Some(match i.name {
+        "v_mov_b32" => i.src.first().and_then(vread),
+        "v_add_nc_u32" | "v_add_u32" => match (i.src.first(), i.src.get(1)) {
+            (Some(a), Some(b)) => match (sgpr_table(a), sgpr_table(b)) {
+                (Some(u), None) if offset(b) => Some(Vv::TablePlus(u)),
+                (None, Some(u)) if offset(a) => Some(Vv::TablePlus(u)),
+                _ => None,
+            },
+            _ => None,
+        },
+        "v_lshl_add_u32" => match (i.src.first(), i.src.get(2)) {
+            (Some(a), Some(c)) => sgpr_table(c).filter(|_| offset(a)).map(Vv::TablePlus),
+            _ => None,
+        },
+        _ => return None,
+    })
 }
 
 /// Address `(user, byte)` of a 64-bit scalar base pointer pair.
@@ -448,8 +534,51 @@ fn transfer(
             };
             write(st, &i.dst[0], &v);
         }
+        (Encoding::Vop1 | Encoding::Vop2 | Encoding::Vop3, _)
+            if matches!(i.dst.first(), Some(Operand::Vreg { count: 1, .. }))
+                && let Some(v) = vector_address(st, i) =>
+        {
+            let Some(&Operand::Vreg { idx, .. }) = i.dst.first() else {
+                unreachable!()
+            };
+            match v {
+                Some(v) => {
+                    st.v.insert(idx, v);
+                }
+                None => clobber(st, &i.dst[0]),
+            }
+        }
+        // FLAT/GLOBAL load from `{s_table + v, 0}` (no SGPR base): a table
+        // fetch at a run-time per-lane offset, like an `s_load` from a
+        // `DynPtr` (eb53b2's waterfall; 79dd6fcaf1200e1f reads a heap V#'s
+        // dword 2 this way, story-loading.md §12.10).
+        (Encoding::Flat, n)
+            if n.contains("load")
+                && !matches!(
+                    i.extra,
+                    crate::isa::Extra::Flat {
+                        seg: crate::isa::FlatSeg::Scratch,
+                        ..
+                    }
+                )
+                && i.src.len() == 1
+                && let Some(Operand::Vreg { idx, count: 2 }) = i.src.first().copied()
+                && let (Some(Vv::TablePlus(u)), Some(Vv::Const(0))) =
+                    (st.v.get(&idx).copied(), st.v.get(&(idx + 1)).copied()) =>
+        {
+            fetches.push(DescFetch {
+                inst: k,
+                user_sgpr: u,
+                byte_offset: None,
+                dwords: crate::isa::mem_dwords(n),
+            });
+            for d in &i.dst {
+                clobber(st, d);
+            }
+        }
         (Encoding::Vop3, "v_writelane_b32") => {
             if let (Operand::Vreg { idx, .. }, Some(lane)) = (i.dst[0], i.src[1].const_u32()) {
+                st.v.remove(&idx);
                 let v = src(0);
                 st.lanes.insert((idx, lane as u8), v);
             } else {
@@ -775,6 +904,7 @@ pub fn analyze(accc: &Accc, insts: &[Instruction], cfg: &Cfg) -> Report {
     let mut entry = State {
         s: [Sv::Unknown; NREG],
         lanes: BTreeMap::new(),
+        v: BTreeMap::new(),
     };
     for (u, v) in entry
         .s
