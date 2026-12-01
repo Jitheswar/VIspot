@@ -28,4 +28,20 @@ __declspec(dllexport) HRESULT WINAPI XDspConnectWithMaximumStreamLimit(void *mem
 XDSP_ACCEPT(XDspActivate)
 XDSP_ACCEPT(XDspDeactivate)
 XDSP_ACCEPT(XDspDisconnect)
-XDSP_ACCEPT(XDspSubmitCommand)
+
+/* Accepting a command that nothing executes is not safe: at the first story
+ * cutscene the title submits one (game+0x144e5acc0 state 4 -> 5), then reads
+ * the DSP's completion block through a pointer that stays NULL and faults
+ * (analysis/story-loading.md section 12.5). Unimplemented: logged; still
+ * S_OK by default. VISPOT_XDSP_SUBMIT_FAIL=1 (diagnostics) refuses every
+ * submission instead, so the title keeps its non-DSP path. */
+__declspec(dllexport) HRESULT WINAPI XDspSubmitCommand(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    static volatile LONG seen;
+    static int fail = -1;
+    if (fail < 0) fail = GetEnvironmentVariableA("VISPOT_XDSP_SUBMIT_FAIL", NULL, 0) != 0;
+    HRESULT hr = fail ? E_FAIL : S_OK;
+    if (!InterlockedExchange(&seen, 1))
+        vs_log("chad: UNIMPL XDspSubmitCommand first call (%#llx, %#llx, %#llx, %#llx) -> %#lx", (unsigned long long)a,
+               (unsigned long long)b, (unsigned long long)c, (unsigned long long)d, (unsigned long)hr);
+    return hr;
+}

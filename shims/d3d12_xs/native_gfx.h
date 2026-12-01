@@ -9,6 +9,9 @@
 /* Keeps a copy of the 13-word descriptor for placeholder `serial`. */
 void ngfx_record(ID3D12Device *dev, uint32_t serial, const uint64_t q[13]);
 const uint64_t *ngfx_desc(uint32_t serial);
+/* Run-stable id of placeholder `serial`'s programs (FNV-1a of the VS and PS
+ * digests; 0 if unknown): the id GPU crumbs and VISPOT_PSO_DUMP use. */
+uint64_t ngfx_stable_id(uint32_t serial);
 /* Backend PSO for the current render-target formats (created on first use,
  * cached, owned by the cache), or NULL with *why set. */
 ID3D12PipelineState *ngfx_resolve(uint32_t serial, UINT nrt, const DXGI_FORMAT rtv[8], DXGI_FORMAT dsv,

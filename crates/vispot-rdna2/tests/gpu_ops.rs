@@ -3,7 +3,7 @@
 //! s_absdiff, s_cmovk, s_sext, s_flbit, v_permlane16/x16, SDWA f16, f16
 //! unary maths, GLOBAL memory, v_movrel*, v_sub_co, packed 16-bit shifts,
 //! ds_append/consume, LDS exchange/compare-store, buffer cmpswap, 16-bit
-//! compares).
+//! compares, typed (V# FORMAT / DST_SEL) and sub-dword buffer loads and stores).
 //!
 //! Each snippet is assembled at test time by LLVM `llvm-mc -mcpu=gfx1030`
 //! (offline oracle only; skipped when missing), wrapped in a fixed frame
@@ -25,7 +25,9 @@ use vispot_rdna2::spirv::{EmitOptions, Emitted, emit};
 const LANE_BYTES: usize = 64;
 const SCALAR_AT: usize = 0x1000;
 const IN_BYTES: usize = SCALAR_AT + 0x100;
-const OUT_BYTES: usize = 0x1000;
+/// Lane outputs, then the loop diagnostic record (`abi::PC_DIAG`).
+const DIAG_AT: usize = 0x1000;
+const OUT_BYTES: usize = DIAG_AT + abi::DIAG_RECORD_BYTES as usize;
 
 type Lanes = Vec<[u32; 8]>;
 /// Reference: (per-lane inputs v1..v8, scalars s16..s23, wave size) ->
@@ -833,6 +835,175 @@ fn cases() -> Vec<Case> {
             }),
             lds: false,
         },
+        Case {
+            // GFX10 typed buffer loads convert per the V# FORMAT and apply
+            // DST_SEL; the element (here 2 or 4 bytes, idxen * stride) need
+            // not be dword aligned. Run-time V#s over the input buffer.
+            name: "buffer_load_format (V# FORMAT, stride, sub-dword elements)",
+            body: "
+  s_and_b32 s41, s1, 0xffff
+  s_mov_b32 s40, s0
+  s_or_b32 s41, s41, 0x20000
+  s_movk_i32 s42, 0x880
+  s_mov_b32 s43, 0x0100bfac
+  s_and_b32 s45, s1, 0xffff
+  s_mov_b32 s44, s0
+  s_or_b32 s45, s45, 0x40000
+  s_movk_i32 s46, 0x440
+  s_mov_b32 s47, 0x0101dfac
+  s_mov_b64 s[48:49], s[40:41]
+  s_mov_b32 s50, s42
+  s_mov_b32 s51, 0x0100cfac
+  s_mov_b64 s[52:53], s[44:45]
+  s_mov_b32 s54, s46
+  s_mov_b32 s55, 0x01038fac
+  v_lshlrev_b32 v20, 5, v0
+  v_lshlrev_b32 v22, 4, v0
+  v_add_nc_u32 v21, 1, v20
+  buffer_load_format_x v10, v21, s[40:43], 0 idxen
+  v_add_nc_u32 v21, 4, v22
+  buffer_load_format_xy v[11:12], v21, s[44:47], 0 idxen
+  v_add_nc_u32 v21, 6, v20
+  buffer_load_format_x v13, v21, s[48:51], 0 idxen
+  v_add_nc_u32 v21, 1, v22
+  buffer_load_format_xyzw v[14:17], v21, s[52:55], 0 idxen
+  s_waitcnt vmcnt(0)",
+            check: Check::Exact,
+            reference: Some(|lv, _, _| {
+                each(lv, |_, v| {
+                    let f = |h: u32| interp::f16_to_f32(h as u16).to_bits();
+                    let un = |b: u32| ((b & 0xff) as f32 * (1.0 / 255.0)).to_bits();
+                    [
+                        Some(v[0] >> 16),
+                        Some(f(v[4] & 0xffff)),
+                        Some(f(v[4] >> 16)),
+                        Some(v[3] as u16 as i16 as i32 as u32),
+                        Some(un(v[1])),
+                        Some(un(v[1] >> 8)),
+                        Some(un(v[1] >> 16)),
+                        Some(un(v[1] >> 24)),
+                    ]
+                })
+            }),
+            lds: false,
+        },
+        Case {
+            // DST_SEL swizzle (Z, Y, X, 1), absent components (0, 0, 1),
+            // sub-dword loads at odd addresses, a misaligned 32-bit element.
+            name: "buffer_load DST_SEL, ubyte/sshort/sbyte/short_d16_hi, misaligned dword",
+            body: "
+  s_and_b32 s41, s1, 0xffff
+  s_mov_b32 s40, s0
+  s_or_b32 s41, s41, 0x40000
+  s_movk_i32 s42, 0x440
+  s_mov_b32 s43, 0x0103c32e
+  s_and_b32 s45, s1, 0xffff
+  s_mov_b32 s44, s0
+  s_movk_i32 s46, 0x1100
+  s_mov_b32 s47, 0x31014fac
+  v_lshlrev_b32 v22, 4, v0
+  v_add_nc_u32 v21, 2, v22
+  buffer_load_format_xyzw v[10:13], v21, s[40:43], 0 idxen
+  buffer_load_ubyte v14, v100, s[44:47], 0 offen offset:5
+  buffer_load_sshort v15, v100, s[44:47], 0 offen offset:6
+  buffer_load_sbyte v16, v100, s[44:47], 0 offen offset:3
+  buffer_load_short_d16_hi v17, v100, s[44:47], 0 offen offset:2
+  buffer_load_format_x v13, v100, s[44:47], 0 offen offset:2
+  s_waitcnt vmcnt(0)",
+            check: Check::Exact,
+            reference: Some(|lv, _, _| {
+                each(lv, |_, v| {
+                    [
+                        Some(v[2] >> 16 & 0xff),
+                        Some(v[2] >> 8 & 0xff),
+                        Some(v[2] & 0xff),
+                        Some(v[0] >> 16 | v[1] << 16),
+                        Some(v[1] >> 8 & 0xff),
+                        Some((v[1] >> 16) as u16 as i16 as i32 as u32),
+                        Some((v[0] >> 24) as u8 as i8 as i32 as u32),
+                        Some(v[0] & 0xffff_0000 | v[7] & 0xffff),
+                    ]
+                })
+            }),
+            lds: false,
+        },
+        Case {
+            // Typed and sub-dword stores into bytes 32..63 of each lane's
+            // output slot, read back as dwords: masked partial-dword writes
+            // (neighbouring lanes and components share dwords).
+            name: "buffer_store_format / store_byte / store_short (d16, d16_hi)",
+            body: "
+  s_and_b32 s41, s3, 0xffff
+  s_mov_b32 s40, s2
+  s_movk_i32 s42, 0x1000
+  s_mov_b32 s43, 0x31016fac
+  s_and_b32 s45, s3, 0xffff
+  s_mov_b32 s44, s2
+  s_or_b32 s45, s45, 0x20000
+  s_movk_i32 s46, 0x800
+  s_mov_b32 s47, 0x0100bfac
+  s_and_b32 s49, s3, 0xffff
+  s_mov_b32 s48, s2
+  s_or_b32 s49, s49, 0x40000
+  s_movk_i32 s50, 0x400
+  s_mov_b32 s51, 0x01038fac
+  s_and_b32 s53, s3, 0xffff
+  s_mov_b32 s52, s2
+  s_or_b32 s53, s53, 0x80000
+  s_movk_i32 s54, 0x200
+  s_mov_b32 s55, 0x01047fac
+  s_mov_b64 s[56:57], s[48:49]
+  s_mov_b32 s58, s50
+  s_mov_b32 s59, 0x0103cfac
+  v_add_nc_u32 v24, 32, v100
+  v_mov_b32 v30, 0
+  v_mov_b32 v31, 0
+  v_mov_b32 v32, 0
+  v_mov_b32 v33, 0
+  buffer_store_dwordx4 v[30:33], v24, s[40:43], 0 offen
+  buffer_store_dwordx4 v[30:33], v24, s[40:43], 0 offen offset:16
+  s_waitcnt vmcnt(0)
+  buffer_store_byte v1, v24, s[40:43], 0 offen offset:1
+  buffer_store_short v2, v24, s[40:43], 0 offen offset:2
+  buffer_store_byte_d16_hi v3, v24, s[40:43], 0 offen
+  buffer_store_short_d16_hi v4, v24, s[40:43], 0 offen offset:6
+  v_lshlrev_b32 v20, 5, v0
+  v_add_nc_u32 v21, 20, v20
+  buffer_store_format_x v1, v21, s[44:47], 0 idxen
+  v_add_nc_u32 v21, 21, v20
+  buffer_store_format_x v2, v21, s[44:47], 0 idxen
+  v_mov_b32 v40, 0
+  v_mov_b32 v41, 1.0
+  v_mov_b32 v42, 0.5
+  v_mov_b32 v43, -1.0
+  v_lshlrev_b32 v22, 4, v0
+  v_add_nc_u32 v21, 11, v22
+  buffer_store_format_xyzw v[40:43], v21, s[48:51], 0 idxen
+  v_lshlrev_b32 v23, 3, v0
+  v_add_nc_u32 v25, 6, v23
+  buffer_store_format_d16_xyzw v[5:6], v25, s[52:55], 0 idxen
+  s_waitcnt vmcnt(0)
+  buffer_load_dwordx4 v[10:13], v24, s[40:43], 0 offen
+  buffer_load_dwordx2 v[14:15], v24, s[40:43], 0 offen offset:16
+  buffer_load_format_d16_xyzw v[16:17], v21, s[56:59], 0 idxen
+  s_waitcnt vmcnt(0)",
+            check: Check::Exact,
+            reference: Some(|lv, _, _| {
+                each(lv, |_, v| {
+                    [
+                        Some(v[2] >> 16 & 0xff | (v[0] & 0xff) << 8 | (v[1] & 0xffff) << 16),
+                        Some(v[3] & 0xffff_0000),
+                        Some(v[0] & 0xffff | (v[1] & 0xffff) << 16),
+                        Some(0x0080_ff00),
+                        Some(v[4]),
+                        Some(v[5]),
+                        Some(0x00ff_0000),
+                        Some(0x0000_0080),
+                    ]
+                })
+            }),
+            lds: false,
+        },
     ]
 }
 
@@ -1109,6 +1280,9 @@ impl Gpu {
             {
                 pc[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
             }
+            let diag = oa + DIAG_AT as u64;
+            pc[abi::PC_DIAG as usize..abi::PC_DIAG as usize + 8]
+                .copy_from_slice(&diag.to_le_bytes());
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &sets, &[]);
             d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
@@ -1284,4 +1458,78 @@ fn new_ops_match_reference_interpreter_and_gpu() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// `abi::PC_DIAG`: a dispatch loop that reaches 2^16 trips records its
+/// block, trip count and SGPRs, and its results do not change.
+#[test]
+fn loop_diagnostic_record_on_gpu() {
+    let (Some(mc), Some(objcopy)) = (tool("llvm-mc"), tool("llvm-objcopy")) else {
+        eprintln!("SKIP: llvm-mc / llvm-objcopy not found");
+        return;
+    };
+    let Some(g) = Gpu::new() else {
+        eprintln!("SKIP: no Vulkan 1.3 device with subgroup size 32");
+        return;
+    };
+    let body = "
+  s_mov_b32 s40, 0
+  s_mov_b32 s41, 0x5eed
+.Lspin:
+  s_add_u32 s40, s40, 1
+  s_cmp_lg_u32 s40, 0x30000
+  s_cbranch_scc1 .Lspin
+  v_mov_b32 v10, s40";
+    let code = assemble(&mc, &objcopy, body, false);
+    let cp = ComputeProgram {
+        record: 0,
+        code: frontend_bytes(&code),
+        wave32: true,
+        user_sgprs: 4,
+        rsrc2: 4 << 1,
+        threads: [32, 1, 1],
+        bindings: [0u8, 2]
+            .iter()
+            .map(|&u| vispot_rdna2::accc::HwBinding {
+                kind: 0x102,
+                table_dword_offset: 0,
+                register: u as u32,
+                dimension: 0,
+                dwords: 2,
+                user_sgpr: u,
+                root_param: u / 2,
+            })
+            .collect(),
+    };
+    let fe = vispot_rdna2::translator::title_compute_frontend(&cp).expect("frontend");
+    let m = emit(&fe, EmitOptions::default()).expect("emit");
+    spirv_val(&m.words).expect("spirv-val");
+    let (_, _, input) = inputs(1, 32);
+    let out = g.run(&m, &input).expect("GPU run");
+    let w = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+    // The loop ran to the end: the record does not stop it.
+    assert_eq!(out_words(&out, 32)[5][0], 0x30000);
+    let d = |k: u32| w(DIAG_AT + 4 * k as usize);
+    assert_eq!(d(2), abi::DIAG_MAGIC, "record written");
+    assert_eq!(d(0), 32, "every invocation reached the threshold once");
+    assert_eq!(d(4), 1 << 16, "trip count");
+    let spin = fe
+        .cfg
+        .blocks
+        .iter()
+        .position(|b| {
+            b.succs.iter().any(|s| {
+                s.0 == fe
+                    .cfg
+                    .blocks
+                    .iter()
+                    .position(|x| x.start == b.start)
+                    .unwrap()
+            })
+        })
+        .expect("loop block");
+    assert_eq!(d(3) as usize, spin, "block of the loop");
+    assert_eq!(d(abi::DIAG_SGPR_DWORD + 41), 0x5eed, "s41");
+    let s40 = d(abi::DIAG_SGPR_DWORD + 40);
+    assert!(s40 > 0 && s40 < 0x30000, "s40 mid-loop: {s40:#x}");
 }

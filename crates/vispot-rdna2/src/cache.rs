@@ -26,7 +26,10 @@ use std::path::{Path, PathBuf};
 /// 4: compute bindless image indices clamped to `abi::BINDLESS_IMAGE_CAP`.
 /// 5: dispatch-loop bounds 2^22 (compute) and 2^16 (vertex/pixel) trips per
 /// invocation (Xid 109: one workgroup or draw past ~4.3 s).
-pub const EMITTER_REVISION: u32 = 5;
+/// 6: typed and sub-dword MUBUF/MTBUF accesses (V# FORMAT / DST_SEL,
+/// byte-addressed elements, masked partial-dword stores; ABI 7).
+/// 7: compute loop diagnostics (`abi::PC_DIAG`).
+pub const EMITTER_REVISION: u32 = 7;
 
 pub struct ShaderCache {
     dir: PathBuf,

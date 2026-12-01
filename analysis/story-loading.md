@@ -681,3 +681,241 @@ the corruption source in this run: no stale range addressed a page that had been
 reused, and the crash recurred at the usual time. Remaining candidates are 1 (page free and
 reuse, which xmem already defers while a page is mapped) and 2 (XCRDAPI destination pages
 captured at enqueue), or a title-side invariant (§11.1).
+
+## 12. Xid 109 at the first story cutscene: typed buffer accesses (2026-12-01)
+
+**Question.** Runs all14/all15 hang (Xid 109) around frame 6,900, the first story cutscene, with
+compute `4e7588021fe867a8` first in flight; with it and `890dc29bf48c94b9` skipped, run skip2 hung
+later (frame 11,165) on a slot-57 draw. Which work runs past the ~4.3 s context-switch limit, and why?
+
+### 12.1 What the crumbs really said
+
+- **The victim changes every run.** Of 30 logged hangs (`.cache/logs/q-*.log`), the first work in
+  flight was 4e7588 (13), 57a131 (4), 890dc / 71a0ed (in flight next to 4e7588), ac4edc, 55ab,
+  4690a, fdbf, 8e2a7, 5b6901, a312e5, a slot-86 draw, three slot-57 draws.
+- **`MARKER_IN` only means "the command processor got there".** It is written at top of pipe,
+  ahead of earlier work still running, so "first in flight" did not prove the work itself ran.
+  The crumbs now also write a bottom-of-pipe marker *before* the work: `RUNNING (all earlier work
+  done)` vs `waiting on earlier work (not this one)`.
+- **Slot-57 draws were mislabelled.** The crumb id of a slot-57 draw was the last *slot-86* PSO
+  the list had bound (`3491840a5a9211f1` in skip2 is a slot-86 id). Slot-57 draws now carry
+  `ngfx_stable_id` (FNV-1a of the VS and PS digests). `VISPOT_PSO_DUMP=<that id>` writes the
+  native stages, and the creation log prints the id.
+
+| Run | Settings | Result |
+|---|---|---|
+| hrA | skip 890dc only; `VISPOT_CS_PROBE=4e7588` | Xid at frame 6,838 on **a312e5524d7812cf** (84 groups). 4e7588 ran once, root-0 table slots empty (zero V#s), no hang. |
+| hrB | no skips, `RUNNING` marker, `VISPOT_GPU_CRUMBS_SLOW_MS=250` | Xid at frame 6,864. Before it, **ac4edcf842cc35be (1 group of 1024 threads) took 0.9-1.3 s in every frame** from 6,858 on. `d6de50ff` took 0.43 s. **6b8188d57882c882 (8x8x6) took 4.4 s**, then the hang. 6b8188 and 4e7588 were both `RUNNING`, on different queues. |
+
+| hrC, hrE, hrF | 12.3 (ABI 7); hrC with cold caches | CPU-side crashes (§11 family) before the cutscene |
+| hrD | 12.3 | No work > 250 ms. Xid at frame 6,854 on **4e7588 alone**, `RUNNING` |
+| hrH | 12.3 + loop diagnostics | Loop record: 4e7588 block 3, `s26` = 705.0f (12.4) |
+| hrI | + 12.4 (SRV-X exact bases) | 4e7588 data sane. **Past the cutscene start, no Xid.** CPU crash in the audio DSP path (12.5) |
+| hrJ | + `VISPOT_XDSP_SUBMIT_FAIL=1` | Xid at 6,908: ea2641 block 74, `s6` = root VA as a count (12.5) |
+| hrL, hrM | + 12.5 (compute root constants) | Xid at 6,831 / 6,921 on **eb53b2276964d7db**, no loop record: a stall, not a loop (12.6) |
+
+So the cutscene start makes several translated programs run their loops to the 2^22-trip bound.
+That happens only when the loop counts are garbage. A workgroup whose iterations contain memory
+or texture accesses still needs seconds to reach that bound. The bound is a safety net, not the
+cause.
+
+### 12.2 Root cause: `buffer_*_format_*` and sub-dword MUBUF were dword accesses
+
+- **The ISA.** ac4edc is a graph walk over 16-bit data:
+  - Typed loads: `buffer_load_format_x/xyzw ... idxen` from table V#s.
+  - An outer loop to `s18` (a 16-bit count from `buffer_load_format_xyzw`).
+  - An inner loop per lane to a 16-bit count (`v_cmpx_eq_i32_sdwa s11, v5 ... WORD_0`).
+  - Both counts come from typed buffer elements.
+- **What GFX10 does.**
+  - `buffer_load_format_*` converts the element per the V#'s `FORMAT` (word 3, bits 12..18) and
+    applies `DST_SEL`.
+  - The element address is `base + index * stride + offset`, at any byte alignment.
+- **What we did:**
+  - **Translator (`spirv.rs` and `interp.rs`).** Every non-`tbuffer` MUBUF data op was a run of
+    raw dword loads or stores: FORMAT and DST_SEL were ignored. `buffer_load_ubyte/ushort/
+    sbyte/sshort/*_d16*` loaded a whole dword. `buffer_store_byte/short` stored a whole dword,
+    clobbering 2-3 neighbouring bytes. 16-bit elements gave 2-byte-aligned 32-bit loads.
+  - **Host (`vkexec.c` `encode_buffer`).** Every buffer view, typed ones included, got a raw V#:
+    stride 0, `num_records` in bytes, FORMAT 32_FLOAT. With `idxen`, every lane read element 0's
+    dword.
+- **Effect.**
+  - Any title program indexing a `Buffer<T>`/`RWBuffer<T>` read garbage, typically counts and
+    indices made of two packed 16-bit values. Its loops then ran to the bound.
+  - Typed stores wrote the wrong bytes: whole dwords at element 0, or 4-16 bytes for a 1-2 byte
+    element.
+- **Correlation with the victims.** The dumped Xid victims with typed or sub-dword ops are
+  `4690a632` (8 ops; the "loop-free" hang of §15), `55ab169b` (18), `890dc29b` (2), `a312e552`
+  (16), `ac4edcf8` (70) and `fdbf5428` (8). The two without them are `57a131ce` (the FSR zero CB,
+  §10) and `4e758802` (12.4).
+
+### 12.3 Fix (translator ABI 7, emitter revisions 6 and 7)
+
+- **`abi.rs`.**
+  - `buf_format` covers every gfx10 unified buffer format, including 8- and 16-bit, scaled, and
+    10/11-bit float formats.
+  - `buf_load_convert` / `buf_store_convert` are the reference conversions.
+  - `MubufShape` describes typed and sub-dword ops: format source, components, d16/d16_hi, sign
+    extension.
+- **Emitter.**
+  - Typed loads and stores are two SPIR-V helper functions, emitted once per module and called
+    once per access. Inlined, they pushed two title programs past the SPIR-V id bound.
+  - Loads: element format looked up at run time from a 128-entry table indexed by the V#'s
+    FORMAT (tbuffer uses the instruction's format). The element is range-checked as a whole and
+    read at any byte address from the aligned dwords it touches, each loaded only if needed.
+    Components are converted, then `DST_SEL` is applied.
+  - Stores: masked writes. A full dword is stored plainly; a partial dword uses atomic AND/OR,
+    because neighbouring lanes own the other bytes.
+  - d16 data is packed two per VGPR.
+- **Interpreter.** Same semantics, from the `abi.rs` reference.
+- **Host (`vkexec.c` `encode_typed`).** Typed buffer SRVs and UAVs (no structure stride, not
+  RAW) are written as the console writes them:
+  - stride = element size, `num_records` = elements;
+  - the view's gfx10 format (B8G8R8A8 through DST_SEL);
+  - OOB_SELECT 0.
+  Raw and structured views keep the raw V#. `VR2_ABI` 7 makes the host refuse a stale
+  `vispot_rdna2.dll`.
+- **Tests.**
+  - `abi::tests::buffer_formats`.
+  - Three new `tests/gpu_ops.rs` cases, each checked against a reference, the interpreter and the
+    GPU in wave32 and wave64:
+    - 16_UINT / 16_16_FLOAT / 16_SINT / 8_8_8_8_UNORM loads with stride and idxen;
+    - DST_SEL swizzle, ubyte/sshort/sbyte/short_d16_hi at odd addresses, and a misaligned
+      32-bit element;
+    - byte, short and d16_hi stores, 16_UINT and 8_8_8_8_UNORM format stores, a
+      16_16_16_16_FLOAT d16 store, and a d16 load.
+  - The full suite passes, the ignored GPU suites included: FidelityFX GPU vs interpreter,
+    graphics, mesh, llvm-mc differential, and the title corpus under spirv-val.
+
+### 12.4 Root cause 2: SRV-X views placed up to stride-1 bytes too low (4e7588)
+
+After 12.3, run hrD had no work slower than 250 ms (hrB: ac4edc 1.2 s every frame, 6b8188 4.4 s).
+It still hung at frame 6,854, with **one** item in flight: `4e7588021fe867a8`, `RUNNING (all
+earlier work done)`. 4e7588 has no typed ops. It has one loop, block 3: `s27 = 0 .. s26`, an
+`image_sample_l` per iteration. In front of it, block 0 tests bit 0 of root-1 CB dword 1
+(`s_bitcmp0_b32 s17, 0`); when set, block 0 jumps past the loop.
+
+- **GPU evidence (loop diagnostic, hrH).** In dispatch #98866 (frame 12,641), 7,680 invocations
+  reached 2^16 trips, in ISA block 3. The first invocation's registers:
+  - `s26 = 0x44308000`, the float **705.0** used as an integer bound, ~1.1e9 iterations.
+  - `s27 = 0xfffd`.
+  - `s[20:23]` is the root-0 slot-0 V# (`0x93a255a8`, 0x550 B).
+  - `s[32:35] = 64, 64, 32` (grid sizes from the same buffer).
+- **CPU evidence (`VISPOT_CS_PROBE`, bytes read through the view's resource).**
+  - Root-0 slot 0 (view 10934) holds `44308000 38638e39 ...`: the title's own floats. The GPU
+    reads exactly the title's data, so dword 0 is not a count. On the console the loop must be
+    skipped by the flag.
+  - Root-1 slot 0 is the 312-byte constant struct, created per frame. In the hung dispatch it holds
+    `00000000 00000000 56445356 00002aa2 00000000 ffffd55d ...`. Bytes 8..23 are a VIspot
+    descriptor record (magic `VSDV`, view id, type, ~id). So the view starts 8 bytes before one of
+    the title's 32-byte descriptor slots, on the descriptor part of the title's transient ring,
+    not on its constants. The flag reads 0, the loop is entered, and 705.0 becomes its bound.
+- **Cause.** `dev_create_srv_x` (`CreateShaderResourceViewX`, device slot 70) receives a raw
+  VA. It made a desktop view with `FirstElement += (va - base + delta) / stride`, which
+  truncates. A structured view whose VA is not a whole number of elements into its buffer was
+  placed up to stride-1 bytes too low: here a 312-byte struct at a 256-aligned ring offset.
+  - Typed SRV-X views used stride 4 whatever the format.
+  - The desktop SRV/UAV placed-buffer shift (`delta / stride`) truncated the same way.
+- **Fix.**
+  - The remainder (`extra`) travels with the view (`desc_create_srv/uav(..., extra)` →
+    `vkx_view_created(..., extra)`), and the RDNA2 V# base is exact:
+    `GetGPUVirtualAddress + FirstElement * stride + extra`.
+  - Typed views take their element size from the format (`buffer_view_stride`).
+  - The desktop (vkd3d) descriptor still starts at the whole element. Only vkd3d-compiled
+    (DXIL) shaders read that one; title RDNA2 programs read the V#.
+
+### 12.5 Root cause 3: compute root constants written as a root VA (ea26413226671308)
+
+- **hrI** ran with fixes 12.3 and 12.4. 4e7588's data is now sane (count 2, real constants, aligned
+  bases), and the run passed the cutscene start (frame 6,856) with **no Xid**. It then died on the
+  CPU side, `AV read 0xc at game+0x4e5ad4d`:
+  - `FUN_144e5acc0` is the title's audio-DSP job state machine. In state 5 it reads the DSP
+    completion block through `[p+0x68]` = NULL.
+  - Just before the fault, on the same thread: `chad: XDspSubmitCommand first call -> S_OK`.
+  - The `chad.dll` stub accepted a command that nothing executes. That is a separate subsystem
+    (XDsp FFT/convolution, `target/gdkx/docs/.../xdsp-overview*.md`) and still open. The
+    diagnostic switch `VISPOT_XDSP_SUBMIT_FAIL=1` refuses submissions, so the title keeps its
+    non-DSP path; the default still accepts them.
+- **hrJ** (XDsp refused) hung at frame 6,908 on `ea26413226671308` (16x16x8, the same froxel shape
+  as 4e7588). The loop record: 22,560 invocations past 2^16 trips in ISA block 74. That block is
+  the outer loop `s14 = 0 .. s6` (`s_cmp_lg_i32 s6, 0`, `s_cmp_eq_i32 s14, s6`), with
+  `s6 = 0xba29b3e0`. The dispatch finished only after 16.5 s.
+- **Cause.** s6 belongs to a binding record of kind `0x2`, register 501, 4 dwords, root param 2.
+  The capi maps kind `0x2`/`0x100` with 4 dwords to `VR2_BIND_ROOT_VSHARP`, and vkexec writes
+  `{va lo, va hi, size, 0x31016fac}` from the root VA last set for that parameter.
+  - Compute root constants were never tracked: `SetComputeRoot32BitConstant(s)` were not
+    hooked. So the "loop count" was the low half of a root VA, possibly stale from an earlier
+    root signature.
+  - **Corpus check** (`examples/root_binding_use.rs`, all title CS): 1,517 programs carry such
+    bindings, kinds `0x2` b500..b509 and `0x100`. **Every one** reads the SGPRs as plain values.
+    **None** uses them as a V# (MUBUF/MTBUF `srsrc` or `s_buffer_load` base). They are root
+    32-bit constants, as rdna2-translator.md §14 suspected (s6/s7 used as a mask and a
+    multiplier).
+- **Fix.**
+  - vkexec hooks `SetComputeRoot32BitConstant(s)` (list slots 33/35) and records which kind each
+    root parameter last received.
+  - For a 4-dword root binding whose parameter holds constants, it writes those constants into
+    the user SGPRs. A root VA still gives the V# as before.
+  - Graphics uploads root constants and passes a V# to them (`constants_va`, GFX_ROOT_VSHARP).
+    Whether the graphics stages also read these SGPRs as values is unchecked. It is the first
+    thing to check for the skip2 slot-57 draw hang (144 vertices x 13,460 instances).
+
+
+**Also seen (open).**
+- **CPU-side crashes in story loading (§11 family).** Runs hrC, hrE and hrF hit them
+  (`game+0x1064c74` NULL resource in a tracking entry; garbage RTV handle into
+  `ClearRenderTargetView`). Before these fixes, 3 of 10 runs on this branch had the same
+  family (stale1, all13, skip1). These fixes do not make that corruption go away, and the
+  numbers so far do not show whether they change its rate.
+- **Structured views in compute** keep raw V#s (stride 0). That is right for byte addressing;
+  an `idxen` access to a structured buffer would still read element 0. None of the dumped
+  victims does that.
+- The old typed and sub-dword stores wrote whole dwords: 4-16 bytes for 1-2 byte elements, and
+  every lane into element 0. Those are plausible GPU writers for the §11 CPU corruption, which
+  correlated with the sampler-heap programs (2,906 `buffer_store_format_xyzw`). Re-test with
+  `VISPOT_CS_SAMPLER_HEAP=1` on ABI 7.
+
+### 12.6 Validation and what is left
+
+- **Validation.** The 20-minute validation runs did not get past frame 11,165.
+  - **The Xid 109 sources found here are fixed and verified on hardware:**
+    - typed buffers: no work > 250 ms since hrD (hrB: ac4edc 1.2 s per frame, 6b8188 4.4 s);
+    - 4e7588: sane data and no loop record from hrI on;
+    - ea2641: no loop record in hrL and hrM.
+  - With the default XDsp stub the title dies at the cutscene's first DSP command (hrI).
+  - With it refused, the next GPU stall is eb53b2 at frame ~6,830-6,920, before 11,165.
+- **eb53b2276964d7db** (18 groups of 32, wave32) is the next lead.
+  - It walks an instance list (root-0 SRV at `+0x1c0`, 176-byte records): s6/s7 are a start and
+    a count from b500 root constants.
+  - Per lane, a waterfall loop reads a V# from the bindless heap (`s10 + index * 32`), forces it
+    raw, and `buffer_load_dwordx3`s three vertices.
+  - There is no loop record (fewer than 2^16 trips), so a load never completes. The likely
+    reason is a heap slot whose V# names a backend buffer that has been freed. On the console,
+    title memory stays mapped; here a destroyed vkd3d buffer is an unmapped address (§9).
+  - Next: log the heap slots the waterfall reads (the index is at instance record `+72`),
+    together with the liveness of the resource behind each view.
+- **Audio DSP (`chad.dll` XDsp).** It needs a real `XDspSubmitCommand` (FFT/convolution per the
+  GDKX docs), or a fail-closed default once the title's fallback is verified to keep the sound.
+- **Graphics root constants.** The skip2 slot-57 hang (144 vertices x 13,460 instances) may share
+  root cause 3: graphics passes root constants as a V# to an upload. Run
+  `examples/root_binding_use.rs` on the graphics stages next.
+- **d6de50fff6c66af5** (1x1x1, local 1x1x1): a single-thread serial loop over ~0x2aaa0 elements.
+  It takes 0.4-0.8 s once at loading points: a stutter, not a hang.
+
+### 12.7 Diagnostics added
+
+- **`VISPOT_CS_PROBE=<id>[,...]`** (vkexec.c `cs_probe`). At record time it logs each buffer
+  descriptor a compute program reads:
+  - the V# in the mirror or ring;
+  - the CBV's title VA (`STALE` if a fresh translation differs);
+  - the first 8 dwords, read through the view's resource (its persistent Map pointer), never
+    by using a device address as a CPU address (§10).
+  The same slots are re-read 50 ms, 450 ms and 2.5 s later. The title fills some tables after
+  recording the dispatch, as seen in hrE: empty at record time, filled by +450 ms.
+- **Loop diagnostics** (`abi::PC_DIAG`, emitter revision 7, on with `VISPOT_GPU_CRUMBS=1`). The
+  first invocation of a translated compute dispatch that reaches 2^16 dispatch-loop trips
+  records its ISA block, trip count and s0..s103 in a per-dispatch readback slot. The record is
+  logged once (`gpu loop diag (reached)`) and again in a hang report for work in flight.
+  Results are unchanged (`tests/gpu_ops.rs` `loop_diagnostic_record_on_gpu`).
+- **Crumbs.** A bottom-of-pipe marker before each item: `RUNNING (all earlier work done)` /
+  `waiting on earlier work (not this one)`. Slot-57 draws carry `ngfx_stable_id`, and
+  `VISPOT_PSO_DUMP=<that id>` dumps their stages.

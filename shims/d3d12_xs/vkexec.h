@@ -28,7 +28,11 @@ void vkx_graphics_reset(void *list);
 int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real);
 void vkx_graphics_end(void *list, ID3D12GraphicsCommandList *real);
 /* View `id` created: kind 0 CBV, 1 SRV, 2 UAV, 3 sampler; (a, b, c) as desc_create_* got them. */
-void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const void *c);
+/* `extra`: buffer views start this many bytes past FirstElement * stride. */
+void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const void *c, uint64_t extra);
+/* Element size of a typed buffer view format (0 if unknown). */
+uint32_t vkx_buffer_format_bytes(DXGI_FORMAT f);
+void vkx_view_set_title_va(uint32_t id, uint64_t va); /* diagnostics: a CBV's title BufferLocation */
 /* Shadow slot `index` of `h` now holds view `id`. */
 void vkx_heap_slot(vkx_heap *h, uint32_t index, uint32_t id);
 
