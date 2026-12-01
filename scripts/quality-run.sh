@@ -23,6 +23,14 @@ every=${3:-60}
 out=target/quality/$name
 mkdir -p "$out"
 log=.cache/logs/q-$name.log
+# Queue for the GPU before any timer starts. Otherwise the sampler and the
+# nav-run/run.sh timeouts count the time spent waiting behind other agents'
+# runs, and a long queue cuts the run short. run.sh underneath reuses this
+# lock (scripts/run-lock.sh).
+mkdir -p .cache/run
+. scripts/run-lock.sh
+vispot_run_lock 9 .cache/run/run.lock "${VISPOT_RUN_LOCK_WAIT:-5400}" ||
+  { echo "quality-run.sh: GPU still busy after ${VISPOT_RUN_LOCK_WAIT:-5400} s (run lock)" >&2; exit 75; }
 start_epoch=$(date +%s)
 start_iso=$(date '+%Y-%m-%d %H:%M:%S')
 
