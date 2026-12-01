@@ -36,6 +36,15 @@ pub enum Sv {
         user: u8,
         offset: i32,
     },
+    /// `User(n) + v` for a run-time `v` (low half of an address): a table
+    /// pointer advanced by a bindless index, e.g. a waterfall loop's
+    /// `s_add_u32 s16, s10, s8` with `s8 = v_readfirstlane(index << 5)`.
+    DynPtr {
+        user: u8,
+    },
+    /// `0 + SCC` written right after a 32-bit add (`s_add_u32 hi, 0,
+    /// src_scc`): the high half of a 32-bit table pointer plus offset.
+    Carry,
     /// Dword fetched from a descriptor table at `byte` (relative to the table
     /// base in user SGPR `user`); `modified` once ALU-patched.
     Desc {
@@ -65,6 +74,14 @@ fn join(a: Sv, b: Sv) -> Sv {
         {
             Sv::DynDesc { user: u }
         }
+        // A pointer into the same table at different offsets (a loop that
+        // advances it): that table at a run-time offset.
+        (
+            Sv::Ptr { user: u, .. } | Sv::DynPtr { user: u },
+            Sv::Ptr { user: v, .. } | Sv::DynPtr { user: v },
+        ) if u == v => Sv::DynPtr { user: u },
+        // The high half of a 32-bit table pointer, with or without a carry.
+        (Sv::Const(0) | Sv::Carry, Sv::Const(0) | Sv::Carry) => Sv::Carry,
         _ => Sv::Unknown,
     }
 }
@@ -327,10 +344,30 @@ fn base_ptr(lo: Sv, hi: Sv) -> Option<(u8, i32)> {
         _ => return None,
     };
     match hi {
-        Sv::Const(0) => Some((u, off)),
+        Sv::Const(0) | Sv::Carry => Some((u, off)),
         Sv::User(h) if h == u + 1 => Some((u, off)),
         _ => None,
     }
+}
+
+/// Table user SGPR of a 64-bit scalar base `{User(n) + v, 0 [+ carry]}` with
+/// a run-time `v`: a fetch from that table at a run-time offset. Only a
+/// 32-bit table pointer qualifies (high half 0); a 64-bit root VA advanced by
+/// a run-time value stays a raw address.
+fn dyn_base_ptr(lo: Sv, hi: Sv) -> Option<u8> {
+    match (lo, hi) {
+        (Sv::DynPtr { user }, Sv::Const(0) | Sv::Carry) => Some(user),
+        _ => None,
+    }
+}
+
+/// A run-time 32-bit value that may offset a table pointer (not itself a
+/// pointer or descriptor word).
+fn is_offset(v: Sv) -> bool {
+    matches!(
+        v,
+        Sv::Unknown | Sv::Const(_) | Sv::TgId(_) | Sv::CbData { .. }
+    )
 }
 
 /// Classifies the provenance of a descriptor occupying `vals`.
@@ -470,6 +507,26 @@ fn transfer(
                         offset + c as i32
                     },
                 },
+                // Table pointer plus a run-time offset (a bindless index).
+                (Sv::User(user) | Sv::Ptr { user, .. } | Sv::DynPtr { user }, o)
+                    if is_offset(o) =>
+                {
+                    Sv::DynPtr { user }
+                }
+                (o, Sv::User(user) | Sv::Ptr { user, .. } | Sv::DynPtr { user })
+                    if !sub && is_offset(o) =>
+                {
+                    Sv::DynPtr { user }
+                }
+                // `s_add_u32 hi, 0, src_scc`: carry into the high half.
+                (Sv::Const(0), _) | (_, Sv::Const(0))
+                    if !sub
+                        && i.src.iter().any(|o| {
+                            matches!(o, Operand::Special(crate::isa::SpecialSrc::Scc))
+                        }) =>
+                {
+                    Sv::Carry
+                }
                 _ => Sv::Unknown,
             };
             write(st, &i.dst[0], &[v]);
@@ -491,6 +548,15 @@ fn transfer(
             let dyn_off = i.src.get(1).map(|o| read(st, o));
             let count = i.dst.first().and_then(reg_range).map_or(0, |r| r.1);
             let vals: Vec<Sv> = match (base_ptr(base[0], base[1]), dyn_off) {
+                (None, _) if let Some(u) = dyn_base_ptr(base[0], base[1]) => {
+                    fetches.push(DescFetch {
+                        inst: k,
+                        user_sgpr: u,
+                        byte_offset: None,
+                        dwords: count as u8,
+                    });
+                    vec![Sv::DynDesc { user: u }; count]
+                }
                 (Some((u, off)), None | Some(Sv::Const(_))) => {
                     let extra = match dyn_off {
                         Some(Sv::Const(c)) => c as i32,

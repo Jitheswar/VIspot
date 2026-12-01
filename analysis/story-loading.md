@@ -919,3 +919,84 @@ earlier work done)`. 4e7588 has no typed ops. It has one loop, block 3: `s27 = 0
 - **Crumbs.** A bottom-of-pipe marker before each item: `RUNNING (all earlier work done)` /
   `waiting on earlier work (not this one)`. Slot-57 draws carry `ngfx_stable_id`, and
   `VISPOT_PSO_DUMP=<that id>` dumps their stages.
+
+### 12.8 Root cause 4: a heap pointer plus a run-time index read as a raw address (eb53b2276964d7db)
+
+**The stall.** hrL and hrM hung at frames 6,831 and 6,921 with `eb53b2276964d7db` (18 groups of
+32, wave32) `RUNNING (all earlier work done)` and no loop record. The probe (hrM) shows sane
+inputs: the root-0 `+0x1c0` instance list (view 954, 0x108000 B of 176-byte records) and the
+root-1 output (view 12,678). So the dispatch was not looping. One of its loads never completed.
+
+**The access** (ISA from `VISPOT_PSO_DUMP`, `examples/cs_dump.rs`). Block 9 is a waterfall loop
+over the per-lane vertex-buffer index `v6` (instance record `+72`, `<< 5`):
+
+```text
+180: v_readfirstlane_b32 s8, v6
+184: v_cmpx_eq_i32_e32 s8, v6
+188: s_add_u32 s16, s10, s8          ; heap base (s10) + index * 32
+18c: s_add_u32 s17, 0, src_scc       ; carry into the high half
+190: s_load_dwordx4 s[16:19], s[16:17], null   ; <- the V# fetch
+...  buffer_load_dwordx3 x3 through s[16:19]
+1e8: s_andn2_wrexec_b32 s11, s11 ; s_cbranch_scc1 180
+```
+
+`s10` is the title's bindless resource heap, a 32-bit pointer. The images in blocks 11-15 are
+fetched from the same heap the usual way (`s_mov_b32 s16, s10; s_mov_b32 s17, 0;
+s_load_dwordx8 ..., s[16:17], s8`), and those were recognised.
+
+**Cause** (`resources.rs`). The descriptor analysis knew `User + Const` (a pointer) and
+`s_addc_u32 hi, 0, 0` (a 32-bit pointer's high half). It did not know these two forms:
+
+- `User + run-time value`: `s8` comes from `v_readfirstlane`, so `s16` became `Unknown`.
+- `s_add_u32 hi, 0, src_scc`: `s17` became `Unknown` too.
+
+So the `0x190` load was not a descriptor fetch. The emitter read it from the raw SGPR pair as a
+64-bit device address, with no bound: `{s10 + index*32, carry}`. The host writes 0 into `s10`
+(`VR2_BIND_RESOURCE_HEAP`: the heap is window offset 0, vkexec.c `vkx_dispatch`). The GPU
+therefore loaded from device address `index * 32`, which is unmapped, and the load never
+completed (rdna2-translator.md §14.3). That is Xid 109 as soon as the compositor needs the GPU.
+The first story cutscene is the first time this program runs.
+
+**Fix** (emitter revision 8).
+
+- **Two new abstract values:**
+  - `Sv::DynPtr { user }`: `User/Ptr/DynPtr + run-time value`.
+  - `Sv::Carry`: `s_add_u32 hi, 0, src_scc`.
+- **Joins:** two pointers into one table at different offsets join to `DynPtr`.
+  `Const(0)` and `Carry` join to `Carry`.
+- **The new fetch:** an `s_load` from `{DynPtr(u), 0 | Carry}` is a descriptor fetch from table
+  `u` at a run-time offset. The emitter and the interpreter then read it as every other table
+  fetch: `table window + s16`, bounded by `PC_TABLE_BYTES` (ABI 6).
+- **Unchanged:** a 64-bit root VA advanced by a run-time value (high half not 0) stays a raw
+  address, as before.
+- **Results:**
+  - eb53b2's three `buffer_load_dwordx3` now take their V# from `DynamicTable { s10 }`.
+  - `examples/smem_pointer_report.rs` gives the same counts on `shaders.rpf` before and after,
+    so no rpf program changes. eb53b2 is a native PSO from title memory, not in `shaders.rpf`.
+  - The bump to `EMITTER_REVISION` 8 re-translates every cached module. Mesh pipeline-store keys
+    hash the SPIR-V, so only changed programs miss there.
+- **Test:** `tests/gpu_table_window.rs` `pointer_plus_index_with_carry_is_a_bounded_window_fetch`.
+  The title's address form (index from `v_readfirstlane`, carry from `src_scc`) must be a
+  run-time table fetch (asserted before anything is dispatched). On the GPU it must read the
+  window's words in range and 0 past the window, including `0x3f800000` and a wrapping offset.
+
+### 12.9 Root cause 5: graphics root constants passed as a V# to an upload
+
+- **Corpus** (`examples/root_binding_use.rs`, now per stage). For every 4-dword root binding of
+  kind `0x2` (b500..b505) or `0x100` in title VS, PS and MS programs (28,000+ bindings):
+  - **none** uses the span only as a V# or an address;
+  - almost all read the SGPRs as plain values (`s_mul_i32 s71, s12, 0x180`, `s_buffer_load`
+    offsets, float operands).
+  - The few "both" cases are register reuse (the scan has no dataflow). Their first reads are
+    values.
+  - Every binding's table offset is 0, so the binding loads constant words 0..3.
+  - This is the same result as compute (§12.5).
+- **Host before.** `vkx_graphics_begin` uploaded the constants and wrote
+  `{upload VA lo, hi, bytes, 0x31016fac}` into the four SGPRs. Every draw with such a binding
+  therefore got an address as its counts, offsets and parameters.
+- **Fix.**
+  - `gfx_sgpr` records the binding's first constant word (`pso_stream.c`).
+  - When the parameter last received `SetGraphicsRoot32BitConstant(s)`, the four user SGPRs get
+    those words.
+  - A root CBV/SRV/UAV still gives the VA V#.
+  - Two-dword root CBVs (`0x102`) keep the upload path.

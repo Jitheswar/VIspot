@@ -29,7 +29,10 @@ use std::path::{Path, PathBuf};
 /// 6: typed and sub-dword MUBUF/MTBUF accesses (V# FORMAT / DST_SEL,
 /// byte-addressed elements, masked partial-dword stores; ABI 7).
 /// 7: compute loop diagnostics (`abi::PC_DIAG`).
-pub const EMITTER_REVISION: u32 = 7;
+/// 8: a table pointer advanced by a run-time value with the carry in the high
+/// half (`s_add_u32 lo, s_heap, s_idx` / `s_add_u32 hi, 0, src_scc`) is a
+/// bounded table-window fetch, not a raw device address.
+pub const EMITTER_REVISION: u32 = 8;
 
 pub struct ShaderCache {
     dir: PathBuf,

@@ -2226,6 +2226,20 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
             unsigned param = binding.root_param;
             const unsigned type = s->gfx_args[param].type;
             const uint64_t arg = s->gfx_args[param].value;
+            if (kind == GFX_ROOT_VSHARP && type == GFX_ARG_CONSTANTS) {
+                /* Root 32-bit constants in user SGPRs, as the console loads
+                 * them: every title VS/PS/MS 4-dword root binding (kind 0x2
+                 * b500..b505, 0x100) reads its SGPRs as values, none as a V#
+                 * (examples/root_binding_use.rs). An upload V# here gave the
+                 * shader the upload's address as its constants (story-loading
+                 * section 12.9), the graphics form of the compute defect fixed
+                 * in vkx_dispatch (section 12.5). */
+                if (reg + 4 > GFX_USER_WORDS) return gfx_skip("root constants past the user SGPRs", param);
+                for (UINT k = 0; k < 4; k++)
+                    user[reg + k] = binding.word + k < 64 ? s->gfx_args[param].words[binding.word + k] : 0;
+                if (fp_on) fp_consts = fp_mix(fp_consts, user + reg, 4 * sizeof *user);
+                continue;
+            }
             if (kind == GFX_ROOT_CBV || kind == GFX_ROOT_VSHARP) {
                 UINT words = kind == GFX_ROOT_VSHARP ? 4 : 2;
                 uint64_t written = s->gfx_args[param].written;
