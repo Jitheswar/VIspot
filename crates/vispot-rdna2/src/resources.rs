@@ -18,6 +18,7 @@
 //! * static samplers: S# built from literals (`s_mov_b32` x4).
 
 use crate::accc::{Accc, BindingClass, HwBinding, ResourceDecl};
+pub use crate::access::unbounded_accesses;
 use crate::cfg::Cfg;
 use crate::isa::{Encoding, Instruction, Operand};
 use std::collections::{BTreeMap, BTreeSet};

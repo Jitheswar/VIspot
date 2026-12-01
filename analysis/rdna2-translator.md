@@ -1309,3 +1309,45 @@ No sweep has run, so there is **no class table yet**.
 3. Add the `VISPOT_ADDR_CHECK=1` detector at the `psb_*` funnel, backed by a host range table
    from memory.c. Then run the differential corpus test (GPU vs `interp.rs`, synthetic inputs,
    time limit) to find classes the sweep misses.
+
+## 18. Device-memory access class sweep (2026-12-01, branch `t3/access-classes`)
+
+**Tooling.** `vispot_rdna2::access::unbounded_accesses` (re-exported as
+`resources::unbounded_accesses`) runs a CFG-aware provenance pass over SGPRs, VGPRs and
+`v_writelane`/`v_readlane` spills, mirroring every device-memory path in `spirv.rs` (`s_load`,
+`s_buffer_load`, `buffer_*`, `tbuffer_*`, `flat_*`, `global_*`).
+`examples/access_classes.rs` sweeps `shaders.rpf` (read-only, in memory), `.cache/pso-dump/`
+and `amd_fidelityfx_upscaler_xbox.dll` across all stages (VS, PS, MS, CS).
+
+**Corpus totals** (`cargo run --release -p vispot-rdna2 --example access_classes`):
+- **26,166 programs scanned** (195 `rpf-VS` failed `graphics_frontend`: non-VS hardware stage):
+  `FFX=29`, `dump-CS=20`, `dump-PS=2`, `dump-VS/MS=2`, `rpf-CS=2,689`, `rpf-MS=9,282`,
+  `rpf-PS=12,101`, `rpf-VS=2,041`.
+- **3,399,897 device-memory accesses**: **3,390,095 bounded** (99.71%), **9,802 flagged/unbounded**.
+  - Bounded breakdown (hybrid/compute paths): `TableVsharp = 1,985,551`,
+    `TableWindowFetch = 1,265,065`, `RootDescriptor = 133,189`, `CodeImage = 6,290`.
+  - Zero unbounded accesses in VS, PS, or MS under the default hybrid path.
+
+**Class table** (sorted by access count; all residual `flat.other`, `smem.other`,
+`vsharp.table_patched_oob`, and `vsharp.root_unbound` are 0):
+
+| Class | Accesses | Programs | Stages | Example sites | Disposition |
+|---|---:|---:|---|---|---|
+| `flat.bvh_traversal` | 6,378 | 64 | rpf-CS: 6,378 | `rpf@0xc075377(rpf-CS)+0x414 global_load_dword`; `rpf@0xd167250(rpf-CS)+0x1fd0 global_load_dword`; `rpf@0xd167250(rpf-CS)+0x1fd8 global_load_dword` | Inline raytracing BVH node loads (`(bvh_v# >> 8) << 8 \| off`) in `image_bvh_intersect_ray` shaders (currently rejected by translator; zero non-BVH raw FLAT/GLOBAL accesses exist in the corpus). |
+| `smem.bvh_traversal` | 2,454 | 40 | rpf-CS: 2,454 | `rpf@0xc075377(rpf-CS)+0xac s_load_dword`; `rpf@0xc075377(rpf-CS)+0x228 s_load_dwordx4`; `rpf@0xd167250(rpf-CS)+0x1c40 s_load_dword` | Inline raytracing BVH header loads in the same `image_bvh_intersect_ray` shaders (currently rejected by translator; zero non-BVH raw `s_load` accesses exist in the corpus). |
+| `vsharp.table_forced_raw` | 881 | 43 | FFX: 328, dump-CS: 553 | `ffx:main+0x590 buffer_load_dword`; `07e8dcfdd420edb4-cs+0x1dc buffer_load_dwordx4`; `e24ef9a85ad032b4-cs+0xc0 buffer_load_dword` | Compiler "force raw" idiom on a table V# (`w1 &= 0xc000ffff`, `w2 *= max(stride, 1)`, `w3 = (w3 & 0xcfffffff) \| 0x30000000`). Preserves total byte size when host V# has accurate `stride` and `num_records`; safe on valid host V#s. (Note: `07e8`/`e24ef` bindless/raw-table V# liveness and sizing are coordinated with the parallel `07e8/e24ef` investigation.) |
+| `vsharp.root_cbv2` | 46 | 30 | FFX: 44, dump-CS: 2 | `ffx:fsr_rcas_pass+0x178 s_buffer_load_dword`; `57a131cef0ee524b-cs+0x14 s_buffer_load_dwordx4`; `f85cd3a737249606-cs+0x14 s_buffer_load_dwordx4` | **Real unbounded class (to fix).** 2-dword root CBV (`kind 0x102`, `dwords=2`): inline V# `{s(u), s(u+1), 0xffffffff, 0x31016fac}` has no `user[u+2]` size slot. |
+| `vsharp.root_srv_uav2` | 40 | 4 | dump-CS: 40 | `99abb051a1854245-cs+0x118 s_buffer_load_dword`; `99abb051a1854245-cs+0x180 tbuffer_load_format_xyz`; `cc050647cf82d7b6-cs+0x180 tbuffer_load_format_xyz` | **Real wrong-base + unbounded class (to fix).** 2-dword root SRV (`kind 0x100`, `dwords=2`; 4 title CS: `99abb051`, `cc050647`, `d5f6b047`, `fc9d5c3f`). Two bugs: (1) `capi` mapped `kind 0x100 dwords=2` to `VR2_BIND_OTHER`, so `vkx_dispatch` treated it as a descriptor table instead of a 64-bit root VA; (2) inline V# sets `num_records = -1` with dynamic `offen` `tbuffer_load_format_*`/`buffer_load_*` and no size bound. |
+| `vsharp.unknown_other` | 3 | 1 | rpf-CS: 3 | `rpf@0xd48077b(rpf-CS)+0x6db0 buffer_load_format_x`; `+0x6e20 buffer_atomic_add`; `+0x6e88 buffer_atomic_umax` | Control-flow-correlated join only: `6cf4: s_load_dwordx4 s[32:35], s[76:77], 0x80` (`u5+0x80`, bounded `TableVsharp`) is hoisted inside `s_and_saveexec_b32 s40, s80; s_cbranch_execz +46`; not an unbounded access. |
+
+**Non-default `vkd3d-lowering` path (`VISPOT_GFX_BACKEND=1`, `spirv_vkd3d.rs`).**
+`vkd3d_user_word` returns constant `65536` (`kind 0x2`) or `u32::MAX` (`kind 0x100`) for word 2
+of a 4-dword `RootData::Address` binding, leaving all 132,545 graphics `RootDescriptor` accesses
+(119,668 MS in 9,178 programs, 12,877 VS in 1,026 programs) unbounded on that opt-in path.
+
+**Coordination note (07e8 / e24ef).** The static sweep confirms neither `07e8dcfdd420edb4` nor
+`e24ef9a85ad032b4` has raw SMEM/FLAT pointers, unknown V#s, or unbounded root descriptors; every
+buffer access in both is a `TableVsharp` or `vsharp.table_forced_raw`. Any unmapped access in
+those two programs therefore comes from host-side V# content (freed/remapped bindless slot or
+unsized `raw_vsharp`, story-loading.md §12.14), which the parallel delegate is fixing and which
+`VISPOT_ADDR_CHECK=1` will report live.
