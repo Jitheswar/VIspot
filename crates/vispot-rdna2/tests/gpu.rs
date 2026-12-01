@@ -134,6 +134,7 @@ fn setup(fe: &Frontend, seed: u64, cb_mode: u32) -> Setup {
 /// Lays out device addresses: `addrs[k]` for buffer resource k, heap at `heap_addr`.
 fn finalize(s: &mut Setup, addrs: &[u64], heap_addr: u64) -> (Dispatch, u64) {
     let mut user = s.user;
+    let mut root_sizes = [0u32; abi::ROOT_SIZE_SLOTS];
     for (k, r) in s.res.iter().enumerate() {
         if let Res::Buffer {
             slot,
@@ -151,12 +152,14 @@ fn finalize(s: &mut Setup, addrs: &[u64], heap_addr: u64) -> (Dispatch, u64) {
             if let Some(u) = u {
                 user[*u as usize] = addrs[k] as u32;
                 user[*u as usize + 1] = (addrs[k] >> 32) as u32;
+                root_sizes[*u as usize / 2] = data.len() as u32;
             }
         }
     }
     (
         Dispatch {
             user_sgprs: user,
+            root_sizes,
             table_window: heap_addr,
             groups: s.groups,
             budget: 40_000_000,
@@ -715,6 +718,9 @@ unsafe fn run_gpu(g: &Gpu, m: &Emitted, s: &Setup) -> Result<GpuOut, String> {
         pc[64..72].copy_from_slice(&disp.table_window.to_le_bytes());
         let table_bytes = HEAP_SLOTS * abi::SLOT_BYTES;
         pc[abi::PC_TABLE_BYTES as usize..][..4].copy_from_slice(&table_bytes.to_le_bytes());
+        for (k, v) in disp.root_sizes.iter().enumerate() {
+            pc[abi::PC_ROOT_SIZES as usize + 4 * k..][..4].copy_from_slice(&v.to_le_bytes());
+        }
         d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
         d.cmd_bind_descriptor_sets(
             cb,

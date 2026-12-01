@@ -103,6 +103,7 @@ fn classify(code: &[u8], wave64: bool) -> (Verdict, Verdict) {
     mem.regions.push((0x7f_0000_0000, vec![0; 4096]));
     let d = Dispatch {
         user_sgprs: [0; 16],
+        root_sizes: [0; vispot_rdna2::abi::ROOT_SIZE_SLOTS],
         table_window: 0x7f_0000_0000,
         groups: [1, 1, 1],
         budget: 10_000,

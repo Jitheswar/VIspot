@@ -341,6 +341,7 @@ pub fn run_cpu(
     user[3] = (oa >> 32) as u32;
     let d = Dispatch {
         user_sgprs: user,
+        root_sizes: [0; abi::ROOT_SIZE_SLOTS],
         table_window: 0x7f_0000_0000,
         groups: [1, 1, 1],
         budget: 1_000_000,

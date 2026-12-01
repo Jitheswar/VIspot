@@ -59,6 +59,9 @@ pub struct Images {
 #[derive(Debug, Clone)]
 pub struct Dispatch {
     pub user_sgprs: [u32; 16],
+    /// Backing byte size of 2-dword root descriptors (`abi::PC_ROOT_SIZES`),
+    /// indexed by `user_sgpr / 2` (`0` or `u32::MAX` = unknown/unbounded).
+    pub root_sizes: [u32; crate::abi::ROOT_SIZE_SLOTS],
     pub table_window: u64,
     pub groups: [u32; 3],
     /// Per-workgroup instruction budget (all waves).
@@ -250,6 +253,7 @@ fn run_graphics_wave_inner(
     }
     let d = Dispatch {
         user_sgprs: [0; 16],
+        root_sizes: [0; crate::abi::ROOT_SIZE_SLOTS],
         table_window: g.table_window,
         groups: [1, 1, 1],
         budget: g.budget,
@@ -1198,14 +1202,28 @@ impl Ctx<'_> {
 
     /// The `bytes` at `rel` bytes from the V# base of buffer access `k` lie
     /// inside its root-descriptor bound (`resources::RootBound`, abi.rs ABI
-    /// 8: the size in user SGPR `u + 2`, `u32::MAX` = unknown).
+    /// 8 / ABI 9).
     fn root_ok(&self, k: usize, rel: u64, bytes: u64) -> bool {
         let Some(rb) = self.fe.resources.root_bound(k) else {
             return true;
         };
-        match self.user.get(rb.user_sgpr as usize + 2) {
-            Some(&size) if size != u32::MAX => rel + bytes + rb.byte_offset as u64 <= size as u64,
-            _ => true,
+        match rb.source {
+            crate::resources::RootSizeSource::UserWord => {
+                match self.user.get(rb.user_sgpr as usize + 2) {
+                    Some(&size) if size != u32::MAX => {
+                        rel + bytes + rb.byte_offset as u64 <= size as u64
+                    }
+                    _ => true,
+                }
+            }
+            crate::resources::RootSizeSource::RootSizeSlot => {
+                match self.d.root_sizes.get(rb.user_sgpr as usize / 2) {
+                    Some(&size) if size != 0 && size != u32::MAX => {
+                        rel + bytes + rb.byte_offset as u64 <= size as u64
+                    }
+                    _ => true,
+                }
+            }
         }
     }
 

@@ -92,13 +92,23 @@
 //!   9,282 title mesh shaders, 1,026 VS and 46 CS build such V#s
 //!   (`examples/smem_pointer_report.rs`). Before ABI 8 graphics hosts wrote
 //!   65536 (CBV) / `u32::MAX` there.
+//! * **2-dword root descriptor bounds** (ABI 9): compute push constants add
+//!   `root_sizes[8]` (`u32` at [`PC_ROOT_SIZES`], bytes `96..128`, total
+//!   [`PC_SIZE`] = 128). For any 2-SGPR root VA binding (`kind` `0x102` root
+//!   CBV, or `0x100`/`0x103` 2-dword root SRV/UAV; `HwBinding::is_root_va2`),
+//!   the host writes the backing byte size behind that VA into slot
+//!   `user_sgpr / 2` (`0` or `u32::MAX` = unknown/unbounded). Non-overlapping
+//!   2-register spans in `s0..s15` map injectively under `u / 2` for both even
+//!   and odd `user_sgpr`. Buffer accesses through inline V#s built from those
+//!   address words (`s_mov w2, -1`) are bounded to that size, closing both the
+//!   `vsharp.root_cbv2` and `vsharp.root_srv_uav2` unbounded access classes.
 //! * **Address translation hook**: addresses read from title memory (not from
 //!   user SGPRs or V# words) would still be title VAs. None occur in the
 //!   FidelityFX corpus; the emitter rejects nothing on that basis, but the
 //!   contract reserves push-constant bytes 72..80 for a future
 //!   translation-table BDA (`va_map`, sorted `{title_va, size, device_addr}`).
 
-pub const TRANSLATOR_ABI: u32 = 8;
+pub const TRANSLATOR_ABI: u32 = 9;
 
 /// Device address `s_getpc_b64` reports for byte 0 of a program's code image
 /// (within the 48-bit V# base range, far from any real allocation). Loads
@@ -126,7 +136,12 @@ pub const PC_SAMPLER_BYTES: u32 = 88;
 /// Compute table window size in bytes (ABI 6, u32): table-window fetches
 /// that would end past it read 0; 0 = unbounded (hosts before ABI 6).
 pub const PC_TABLE_BYTES: u32 = 92;
-pub const PC_SIZE: u32 = 96;
+/// Compute 2-dword root descriptor backing sizes in bytes (ABI 9, `u32[8]`):
+/// slot `user_sgpr / 2` holds the backing byte size of a 2-SGPR root CBV/SRV/UAV
+/// (`0` or `u32::MAX` = unknown/unbounded).
+pub const PC_ROOT_SIZES: u32 = 96;
+pub const ROOT_SIZE_SLOTS: usize = MAX_USER_SGPRS / 2;
+pub const PC_SIZE: u32 = 128;
 /// Sampler-window slot size: the console S# stride the title's ISA uses.
 pub const SAMPLER_SLOT_BYTES: u32 = 16;
 /// Compute sampler heap: set 2 binding 0 `sampler[SAMPLER_HEAP_SLOTS]`

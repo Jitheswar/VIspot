@@ -14,9 +14,10 @@
 use ash::vk;
 use vispot_rdna2::abi;
 use vispot_rdna2::accc::HwBinding;
+use vispot_rdna2::access::{BoundReason, BoundStatus, unbounded_accesses};
 use vispot_rdna2::fssm::ComputeProgram;
 use vispot_rdna2::interp::{Dispatch, Images, Memory, run as run_interp};
-use vispot_rdna2::resources::RootBound;
+use vispot_rdna2::resources::{RootBound, RootSizeSource};
 use vispot_rdna2::spirv::{EmitOptions, emit};
 use vispot_rdna2::translator::title_compute_frontend;
 
@@ -487,6 +488,7 @@ fn interp(fe: &vispot_rdna2::translator::Frontend, size: u32, off: u32) -> [u32;
         &mut Images::default(),
         &Dispatch {
             user_sgprs,
+            root_sizes: [0; abi::ROOT_SIZE_SLOTS],
             table_window: 0,
             groups: [1, 1, 1],
             budget: 1000,
@@ -507,6 +509,7 @@ fn inline_vsharp_from_a_root_va_is_bounded_by_the_root_size() {
     let rb = RootBound {
         user_sgpr: 4,
         byte_offset: 0,
+        source: RootSizeSource::UserWord,
     };
     assert_eq!(bounds, vec![(&6, &rb), (&7, &rb), (&8, &rb)]);
 
@@ -551,4 +554,345 @@ fn inline_vsharp_from_a_root_va_is_bounded_by_the_root_size() {
     // Unknown size: the in-buffer word past 64 bytes is read.
     let r = unsafe { run(&g, &m.words, u32::MAX, &[ROOT_BYTES]) };
     assert_eq!(r[0], [0x210; 3]);
+}
+
+/// Same loads as `PROG`, but the inline V# comes from an odd-SGPR 2-dword root
+/// SRV at `s[7:8]` (`kind = 0x100, dwords = 2`, matching title compute shaders
+/// `99abb051a1854245` / `cc050647cf82d7b6`, with `s9` holding a non-size root
+/// constant). Bounded by `PC_ROOT_SIZES[7 / 2 = 3]` (ABI 9).
+const PROG_VA2_ODD: [u32; 18] = [
+    0xbe89_0308, // s_mov_b32 s9, s8  (VA hi, before s8 is overwritten)
+    0xbe88_0307, // s_mov_b32 s8, s7  (VA lo)
+    0xbe8a_03c1, // s_mov_b32 s10, -1 (num_records = 0xffffffff)
+    0xbe8b_03ff,
+    0x3101_6fac, // s_mov_b32 s11, 0x31016fac (OOB_SELECT 3, raw)
+    0x7e0a_0200, // v_mov_b32 v5, s0
+    0xe030_1000,
+    0x8002_0105, // buffer_load_dword v1, v5, s[8:11], 0 offen
+    0xe8a0_1000,
+    0x8002_0205, // tbuffer_load_format_x v2, v5, s[8:11], 0 format:[BUF_FMT_32_UINT] offen
+    0xf420_0304,
+    0x0000_0000, // s_buffer_load_dword s12, s[8:11], s0
+    0xbf8c_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+    0x7e06_020c, // v_mov_b32 v3, s12
+    0x7e08_0280, // v_mov_b32 v4, 0
+    0xdc7c_8000,
+    0x0002_0104, // global_store_dwordx3 v4, v[1:3], s[2:3]
+    0xbf81_0000, // s_endpgm
+];
+
+unsafe fn run_va2(
+    g: &Gpu,
+    words: &[u32],
+    user_sgpr: u8,
+    size: u32,
+    offsets: &[u32],
+) -> Vec<[u32; 3]> {
+    unsafe {
+        let d = &g.dev;
+        let sm = d
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
+            .unwrap();
+        let b = |binding, ty| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(ty)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        };
+        let b0 = [
+            b(0, vk::DescriptorType::SAMPLED_IMAGE),
+            b(1, vk::DescriptorType::STORAGE_IMAGE),
+            b(2, vk::DescriptorType::STORAGE_IMAGE),
+        ];
+        let dsl0 = d
+            .create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&b0),
+                None,
+            )
+            .unwrap();
+        let dsl1 = d
+            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default(), None)
+            .unwrap();
+        let pcr = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(abi::PC_SIZE)];
+        let dsls = [dsl0, dsl1];
+        let layout = d
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&dsls)
+                    .push_constant_ranges(&pcr),
+                None,
+            )
+            .unwrap();
+        let pool_sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(2),
+        ];
+        let pool = d
+            .create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(2)
+                    .pool_sizes(&pool_sizes),
+                None,
+            )
+            .unwrap();
+        let sets = d
+            .allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&dsls),
+            )
+            .unwrap();
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let (tb, tbm, ta, tp) = g.buffer(BUFFER_BYTES as usize, usage);
+        let tw = std::slice::from_raw_parts_mut(tp as *mut u32, BUFFER_BYTES as usize / 4);
+        for (k, w) in tw.iter_mut().enumerate() {
+            *w = 0x200 + k as u32;
+        }
+        let outs: Vec<_> = offsets.iter().map(|_| g.buffer(12, usage)).collect();
+        for o in &outs {
+            std::ptr::write_bytes(o.3, 0xee, 12);
+        }
+        let cp = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(g.qfam),
+                None,
+            )
+            .unwrap();
+        let cb = d
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cp)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .unwrap()[0];
+        d.begin_command_buffer(
+            cb,
+            &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+        )
+        .unwrap();
+        let mut rss = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(32);
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(sm)
+            .name(c"main")
+            .push_next(&mut rss);
+        let pipe = d
+            .create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::ComputePipelineCreateInfo::default()
+                    .stage(stage)
+                    .layout(layout)],
+                None,
+            )
+            .map_err(|e| e.1)
+            .unwrap()[0];
+        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+        d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &sets, &[]);
+        for (off, out) in offsets.iter().zip(&outs) {
+            let mut pc = vec![0u8; abi::PC_SIZE as usize];
+            let mut put =
+                |at: u32, b: &[u8]| pc[at as usize..at as usize + b.len()].copy_from_slice(b);
+            put(0, &off.to_le_bytes()); // s0: run-time byte offset
+            put(8, &out.2.to_le_bytes()); // s[2:3]: output address
+            put(4 * user_sgpr as u32, &(ta as u32).to_le_bytes());
+            put(
+                4 * (user_sgpr as u32 + 1),
+                &((ta >> 32) as u32).to_le_bytes(),
+            );
+            // Adjacent register holds a non-size root constant (proves u+2 is NOT used).
+            if user_sgpr + 2 < 16 {
+                put(4 * (user_sgpr as u32 + 2), &0xdead_beefu32.to_le_bytes());
+            }
+            // abi.rs ABI 9: PC_ROOT_SIZES[user_sgpr / 2].
+            put(
+                abi::PC_ROOT_SIZES + 4 * (user_sgpr as u32 / 2),
+                &size.to_le_bytes(),
+            );
+            d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+            d.cmd_dispatch(cb, 1, 1, 1);
+        }
+        let mb = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ);
+        d.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[mb],
+            &[],
+            &[],
+        );
+        d.end_command_buffer(cb).unwrap();
+        let fence = d
+            .create_fence(&vk::FenceCreateInfo::default(), None)
+            .unwrap();
+        d.queue_submit(
+            g.queue,
+            &[vk::SubmitInfo::default().command_buffers(&[cb])],
+            fence,
+        )
+        .unwrap();
+        d.wait_for_fences(&[fence], true, 20_000_000_000)
+            .expect("GPU timeout/fault");
+        let res = outs
+            .iter()
+            .map(|o| {
+                let w = std::slice::from_raw_parts(o.3 as *const u32, 3);
+                [w[0], w[1], w[2]]
+            })
+            .collect();
+        d.destroy_fence(fence, None);
+        d.destroy_pipeline(pipe, None);
+        d.destroy_pipeline_layout(layout, None);
+        d.destroy_shader_module(sm, None);
+        d.destroy_descriptor_pool(pool, None);
+        for l in [dsl0, dsl1] {
+            d.destroy_descriptor_set_layout(l, None);
+        }
+        for (b, m) in std::iter::once((tb, tbm)).chain(outs.iter().map(|o| (o.0, o.1))) {
+            d.destroy_buffer(b, None);
+            d.free_memory(m, None);
+        }
+        d.destroy_command_pool(cp, None);
+        res
+    }
+}
+
+fn interp_va2(
+    fe: &vispot_rdna2::translator::Frontend,
+    user_sgpr: u8,
+    size: u32,
+    off: u32,
+) -> [u32; 3] {
+    let root = 0x1000_0000u64;
+    let out = 0x2000_0000u64;
+    let data: Vec<u8> = (0..BUFFER_BYTES / 4)
+        .flat_map(|k| (0x200 + k).to_le_bytes())
+        .collect();
+    let mut mem = Memory {
+        regions: vec![(root, data), (out, vec![0xee; 12])],
+    };
+    let mut user_sgprs = [0u32; 16];
+    user_sgprs[0] = off;
+    user_sgprs[2] = out as u32;
+    user_sgprs[3] = (out >> 32) as u32;
+    user_sgprs[user_sgpr as usize] = root as u32;
+    user_sgprs[user_sgpr as usize + 1] = (root >> 32) as u32;
+    if user_sgpr + 2 < 16 {
+        user_sgprs[user_sgpr as usize + 2] = 0xdead_beef;
+    }
+    let mut root_sizes = [0u32; abi::ROOT_SIZE_SLOTS];
+    root_sizes[user_sgpr as usize / 2] = size;
+    run_interp(
+        fe,
+        &mut mem,
+        &mut Images::default(),
+        &Dispatch {
+            user_sgprs,
+            root_sizes,
+            table_window: 0,
+            groups: [1, 1, 1],
+            budget: 1000,
+            ftz32: true,
+        },
+    )
+    .unwrap();
+    [0, 4, 8].map(|o| mem.read32(out + o).unwrap())
+}
+
+#[test]
+fn inline_vsharp_from_2dword_root_descriptor_is_bounded() {
+    let code: Vec<u8> = PROG_VA2_ODD.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let offsets = [0, ROOT_BYTES - 4, ROOT_BYTES, 0x3f80_0000, 0xffff_fffc];
+    let want = |o: u32| {
+        let v = if o as u64 + 4 <= ROOT_BYTES as u64 {
+            0x200 + o / 4
+        } else {
+            0
+        };
+        [v; 3]
+    };
+
+    // Test both 2-dword root SRV (kind 0x100, odd SGPR s7:s8 like 99abb051a1854245)
+    // and 2-dword root CBV (kind 0x102, same layout as FidelityFX / 57a131cef0ee524b).
+    let gpu = Gpu::new();
+    for (kind, user_sgpr, prog_code) in [
+        (0x100u32, 7u8, code.as_slice()),
+        (0x102u32, 7u8, code.as_slice()),
+    ] {
+        let bind = HwBinding {
+            kind,
+            table_dword_offset: 0,
+            register: 1,
+            dimension: 1,
+            dwords: 2,
+            user_sgpr,
+            root_param: 3,
+        };
+        let cs = ComputeProgram {
+            record: 0,
+            code: prog_code,
+            wave32: true,
+            user_sgprs: 13,
+            rsrc2: 0x980 | (13 << 1),
+            threads: [32, 1, 1],
+            bindings: vec![bind],
+        };
+        let fe = title_compute_frontend(&cs).unwrap();
+        let rb = RootBound {
+            user_sgpr,
+            byte_offset: 0,
+            source: RootSizeSource::RootSizeSlot,
+        };
+        assert_eq!(fe.resources.root_bounds.len(), 3);
+        for (&k, &v) in &fe.resources.root_bounds {
+            assert_eq!(v, rb, "inst {k}");
+        }
+        // The access sweep must classify all 3 buffer loads as Bounded(RootDescriptor).
+        let rep = unbounded_accesses(&fe);
+        let buf_accesses: Vec<_> = rep.accesses.iter().filter(|a| a.kind.is_buffer()).collect();
+        assert_eq!(buf_accesses.len(), 3);
+        for a in buf_accesses {
+            assert_eq!(
+                a.status,
+                BoundStatus::Bounded(BoundReason::RootDescriptor),
+                "kind {kind:#x}: {a:?}"
+            );
+        }
+        // Interpreter checks.
+        for &o in &offsets {
+            assert_eq!(
+                interp_va2(&fe, user_sgpr, ROOT_BYTES, o),
+                want(o),
+                "interpreter kind={kind:#x} offset={o:#x}"
+            );
+        }
+        assert_eq!(interp_va2(&fe, user_sgpr, 0, ROOT_BYTES), [0x210; 3]);
+
+        // SPIR-V validation + GPU checks.
+        let m = emit(&fe, EmitOptions::default()).unwrap();
+        spirv_val(&m.words);
+        let Some(g) = &gpu else {
+            eprintln!("SKIP: no Vulkan 1.3 device with 32-wide subgroups");
+            continue;
+        };
+        let r = unsafe { run_va2(g, &m.words, user_sgpr, ROOT_BYTES, &offsets) };
+        eprintln!("root_va2 kind={kind:#x} s{user_sgpr}: {r:x?}");
+        for (k, &o) in offsets.iter().enumerate() {
+            assert_eq!(r[k], want(o), "GPU kind={kind:#x} offset={o:#x}");
+        }
+        let r = unsafe { run_va2(g, &m.words, user_sgpr, 0, &[ROOT_BYTES]) };
+        assert_eq!(r[0], [0x210; 3]);
+    }
 }

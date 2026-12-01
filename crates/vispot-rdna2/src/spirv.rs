@@ -293,6 +293,9 @@ struct E<'a> {
     /// Compute (ABI 6): byte size of the table window (`PC_TABLE_BYTES`),
     /// bounding table-window descriptor fetches (0 = no bound).
     table_bytes: Option<Word>,
+    /// Compute (ABI 9): byte sizes of 2-dword root descriptors (`PC_ROOT_SIZES`),
+    /// indexed by `user_sgpr / 2` (0 = not loaded / unknown).
+    root_sizes: [Word; abi::ROOT_SIZE_SLOTS],
     relocations: Vec<(Word, vkd3d::Descriptor)>,
     vkd3d_buffers: HashMap<vkd3d::Descriptor, Word>,
     sampler_heap_var: Word,
@@ -1341,19 +1344,40 @@ impl<'a> E<'a> {
     }
 
     /// Root-descriptor bound of buffer access `k` (`resources::RootBound`,
-    /// abi.rs ABI 8): (byte size from user SGPR `u + 2` as u64, whether it is
-    /// known (not `u32::MAX`), byte offset of the V# base from the root VA).
+    /// abi.rs ABI 8 / ABI 9): (byte size as u64, whether it is known, byte
+    /// offset of the V# base from the root VA).
     fn root_limit(&mut self, k: usize) -> R<Option<(Word, Word, u32)>> {
         let Some(rb) = self.fe.resources.root_bound(k) else {
             return Ok(None);
         };
-        let Some(&size) = self.user.get(rb.user_sgpr as usize + 2) else {
-            return Ok(None);
-        };
-        let all = self.u(u32::MAX);
-        let known = self.bin(Op::INotEqual, size, all)?;
-        let size64 = self.op(Op::UConvert, self.t.u64, &[size])?;
-        Ok(Some((size64, known, rb.byte_offset)))
+        match rb.source {
+            crate::resources::RootSizeSource::UserWord => {
+                let Some(&size) = self.user.get(rb.user_sgpr as usize + 2) else {
+                    return Ok(None);
+                };
+                let all = self.u(u32::MAX);
+                let known = self.bin(Op::INotEqual, size, all)?;
+                let size64 = self.op(Op::UConvert, self.t.u64, &[size])?;
+                Ok(Some((size64, known, rb.byte_offset)))
+            }
+            crate::resources::RootSizeSource::RootSizeSlot => {
+                let size = self
+                    .root_sizes
+                    .get(rb.user_sgpr as usize / 2)
+                    .copied()
+                    .unwrap_or(0);
+                if size == 0 {
+                    return Ok(None);
+                }
+                let zero = self.u(0);
+                let all = self.u(u32::MAX);
+                let nz = self.bin(Op::INotEqual, size, zero)?;
+                let not_all = self.bin(Op::INotEqual, size, all)?;
+                let known = self.bin(Op::LogicalAnd, nz, not_all)?;
+                let size64 = self.op(Op::UConvert, self.t.u64, &[size])?;
+                Ok(Some((size64, known, rb.byte_offset)))
+            }
+        }
     }
 
     /// The `bytes` (u32) at `rel` (u64 bytes from the V# base) lie inside
@@ -6539,7 +6563,10 @@ fn emit_impl<'a>(
         let c16 = b.constant_bit32(u32t, abi::MAX_USER_SGPRS as u32);
         let arr16 = b.type_array(u32t, c16);
         b.decorate(arr16, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
-        let st = b.type_struct([arr16, u64t, u64t, u64t, u32t, u32t]);
+        let c8 = b.constant_bit32(u32t, abi::ROOT_SIZE_SLOTS as u32);
+        let arr8 = b.type_array(u32t, c8);
+        b.decorate(arr8, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
+        let st = b.type_struct([arr16, u64t, u64t, u64t, u32t, u32t, arr8]);
         for (m, off) in [
             (0, abi::PC_USER_SGPRS),
             (1, abi::PC_TABLE_WINDOW),
@@ -6547,6 +6574,7 @@ fn emit_impl<'a>(
             (3, abi::PC_SAMPLER_WINDOW),
             (4, abi::PC_SAMPLER_BYTES),
             (5, abi::PC_TABLE_BYTES),
+            (6, abi::PC_ROOT_SIZES),
         ] {
             b.member_decorate(st, m, Decoration::Offset, [SOp::LiteralBit32(off)]);
         }
@@ -6866,6 +6894,7 @@ fn emit_impl<'a>(
         sampler_window: 0,
         mirror_bytes: [0; 2],
         table_bytes: None,
+        root_sizes: [0; abi::ROOT_SIZE_SLOTS],
         relocations: vec![],
         vkd3d_buffers: HashMap::new(),
         mesh_sgid: 0,
@@ -6971,6 +7000,23 @@ fn emit_impl<'a>(
             let m5 = e.u(5);
             let pb = e.b.access_chain(pc_u32, None, pcv, [m5]).map_err(berr)?;
             e.table_bytes = Some(e.b.load(u32t, None, pb, None, vec![]).map_err(berr)?);
+        }
+        if !graphics && !hybrid {
+            let need_root_sizes = fe
+                .resources
+                .root_bounds
+                .values()
+                .any(|rb| rb.source == crate::resources::RootSizeSource::RootSizeSlot);
+            if need_root_sizes {
+                let m6 = e.u(6);
+                for slot in 0..abi::ROOT_SIZE_SLOTS {
+                    let cs = e.u(slot as u32);
+                    let p =
+                        e.b.access_chain(pc_u32, None, pcv, [m6, cs])
+                            .map_err(berr)?;
+                    e.root_sizes[slot] = e.b.load(u32t, None, p, None, vec![]).map_err(berr)?;
+                }
+            }
         }
     }
     if !e.sampler_fetch.is_empty() {

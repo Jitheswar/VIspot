@@ -34,13 +34,14 @@
 #define MAX_HEAP_BINDINGS 8u /* abi.rs ABI 6: VR2_BIND_RESOURCE_HEAP records on top */
 
 /* ---- vispot_rdna2.dll C ABI (crates/vispot-rdna2-capi) ------------------ */
-#define VR2_ABI 8u
+#define VR2_ABI 9u
 /* abi.rs ABI 6: compute table-window size at PC_TABLE_BYTES (pc[23]) and the
  * bindless resource-heap SGPR reported as VR2_BIND_RESOURCE_HEAP.
  * abi.rs ABI 4: push constants, compute sampler heap (set 2), sampler window.
  * ABI 5: graphics sampler window in 16-byte slots, graphics sampler-heap
- * records, vr2_table_bytes (raw descriptor-table copy sizes). */
-#define PC_BYTES 96u
+ * records, vr2_table_bytes (raw descriptor-table copy sizes).
+ * ABI 9: 2-dword root descriptor backing sizes at PC_ROOT_SIZES (pc[24..32]). */
+#define PC_BYTES 128u
 #define PC_WORDS (PC_BYTES / 4)
 #define SAMPLER_SLOT 16u
 #define SAMPLER_HEAP_SLOTS 2048u
@@ -2726,6 +2727,11 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
             if (!va) return skip("root CBV not set", p, b->root_param);
             pc[b->user_sgpr] = (uint32_t)va;
             pc[b->user_sgpr + 1] = (uint32_t)(va >> 32);
+            /* abi.rs ABI 9: backing byte size of 2-dword root CBV/SRV/UAV in
+             * PC_ROOT_SIZES[u / 2] (0 = unknown/unbounded). */
+            uint64_t avail = mem_backing_bytes(s->cbv_title[b->root_param]);
+            if (b->user_sgpr < 16)
+                pc[24 + b->user_sgpr / 2] = avail && avail < 0xffffffffu ? (uint32_t)avail : 0;
         } else {
             uint64_t t = s->table[b->root_param];
             vkx_heap *h = t ? heap_for(t) : NULL;

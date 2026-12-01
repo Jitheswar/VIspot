@@ -166,6 +166,7 @@ fn binding_of(b: &vispot_rdna2::accc::HwBinding) -> Vr2Binding {
             (_, 0x302) => VR2_BIND_CBV_TABLE,
             (_, 0x301) => VR2_BIND_SAMPLER_TABLE,
             (_, 0x2 | 0x100) if b.dwords == 4 => VR2_BIND_ROOT_VSHARP,
+            (_, 0x100 | 0x103) if b.dwords == 2 => VR2_BIND_ROOT_CBV,
             _ => VR2_BIND_OTHER,
         },
         user_sgpr: b.user_sgpr as u32,
@@ -1261,5 +1262,21 @@ mod tests {
             .to_string();
         assert!(msg.contains("no ACCC"));
         assert_eq!(vr2_abi_version(), vispot_rdna2::abi::TRANSLATOR_ABI);
+    }
+
+    #[test]
+    fn two_dword_root_srv_uav_maps_to_root_cbv_not_other() {
+        for kind in [0x100u32, 0x102, 0x103] {
+            let b = vispot_rdna2::accc::HwBinding {
+                kind,
+                table_dword_offset: 0,
+                register: 1,
+                dimension: 1,
+                dwords: 2,
+                user_sgpr: 7,
+                root_param: 3,
+            };
+            assert_eq!(binding_of(&b).kind, VR2_BIND_ROOT_CBV, "kind {kind:#x}");
+        }
     }
 }

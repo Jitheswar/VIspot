@@ -279,6 +279,13 @@ impl HwBinding {
         matches!(self.kind, 0x2 | 0x100) && self.dwords == 4
     }
 
+    /// A 2-SGPR root VA binding (kind `0x102` root CBV, or `0x100`/`0x103`
+    /// 2-dword root SRV/UAV): the host writes the 64-bit VA into `user[u..u+2]`
+    /// and its backing byte size into `PC_ROOT_SIZES[u / 2]` (`abi.rs` ABI 9).
+    pub fn is_root_va2(&self) -> bool {
+        matches!(self.kind, 0x100 | 0x102 | 0x103) && self.dwords == 2
+    }
+
     /// Byte offset of the descriptor within its table.
     pub fn table_byte_offset(&self) -> u32 {
         self.table_dword_offset * 4
