@@ -73,6 +73,9 @@ static inline uint16_t raw_table_slots(uint32_t bytes) {
 }
 typedef struct {
     uint8_t kind_plus_one, root_param;
+    /* GFX_ROOT_VSHARP: first root-constant word the binding loads
+     * (binding-record table offset / 4). */
+    uint8_t word;
 } gfx_sgpr;
 typedef struct {
     ID3D12RootSignature *root;

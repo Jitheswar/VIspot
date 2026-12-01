@@ -885,6 +885,74 @@ impl<'a> E<'a> {
         self.ext(self.t.u32, GLOp::PackHalf2x16, &[v])
     }
 
+    /// f32 -> f16 bits (low half) rounded toward zero, in integer
+    /// arithmetic (a driver may fold an f16 round trip back to the f32
+    /// value): truncate the mantissa; a finite value past the range gives
+    /// 0x7bff; Inf/NaN keep their class; f16 denormals are kept.
+    fn half_rtz(&mut self, x: Word) -> R<Word> {
+        let u = self.t.u32;
+        let bits = self.bc_u(x)?;
+        let c16 = self.u(16);
+        let sgn = self.bin(Op::ShiftRightLogical, bits, c16)?;
+        let m8000 = self.u(0x8000);
+        let sgn = self.bin(Op::BitwiseAnd, sgn, m8000)?;
+        let (c23, cff, m7f) = (self.u(23), self.u(0xff), self.u(0x7f_ffff));
+        let e = self.bin(Op::ShiftRightLogical, bits, c23)?;
+        let e = self.bin(Op::BitwiseAnd, e, cff)?;
+        let m = self.bin(Op::BitwiseAnd, bits, m7f)?;
+        let c13 = self.u(13);
+        let mh = self.bin(Op::ShiftRightLogical, m, c13)?;
+        // Normal: (e - 112) << 10 | m >> 13, as a signed exponent.
+        let ei = self.op(Op::Bitcast, self.t.i32, &[e])?;
+        let c112 = {
+            let c = self.u(112);
+            self.op(Op::Bitcast, self.t.i32, &[c])?
+        };
+        let eh = self.op(Op::ISub, self.t.i32, &[ei, c112])?;
+        let ehu = self.bc_u(eh)?;
+        let c10 = self.u(10);
+        let norm = self.bin(Op::ShiftLeftLogical, ehu, c10)?;
+        let norm = self.bin(Op::BitwiseOr, norm, mh)?;
+        // Denormal (eh in -10..=0): (m | 1 << 23) >> (14 - eh).
+        let imp = self.u(0x80_0000);
+        let full = self.bin(Op::BitwiseOr, m, imp)?;
+        let c14 = {
+            let c = self.u(14);
+            self.op(Op::Bitcast, self.t.i32, &[c])?
+        };
+        let sh = self.op(Op::ISub, self.t.i32, &[c14, eh])?;
+        let c31 = {
+            let c = self.u(31);
+            self.op(Op::Bitcast, self.t.i32, &[c])?
+        };
+        let sh = self.ext(self.t.i32, GLOp::SMin, &[sh, c31])?;
+        let shu = self.bc_u(sh)?;
+        let den = self.bin(Op::ShiftRightLogical, full, shu)?;
+        let zero_i = {
+            let c = self.u(0);
+            self.op(Op::Bitcast, self.t.i32, &[c])?
+        };
+        let is_norm = self.op(Op::SGreaterThan, self.t.bool_, &[eh, zero_i])?;
+        let c31i = {
+            let c = self.u(31);
+            self.op(Op::Bitcast, self.t.i32, &[c])?
+        };
+        let over = self.op(Op::SGreaterThanEqual, self.t.bool_, &[eh, c31i])?;
+        let mut r = self.sel(u, is_norm, norm, den)?;
+        let max = self.u(0x7bff);
+        r = self.sel(u, over, max, r)?;
+        // Inf / NaN (e == 255): 0x7c00, plus a quiet NaN payload.
+        let special = self.bin(Op::IEqual, e, cff)?;
+        let z = self.u(0);
+        let is_nan = self.bin(Op::INotEqual, m, z)?;
+        let q = self.u(0x7e00);
+        let nanv = self.bin(Op::BitwiseOr, q, mh)?;
+        let inf = self.u(0x7c00);
+        let sp = self.sel(u, is_nan, nanv, inf)?;
+        r = self.sel(u, special, sp, r)?;
+        self.bin(Op::BitwiseOr, r, sgn)
+    }
+
     /// Output modifier and clamp on an f32 value (before f16 rounding).
     fn f16_omod_clamp(&mut self, f: Word, omod: u8, clamp: bool) -> R<Word> {
         let mut f = f;
@@ -1089,7 +1157,10 @@ impl<'a> E<'a> {
                 let one = self.u(1);
                 let rb = self.bin(Op::BitwiseAnd, rb, one)?;
                 let rb = self.nz(rb)?;
-                let bank = self.bin(Op::BitwiseAnd, self.sid, c3)?;
+                // Bank k = lanes 4k..4k+3 of each row (ISA DPP_CTRL BANK_MASK).
+                let two = self.u(2);
+                let bank = self.bin(Op::ShiftRightLogical, self.sid, two)?;
+                let bank = self.bin(Op::BitwiseAnd, bank, c3)?;
                 let bm = self.u(bank_mask as u32);
                 let bb = self.bin(Op::ShiftRightLogical, bm, bank)?;
                 let bb = self.bin(Op::BitwiseAnd, bb, one)?;
@@ -2068,7 +2139,7 @@ impl<'a> E<'a> {
             Encoding::Vintrp => self.vintrp(i),
             Encoding::Exp => self.export(i),
             Encoding::Flat => {
-                self.halves(|e| e.flat(i))?;
+                self.halves(|e| e.flat(i, k))?;
                 if i.name.contains("store") || i.name.contains("atomic") {
                     self.subgroup_barrier()?;
                 }
@@ -2368,6 +2439,22 @@ impl<'a> E<'a> {
             self.set_scc(c)?;
             return self.wr_sdst(i, &[r_lo, r_hi]);
         }
+        if i.enc == Encoding::Sopc && n.ends_with("_u64") {
+            // s_cmp_eq_u64 / s_cmp_lg_u64 compare both dwords.
+            let mut eq = self.bool_c(true);
+            for d in 0..2u8 {
+                let a = self.s_src(i, 0, d)?;
+                let b = self.s_src(i, 1, d)?;
+                let e = self.bin(Op::IEqual, a, b)?;
+                eq = self.bin(Op::LogicalAnd, eq, e)?;
+            }
+            let c = match n {
+                "s_cmp_eq_u64" => eq,
+                "s_cmp_lg_u64" => self.lnot(eq)?,
+                _ => return unsup(i, "SOPC"),
+            };
+            return self.set_scc(c);
+        }
         if i.enc == Encoding::Sopc {
             let a = self.s_src(i, 0, 0)?;
             let b = self.s_src(i, 1, 0)?;
@@ -2388,7 +2475,7 @@ impl<'a> E<'a> {
                 _ => unsup(i, "s_setreg hardware register"),
             };
         }
-        if i.enc == Encoding::Sopk && n.starts_with("s_waitcnt_") {
+        if i.enc == Encoding::Sopk && (n.starts_with("s_waitcnt_") || n == "s_version") {
             // Counter waits (s_waitcnt_vscnt etc.): the translation is
             // sequentially consistent, so they are no-ops.
             return Ok(());
@@ -2817,11 +2904,13 @@ impl<'a> E<'a> {
         let Extra::Smem { offset, .. } = i.extra else {
             return unsup(i, "SMEM");
         };
-        let Operand::Sreg { idx: dst, count } = i.dst[0] else {
-            return unsup(i, "SMEM dst");
+        // Cache controls and timers (s_dcache_inv, s_gl1_inv, s_memtime,
+        // s_atc_probe) have no data destination or no base: unsupported.
+        let Some(&Operand::Sreg { idx: dst, count }) = i.dst.first() else {
+            return unsup(i, "SMEM op");
         };
-        let Operand::Sreg { idx: base, .. } = i.src[0] else {
-            return unsup(i, "SMEM base");
+        let Some(&Operand::Sreg { idx: base, .. }) = i.src.first() else {
+            return unsup(i, "SMEM op");
         };
         let soff = if i.src.len() > 1 {
             self.cval(&i.src[1].clone(), 0, false)?
@@ -3078,6 +3167,10 @@ impl<'a> E<'a> {
             return unsup(i, "DS");
         };
         let n = i.name;
+        if n.contains("addtid") {
+            // M0-based lane-addressed LDS ops: no address VGPR.
+            return unsup(i, "DS addtid");
+        }
         let act = self.active()?;
         if n == "ds_swizzle_b32" {
             return self.ds_swizzle(i, (offset1 as u32) << 8 | offset0 as u32, act);
@@ -3224,7 +3317,7 @@ impl<'a> E<'a> {
     /// FLAT / GLOBAL memory (64-bit device addresses; the FLAT segment is
     /// treated as global: no LDS or scratch aperture is mapped). Address =
     /// saddr + zext(vaddr32) + offset, or vaddr64 + offset without saddr.
-    fn flat(&mut self, i: &Instruction) -> R<()> {
+    fn flat(&mut self, i: &Instruction, k: usize) -> R<()> {
         let Extra::Flat {
             offset, seg, glc, ..
         } = i.extra
@@ -3254,6 +3347,14 @@ impl<'a> E<'a> {
         };
         let act = self.active()?;
         let lo = self.rd_v(va as u32)?;
+        // A load from `{s_table + v, 0}` (resources.rs: a run-time table
+        // fetch): the table window plus the 32-bit low half, bounded like an
+        // `s_load` from the window, never the raw address (with the host's
+        // window offset in the table SGPR that is unmapped: Xid 109,
+        // story-loading.md §12.10).
+        if self.vkd3d.is_none() && self.window_fetch.contains(&k) && !store && !atomic {
+            return self.flat_table_load(i, op, lo, offset as i32, act);
+        }
         let base = match saddr {
             Some(sa) => {
                 let (b0, b1) = (self.rd_s(sa)?, self.rd_s(sa + 1)?);
@@ -3401,6 +3502,116 @@ impl<'a> E<'a> {
         Ok(())
     }
 
+    /// FLAT/GLOBAL load whose address is a table pointer plus a per-lane
+    /// value (`lo`, high half 0): reads the table window at that offset.
+    /// Compute: bounded by `PC_TABLE_BYTES` (0 = unbounded); hybrid graphics:
+    /// bit 31 selects the sampler window, as in `smem`. Out-of-window lanes
+    /// read 0.
+    fn flat_table_load(
+        &mut self,
+        i: &Instruction,
+        op: &str,
+        lo: Word,
+        offset: i32,
+        act: Word,
+    ) -> R<()> {
+        let Some(&Operand::Vreg { idx: vd, count }) = i.dst.first() else {
+            return unsup(i, "FLAT load dst");
+        };
+        let (bytes, small) = match op {
+            "load_ubyte" => (1, Some((8, false))),
+            "load_sbyte" => (1, Some((8, true))),
+            "load_ushort" => (2, Some((16, false))),
+            "load_sshort" => (2, Some((16, true))),
+            _ if op.contains("d16") => return unsup(i, "FLAT d16 load"),
+            _ => (4 * crate::isa::mem_dwords(i.name) as u32, None),
+        };
+        let u64t = self.t.u64;
+        let (window, lo, limit) = if self.hybrid {
+            let bit = self.u(0x8000_0000);
+            let tag = self.bin(Op::BitwiseAnd, lo, bit)?;
+            let sampler = self.nz(tag)?;
+            let mask = self.u(0x7fff_ffff);
+            let lo = self.bin(Op::BitwiseAnd, lo, mask)?;
+            let window = self.sel(u64t, sampler, self.sampler_window, self.window)?;
+            let limit = self.sel(
+                self.t.u32,
+                sampler,
+                self.mirror_bytes[1],
+                self.mirror_bytes[0],
+            )?;
+            (window, lo, Some(limit))
+        } else {
+            (self.window, lo, self.table_bytes)
+        };
+        let lo64 = self.op(Op::UConvert, u64t, &[lo])?;
+        let o = self.c(u64t, offset as i64 as u64);
+        let rel = self.op(Op::IAdd, u64t, &[lo64, o])?;
+        let bound = match limit {
+            Some(limit) => {
+                let lim = self.op(Op::UConvert, u64t, &[limit])?;
+                let unbounded = if self.hybrid {
+                    None
+                } else {
+                    let z = self.u(0);
+                    Some(self.bin(Op::IEqual, limit, z)?)
+                };
+                Some((lim, unbounded))
+            }
+            None => None,
+        };
+        let check = |e: &mut Self, at: Word, nbytes: u32| -> R<Word> {
+            let Some((lim, unbounded)) = bound else {
+                return Ok(act);
+            };
+            let n = e.c(u64t, nbytes as u64);
+            let end = e.op(Op::IAdd, u64t, &[at, n])?;
+            // `at < lim` rejects negative `offset` underflow (where `at` wraps
+            // near u64::MAX and `at + n` would wrap back below `lim`).
+            let no_underflow = e.bin(Op::ULessThan, at, lim)?;
+            let end_ok = e.bin(Op::ULessThanEqual, end, lim)?;
+            let inside = e.bin(Op::LogicalAnd, no_underflow, end_ok)?;
+            let inside = match unbounded {
+                Some(u) => e.bin(Op::LogicalOr, u, inside)?,
+                None => inside,
+            };
+            e.bin(Op::LogicalAnd, act, inside)
+        };
+        if let Some((bits, signed)) = small {
+            let ok = check(self, rel, bytes)?;
+            let addr = self.op(Op::IAdd, u64t, &[window, rel])?;
+            let v = self.if_load(ok, 1, |e| {
+                let m = e.c(e.t.u64, !3u64);
+                let al = e.op(Op::BitwiseAnd, e.t.u64, &[addr, m])?;
+                let a32 = e.op(Op::UConvert, e.t.u32, &[addr])?;
+                let (c3, c8) = (e.u(3), e.u(8));
+                let b = e.bin(Op::BitwiseAnd, a32, c3)?;
+                let sh = e.bin(Op::IMul, b, c8)?;
+                let w = e.psb_load(al)?;
+                let wd = e.u(bits);
+                let r = if signed {
+                    e.op(Op::BitFieldSExtract, e.t.u32, &[w, sh, wd])?
+                } else {
+                    e.op(Op::BitFieldUExtract, e.t.u32, &[w, sh, wd])?
+                };
+                Ok(vec![r])
+            })?;
+            return self.wr_v_pred(vd as u32, v[0], act);
+        }
+        let nd = (crate::isa::mem_dwords(i.name) as u32).min(count as u32);
+        for d in 0..nd {
+            let c = self.u(4 * d);
+            let at = self.add64(rel, c)?;
+            let ok = check(self, at, 4)?;
+            let v = self.if_load(ok, 1, |e| {
+                let a = e.op(Op::IAdd, u64t, &[window, at])?;
+                Ok(vec![e.psb_load(a)?])
+            })?[0];
+            self.wr_v_pred(vd as u32 + d, v, act)?;
+        }
+        Ok(())
+    }
+
     fn mubuf(&mut self, i: &Instruction, k: usize) -> R<()> {
         let Extra::Mubuf {
             offset,
@@ -3415,11 +3626,18 @@ impl<'a> E<'a> {
         let n = i.name;
         let store = n.contains("store");
         let atomic = n.contains("atomic");
+        // buffer_gl0_inv / buffer_gl1_inv carry no operands.
+        if i.src.len() < 3 || (!store && !atomic && i.dst.is_empty()) {
+            return unsup(i, "MUBUF op");
+        }
         let (vdata, rest) = if store || atomic {
             (i.src[0], &i.src[1..])
         } else {
             (i.dst[0], &i.src[..])
         };
+        if rest.len() < 3 {
+            return unsup(i, "MUBUF op");
+        }
         let (vaddr, srsrc, soffset) = (rest[0], rest[1], rest[2]);
         let Operand::Sreg { idx: rs, .. } = srsrc else {
             return unsup(i, "srsrc");
@@ -4450,6 +4668,14 @@ impl<'a> E<'a> {
                 "nle" => Op::FUnordGreaterThan,
                 "nlt" => Op::FUnordGreaterThanEqual,
                 "nlg" => Op::FUnordEqual,
+                "f" => return Ok(self.bool_c(false)),
+                "tru" => return Ok(self.bool_c(true)),
+                "u" | "o" => {
+                    let na = self.op(Op::IsNan, self.t.bool_, &[fa])?;
+                    let nb = self.op(Op::IsNan, self.t.bool_, &[fb])?;
+                    let x = self.bin(Op::LogicalOr, na, nb)?;
+                    return if cc == "u" { Ok(x) } else { self.lnot(x) };
+                }
                 _ => return unsup(i, "f16 compare"),
             };
             return self.bin(op, fa, fb);
@@ -4481,6 +4707,8 @@ impl<'a> E<'a> {
     fn valu_lane(&mut self, i: &Instruction) -> R<Option<Word>> {
         let n = i.name;
         let en = self.write_en(i)?;
+        // VOP3 clamp on an unsigned integer add/sub saturates the result.
+        let iclamp = matches!(i.extra, Extra::Valu { clamp: true, .. });
         let s = |e: &mut Self, k: usize| e.src(i, k, 0);
         let f = |e: &mut Self, k: usize| e.srcf(i, k);
         macro_rules! wr {
@@ -4987,8 +5215,14 @@ impl<'a> E<'a> {
             "v_cvt_pkrtz_f16_f32" => {
                 let a = f(self, 0)?;
                 let b = f(self, 1)?;
-                // PackHalf2x16 rounds to nearest even; RTZ differs by at most 1 ulp.
-                let r = self.pack2h(a, b)?;
+                // Round toward zero: PackHalf2x16 rounds to nearest, so step
+                // a result that rounded away from zero back by one ulp (a
+                // finite value past the f16 range gives 0x7bff, not Inf).
+                let lo = self.half_rtz(a)?;
+                let hi = self.half_rtz(b)?;
+                let c16 = self.u(16);
+                let hi = self.bin(Op::ShiftLeftLogical, hi, c16)?;
+                let r = self.bin(Op::BitwiseOr, lo, hi)?;
                 wr!(r)
             }
             "v_cvt_pknorm_i16_f32" | "v_cvt_pknorm_u16_f32" => {
@@ -5003,6 +5237,10 @@ impl<'a> E<'a> {
                         (-1.0, 1.0, 32767.0)
                     };
                     let (l, h, scc) = (self.fc(lo), self.fc(hi), self.fc(sc));
+                    // NaN converts to 0 (NClamp would give -1 for snorm).
+                    let nan = self.op(Op::IsNan, self.t.bool_, &[x])?;
+                    let zf = self.fc(0.0);
+                    let x = self.sel(self.t.f32, nan, zf, x)?;
                     let c = self.ext(self.t.f32, GLOp::NClamp, &[x, l, h])?;
                     let m = self.bin(Op::FMul, c, scc)?;
                     let rr = self.ext(self.t.f32, GLOp::RoundEven, &[m])?;
@@ -5411,6 +5649,24 @@ impl<'a> E<'a> {
                 let r = self.op(Op::BitFieldInsert, self.t.u32, &[lo, hi, c16, c16])?;
                 wr!(r)
             }
+            "v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32" if iclamp => {
+                let (mut a, mut b) = (s(self, 0)?, s(self, 1)?);
+                if n == "v_subrev_nc_u32" {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                let r = if n == "v_add_nc_u32" {
+                    let r = self.bin(Op::IAdd, a, b)?;
+                    let ov = self.bin(Op::ULessThan, r, a)?;
+                    let max = self.u(u32::MAX);
+                    self.sel(self.t.u32, ov, max, r)?
+                } else {
+                    let r = self.bin(Op::ISub, a, b)?;
+                    let un = self.bin(Op::ULessThan, a, b)?;
+                    let z = self.u(0);
+                    self.sel(self.t.u32, un, z, r)?
+                };
+                wr!(r)
+            }
             "v_add_nc_u32" => ibin!(Op::IAdd),
             "v_sub_nc_u32" => ibin!(Op::ISub),
             "v_subrev_nc_u32" => {
@@ -5633,6 +5889,13 @@ impl<'a> E<'a> {
                     let co = self.op(Op::ULessThan, self.t.bool_, &[a64, bc])?;
                     let d = self.op(Op::ISub, self.t.u64, &[a64, bc])?;
                     (self.op(Op::UConvert, self.t.u32, &[d])?, co)
+                };
+                // VOP3 clamp saturates the result (the carry is unchanged).
+                let r = if iclamp {
+                    let sat = self.u(if n.starts_with("v_add") { u32::MAX } else { 0 });
+                    self.sel(self.t.u32, co, sat, r)?
+                } else {
+                    r
                 };
                 self.wr_dst(i, 0, r, en)?;
                 Ok(Some(co))

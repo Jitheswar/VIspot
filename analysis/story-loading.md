@@ -832,9 +832,8 @@ earlier work done)`. 4e7588 has no typed ops. It has one loop, block 3: `s27 = 0
     completion block through `[p+0x68]` = NULL.
   - Just before the fault, on the same thread: `chad: XDspSubmitCommand first call -> S_OK`.
   - The `chad.dll` stub accepted a command that nothing executes. That is a separate subsystem
-    (XDsp FFT/convolution, `target/gdkx/docs/.../xdsp-overview*.md`) and still open. The
-    diagnostic switch `VISPOT_XDSP_SUBMIT_FAIL=1` refuses submissions, so the title keeps its
-    non-DSP path; the default still accepts them.
+    (XDsp FFT/convolution, `target/gdkx/docs/.../xdsp-overview*.md`). **Fixed in §12.8.** The
+    diagnostic switch `VISPOT_XDSP_SUBMIT_FAIL=1` still refuses submissions.
 - **hrJ** (XDsp refused) hung at frame 6,908 on `ea26413226671308` (16x16x8, the same froxel shape
   as 4e7588). The loop record: 22,560 invocations past 2^16 trips in ISA block 74. That block is
   the outer loop `s14 = 0 .. s6` (`s_cmp_lg_i32 s6, 0`, `s_cmp_eq_i32 s14, s6`), with
@@ -893,8 +892,7 @@ earlier work done)`. 4e7588 has no typed ops. It has one loop, block 3: `s27 = 0
     title memory stays mapped; here a destroyed vkd3d buffer is an unmapped address (§9).
   - Next: log the heap slots the waterfall reads (the index is at instance record `+72`),
     together with the liveness of the resource behind each view.
-- **Audio DSP (`chad.dll` XDsp).** It needs a real `XDspSubmitCommand` (FFT/convolution per the
-  GDKX docs), or a fail-closed default once the title's fallback is verified to keep the sound.
+- **Audio DSP (`chad.dll` XDsp).** Implemented on the CPU (§12.8, analysis/xdsp.md).
 - **Graphics root constants.** The skip2 slot-57 hang (144 vertices x 13,460 instances) may share
   root cause 3: graphics passes root constants as a V# to an upload. Run
   `examples/root_binding_use.rs` on the graphics stages next.
@@ -919,3 +917,222 @@ earlier work done)`. 4e7588 has no typed ops. It has one loop, block 3: `s27 = 0
 - **Crumbs.** A bottom-of-pipe marker before each item: `RUNNING (all earlier work done)` /
   `waiting on earlier work (not this one)`. Slot-57 draws carry `ngfx_stable_id`, and
   `VISPOT_PSO_DUMP=<that id>` dumps their stages.
+
+### 12.8 Root cause 4: a heap pointer plus a run-time index read as a raw address (eb53b2276964d7db)
+
+**The stall.** hrL and hrM hung at frames 6,831 and 6,921 with `eb53b2276964d7db` (18 groups of
+32, wave32) `RUNNING (all earlier work done)` and no loop record. The probe (hrM) shows sane
+inputs: the root-0 `+0x1c0` instance list (view 954, 0x108000 B of 176-byte records) and the
+root-1 output (view 12,678). So the dispatch was not looping. One of its loads never completed.
+
+**The access** (ISA from `VISPOT_PSO_DUMP`, `examples/cs_dump.rs`). Block 9 is a waterfall loop
+over the per-lane vertex-buffer index `v6` (instance record `+72`, `<< 5`):
+
+```text
+180: v_readfirstlane_b32 s8, v6
+184: v_cmpx_eq_i32_e32 s8, v6
+188: s_add_u32 s16, s10, s8          ; heap base (s10) + index * 32
+18c: s_add_u32 s17, 0, src_scc       ; carry into the high half
+190: s_load_dwordx4 s[16:19], s[16:17], null   ; <- the V# fetch
+...  buffer_load_dwordx3 x3 through s[16:19]
+1e8: s_andn2_wrexec_b32 s11, s11 ; s_cbranch_scc1 180
+```
+
+`s10` is the title's bindless resource heap, a 32-bit pointer. The images in blocks 11-15 are
+fetched from the same heap the usual way (`s_mov_b32 s16, s10; s_mov_b32 s17, 0;
+s_load_dwordx8 ..., s[16:17], s8`), and those were recognised.
+
+**Cause** (`resources.rs`). The descriptor analysis knew `User + Const` (a pointer) and
+`s_addc_u32 hi, 0, 0` (a 32-bit pointer's high half). It did not know these two forms:
+
+- `User + run-time value`: `s8` comes from `v_readfirstlane`, so `s16` became `Unknown`.
+- `s_add_u32 hi, 0, src_scc`: `s17` became `Unknown` too.
+
+So the `0x190` load was not a descriptor fetch. The emitter read it from the raw SGPR pair as a
+64-bit device address, with no bound: `{s10 + index*32, carry}`. The host writes 0 into `s10`
+(`VR2_BIND_RESOURCE_HEAP`: the heap is window offset 0, vkexec.c `vkx_dispatch`). The GPU
+therefore loaded from device address `index * 32`, which is unmapped, and the load never
+completed (rdna2-translator.md §14.3). That is Xid 109 as soon as the compositor needs the GPU.
+The first story cutscene is the first time this program runs.
+
+**Fix** (emitter revision 8).
+
+- **Two new abstract values:**
+  - `Sv::DynPtr { user }`: `User/Ptr/DynPtr + run-time value`.
+  - `Sv::Carry`: `s_add_u32 hi, 0, src_scc`.
+- **Joins:** two pointers into one table at different offsets join to `DynPtr`.
+  `Const(0)` and `Carry` join to `Carry`.
+- **The new fetch:** an `s_load` from `{DynPtr(u), 0 | Carry}` is a descriptor fetch from table
+  `u` at a run-time offset. The emitter and the interpreter then read it as every other table
+  fetch: `table window + s16`, bounded by `PC_TABLE_BYTES` (ABI 6).
+- **Unchanged:** a 64-bit root VA advanced by a run-time value (high half not 0) stays a raw
+  address, as before.
+- **Results:**
+  - eb53b2's three `buffer_load_dwordx3` now take their V# from `DynamicTable { s10 }`.
+  - `examples/smem_pointer_report.rs` gives the same counts on `shaders.rpf` before and after,
+    so no rpf program changes. eb53b2 is a native PSO from title memory, not in `shaders.rpf`.
+  - The bump to `EMITTER_REVISION` 8 re-translates every cached module. Mesh pipeline-store keys
+    hash the SPIR-V, so only changed programs miss there.
+- **Test:** `tests/gpu_table_window.rs` `pointer_plus_index_with_carry_is_a_bounded_window_fetch`.
+  The title's address form (index from `v_readfirstlane`, carry from `src_scc`) must be a
+  run-time table fetch (asserted before anything is dispatched). On the GPU it must read the
+  window's words in range and 0 past the window, including `0x3f800000` and a wrapping offset.
+
+### 12.9 Root cause 5: graphics root constants passed as a V# to an upload
+
+- **Corpus** (`examples/root_binding_use.rs`, now per stage). For every 4-dword root binding of
+  kind `0x2` (b500..b505) or `0x100` in title VS, PS and MS programs (28,000+ bindings):
+  - **none** uses the span only as a V# or an address;
+  - almost all read the SGPRs as plain values (`s_mul_i32 s71, s12, 0x180`, `s_buffer_load`
+    offsets, float operands).
+  - The few "both" cases are register reuse (the scan has no dataflow). Their first reads are
+    values.
+  - Every binding's table offset is 0, so the binding loads constant words 0..3.
+  - This is the same result as compute (§12.5).
+- **Host before.** `vkx_graphics_begin` uploaded the constants and wrote
+  `{upload VA lo, hi, bytes, 0x31016fac}` into the four SGPRs. Every draw with such a binding
+  therefore got an address as its counts, offsets and parameters.
+- **Fix.**
+  - `gfx_sgpr` records the binding's first constant word (`pso_stream.c`).
+  - When the parameter last received `SetGraphicsRoot32BitConstant(s)`, the four user SGPRs get
+    those words.
+  - A root CBV/SRV/UAV still gives the VA V#.
+  - Two-dword root CBVs (`0x102`) keep the upload path.
+
+### 12.10 Handoff (2026-12-01, branch t3/hang-eb53b2)
+
+**Fixed and verified.**
+- **eb53b2 (12.8), commit f2b99a3.**
+  - Unit test and GPU test `pointer_plus_index_with_carry_is_a_bounded_window_fetch` pass.
+  - The full `cargo test --release --workspace` passes, with `--ignored` (all GPU suites,
+    title corpus) under the run lock.
+  - clippy `-D warnings`, fmt and `shims/build.sh` (-Werror) pass.
+  - Run q-e8b (`VISPOT_GPU_CRUMBS=1 VISPOT_XDSP_SUBMIT_FAIL=1 scripts/quality-run.sh e8b 1200 120`)
+    passed the old eb53b2 window (frames 6,830-6,920) and reached frame 7,967. Xid 109 is
+    **not** gone: it moved to 79dd6fcaf1200e1f.
+
+**Fixed, not verified by a run.**
+- **Graphics root constants (12.9), commit a63f022.**
+  - It builds, and the corpus evidence is in `examples/root_binding_use.rs`.
+  - q-e8b ran with it: 15,458 slot-57 draws, 0 skipped, picture not black. The skip2 frame-11,165
+    slot-57 draw was never reached, so its `ngfx_stable_id` is still unknown.
+
+**79dd6fcaf1200e1f (open; WIP commit a1a458e, unverified).**
+- **The hang in q-e8b.**
+  - Kernel log: Xid 109 at 15:00:16, frame 7,967.
+  - The crumbs show `FIRST IN FLIGHT #43425 compute 79dd6fcaf1200e1f serial 196 (803,1,1)
+    RUNNING`, with no loop record.
+  - The PSO: native cs 17,984 B, 32x1x1 wave32, 11 bindings, 228,129 SPIR-V words.
+  - It ran without hanging in more than 20 earlier runs (all*, bis*, hrI). It was not dispatched
+    in a hanging state before frame ~7,900.
+- **The dump.** Run dump79, with
+  `VISPOT_PSO_DUMP=79dd6fcaf1200e1f VISPOT_XDSP_SUBMIT_FAIL=1 scripts/quality-run.sh dump79 240 240`.
+  - It wrote `.cache/pso-dump/79dd6fcaf1200e1f-cs-{hw,id,code,bind}.bin`.
+  - Disassemble with `cargo run --release -p vispot-rdna2 --example cs_dump -- .cache/pso-dump/79dd6fcaf1200e1f-cs`.
+- **What f2b99a3 changed in it** (old/new resources.rs, cs_dump diff). 16 heap-V# `s_load`s
+  (`s_add_u32 lo, s10, idx` + `src_scc` carry) went from raw addresses to `DynamicTable{s10}`.
+  That is the intended change. After it, every `s_load` is a table fetch.
+- **The suspect: the one remaining unbounded access.** Block 107:
+  `v_lshlrev_b32 v2, 5, v2; v_mov_b32 v35, 0; v_add_nc_u32 v34, s10, v2;
+  global_load_dword v4, v[34:35], off offset:8`.
+  - It reads dword 2 (`num_records`) of the heap V# at index `buf[v1+136]`.
+  - The host writes 0 into s10 (`VR2_BIND_RESOURCE_HEAP`), so the raw address is
+    `index*32+8`. That address is unmapped, and the load never completes.
+  - Same defect as eb53b2, on the VGPR path. The block runs only when the float at
+    `+136` is non-zero, which explains why it first hit late.
+- **WIP a1a458e** (cargo check at commit: error[E0308]: mismatched types
+error[E0502]: cannot borrow `st.v` as mutable because it is also borrowed as immutable
+error: could not compile `vispot-rdna2` (lib) due to 2 previous errors).
+  - resources.rs tracks VGPR provenance (`Vv::Const`, `Vv::TablePlus`) and reports that load
+    as a run-time table fetch.
+  - spirv.rs `flat_table_load` reads it from the bounded table window.
+  - Missing: the interpreter (interp.rs `flat()` still takes the raw address; pass `k` and use
+    `table_window + lo + offset` when `window_fetch.contains(&k)`), tests, and
+    EMITTER_REVISION 9.
+
+**Next steps.**
+1. Finish the WIP: the interp.rs `flat` window path, and `EMITTER_REVISION` 9.
+   - Add a GPU test in `tests/gpu_table_window.rs` (`v_mov v35, 0; v_add_nc_u32 v34, s4, v1;
+     global_load_dword ... v[34:35], off`): assert the load is a run-time table fetch, then that
+     the window reads are bounded.
+   - Re-run cs_dump on 79dd6f: the `1ad4` load must appear as `fetch ... user_sgpr: 10`.
+   - Then run `cargo test --release --workspace` (and `-- --ignored` under the lock), clippy and
+     `shims/build.sh`.
+2. Corpus sweep for the same class: extend `examples/smem_pointer_report.rs` to FLAT/GLOBAL
+   loads whose address pair is not classified, over `.cache/pso-dump` and `shaders.rpf`.
+3. Validate with `VISPOT_GPU_CRUMBS=1 VISPOT_XDSP_SUBMIT_FAIL=1 scripts/quality-run.sh <name>
+   1200 120` and report the furthest frame and Xid status. If a slot-57 draw hangs, dump it with
+   `VISPOT_PSO_DUMP=<ngfx_stable_id>` and check its root-constant SGPRs (12.9).
+
+### 12.12 XDsp executed on the CPU (2026-12-01, branch t3/xdsp-submit)
+
+- **Cause of the hrI fault.** It was `XDspActivate`, not the first submission. The stub
+  returned S_OK but never wrote the `XDspStatus*` and stream-handle out-parameters.
+  - The title's audio job (`FUN_144e5acc0`) keeps the status pointer at `+0x68`. Its state 5
+    reads `status->result` (offset 0xc), which faulted at NULL.
+  - Every submission went to stream handle 0.
+- **Fix.** `chad.dll` now implements XDsp: clients, streams, per-stream status, sequences,
+  convolution in the GDK impulse-response layout, and forward/inverse FFT. Commands run
+  synchronously inside Submit. The title checks on its next audio tick that lastProcessed equals
+  the last sequence it submitted and that result is S_OK; both hold when Submit returns.
+  - Contract, IR layout (measured with the GDKX tool) and title call sites: analysis/xdsp.md.
+  - `tests/win/xdsp.c` passes.
+- **Title runs** (`VISPOT_GPU_CRUMBS=1`, 900 s quality runs):
+  - **xdsp1.** Connect -> S_OK. At the cutscene the title activated two mono convolution streams:
+    block 1024, 71 and 81 IR blocks (about 1.5 and 1.7 s of reverb). Both got valid status
+    blocks and handles.
+    - Before its first DSP command the GPU hung: Xid 109 on `eb53b2276964d7db` at frame 6,787,
+      the open §12.6 lead. Then the title's 30 s watchdog fired (`game+0x23cf683`).
+    - No fault in the audio path.
+  - **xdsp3** (+ `VISPOT_CS_SKIP=eb53b2276964d7db`). The same two activations, then another
+    Xid 109 shortly after the skipped dispatches. The xmem stall monitor then faulted inside
+    ntdll while unwinding thread stacks (`xmem.dll+0x72eb`, AV read 0x1a), which is a separate
+    diagnostics bug. No crumb record was logged. (xdsp2 was cut short by a host restart.)
+- **Not yet observed in the title:** a DSP command submission. Every run so far reaches the
+  cutscene's GPU hang before the audio job submits. The submit/complete path is verified by
+  `tests/win/xdsp.c`, which drives the title's exact call shape. Re-check with the first run
+  that passes the cutscene: look for `chad: XDspSubmitCommand first command on stream` in the
+  log, with no fault at `game+0x4e5ad4d`.
+
+
+### 12.13 79dd6f fixed; next hang: mesh aa2a2ee0d26579bf builds its own unbounded V# (2026-12-01)
+
+**Validated.**
+- **Run int3** (x109-title-va @8637ed1, emitter rev 11, 1200 s, warm cache) got past the old
+  79dd6fcaf1200e1f hang (frame 6,164) and reached frame 6,831. 97% non-black screenshots,
+  median frame interval 33.3 ms.
+- **Run int2** (black at 120/240 s) was a cold cache (rev 11 compiling), not a regression. The
+  same build with a warm cache (rev11w) was 97% from 60 s. Compare builds only with warm caches.
+- **The new tooling worked in-game:** the xmem stall monitor dumped twice without faulting, and
+  run.sh stopped the title 30 s after the Xid.
+
+**The hang.** Kernel Xid 109 at frame 6,833. The crumbs show `FIRST IN FLIGHT mesh id
+aa2a2ee0d26579bf (52,1,1) RUNNING (all earlier work done)`, with no loop record. It is a slot-86
+mesh PSO that ran fine with 23 groups just before. Dumps (Nov 29) are in
+`.cache/pso-dump/aa2a2ee0d26579bf-{vs,ps}.bin`. `stage_dump` on `-vs.bin` reports stage Mesh,
+wave32, 25 user SGPRs.
+
+**Suspect.** The mesh stage assembles a buffer V# inline from user SGPRs:
+
+    s_mov_b32 s1, s20 ; s_mov_b32 s0, s19        (base = {s19, s20})
+    s_bitset1_b32 s1, 16                         (stride field)
+    s_mov_b32 s2, -1                             (num_records = 0xffffffff: unbounded)
+    s_mov_b32 s3, 0x11014fac                     (dst_sel / format)
+
+About 20 `buffer_load*` / `tbuffer_load_format_*` / `s_buffer_load*` then read through
+`s[0:3]`, with `offen` offsets computed from data (vertex/index streams). The analysis gives
+them `origin: Unknown`, so `spirv.rs vsharp()` uses the raw base with num_records -1. Any
+offset past the memory behind `{s19, s20}` reads an unmapped device address, which never
+completes (the same class as §12.8 and §12.10). Bad offsets are plausible because about 1,500
+compute dispatches are still skipped (untranslated), so some data buffers are never written.
+
+**Fix direction** (verify first, e.g. log the host's user SGPR 19/20 values and
+`mem_backing_bytes` for them in the slot-86 binding path):
+1. Resource analysis: recognise an inline V# whose base words come from `User(u)` /
+   `User(u+1)` (via s_mov / s_bitset / s_or on the high word).
+2. Host: provide the backing bytes of each root-VA user SGPR pair, like the root VSHARP path
+   that bounds `pc[user_sgpr+2]` (vkexec.c `mem_backing_bytes`). This is an ABI bump.
+3. Emitter: clamp num_records to those bytes for such V#s. Out-of-range reads then return 0
+   per the V# OOB rules instead of hanging.
+4. Add a GPU test (inline V#, num_records -1, offset past the backing) asserting the read is
+   bounded, and re-run the corpus sweep for this pattern across all stages.

@@ -638,6 +638,61 @@ static void log_backtrace(const char *tag, CONTEXT c, int depth) {
  * on. Each thread is suspended only to read its context and resumed before
  * unwinding, so no lock is held while this thread logs. 0 disables. */
 static volatile LONG64 heartbeat_ms;
+
+/* Another thread's stack, copied while that thread is suspended, so its
+ * frames can be unwound after it is resumed. Unwinding the live stack faulted
+ * (run xdsp3: the stack changed under RtlVirtualUnwind and an unchecked
+ * [rsp] read hit 0x1a). Unwinding while it stays suspended could deadlock on a
+ * lock it holds. Only the stall monitor thread uses this buffer. The slack
+ * past the copy stays zero, so a frame that reads beyond the copy sees zeros,
+ * never another allocation. */
+#define STALL_STACK_MAX (256u << 10)
+#define STALL_STACK_SLACK (64u << 10)
+static uint8_t stall_stack[STALL_STACK_MAX + STALL_STACK_SLACK];
+static uint64_t stall_stack_va; /* address of stall_stack[0] in the thread */
+
+/* Copy the committed stack from rsp upwards (the thread's frames), capped.
+ * Only memory operations; returns the bytes copied (0: rsp not readable). */
+static size_t snapshot_stack(uint64_t rsp) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!rsp || !VirtualQuery((void *)(uintptr_t)rsp, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        return 0;
+    uint64_t end = (uint64_t)(uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    size_t n = end - rsp > STALL_STACK_MAX ? STALL_STACK_MAX : (size_t)(end - rsp);
+    memcpy(stall_stack, (const void *)(uintptr_t)rsp, n);
+    memset(stall_stack + n, 0, sizeof stall_stack - n);
+    stall_stack_va = rsp;
+    return n;
+}
+
+/* log_backtrace over the snapshot: rsp and stack-relative rbp are rebased into
+ * the copy, and the walk stops when rsp leaves it, so a corrupt or changing
+ * stack can never fault the monitor. */
+static void log_snapshot_backtrace(const char *tag, CONTEXT c, size_t copied, int depth) {
+    if (copied < 8) return;
+    uint64_t lo = (uint64_t)(uintptr_t)stall_stack, delta = lo - stall_stack_va;
+    char name[160];
+    c.Rsp += delta;
+    for (int i = 0; i < depth && c.Rip; i++) {
+        if (c.Rbp >= stall_stack_va && c.Rbp < stall_stack_va + copied) c.Rbp += delta;
+        if (c.Rsp < lo || c.Rsp + 8 > lo + copied) break;
+        DWORD64 base = 0;
+        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c.Rip, &base, NULL);
+        if (!fn) { /* leaf function: return address at [rsp] */
+            c.Rip = *(DWORD64 *)(uintptr_t)c.Rsp;
+            c.Rsp += 8;
+        } else {
+            void *hd;
+            DWORD64 ef;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, fn, &c, &hd, &ef, NULL);
+        }
+        if (!c.Rip) break;
+        frame_name(c.Rip, name, sizeof name);
+        vs_log("%s:   #%d %p %s", tag, i + 1, (void *)(uintptr_t)c.Rip, name);
+    }
+}
+
 static DWORD WINAPI stall_monitor(void *arg) {
     (void)arg;
     char e[8];
@@ -663,8 +718,11 @@ static DWORD WINAPI stall_monitor(void *arg) {
                                   te.th32ThreadID);
             if (!h) continue;
             CONTEXT c = {.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER};
-            BOOL got = SuspendThread(h) != (DWORD)-1 && GetThreadContext(h, &c);
-            ResumeThread(h);
+            size_t copied = 0;
+            BOOL suspended = SuspendThread(h) != (DWORD)-1;
+            BOOL got = suspended && GetThreadContext(h, &c);
+            if (got) copied = snapshot_stack(c.Rsp); /* memory copy only: no locks while suspended */
+            if (suspended) ResumeThread(h);
             CloseHandle(h);
             if (!got) continue;
             char name[160];
@@ -672,7 +730,7 @@ static DWORD WINAPI stall_monitor(void *arg) {
             char tag[32];
             snprintf(tag, sizeof tag, "stall %04lx", (unsigned long)te.th32ThreadID);
             vs_log("%s: rip %p %s", tag, (void *)(uintptr_t)c.Rip, name);
-            log_backtrace(tag, c, 16);
+            log_snapshot_backtrace(tag, c, copied, 16);
         }
         CloseHandle(snap);
     }

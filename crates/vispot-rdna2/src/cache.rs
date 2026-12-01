@@ -29,7 +29,18 @@ use std::path::{Path, PathBuf};
 /// 6: typed and sub-dword MUBUF/MTBUF accesses (V# FORMAT / DST_SEL,
 /// byte-addressed elements, masked partial-dword stores; ABI 7).
 /// 7: compute loop diagnostics (`abi::PC_DIAG`).
-pub const EMITTER_REVISION: u32 = 7;
+/// 8: a table pointer advanced by a run-time value with the carry in the high
+/// half (`s_add_u32 lo, s_heap, s_idx` / `s_add_u32 hi, 0, src_scc`) is a
+/// bounded table-window fetch, not a raw device address.
+/// 9: FLAT/GLOBAL loads from `{table + lane value, 0}` read the bounded table
+/// window, not a raw device address (79dd6fcaf1200e1f); unassigned temp SGPRs
+/// join as `Sv::Undef` so WQM-guarded `s_mov hi, 0` keeps table provenance.
+/// 10: ISA conformance fixes: `s_cmp_eq/lg_u64` compare both dwords, VOP3
+/// clamp saturates unsigned integer add/sub, `v_cvt_pkrtz_f16_f32` rounds
+/// toward zero (integer arithmetic), `v_cvt_pknorm_i16_f32` NaN -> 0, DPP
+/// bank_mask bank k = lanes 4k..4k+3 of a row.
+/// 11: integration of 9 + 10 (x109-title-va).
+pub const EMITTER_REVISION: u32 = 11;
 
 pub struct ShaderCache {
     dir: PathBuf,

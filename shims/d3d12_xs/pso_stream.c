@@ -220,6 +220,7 @@ static HRESULT make_hybrid_root(ID3D12Device *device, vr2_module *const modules[
             if (slot->kind_plus_one && slot->root_param != b.param) return E_NOTIMPL;
             slot->root_param = b.param;
             slot->kind_plus_one = b.kind + 1;
+            slot->word = b.table_offset / 4 < 64 ? (uint8_t)(b.table_offset / 4) : 63;
             if (b.kind == GFX_SRV_TABLE || b.kind == GFX_UAV_TABLE || b.kind == GFX_CBV_TABLE) {
                 uint32_t bytes = hybrid_table_bytes(modules[stage], b.sgpr);
                 uint16_t slots = raw_table_slots(bytes);
