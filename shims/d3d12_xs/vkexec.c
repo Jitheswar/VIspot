@@ -192,6 +192,10 @@ typedef struct {
     vkx_heap *gfx_heaps[2];
     struct { uint64_t value, written; uint32_t words[64]; unsigned type; } gfx_args[MAX_ROOT];
     int gfx_active;
+    /* Compute root 32-bit constants (SetComputeRoot32BitConstant(s)) and
+     * whether each root parameter last received constants (vs a root VA). */
+    uint32_t cs_words[MAX_ROOT][64];
+    uint8_t cs_constants[MAX_ROOT];
 
 } lstate;
 static lstate **lmap;
@@ -2070,23 +2074,36 @@ static void WINAPI rs_cbv(void *obj, UINT p, D3D12_GPU_VIRTUAL_ADDRESS va) {
     uint64_t title = va;
     va = mem_translate_va(va);
     lstate *s = list_state(obj, 1);
-    if (s && p < MAX_ROOT) s->cbv[p] = va, s->cbv_title[p] = title;
+    if (s && p < MAX_ROOT) s->cbv[p] = va, s->cbv_title[p] = title, s->cs_constants[p] = 0;
     ID3D12GraphicsCommandList_SetComputeRootConstantBufferView((ID3D12GraphicsCommandList *)vs_real(obj), p, va);
 }
 static void WINAPI rs_srv(void *obj, UINT p, D3D12_GPU_VIRTUAL_ADDRESS va) {
     uint64_t title = va;
     va = mem_translate_va(va);
     lstate *s = list_state(obj, 1);
-    if (s && p < MAX_ROOT) s->cbv[p] = va, s->cbv_title[p] = title;
+    if (s && p < MAX_ROOT) s->cbv[p] = va, s->cbv_title[p] = title, s->cs_constants[p] = 0;
     ID3D12GraphicsCommandList_SetComputeRootShaderResourceView((ID3D12GraphicsCommandList *)vs_real(obj), p, va);
 }
 static void WINAPI rs_uav(void *obj, UINT p, D3D12_GPU_VIRTUAL_ADDRESS va) {
     uint64_t title = va;
     va = mem_translate_va(va);
     lstate *s = list_state(obj, 1);
-    if (s && p < MAX_ROOT) s->cbv[p] = va, s->cbv_title[p] = title;
+    if (s && p < MAX_ROOT) s->cbv[p] = va, s->cbv_title[p] = title, s->cs_constants[p] = 0;
     ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView((ID3D12GraphicsCommandList *)vs_real(obj), p, va);
 }
+/* Compute root 32-bit constants: the title's 4-dword root bindings
+ * (binding kind 0x2 / 0x100, b500..b509) are these constants in user SGPRs
+ * (every title CS reads them as values; examples/root_binding_use.rs). */
+static void WINAPI rs_consts(void *obj, UINT p, UINT count, const void *src, UINT off) {
+    lstate *s = list_state(obj, 1);
+    if (s && p < MAX_ROOT && src && off < 64 && count && count <= 64 - off) {
+        if (!s->cs_constants[p]) memset(s->cs_words[p], 0, sizeof s->cs_words[p]);
+        memcpy(s->cs_words[p] + off, src, count * sizeof(uint32_t));
+        s->cs_constants[p] = 1;
+    }
+    ID3D12GraphicsCommandList_SetComputeRoot32BitConstants((ID3D12GraphicsCommandList *)vs_real(obj), p, count, src, off);
+}
+static void WINAPI rs_const(void *obj, UINT p, UINT value, UINT off) { rs_consts(obj, p, 1, &value, off); }
 enum { GFX_ARG_TABLE = 1, GFX_ARG_CBV, GFX_ARG_SRV, GFX_ARG_UAV, GFX_ARG_CONSTANTS };
 
 void vkx_graphics_reset(void *list) {
@@ -2352,6 +2369,8 @@ void vkx_hook_list_slots(void **slots, unsigned shift) {
     slots[40 + shift] = (void *)gfx_set_srv;
     slots[42 + shift] = (void *)gfx_set_uav;
     slots[31 + shift] = (void *)rs_table; /* SetComputeRootDescriptorTable */
+    slots[33 + shift] = (void *)rs_const;  /* SetComputeRoot32BitConstant */
+    slots[35 + shift] = (void *)rs_consts; /* SetComputeRoot32BitConstants */
     slots[37 + shift] = (void *)rs_cbv;   /* SetComputeRootConstantBufferView */
     slots[39 + shift] = (void *)rs_srv;   /* SetComputeRootShaderResourceView */
     slots[41 + shift] = (void *)rs_uav;   /* SetComputeRootUnorderedAccessView */
@@ -2559,6 +2578,14 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
             if (!t || t < sheap->gpu_start || t >= sheap->gpu_start + (uint64_t)sheap->n * SLOT || (t - sheap->gpu_start) % SLOT)
                 return skip("sampler table outside the bound sampler heap", p, b->root_param);
             pc[b->user_sgpr] = (uint32_t)((t - sheap->gpu_start) / SLOT * SAMPLER_SLOT);
+            continue;
+        }
+        if (b->kind == VR2_BIND_ROOT_VSHARP && s->cs_constants[b->root_param]) {
+            /* Root 32-bit constants in user SGPRs, as the console loads
+             * them. Writing a root VA here gave ea26413226671308 the loop
+             * count 0xba29b3e0 (Xid 109; story-loading.md section 12.5). */
+            uint32_t at = b->table_byte_offset / 4;
+            for (uint32_t k = 0; k < 4; k++) pc[b->user_sgpr + k] = at + k < 64 ? s->cs_words[b->root_param][at + k] : 0;
             continue;
         }
         if (b->kind == VR2_BIND_ROOT_VSHARP) {
