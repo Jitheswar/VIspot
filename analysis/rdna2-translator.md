@@ -770,8 +770,14 @@ waves, the rest are single ops (`ds_bpermute_b32`, `v_add_f64`, `v_xnor_b32`, `v
 non-2D image atomics) and one S# from an untracked source.
 
 **Open.** The Wine e2e (`shims/d3d12_xs/tests/run.sh`) was not rerun for ABI 4 (the GPU was in use
-by a title run). The CPU interpreter reads sampler-window fetches from the table window (its
-differential tests use immediate samplers only). Graphics sampler tables use 32-byte slot offsets in
+by a title run). The CPU interpreter now models the compute descriptor-fetch ABI: sampler-window
+fetches and the `PC_TABLE_BYTES` bound, covered CPU-only by `tests/gpu_sampler_heap.rs`
+`sampler_heap_selects_samplers_on_the_cpu` and `tests/gpu_table_window.rs`
+`table_window_fetches_past_the_window_read_zero_on_the_cpu`. Sampling follows `spirv.rs`
+`compute_sampler`: only a compute S# with a `Table`/`DynamicTable` origin while the sampler window is
+in use indexes the host's sampler heap (`host_default_sampler` for an empty slot); every other
+non-immediate origin, including graphics ones, is `Unsupported` (`unresolved_sampler_is_unsupported_on_the_cpu`).
+Graphics stages keep reading the table window (the tagged hybrid base is not modelled yet). Graphics sampler tables use 32-byte slot offsets in
 the hybrid mirror while title ISA steps S# by 16 bytes; check whether graphics `0x301` tables need the
 same 16-byte window (yes: section 13).
 
