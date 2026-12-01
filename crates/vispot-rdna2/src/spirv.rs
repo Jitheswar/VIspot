@@ -2388,7 +2388,7 @@ impl<'a> E<'a> {
                 _ => unsup(i, "s_setreg hardware register"),
             };
         }
-        if i.enc == Encoding::Sopk && n.starts_with("s_waitcnt_") {
+        if i.enc == Encoding::Sopk && (n.starts_with("s_waitcnt_") || n == "s_version") {
             // Counter waits (s_waitcnt_vscnt etc.): the translation is
             // sequentially consistent, so they are no-ops.
             return Ok(());
@@ -2817,11 +2817,13 @@ impl<'a> E<'a> {
         let Extra::Smem { offset, .. } = i.extra else {
             return unsup(i, "SMEM");
         };
-        let Operand::Sreg { idx: dst, count } = i.dst[0] else {
-            return unsup(i, "SMEM dst");
+        // Cache controls and timers (s_dcache_inv, s_gl1_inv, s_memtime,
+        // s_atc_probe) have no data destination or no base: unsupported.
+        let Some(&Operand::Sreg { idx: dst, count }) = i.dst.first() else {
+            return unsup(i, "SMEM op");
         };
-        let Operand::Sreg { idx: base, .. } = i.src[0] else {
-            return unsup(i, "SMEM base");
+        let Some(&Operand::Sreg { idx: base, .. }) = i.src.first() else {
+            return unsup(i, "SMEM op");
         };
         let soff = if i.src.len() > 1 {
             self.cval(&i.src[1].clone(), 0, false)?
@@ -3078,6 +3080,10 @@ impl<'a> E<'a> {
             return unsup(i, "DS");
         };
         let n = i.name;
+        if n.contains("addtid") {
+            // M0-based lane-addressed LDS ops: no address VGPR.
+            return unsup(i, "DS addtid");
+        }
         let act = self.active()?;
         if n == "ds_swizzle_b32" {
             return self.ds_swizzle(i, (offset1 as u32) << 8 | offset0 as u32, act);
@@ -3415,11 +3421,18 @@ impl<'a> E<'a> {
         let n = i.name;
         let store = n.contains("store");
         let atomic = n.contains("atomic");
+        // buffer_gl0_inv / buffer_gl1_inv carry no operands.
+        if i.src.len() < 3 || (!store && !atomic && i.dst.is_empty()) {
+            return unsup(i, "MUBUF op");
+        }
         let (vdata, rest) = if store || atomic {
             (i.src[0], &i.src[1..])
         } else {
             (i.dst[0], &i.src[..])
         };
+        if rest.len() < 3 {
+            return unsup(i, "MUBUF op");
+        }
         let (vaddr, srsrc, soffset) = (rest[0], rest[1], rest[2]);
         let Operand::Sreg { idx: rs, .. } = srsrc else {
             return unsup(i, "srsrc");
@@ -4450,6 +4463,14 @@ impl<'a> E<'a> {
                 "nle" => Op::FUnordGreaterThan,
                 "nlt" => Op::FUnordGreaterThanEqual,
                 "nlg" => Op::FUnordEqual,
+                "f" => return Ok(self.bool_c(false)),
+                "tru" => return Ok(self.bool_c(true)),
+                "u" | "o" => {
+                    let na = self.op(Op::IsNan, self.t.bool_, &[fa])?;
+                    let nb = self.op(Op::IsNan, self.t.bool_, &[fb])?;
+                    let x = self.bin(Op::LogicalOr, na, nb)?;
+                    return if cc == "u" { Ok(x) } else { self.lnot(x) };
+                }
                 _ => return unsup(i, "f16 compare"),
             };
             return self.bin(op, fa, fb);

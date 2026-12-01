@@ -561,7 +561,7 @@ impl Ctx<'_> {
                 let target =
                     || self.by_offset[&((i.offset as i64 + 4 + 4 * simm as i16 as i64) as u32)];
                 match i.name {
-                    "s_endpgm" => w.done = true,
+                    "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" => w.done = true,
                     "s_barrier" => w.at_barrier = true,
                     "s_branch" => next = target(),
                     "s_cbranch_scc0" if !w.scc => next = target(),
@@ -926,11 +926,40 @@ impl Ctx<'_> {
                 _ => return None,
             })
         };
+        if i.enc == Encoding::Sopc && n.starts_with("s_bitcmp") {
+            // SCC = S0[S1[4:0]] (b32) / S0[S1[5:0]] (b64) == 0 / 1.
+            let b = sv(self, w, 1, 0);
+            let bit = if n.ends_with("_b64") {
+                let x = sv(self, w, 0, 0) as u64 | (sv(self, w, 0, 1) as u64) << 32;
+                (x >> (b & 63)) & 1
+            } else {
+                (sv(self, w, 0, 0) as u64 >> (b & 31)) & 1
+            };
+            w.scc = bit == n.starts_with("s_bitcmp1") as u64;
+            return Ok(());
+        }
+        if matches!(n, "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64") {
+            // 64-bit shifts by S1[5:0]; SCC = result != 0.
+            let x = sv(self, w, 0, 0) as u64 | (sv(self, w, 0, 1) as u64) << 32;
+            let sh = sv(self, w, 1, 0) & 63;
+            let r = match n {
+                "s_lshl_b64" => x << sh,
+                "s_lshr_b64" => x >> sh,
+                _ => ((x as i64) >> sh) as u64,
+            };
+            w.scc = r != 0;
+            wr64(self, w, r);
+            return Ok(());
+        }
         if i.enc == Encoding::Sopc {
             let (a, b) = (sv(self, w, 0, 0), sv(self, w, 1, 0));
             w.scc = cmp(n.trim_start_matches("s_cmp_"), a, b)
                 .ok_or(())
                 .or_else(|_| unsup(i, "SOPC"))?;
+            return Ok(());
+        }
+        if i.enc == Encoding::Sopk && (n.starts_with("s_waitcnt_") || n == "s_version") {
+            // Counter waits and the version marker: no effect on results.
             return Ok(());
         }
         if i.enc == Encoding::Sopk {
@@ -1009,6 +1038,11 @@ impl Ctx<'_> {
                 a.wrapping_sub(b).wrapping_sub(c as u32)
             }
             "s_mul_i32" => a.wrapping_mul(b),
+            // D = {S1 half, S0 half}: ll = {S1.lo, S0.lo}, lh = {S1.hi, S0.lo},
+            // hh = {S1.hi, S0.hi}.
+            "s_pack_ll_b32_b16" => a & 0xffff | b << 16,
+            "s_pack_lh_b32_b16" => a & 0xffff | b & 0xffff_0000,
+            "s_pack_hh_b32_b16" => a >> 16 | b & 0xffff_0000,
             "s_mul_hi_u32" => ((a as u64 * b as u64) >> 32) as u32,
             "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" => {
                 let r = match n {
@@ -1160,11 +1194,13 @@ impl Ctx<'_> {
         let Extra::Smem { offset, .. } = i.extra else {
             return unsup(i, "SMEM");
         };
-        let Operand::Sreg { idx: dst, count } = i.dst[0] else {
-            return unsup(i, "SMEM dst");
+        // Cache controls and timers (s_dcache_inv, s_gl1_inv, s_memtime,
+        // s_atc_probe) have no data destination or no base: unsupported.
+        let Some(&Operand::Sreg { idx: dst, count }) = i.dst.first() else {
+            return unsup(i, "SMEM op");
         };
-        let Operand::Sreg { idx: base, .. } = i.src[0] else {
-            return unsup(i, "SMEM base");
+        let Some(&Operand::Sreg { idx: base, .. }) = i.src.first() else {
+            return unsup(i, "SMEM op");
         };
         let soff = if i.src.len() > 1 {
             self.cval(w, &i.src[1], 0, 0, false)
@@ -1222,6 +1258,10 @@ impl Ctx<'_> {
             return unsup(i, "DS");
         };
         let n = i.name;
+        if n.contains("addtid") {
+            // M0-based lane-addressed LDS ops: no address VGPR.
+            return unsup(i, "DS addtid");
+        }
         if n == "ds_swizzle_b32" {
             let off = (offset1 as u32) << 8 | offset0 as u32;
             let (Some(Operand::Vreg { idx: d, .. }), Some(Operand::Vreg { idx: a, .. })) =
@@ -1528,11 +1568,18 @@ impl Ctx<'_> {
         let n = i.name;
         let store = n.contains("store");
         let atomic = n.contains("atomic");
+        // buffer_gl0_inv / buffer_gl1_inv carry no operands.
+        if i.src.len() < 3 || (!store && !atomic && i.dst.is_empty()) {
+            return unsup(i, "MUBUF op");
+        }
         let (vdata, rest) = if store || atomic {
             (i.src[0], &i.src[1..])
         } else {
             (i.dst[0], &i.src[..])
         };
+        if rest.len() < 3 {
+            return unsup(i, "MUBUF op");
+        }
         let Operand::Sreg { idx: rs, .. } = rest[1] else {
             return unsup(i, "srsrc");
         };
@@ -2628,6 +2675,23 @@ impl Ctx<'_> {
                 "v_mul_lo_u32" => vec![s(0).wrapping_mul(s(1))],
                 "v_mul_hi_u32" => vec![((s(0) as u64 * s(1) as u64) >> 32) as u32],
                 "v_mul_u32_u24" => vec![(s(0) & 0xff_ffff).wrapping_mul(s(1) & 0xff_ffff)],
+                "v_mad_u32_u16" | "v_mad_i32_i16" => {
+                    // 16-bit sources (op_sel[k] selects the high half), 32-bit addend.
+                    let op_sel = if let Extra::Valu { op_sel, .. } = i.extra {
+                        op_sel
+                    } else {
+                        0
+                    };
+                    let h = |k: usize| {
+                        let x = s(k) >> if op_sel >> k & 1 != 0 { 16 } else { 0 };
+                        if n == "v_mad_i32_i16" {
+                            x as u16 as i16 as i32 as u32
+                        } else {
+                            x & 0xffff
+                        }
+                    };
+                    vec![h(0).wrapping_mul(h(1)).wrapping_add(s(2))]
+                }
                 "v_mad_u32_u24" => vec![
                     (s(0) & 0xff_ffff)
                         .wrapping_mul(s(1) & 0xff_ffff)
@@ -2907,6 +2971,10 @@ impl Ctx<'_> {
             .trim_start_matches("v_cmpx_")
             .trim_start_matches("v_cmp_");
         let (cc, ty) = body.split_once('_').unwrap_or((body, ""));
+        if cc == "class" && ty == "f64" {
+            // The f32 bit test below would read the low dword only.
+            return unsup(i, "f64 compare");
+        }
         if cc == "class" {
             let x = self.src(w, i, 0, 0, l);
             let m = self.src(w, i, 1, 0, l);
