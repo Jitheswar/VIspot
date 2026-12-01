@@ -1089,3 +1089,28 @@ access. Inlined, two title programs exceeded the 4,194,303 id bound (title_corpu
 (reserved since ABI 1) is now an optional record address. The first invocation that reaches 2^16
 dispatch-loop trips writes its block, trip count and s0..s103. This named the 4e7588 bound
 (`s26` = 705.0f) in one run (story-loading.md §12.4).
+
+## Handoff: binding coverage (`t3/binding-coverage-2`)
+
+**State (commit `d403ea7`, EMITTER_REVISION bumped `8 -> 9`, ABI stays `7`)**:
+All in-scope code changes and Rust unit + headless GPU tests are implemented on `t3/binding-coverage-2` (diverged from `origin/x109-title-va` at `834ab6d`):
+- **Unknown user-SGPR binding kind (32 in `q-e8b.log`)**: All 32 are 2-dword Root SRV (`kind=0x100`, `s[7:8]`/`s[6:7]`, same 64-bit GPU VA ABI as Root CBV `0x102`). Mapped `0x100`/`0x103` (2 dw -> `VR2_BIND_ROOT_CBV`, 4 dw -> `VR2_BIND_ROOT_VSHARP`) in `crates/vispot-rdna2-capi/src/lib.rs` and `crates/vispot-rdna2/src/resources.rs`, with VA upper-bit bounds checks in `shims/d3d12_xs/vkexec.c`.
+- **Too many binding records (31 in `q-e8b.log`, max 109 in `shaders.rpf` CS)**: Removed fixed `MAX_BINDINGS` (32) / `MAX_HEAP_BINDINGS` (8) in `shims/d3d12_xs/vkexec.c`; dynamically sized `vpso.b[]` from device `maxPerStageUpdateAfterBindResources` / `maxPerStageResources` (and static samplers from device sampler limits) and deduplicated repeated table-root writes per `(user_sgpr, root_param)`.
+- **`image_sample_d_cl` (4 power-of-2 logged mesh/PS in `q-e8b.log`, 248 Cube PS in `shaders.rpf`)**: Fixed `deriv_count(Cube) = 2` (`ds/dh, dt/dh, ds/dv, dt/dv`, 8 address dwords for Cube `image_sample_d_cl`), added exact `cube_grad(ds, dt, face)` Jacobian, and separated `g16` (16-bit packed gradients) from `a16` in `crates/vispot-rdna2/src/spirv_img.rs`.
+- **Tail categories from `q-e8b.log`**: Implemented non-prefix `image_store` dmasks (`0x9`, `0xd`, `0x2`, `0x4`), non-2D compute image atomics + `image_atomic_cmpswap` (including binding-2 `R32_UINT` views for non-2D dims in `vkexec.c`), multi-wave partial groups (`LocalSize` padded to whole waves + `subgroupBallot(tid < group_threads)` entry `EXEC`), `ds_bpermute_b32`, `s_brev_b64`, `v_add_nc_u16`/`v_sub_nc_u16`/`v_mul_lo_u16`, and `v_xnor_b32` in `spirv.rs`, `spirv_img.rs`, `resources.rs`, and `interp.rs`.
+
+**Verified**:
+- `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings`: pass (0 warnings).
+- `cargo test --workspace -- --nocapture` (under GPU lock on RTX 3050): all passed — 61 unit tests (incl. new Root SRV/UAV, `image_sample_d_cl`, non-prefix store/3D atomics, partial-wave tests), `gpu_ops` (138 runs, 40,292 dwords vs ref, 52,992 dwords CPU vs GPU + `[9,9,1]` multi-wave partial-group barrier+LDS wave32/wave64), `gpu_sampler_heap`, `gpu_table_window`, `spirv_emit` (29/29), and `title_corpus` (CS `2619/2689` = 97.4%, MS `3094/3094` = 100.0%, PS `1344/1345` = 99.9%, 0 `spirv-val` failures).
+- Offline corpus: `title_cs_report` = `2619/2689` (97.4%; remaining 70 = 64 BVH, 1 unknown sampler, 5 `v_add_f64`); `title_report` = PS `12086/12101` (99.9%, all 248 Cube `image_sample_d_cl` fixed), `--val --every 10` = `1417 ok, 0 failed`.
+- `shims/build.sh` and `tests/win/build.sh`: both pass cleanly (zero mingw warnings).
+
+**Unverified (WIP)**:
+- `tests/win/run.sh` (cancelled mid-run on priority preemption).
+- Title quality run (`VISPOT_GPU_CRUMBS=1 scripts/quality-run.sh <name> 1200 120`), before/after runtime `not translated` comparison vs `.cache/logs/q-e8b.log`, and `journalctl -k | grep -i Xid`.
+- Rebase/merge onto latest `origin/x109-title-va` (note: `origin/x109-title-va` has advanced 29 commits ahead of `834ab6d`).
+
+**Next 3 steps**:
+1. Rebase or merge `t3/binding-coverage-2` onto current `origin/x109-title-va` (resolve any `cache.rs` `EMITTER_REVISION` / `vkexec.c` / `spirv.rs` merge deltas cleanly), re-run `cargo clippy`, `cargo test` (GPU-locked), and `shims/build.sh`.
+2. Run `tests/win/build.sh && tests/win/run.sh` to completion.
+3. Run `VISPOT_GPU_CRUMBS=1 scripts/quality-run.sh bindcov 1200 120`, compare `not translated` counts (compute + graphics/mesh) against `.cache/logs/q-e8b.log`, check `journalctl -k | grep -i Xid`, update `analysis/rdna2-translator.md`, and finalize/push.
