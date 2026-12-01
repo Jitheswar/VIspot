@@ -1136,3 +1136,25 @@ compute dispatches are still skipped (untranslated), so some data buffers are ne
    per the V# OOB rules instead of hanging.
 4. Add a GPU test (inline V#, num_records -1, offset past the backing) asserting the read is
    bounded, and re-run the corpus sweep for this pattern across all stages.
+
+**Follow-up (2026-12-01 19:15): where s19/s20 come from.**
+- The mesh stage reads only these SGPRs before writing them: s3 (`s_bfe_u32 s3, s3, 0x40018`:
+  merged_wave_info, so this stage uses the merged NGG layout), s17 (its only declared binding:
+  kind 0x300 SRV table, root param 1) and s19/s20.
+- Neither s19 nor s20 has an `HwBinding`. `spirv_vkd3d.rs vkd3d_user_word` returns the constant
+  0 for a user SGPR without a binding, and the host (`vkexec.c vkx_graphics_begin`) fills only
+  bound registers. The translated shader therefore always builds `s[0:3] = {base 0, stride 1,
+  num_records 0xffffffff, 0x11014fac}`, and every load through it is a raw read near device
+  address 0.
+- What is read through it looks like vertex data: `tbuffer_load_format_xyzw
+  BUF_FMT_8_8_8_8_UNORM` and `BUF_FMT_16_16_SNORM` at per-lane offsets, plus `s_buffer_load` at
+  0x4 / 0x7c. On the console, s19/s20 are therefore driver-supplied for this mesh PSO, not set
+  through the root signature. Candidates are a vertex-stream base from the slot-86 PSO stream or
+  draw state.
+- **Next steps:**
+  1. Find in the slot-86 stream (pso_stream.c / native_gfx.c, and REA on the title's draw path
+     if needed) which state the console driver loads into these mesh user SGPRs.
+  2. Supply it through the hybrid push words with its real size.
+  3. Bound the inline V# as above.
+  Until then, any shader with an unbound user SGPR used as an address reads near 0: corpus-sweep
+  for that pattern (unbound user SGPR -> V#/FLAT base) across all stages.
