@@ -1094,3 +1094,45 @@ error: could not compile `vispot-rdna2` (lib) due to 2 previous errors).
   that passes the cutscene: look for `chad: XDspSubmitCommand first command on stream` in the
   log, with no fault at `game+0x4e5ad4d`.
 
+
+### 12.13 79dd6f fixed; next hang: mesh aa2a2ee0d26579bf builds its own unbounded V# (2026-12-01)
+
+**Validated.**
+- **Run int3** (x109-title-va @8637ed1, emitter rev 11, 1200 s, warm cache) got past the old
+  79dd6fcaf1200e1f hang (frame 6,164) and reached frame 6,831. 97% non-black screenshots,
+  median frame interval 33.3 ms.
+- **Run int2** (black at 120/240 s) was a cold cache (rev 11 compiling), not a regression. The
+  same build with a warm cache (rev11w) was 97% from 60 s. Compare builds only with warm caches.
+- **The new tooling worked in-game:** the xmem stall monitor dumped twice without faulting, and
+  run.sh stopped the title 30 s after the Xid.
+
+**The hang.** Kernel Xid 109 at frame 6,833. The crumbs show `FIRST IN FLIGHT mesh id
+aa2a2ee0d26579bf (52,1,1) RUNNING (all earlier work done)`, with no loop record. It is a slot-86
+mesh PSO that ran fine with 23 groups just before. Dumps (Nov 29) are in
+`.cache/pso-dump/aa2a2ee0d26579bf-{vs,ps}.bin`. `stage_dump` on `-vs.bin` reports stage Mesh,
+wave32, 25 user SGPRs.
+
+**Suspect.** The mesh stage assembles a buffer V# inline from user SGPRs:
+
+    s_mov_b32 s1, s20 ; s_mov_b32 s0, s19        (base = {s19, s20})
+    s_bitset1_b32 s1, 16                         (stride field)
+    s_mov_b32 s2, -1                             (num_records = 0xffffffff: unbounded)
+    s_mov_b32 s3, 0x11014fac                     (dst_sel / format)
+
+About 20 `buffer_load*` / `tbuffer_load_format_*` / `s_buffer_load*` then read through
+`s[0:3]`, with `offen` offsets computed from data (vertex/index streams). The analysis gives
+them `origin: Unknown`, so `spirv.rs vsharp()` uses the raw base with num_records -1. Any
+offset past the memory behind `{s19, s20}` reads an unmapped device address, which never
+completes (the same class as §12.8 and §12.10). Bad offsets are plausible because about 1,500
+compute dispatches are still skipped (untranslated), so some data buffers are never written.
+
+**Fix direction** (verify first, e.g. log the host's user SGPR 19/20 values and
+`mem_backing_bytes` for them in the slot-86 binding path):
+1. Resource analysis: recognise an inline V# whose base words come from `User(u)` /
+   `User(u+1)` (via s_mov / s_bitset / s_or on the high word).
+2. Host: provide the backing bytes of each root-VA user SGPR pair, like the root VSHARP path
+   that bounds `pc[user_sgpr+2]` (vkexec.c `mem_backing_bytes`). This is an ABI bump.
+3. Emitter: clamp num_records to those bytes for such V#s. Out-of-range reads then return 0
+   per the V# OOB rules instead of hanging.
+4. Add a GPU test (inline V#, num_records -1, offset past the backing) asserting the read is
+   bounded, and re-run the corpus sweep for this pattern across all stages.
