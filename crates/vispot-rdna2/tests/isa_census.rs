@@ -104,6 +104,10 @@ fn classify(code: &[u8], wave64: bool) -> (Verdict, Verdict) {
     let d = Dispatch {
         user_sgprs: [0; 16],
         table_window: 0x7f_0000_0000,
+        table_bytes: 0,
+        sampler_window: 0,
+        sampler_bytes: 0,
+        sampler_heap: vec![],
         groups: [1, 1, 1],
         budget: 10_000,
         ftz32: true,

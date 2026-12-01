@@ -227,6 +227,10 @@ fn prepare(dll: &[u8], dir: &Path, index: usize) -> Result<(), String> {
     let d = Dispatch {
         user_sgprs: user,
         table_window: heap_addr,
+        table_bytes: 0,
+        sampler_window: 0,
+        sampler_bytes: 0,
+        sampler_heap: vec![],
         groups: GROUPS,
         budget: 40_000_000,
         ftz32: false,

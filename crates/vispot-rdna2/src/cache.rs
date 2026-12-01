@@ -43,7 +43,10 @@ use std::path::{Path, PathBuf};
 /// 12: buffer accesses through a V# the shader builds from a 4-SGPR root
 /// descriptor's address words are bounded by the root size in user SGPR
 /// `u + 2` (ABI 8; aa2a2ee0d26579bf, story-loading.md §12.14).
-pub const EMITTER_REVISION: u32 = 12;
+/// 13: 64-bit constant folding (`s_bfm_b64`, bitwise/shifts), algebraic
+/// XOR-swap tracking (`s_xor_b32`/`s_xor_b64`), VGPR spill-lane joins, and
+/// 64-bit sampler-window bounds.
+pub const EMITTER_REVISION: u32 = 13;
 
 pub struct ShaderCache {
     dir: PathBuf,

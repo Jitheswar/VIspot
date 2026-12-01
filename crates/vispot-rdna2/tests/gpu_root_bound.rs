@@ -488,6 +488,10 @@ fn interp(fe: &vispot_rdna2::translator::Frontend, size: u32, off: u32) -> [u32;
         &Dispatch {
             user_sgprs,
             table_window: 0,
+            table_bytes: 0,
+            sampler_window: 0,
+            sampler_bytes: 0,
+            sampler_heap: vec![],
             groups: [1, 1, 1],
             budget: 1000,
             ftz32: true,

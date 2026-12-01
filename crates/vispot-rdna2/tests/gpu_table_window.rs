@@ -9,7 +9,7 @@
 use ash::vk;
 use vispot_rdna2::abi;
 use vispot_rdna2::fssm::ComputeProgram;
-use vispot_rdna2::interp::{Dispatch, Images, Memory, run as run_interp};
+use vispot_rdna2::interp::{self, Dispatch, Images, Memory, run as run_interp};
 use vispot_rdna2::spirv::{EmitOptions, emit};
 use vispot_rdna2::translator::title_compute_frontend;
 
@@ -521,6 +521,10 @@ fn flat_load_from_table_plus_vgpr_is_a_bounded_window_fetch() {
         &Dispatch {
             user_sgprs,
             table_window: win_base,
+            table_bytes: WINDOW_BYTES,
+            sampler_window: 0,
+            sampler_bytes: 0,
+            sampler_heap: vec![],
             groups: [1, 1, 1],
             budget: 1000,
             ftz32: true,
@@ -581,4 +585,54 @@ fn window_fetch_case(prog: &[u32]) {
     assert_eq!(r[1], [0x10f, 0]);
     assert_eq!(r[2], [0, 0]);
     assert_eq!(r[3], [0, 0]);
+}
+
+/// The CPU interpreter applies the same `PC_TABLE_BYTES` bound as the GPU:
+/// in-window words load, a fetch that ends past the window reads 0.
+#[test]
+fn table_window_fetches_past_the_window_read_zero_on_the_cpu() {
+    let code: Vec<u8> = PROG.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let cs = ComputeProgram {
+        record: 0,
+        code: &code,
+        wave32: true,
+        user_sgprs: 5,
+        rsrc2: 0x98a,
+        threads: [32, 1, 1],
+        bindings: vec![],
+    };
+    let fe = title_compute_frontend(&cs).unwrap();
+    let out = 0x10_0000_0000u64;
+    let mut window = vec![0u8; WINDOW_BYTES as usize];
+    for k in 0..WINDOW_BYTES / 4 {
+        window[4 * k as usize..][..4].copy_from_slice(&(0x100 + k).to_le_bytes());
+    }
+    let run = |off: u32| -> [u32; 2] {
+        let mut mem = interp::Memory::default();
+        mem.regions.push((out, vec![0u8; 8]));
+        mem.regions.push((0x7f_0000_0000, window.clone()));
+        let mut user = [0u32; 16];
+        user[0] = off;
+        user[2] = out as u32;
+        user[3] = (out >> 32) as u32;
+        let d = interp::Dispatch {
+            user_sgprs: user,
+            table_window: 0x7f_0000_0000,
+            table_bytes: WINDOW_BYTES,
+            sampler_window: 0,
+            sampler_bytes: 0,
+            sampler_heap: vec![],
+            groups: [1, 1, 1],
+            budget: 100_000,
+            ftz32: false,
+        };
+        interp::run(&fe, &mut mem, &mut interp::Images::default(), &d).unwrap();
+        let b = &mem.regions[0].1;
+        std::array::from_fn(|k| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap()))
+    };
+    // In the window; straddling its end; far past it; wrapping in 32 bits.
+    assert_eq!(run(8), [0x102, 0x103]);
+    assert_eq!(run(60), [0x10f, 0]);
+    assert_eq!(run(0x3f80_0000), [0, 0]);
+    assert_eq!(run(0xffff_fffc), [0, 0]);
 }

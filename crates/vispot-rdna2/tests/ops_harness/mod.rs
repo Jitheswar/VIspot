@@ -342,6 +342,10 @@ pub fn run_cpu(
     let d = Dispatch {
         user_sgprs: user,
         table_window: 0x7f_0000_0000,
+        table_bytes: 0,
+        sampler_window: 0,
+        sampler_bytes: 0,
+        sampler_heap: vec![],
         groups: [1, 1, 1],
         budget: 1_000_000,
         ftz32,

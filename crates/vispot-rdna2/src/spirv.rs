@@ -2963,9 +2963,10 @@ impl<'a> E<'a> {
             let fetch = self.vkd3d.is_none() && self.window_fetch.contains(&k);
             if self.sampler_fetch.contains(&k) {
                 // Sampler window (ABI 4): byte offset in the 32-bit table
-                // pointer, bounded by the window size (0 past its end).
-                let off = self.bin(Op::IAdd, lo, off)?;
-                let off = self.op(Op::UConvert, self.t.u64, &[off])?;
+                // pointer, bounded by the window size in 64-bit arithmetic so
+                // a 32-bit wrap cannot land back inside the window.
+                let lo64 = self.op(Op::UConvert, self.t.u64, &[lo])?;
+                let off = self.add64(lo64, off)?;
                 let limit = self.op(Op::UConvert, self.t.u64, &[self.mirror_bytes[1]])?;
                 let window = self.sampler_window;
                 for d in 0..count {
