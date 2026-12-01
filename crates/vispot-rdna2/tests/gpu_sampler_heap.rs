@@ -817,7 +817,7 @@ fn sampler_heap_selects_samplers_on_the_cpu() {
         let at = (k * abi::SAMPLER_SLOT_BYTES) as usize;
         window[at..at + 4].copy_from_slice(&k.to_le_bytes());
     }
-    let run = |selector: u32, sampler_bytes: u32| -> [f32; 4] {
+    let run = |fe: &_, selector: u32, sampler_bytes: u32, sampler: abi::SamplerDesc| {
         let out = 0x10_0000_0000u64;
         let mut mem = interp::Memory::default();
         mem.regions.push((out, vec![0u8; 16]));
@@ -835,7 +835,7 @@ fn sampler_heap_selects_samplers_on_the_cpu() {
             sampler_window: 0x7f_0001_0000,
             sampler_bytes,
             // Slot 0 is the point/clamp sampler the host leaves in unused slots.
-            sampler_heap: vec![pt, pt, lin],
+            sampler_heap: vec![pt, sampler, lin],
             groups: [1, 1, 1],
             budget: 100_000,
             ftz32: false,
@@ -850,26 +850,67 @@ fn sampler_heap_selects_samplers_on_the_cpu() {
                 uint: vec![],
             },
         );
-        interp::run(&fe, &mut mem, &mut imgs, &d).unwrap();
+        interp::run(fe, &mut mem, &mut imgs, &d)?;
         let b = &mem.regions[0].1;
-        std::array::from_fn(|k| f32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap()))
+        Ok::<_, interp::InterpError>(std::array::from_fn(|k| {
+            f32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap())
+        }))
     };
     let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.02);
     // s0 == 0 -> S# at +0x10 -> heap slot 1 (point): u = 0.6 -> texel 1.
     assert!(
-        near(run(0, 3 * abi::SAMPLER_SLOT_BYTES), [0.0, 1.0, 0.0, 1.0]),
+        near(
+            run(&fe, 0, 3 * abi::SAMPLER_SLOT_BYTES, pt).unwrap(),
+            [0.0, 1.0, 0.0, 1.0]
+        ),
         "S# from sampler window slot 1 must select the point sampler"
     );
     // s0 != 0 -> S# at +0x20 -> heap slot 2 (linear): 0.3 / 0.7.
     assert!(
-        near(run(1, 3 * abi::SAMPLER_SLOT_BYTES), [0.3, 0.7, 0.0, 1.0]),
+        near(
+            run(&fe, 1, 3 * abi::SAMPLER_SLOT_BYTES, pt).unwrap(),
+            [0.3, 0.7, 0.0, 1.0]
+        ),
         "S# from sampler window slot 2 must select the linear sampler"
     );
     // A fetch past `PC_SAMPLER_BYTES` reads 0 -> host heap slot 0 (point).
     assert!(
-        near(run(1, abi::SAMPLER_SLOT_BYTES), [0.0, 1.0, 0.0, 1.0]),
+        near(
+            run(&fe, 1, abi::SAMPLER_SLOT_BYTES, pt).unwrap(),
+            [0.0, 1.0, 0.0, 1.0]
+        ),
         "an S# fetch past the sampler window must read 0"
     );
+
+    // At u = 1.25, WRAP would pick texel 0, not the clamped texel 1.
+    let mut wrap_code = code.clone();
+    wrap_code[14 * 4..15 * 4].copy_from_slice(&1.25f32.to_le_bytes());
+    let mut fe = title_compute_frontend(&ComputeProgram {
+        code: &wrap_code,
+        ..cs
+    })
+    .unwrap();
+    let wrap = abi::SamplerDesc {
+        address: [0, 2, 2],
+        ..pt
+    };
+    let assert_unsupported = |fe: &_| {
+        let err = run(fe, 0, 3 * abi::SAMPLER_SLOT_BYTES, wrap).unwrap_err();
+        assert!(
+            matches!(&err, interp::InterpError::Unsupported { what, .. }
+                if what.starts_with("sampler address mode:")),
+            "{err:?}"
+        );
+    };
+    assert_unsupported(&fe);
+    // Exercise the same guard with a resolved immediate S# (U=0, V=W=2).
+    fe.resources
+        .uses
+        .iter_mut()
+        .find(|u| u.role == Role::Sampler)
+        .unwrap()
+        .origin = Origin::Immediate(vec![(2 << 3) | (2 << 6), 0, 0, 0]);
+    assert_unsupported(&fe);
 }
 
 /// An S# whose origin the resource analysis does not resolve to a descriptor

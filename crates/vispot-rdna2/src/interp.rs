@@ -1824,9 +1824,9 @@ impl Ctx<'_> {
             let Some(su) = uses.iter().find(|u| u.role == Role::Sampler) else {
                 return unsup(i, "sampler");
             };
-            match &su.origin {
+            let sampler = match &su.origin {
                 Origin::Immediate(words) => match words.get(..4) {
-                    Some(w) => Some(SamplerDesc::decode([w[0], w[1], w[2], w[3]])),
+                    Some(w) => SamplerDesc::decode([w[0], w[1], w[2], w[3]]),
                     None => return unsup(i, "sampler origin"),
                 },
                 Origin::Table { .. } | Origin::DynamicTable { .. }
@@ -1839,16 +1839,20 @@ impl Ctx<'_> {
                         return unsup(i, "sampler operand");
                     };
                     let slot = w0.min(crate::abi::SAMPLER_HEAP_SLOTS - 1);
-                    Some(
-                        self.d
-                            .sampler_heap
-                            .get(slot as usize)
-                            .copied()
-                            .unwrap_or_else(host_default_sampler),
-                    )
+                    self.d
+                        .sampler_heap
+                        .get(slot as usize)
+                        .copied()
+                        .unwrap_or_else(host_default_sampler)
                 }
                 origin => return unsup(i, &format!("non-immediate sampler {origin:?}")),
+            };
+            // shortcut: the CPU fetch models clamp-to-edge only; reject other
+            // modes until their coordinate and border handling is implemented.
+            if sampler.address != [2; 3] {
+                return unsup(i, "sampler address mode");
             }
+            Some(sampler)
         } else {
             None
         };
