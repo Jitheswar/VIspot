@@ -26,6 +26,7 @@ void vkx_graphics_set_pso(void *list, ID3D12PipelineState *pso);
 int vkx_graphics_has_hybrid(void *list);
 void vkx_graphics_reset(void *list);
 int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real);
+void vkx_log_root_args(void *list, unsigned long long id, UINT x, UINT y, UINT z);
 void vkx_graphics_end(void *list, ID3D12GraphicsCommandList *real);
 /* View `id` created: kind 0 CBV, 1 SRV, 2 UAV, 3 sampler; (a, b, c) as desc_create_* got them. */
 /* `extra`: buffer views start this many bytes past FirstElement * stride. */

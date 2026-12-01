@@ -1176,3 +1176,22 @@ compute dispatches are still skipped (untranslated), so some data buffers are ne
   - if the VA is valid, cap the inline V#'s num_records at the backing bytes (resources.rs:
     recognise `{User(u), User(u+1)|bitset}` as a root-VA V#; host: provide the backing bytes);
   - if the VA is a title VA without a device mapping, translate or import it.
+
+**Run peekaa (2026-12-01 19:04; master + `VISPOT_MESH_TRACE=aa2a2ee0d26579bf`).**
+- Hung at frame 6,979 on aa2a (92 groups), Xid 109.
+- Root parameter 3 (the host's merged-layout register s11 = binding user_sgpr 19) is always
+  type 3 = root **SRV**, with values such as 0x18d800000, 0x1acff0000 and 0x206100000. It changes
+  per dispatch, and none of the earlier dispatches (23/52/92/130 groups) hung.
+- These values come from `gfx_set_va`, which already ran `mem_translate_va`: they are backend
+  GPU VAs. The diagnostic's "backing 0" ran `mem_backing_bytes` (a TITLE-VA lookup) on them, so
+  it carries no information.
+- Root SRV VA translation therefore works. The likely defect is the size: the shader overwrites
+  the V#'s num_records with -1 and reads per-lane offsets computed from data, and an offset past
+  the end of the SRV's buffer reaches an unmapped page.
+- **Fix:**
+  1. Record the size behind each root VA when it is set: the byte length of the translated
+     range (buffer range end minus VA), keyed by the title VA, before translation.
+  2. Pass that size in a push word for the binding.
+  3. Clamp num_records of a V# whose base is `{User(u), User(u+1)}` of a root-VA binding to it.
+  Robust buffer access cannot help here, because the reads are raw `PhysicalStorageBuffer`
+  loads.

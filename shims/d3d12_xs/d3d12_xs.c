@@ -2219,6 +2219,9 @@ static void WINAPI list_dispatch_mesh(void *obj, UINT x, UINT y, UINT z) {
             vs_log("d3d12_xs: mesh trace: DispatchMesh(%u, %u, %u) PSO id %016llx tables:", x, y, z,
                    (unsigned long long)draw_state(obj)->slot86_id);
         }
+        static volatile LONG args_logged;
+        if (InterlockedIncrement(&args_logged) <= 256)
+            vkx_log_root_args(obj, (unsigned long long)draw_state(obj)->slot86_id, x, y, z);
     }
     int skipped = skip_draw(obj);
     fp_draw = 0;

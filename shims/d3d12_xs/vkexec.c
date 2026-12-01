@@ -2210,6 +2210,31 @@ static int gfx_skip(const char *reason, UINT param) {
     return 0;
 }
 
+/* Diagnostics (VISPOT_MESH_TRACE=<slot-86 id>): the root arguments behind
+ * every root CBV/V# user SGPR binding of the bound hybrid PSO, with the bytes
+ * of mapped memory behind each candidate address (story-loading 12.13). */
+void vkx_log_root_args(void *list, unsigned long long id, UINT x, UINT y, UINT z) {
+    lstate *s = list_state(list, 0);
+    if (!s || !s->gfx.root) return;
+    for (UINT stage = 0; stage < 2; ++stage)
+        for (UINT reg = 0; reg < GFX_USER_WORDS; ++reg) {
+            gfx_sgpr b = s->gfx.stage[stage][reg];
+            if (!b.kind_plus_one) continue;
+            unsigned kind = b.kind_plus_one - 1;
+            if (kind != GFX_ROOT_CBV && kind != GFX_ROOT_VSHARP) continue;
+            unsigned p = b.root_param;
+            const uint32_t *w = s->gfx_args[p].words;
+            uint64_t va = s->gfx_args[p].value;
+            uint64_t wva = (uint64_t)w[0] | (uint64_t)w[1] << 32;
+            vs_log("d3d12_xs: mesh root args %016llx (%u,%u,%u): stage %u s%u kind %u param %u type %u value %#llx "
+                   "(backing %llu) words %08x %08x %08x %08x (as VA backing %llu) written %#llx",
+                   id, x, y, z, stage, reg, kind, p, s->gfx_args[p].type, (unsigned long long)va,
+                   (unsigned long long)(va ? mem_backing_bytes(va) : 0), w[0], w[1], w[2], w[3],
+                   (unsigned long long)(wva ? mem_backing_bytes(wva) : 0),
+                   (unsigned long long)s->gfx_args[p].written);
+        }
+}
+
 int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
     lstate *s = list_state(list, 0);
     if (!s || !s->gfx.root) return 1;
