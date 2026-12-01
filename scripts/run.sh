@@ -26,8 +26,8 @@ mkdir -p "$c"/{wineprefix,pipelines,shaders,driver,saves,logs,run,xdg}
 export WINEPREFIX="$c/wineprefix"
 # One title run at a time (shared prefix, wineserver and GPU): parallel agents
 # queue here, bounded by VISPOT_RUN_LOCK_WAIT seconds (default 1200).
-exec 9>"$c/run/run.lock"
-flock -w "${VISPOT_RUN_LOCK_WAIT:-1200}" 9 || { echo "run.sh: another title run holds the lock" >&2; exit 75; }
+. "$root/scripts/run-lock.sh"
+vispot_run_lock 9 "$c/run/run.lock" "${VISPOT_RUN_LOCK_WAIT:-1200}" || { echo "run.sh: another title run holds the lock" >&2; exit 75; }
 # A wineserver left over from the previous run (it lingers after exit) keeps
 # that run's desktop process. After a --headless run (WAYLAND_DISPLAY unset)
 # that desktop has no display driver, and the title's CreateWindowExA fails

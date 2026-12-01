@@ -8,5 +8,5 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$root/.cache/run"
-exec 9>"$root/.cache/run/run.lock"
-flock -w "${1:-3600}" 9 || exit 75
+. "$root/scripts/run-lock.sh"
+vispot_run_lock 9 "$root/.cache/run/run.lock" "${1:-3600}" || exit 75
