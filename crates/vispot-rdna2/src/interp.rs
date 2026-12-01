@@ -951,6 +951,17 @@ impl Ctx<'_> {
             wr64(self, w, r);
             return Ok(());
         }
+        if i.enc == Encoding::Sopc && n.ends_with("_u64") {
+            // s_cmp_eq_u64 / s_cmp_lg_u64: both dwords.
+            let a = sv(self, w, 0, 0) as u64 | (sv(self, w, 0, 1) as u64) << 32;
+            let b = sv(self, w, 1, 0) as u64 | (sv(self, w, 1, 1) as u64) << 32;
+            w.scc = match n {
+                "s_cmp_eq_u64" => a == b,
+                "s_cmp_lg_u64" => a != b,
+                _ => return unsup(i, "SOPC"),
+            };
+            return Ok(());
+        }
         if i.enc == Encoding::Sopc {
             let (a, b) = (sv(self, w, 0, 0), sv(self, w, 1, 0));
             w.scc = cmp(n.trim_start_matches("s_cmp_"), a, b)
@@ -1987,7 +1998,8 @@ impl Ctx<'_> {
                 let (_, valid) = self.dpp_lane(w, d, l);
                 (bound_ctrl || valid)
                     && row_mask >> (l / 16) & 1 != 0
-                    && bank_mask >> (l & 3) & 1 != 0
+                    // Bank k = lanes 4k..4k+3 of each row.
+                    && bank_mask >> (l >> 2 & 3) & 1 != 0
             }
             Extra::Valu {
                 dpp: Some(d @ Dpp::Dpp8 { .. }),
@@ -2014,7 +2026,7 @@ impl Ctx<'_> {
             f = ftz(f * [1.0, 2.0, 4.0, 0.5][omod as usize]);
         }
         if clamp {
-            f = f.clamp(0.0, 1.0);
+            f = clamp01(f);
         }
         f.to_bits()
     }
@@ -2076,6 +2088,7 @@ impl Ctx<'_> {
     fn valu(&mut self, w: &mut Wave, i: &Instruction) -> R<()> {
         let n = i.name;
         let ws = self.ws;
+        let iclamp = matches!(i.extra, Extra::Valu { clamp: true, .. });
         match n {
             "v_readlane_b32" => {
                 let Operand::Vreg { idx, .. } = i.src[0] else {
@@ -2291,7 +2304,7 @@ impl Ctx<'_> {
                     }]
                 }
                 "v_cvt_pkrtz_f16_f32" => {
-                    vec![f32_to_f16(f(0)) as u32 | (f32_to_f16(f(1)) as u32) << 16]
+                    vec![f32_to_f16_rtz(f(0)) as u32 | (f32_to_f16_rtz(f(1)) as u32) << 16]
                 }
                 "v_cvt_pknorm_u16_f32" | "v_cvt_pknorm_i16_f32" => {
                     let cv = |x: f32| -> u32 {
@@ -2312,7 +2325,12 @@ impl Ctx<'_> {
                     let c = |x: u32| ((x as i32).clamp(-32768, 32767) as u32) & 0xffff;
                     vec![c(s(0)) | c(s(1)) << 16]
                 }
-                "v_ldexp_f32" => vec![Self::fout(i, f(0) * 2f32.powi(s(1) as i32))],
+                // S0 * 2^S1 (S1 signed): computed in f64 so huge exponents
+                // give Inf / 0 instead of Inf * 0 = NaN.
+                "v_ldexp_f32" => {
+                    let e = (s(1) as i32).clamp(-400, 400);
+                    vec![Self::fout(i, (f(0) as f64 * 2f64.powi(e)) as f32)]
+                }
                 "v_bfi_b32" => vec![(s(0) & s(1)) | (!s(0) & s(2))],
                 "v_bfm_b32" => vec![((1u64 << (s(0) & 31)) as u32).wrapping_sub(1) << (s(1) & 31)],
                 "v_bfrev_b32" => vec![s(0).reverse_bits()],
@@ -2489,7 +2507,7 @@ impl Ctx<'_> {
                         r *= [1.0, 2.0, 4.0, 0.5][omod as usize];
                     }
                     if matches!(i.extra, Extra::Valu { clamp: true, .. }) {
-                        r = r.clamp(0.0, 1.0);
+                        r = clamp01(r);
                     }
                     let hv = f32_to_f16(r) as u32;
                     let Operand::Vreg { idx, .. } = i.dst[0] else {
@@ -2524,7 +2542,7 @@ impl Ctx<'_> {
                     let post = |mut r: f32| {
                         r *= [1.0, 2.0, 4.0, 0.5][omod as usize];
                         if clamp {
-                            r = r.clamp(0.0, 1.0);
+                            r = clamp01(r);
                         }
                         f32_to_f16(r) as u32
                     };
@@ -2665,6 +2683,10 @@ impl Ctx<'_> {
                     let b = (s(1) >> (16 * (op_sel >> 1 & 1) as u32)) & 0xffff;
                     vec![a | b << 16]
                 }
+                // VOP3 clamp on unsigned integer add/sub saturates.
+                "v_add_nc_u32" if iclamp => vec![s(0).saturating_add(s(1))],
+                "v_sub_nc_u32" if iclamp => vec![s(0).saturating_sub(s(1))],
+                "v_subrev_nc_u32" if iclamp => vec![s(1).saturating_sub(s(0))],
                 "v_add_nc_u32" => vec![s(0).wrapping_add(s(1))],
                 "v_sub_nc_u32" => vec![s(0).wrapping_sub(s(1))],
                 "v_subrev_nc_u32" => vec![s(1).wrapping_sub(s(0))],
@@ -2749,6 +2771,12 @@ impl Ctx<'_> {
                         (s as u32, s > 0xffff_ffff)
                     } else {
                         (a.wrapping_sub(b + ci) as u32, a < b + ci)
+                    };
+                    // VOP3 clamp saturates the result (the carry is unchanged).
+                    let r = match (iclamp, co, n.starts_with("v_add")) {
+                        (true, true, true) => u32::MAX,
+                        (true, true, false) => 0,
+                        _ => r,
                     };
                     if co {
                         carry |= 1 << l;
@@ -3165,6 +3193,27 @@ fn sample_bilinear(img: &Image, u: f32, v: f32, s: &SamplerDesc) -> [f32; 4] {
 }
 
 /// f32 -> f16 bits, round to nearest even (handles subnormals, inf, NaN).
+/// Output clamp to [0, 1]; NaN gives 0 (RSRC1 DX10_CLAMP, set by title
+/// programs) and -0 gives +0 (D3D saturate), as the emitter's `NClamp`.
+fn clamp01(x: f32) -> f32 {
+    if x.is_nan() {
+        0.0
+    } else {
+        x.clamp(0.0, 1.0) + 0.0
+    }
+}
+
+/// f32 -> f16 rounding toward zero (`v_cvt_pkrtz_f16_f32`): a finite value
+/// past the f16 range gives the largest finite f16, not Inf.
+pub fn f32_to_f16_rtz(x: f32) -> u16 {
+    let h = f32_to_f16(x);
+    if !x.is_nan() && f16_to_f32(h).abs() > x.abs() {
+        h - 1
+    } else {
+        h
+    }
+}
+
 pub fn f32_to_f16(x: f32) -> u16 {
     let b = x.to_bits();
     let sign = ((b >> 16) & 0x8000) as u16;
@@ -3247,6 +3296,21 @@ mod tests {
         assert_eq!(f32_to_f16(1.0 + 3.0 / 2048.0), 0x3c02);
         assert_eq!(f32_to_f16(65520.0), 0x7c00);
         assert_eq!(f32_to_f16(1e-10), 0);
+    }
+
+    #[test]
+    fn f16_round_toward_zero() {
+        // 1 + 2^-11 + 2^-12 rounds up to nearest, down toward zero.
+        let x = f32::from_bits(0x3f80_3000);
+        assert_eq!(f32_to_f16(x), 0x3c02);
+        assert_eq!(f32_to_f16_rtz(x), 0x3c01);
+        assert_eq!(f32_to_f16_rtz(-x), 0xbc01);
+        // Finite overflow saturates; Inf and NaN stay.
+        assert_eq!(f32_to_f16_rtz(1.0e6), 0x7bff);
+        assert_eq!(f32_to_f16_rtz(-65520.0), 0xfbff);
+        assert_eq!(f32_to_f16_rtz(f32::INFINITY), 0x7c00);
+        assert!(f32_to_f16_rtz(f32::NAN) & 0x7fff > 0x7c00);
+        assert_eq!(clamp01(f32::NAN), 0.0);
     }
 
     #[test]

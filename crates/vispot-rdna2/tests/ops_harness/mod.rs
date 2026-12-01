@@ -34,7 +34,10 @@ pub enum Check {
     F16(u32),
     /// f32 within `ulps` or `abs` (any NaN equals any NaN; the sign of a
     /// non-zero result must match).
-    F32 { ulps: u32, abs: f32 },
+    F32 {
+        ulps: u32,
+        abs: f32,
+    },
 }
 
 pub struct Case {
@@ -51,7 +54,13 @@ pub struct Case {
     /// `DenormFlushToZero`; title FLOAT_MODE 0xc0).
     pub ftz: bool,
     pub dynref: Option<DynReference>,
+    /// (lane inputs v1..v8, output index) -> a CPU/GPU difference here is a
+    /// known, documented divergence (counted, not a failure).
+    pub gpu_known: Option<KnownDiff>,
 }
+
+/// See [`Case::gpu_known`].
+pub type KnownDiff = Rc<dyn Fn(&[u32; 8], usize) -> bool>;
 
 impl Default for Case {
     fn default() -> Self {
@@ -64,6 +73,7 @@ impl Default for Case {
             pool: None,
             ftz: false,
             dynref: None,
+            gpu_known: None,
         }
     }
 }
@@ -340,7 +350,6 @@ pub fn run_cpu(
     Ok(mem.regions[1].1.clone())
 }
 
-
 pub fn each(lv: &Lanes, f: impl Fn(usize, &[u32; 8]) -> [Option<u32>; 8]) -> Vec<[Option<u32>; 8]> {
     lv.iter().enumerate().map(|(l, v)| f(l, v)).collect()
 }
@@ -348,7 +357,6 @@ pub fn each(lv: &Lanes, f: impl Fn(usize, &[u32; 8]) -> [Option<u32>; 8]) -> Vec
 pub fn all(v: [u32; 8]) -> [Option<u32>; 8] {
     v.map(Some)
 }
-
 
 // ----------------------------------------------------------------- Vulkan
 pub struct Gpu {
@@ -672,7 +680,6 @@ impl Gpu {
     }
 }
 
-
 // ----------------------------------------------------------------- runner
 pub const SEEDS: [u64; 3] = [1, 0x9e37_79b9_7f4a_7c15, 77];
 
@@ -708,6 +715,8 @@ pub struct Checked {
     pub runs: usize,
     pub vs_reference: usize,
     pub cpu_vs_gpu: usize,
+    /// CPU/GPU differences accepted by a case's `gpu_known`.
+    pub known: usize,
     pub gpu: bool,
 }
 
@@ -737,7 +746,10 @@ pub fn run_suite(cases: Vec<Case>, filter_env: &str) -> Option<(Vec<String>, Che
         gpu: gpu.is_some(),
         ..Default::default()
     };
-    const MAX: usize = 400;
+    let max: usize = std::env::var("VISPOT_OPS_MAX_FAILURES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(400);
     for case in cases {
         if only
             .as_ref()
@@ -796,7 +808,7 @@ pub fn run_suite(cases: Vec<Case>, filter_env: &str) -> Option<(Vec<String>, Che
                         for k in 0..8 {
                             if let Some(x) = w[k] {
                                 checked.vs_reference += 1;
-                                if !same(x, c[k], case.check) && failures.len() < MAX {
+                                if !same(x, c[k], case.check) && failures.len() < max {
                                     failures.push(format!(
                                         "{tag} seed {seed:#x} lane {l} v{}: in {:08x?} reference {x:#010x} cpu {:#010x}",
                                         10 + k,
@@ -815,7 +827,14 @@ pub fn run_suite(cases: Vec<Case>, filter_env: &str) -> Option<(Vec<String>, Che
                             for (l, (a, b)) in cpu.iter().zip(&gw).enumerate() {
                                 for k in 0..8 {
                                     checked.cpu_vs_gpu += 1;
-                                    if !same(a[k], b[k], case.check) && failures.len() < MAX {
+                                    if same(a[k], b[k], case.check) {
+                                        continue;
+                                    }
+                                    if case.gpu_known.as_ref().is_some_and(|f| f(&lv[l], k)) {
+                                        checked.known += 1;
+                                        continue;
+                                    }
+                                    if failures.len() < max {
                                         failures.push(format!(
                                             "{tag} seed {seed:#x} lane {l} v{}: in {:08x?} cpu {:#010x} gpu {:#010x}",
                                             10 + k,
@@ -835,8 +854,8 @@ pub fn run_suite(cases: Vec<Case>, filter_env: &str) -> Option<(Vec<String>, Che
         }
     }
     eprintln!(
-        "{} runs; {} dwords vs reference, {} dwords CPU vs GPU",
-        checked.runs, checked.vs_reference, checked.cpu_vs_gpu
+        "{} runs; {} dwords vs reference, {} dwords CPU vs GPU ({} known divergences)",
+        checked.runs, checked.vs_reference, checked.cpu_vs_gpu, checked.known
     );
     Some((failures, checked))
 }

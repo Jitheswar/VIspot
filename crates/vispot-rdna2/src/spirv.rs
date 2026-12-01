@@ -885,6 +885,74 @@ impl<'a> E<'a> {
         self.ext(self.t.u32, GLOp::PackHalf2x16, &[v])
     }
 
+    /// f32 -> f16 bits (low half) rounded toward zero, in integer
+    /// arithmetic (a driver may fold an f16 round trip back to the f32
+    /// value): truncate the mantissa; a finite value past the range gives
+    /// 0x7bff; Inf/NaN keep their class; f16 denormals are kept.
+    fn half_rtz(&mut self, x: Word) -> R<Word> {
+        let u = self.t.u32;
+        let bits = self.bc_u(x)?;
+        let c16 = self.u(16);
+        let sgn = self.bin(Op::ShiftRightLogical, bits, c16)?;
+        let m8000 = self.u(0x8000);
+        let sgn = self.bin(Op::BitwiseAnd, sgn, m8000)?;
+        let (c23, cff, m7f) = (self.u(23), self.u(0xff), self.u(0x7f_ffff));
+        let e = self.bin(Op::ShiftRightLogical, bits, c23)?;
+        let e = self.bin(Op::BitwiseAnd, e, cff)?;
+        let m = self.bin(Op::BitwiseAnd, bits, m7f)?;
+        let c13 = self.u(13);
+        let mh = self.bin(Op::ShiftRightLogical, m, c13)?;
+        // Normal: (e - 112) << 10 | m >> 13, as a signed exponent.
+        let ei = self.op(Op::Bitcast, self.t.i32, &[e])?;
+        let c112 = {
+            let c = self.u(112);
+            self.op(Op::Bitcast, self.t.i32, &[c])?
+        };
+        let eh = self.op(Op::ISub, self.t.i32, &[ei, c112])?;
+        let ehu = self.bc_u(eh)?;
+        let c10 = self.u(10);
+        let norm = self.bin(Op::ShiftLeftLogical, ehu, c10)?;
+        let norm = self.bin(Op::BitwiseOr, norm, mh)?;
+        // Denormal (eh in -10..=0): (m | 1 << 23) >> (14 - eh).
+        let imp = self.u(0x80_0000);
+        let full = self.bin(Op::BitwiseOr, m, imp)?;
+        let c14 = {
+            let c = self.u(14);
+            self.op(Op::Bitcast, self.t.i32, &[c])?
+        };
+        let sh = self.op(Op::ISub, self.t.i32, &[c14, eh])?;
+        let c31 = {
+            let c = self.u(31);
+            self.op(Op::Bitcast, self.t.i32, &[c])?
+        };
+        let sh = self.ext(self.t.i32, GLOp::SMin, &[sh, c31])?;
+        let shu = self.bc_u(sh)?;
+        let den = self.bin(Op::ShiftRightLogical, full, shu)?;
+        let zero_i = {
+            let c = self.u(0);
+            self.op(Op::Bitcast, self.t.i32, &[c])?
+        };
+        let is_norm = self.op(Op::SGreaterThan, self.t.bool_, &[eh, zero_i])?;
+        let c31i = {
+            let c = self.u(31);
+            self.op(Op::Bitcast, self.t.i32, &[c])?
+        };
+        let over = self.op(Op::SGreaterThanEqual, self.t.bool_, &[eh, c31i])?;
+        let mut r = self.sel(u, is_norm, norm, den)?;
+        let max = self.u(0x7bff);
+        r = self.sel(u, over, max, r)?;
+        // Inf / NaN (e == 255): 0x7c00, plus a quiet NaN payload.
+        let special = self.bin(Op::IEqual, e, cff)?;
+        let z = self.u(0);
+        let is_nan = self.bin(Op::INotEqual, m, z)?;
+        let q = self.u(0x7e00);
+        let nanv = self.bin(Op::BitwiseOr, q, mh)?;
+        let inf = self.u(0x7c00);
+        let sp = self.sel(u, is_nan, nanv, inf)?;
+        r = self.sel(u, special, sp, r)?;
+        self.bin(Op::BitwiseOr, r, sgn)
+    }
+
     /// Output modifier and clamp on an f32 value (before f16 rounding).
     fn f16_omod_clamp(&mut self, f: Word, omod: u8, clamp: bool) -> R<Word> {
         let mut f = f;
@@ -1089,7 +1157,10 @@ impl<'a> E<'a> {
                 let one = self.u(1);
                 let rb = self.bin(Op::BitwiseAnd, rb, one)?;
                 let rb = self.nz(rb)?;
-                let bank = self.bin(Op::BitwiseAnd, self.sid, c3)?;
+                // Bank k = lanes 4k..4k+3 of each row (ISA DPP_CTRL BANK_MASK).
+                let two = self.u(2);
+                let bank = self.bin(Op::ShiftRightLogical, self.sid, two)?;
+                let bank = self.bin(Op::BitwiseAnd, bank, c3)?;
                 let bm = self.u(bank_mask as u32);
                 let bb = self.bin(Op::ShiftRightLogical, bm, bank)?;
                 let bb = self.bin(Op::BitwiseAnd, bb, one)?;
@@ -2367,6 +2438,22 @@ impl<'a> E<'a> {
             let c = self.nz(o)?;
             self.set_scc(c)?;
             return self.wr_sdst(i, &[r_lo, r_hi]);
+        }
+        if i.enc == Encoding::Sopc && n.ends_with("_u64") {
+            // s_cmp_eq_u64 / s_cmp_lg_u64 compare both dwords.
+            let mut eq = self.bool_c(true);
+            for d in 0..2u8 {
+                let a = self.s_src(i, 0, d)?;
+                let b = self.s_src(i, 1, d)?;
+                let e = self.bin(Op::IEqual, a, b)?;
+                eq = self.bin(Op::LogicalAnd, eq, e)?;
+            }
+            let c = match n {
+                "s_cmp_eq_u64" => eq,
+                "s_cmp_lg_u64" => self.lnot(eq)?,
+                _ => return unsup(i, "SOPC"),
+            };
+            return self.set_scc(c);
         }
         if i.enc == Encoding::Sopc {
             let a = self.s_src(i, 0, 0)?;
@@ -4502,6 +4589,8 @@ impl<'a> E<'a> {
     fn valu_lane(&mut self, i: &Instruction) -> R<Option<Word>> {
         let n = i.name;
         let en = self.write_en(i)?;
+        // VOP3 clamp on an unsigned integer add/sub saturates the result.
+        let iclamp = matches!(i.extra, Extra::Valu { clamp: true, .. });
         let s = |e: &mut Self, k: usize| e.src(i, k, 0);
         let f = |e: &mut Self, k: usize| e.srcf(i, k);
         macro_rules! wr {
@@ -5008,8 +5097,14 @@ impl<'a> E<'a> {
             "v_cvt_pkrtz_f16_f32" => {
                 let a = f(self, 0)?;
                 let b = f(self, 1)?;
-                // PackHalf2x16 rounds to nearest even; RTZ differs by at most 1 ulp.
-                let r = self.pack2h(a, b)?;
+                // Round toward zero: PackHalf2x16 rounds to nearest, so step
+                // a result that rounded away from zero back by one ulp (a
+                // finite value past the f16 range gives 0x7bff, not Inf).
+                let lo = self.half_rtz(a)?;
+                let hi = self.half_rtz(b)?;
+                let c16 = self.u(16);
+                let hi = self.bin(Op::ShiftLeftLogical, hi, c16)?;
+                let r = self.bin(Op::BitwiseOr, lo, hi)?;
                 wr!(r)
             }
             "v_cvt_pknorm_i16_f32" | "v_cvt_pknorm_u16_f32" => {
@@ -5024,6 +5119,10 @@ impl<'a> E<'a> {
                         (-1.0, 1.0, 32767.0)
                     };
                     let (l, h, scc) = (self.fc(lo), self.fc(hi), self.fc(sc));
+                    // NaN converts to 0 (NClamp would give -1 for snorm).
+                    let nan = self.op(Op::IsNan, self.t.bool_, &[x])?;
+                    let zf = self.fc(0.0);
+                    let x = self.sel(self.t.f32, nan, zf, x)?;
                     let c = self.ext(self.t.f32, GLOp::NClamp, &[x, l, h])?;
                     let m = self.bin(Op::FMul, c, scc)?;
                     let rr = self.ext(self.t.f32, GLOp::RoundEven, &[m])?;
@@ -5432,6 +5531,24 @@ impl<'a> E<'a> {
                 let r = self.op(Op::BitFieldInsert, self.t.u32, &[lo, hi, c16, c16])?;
                 wr!(r)
             }
+            "v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32" if iclamp => {
+                let (mut a, mut b) = (s(self, 0)?, s(self, 1)?);
+                if n == "v_subrev_nc_u32" {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                let r = if n == "v_add_nc_u32" {
+                    let r = self.bin(Op::IAdd, a, b)?;
+                    let ov = self.bin(Op::ULessThan, r, a)?;
+                    let max = self.u(u32::MAX);
+                    self.sel(self.t.u32, ov, max, r)?
+                } else {
+                    let r = self.bin(Op::ISub, a, b)?;
+                    let un = self.bin(Op::ULessThan, a, b)?;
+                    let z = self.u(0);
+                    self.sel(self.t.u32, un, z, r)?
+                };
+                wr!(r)
+            }
             "v_add_nc_u32" => ibin!(Op::IAdd),
             "v_sub_nc_u32" => ibin!(Op::ISub),
             "v_subrev_nc_u32" => {
@@ -5654,6 +5771,13 @@ impl<'a> E<'a> {
                     let co = self.op(Op::ULessThan, self.t.bool_, &[a64, bc])?;
                     let d = self.op(Op::ISub, self.t.u64, &[a64, bc])?;
                     (self.op(Op::UConvert, self.t.u32, &[d])?, co)
+                };
+                // VOP3 clamp saturates the result (the carry is unchanged).
+                let r = if iclamp {
+                    let sat = self.u(if n.starts_with("v_add") { u32::MAX } else { 0 });
+                    self.sel(self.t.u32, co, sat, r)?
+                } else {
+                    r
                 };
                 self.wr_dst(i, 0, r, en)?;
                 Ok(Some(co))

@@ -138,7 +138,11 @@ fn census(wave64: bool) -> Vec<Row> {
         if i.size as usize != bytes.len() {
             continue;
         }
-        by_name.entry(i.name).or_insert((i.enc, vec![])).1.push(bytes);
+        by_name
+            .entry(i.name)
+            .or_insert((i.enc, vec![]))
+            .1
+            .push(bytes);
     }
     // DS opcodes the vector generator does not cover: a canonical encoding
     // (addr v1, data0 v2, data1 v3, vdst v[4:7], offset 4) built here.
@@ -184,11 +188,20 @@ fn census(wave64: bool) -> Vec<Row> {
 /// the emitter's other dimensions and run-time T#s are checked on the GPU by
 /// `tests/gpu.rs` and `tests/gpu_graphics.rs`.
 const ASYMMETRIC_OK: &[(&str, &str)] = &[
-    ("image_get_resinfo", "interpreter: table-resolved 2D images only"),
+    (
+        "image_get_resinfo",
+        "interpreter: table-resolved 2D images only",
+    ),
     ("image_load", "interpreter: table-resolved 2D images only"),
-    ("image_load_mip", "interpreter: table-resolved 2D images only"),
+    (
+        "image_load_mip",
+        "interpreter: table-resolved 2D images only",
+    ),
     ("image_store", "interpreter: table-resolved 2D images only"),
-    ("image_store_mip", "interpreter: table-resolved 2D images only"),
+    (
+        "image_store_mip",
+        "interpreter: table-resolved 2D images only",
+    ),
 ];
 
 #[test]

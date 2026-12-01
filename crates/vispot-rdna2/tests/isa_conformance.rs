@@ -23,6 +23,9 @@
 //! `VISPOT_CONF_CASE=<substring>` selects cases; `VISPOT_OPS_CPU_ONLY=1`
 //! skips the GPU.
 
+// The unordered compares are written as the ISA states them (NGE = !(a >= b)).
+#![allow(clippy::neg_cmp_op_on_partial_ord)]
+
 mod ops_harness;
 
 use ops_harness::*;
@@ -33,6 +36,10 @@ fn leak(s: String) -> &'static str {
 }
 
 type Out = [Option<u32>; 8];
+/// Reference of one VALU op: lane inputs v1..v8 -> result.
+type OpRef = fn(&[u32; 8]) -> Option<u32>;
+/// Reference of one scalar op: (inputs, SCC in) -> (s32, s33, SCC out).
+type SOpRef = fn(&[u32; 8], bool) -> (Option<u32>, Option<u32>, Option<bool>);
 
 // ------------------------------------------------------------ value pools
 /// Integer edge values: zero, small, shift boundaries, sign boundaries.
@@ -119,7 +126,11 @@ fn f16_pool() -> &'static [u32] {
 // ------------------------------------------------------------ fp helpers
 /// FLOAT_MODE 0xc0: fp32 denormals flushed on input and output (sign kept).
 fn ftz(x: u32) -> u32 {
-    if x & 0x7f80_0000 == 0 { x & 0x8000_0000 } else { x }
+    if x & 0x7f80_0000 == 0 {
+        x & 0x8000_0000
+    } else {
+        x
+    }
 }
 fn fin(x: u32) -> f32 {
     f32::from_bits(ftz(x))
@@ -139,7 +150,8 @@ fn h2f(h: u16) -> f32 {
         (0, 0) => s,
         (0, _) => {
             // Denormal: value m * 2^-24.
-            return f32::from_bits(s) + (m as f32) * 2f32.powi(-24) * if s != 0 { -1.0 } else { 1.0 }
+            return f32::from_bits(s)
+                + (m as f32) * 2f32.powi(-24) * if s != 0 { -1.0 } else { 1.0 }
                 - f32::from_bits(s);
         }
         (31, 0) => s | 0x7f80_0000,
@@ -162,7 +174,11 @@ fn f2h(x: f32, rtz: bool) -> u16 {
         return s | 0x7c00;
     }
     // Scale to an integer number of f16 ulps at the value's exponent.
-    let e = if a == 0.0 { -24 } else { (a.log2().floor() as i32).max(-14) };
+    let e = if a == 0.0 {
+        -24
+    } else {
+        (a.log2().floor() as i32).max(-14)
+    };
     let ulp = 2f64.powi(e - 10);
     let q = a as f64 / ulp;
     let mut n = if rtz {
@@ -196,7 +212,31 @@ fn f2h(x: f32, rtz: bool) -> u16 {
 /// and its reference on the lane inputs v1..v8 (`None` = not specified).
 struct Op {
     asm: &'static str,
-    f: fn(&[u32; 8]) -> Option<u32>,
+    f: OpRef,
+    /// Inputs for which the GPU may differ from the ISA (driver-defined
+    /// behaviour, see `FTZ_DRIVER`).
+    known: fn(&[u32; 8]) -> bool,
+}
+
+/// Zero or denormal (flushes to a zero under FLOAT_MODE 0xc0).
+fn zd(x: u32) -> bool {
+    x & 0x7f80_0000 == 0
+}
+/// Denormal.
+fn dn(x: u32) -> bool {
+    zd(x) && x & 0x7fff_ffff != 0
+}
+/// `DenormFlushToZero` is applied by the driver only to arithmetic: floor,
+/// ceil, trunc, rndne, fract, min/max/med3, float->int conversions and ldexp
+/// see a denormal input unflushed on the GPU (RDNA2 flushes it). Known
+/// divergence, inputs v1.
+fn ftz_driver1(v: &[u32; 8]) -> bool {
+    dn(v[0])
+}
+/// Min/max family: an unflushed denormal input, or two zero-class inputs
+/// (the order of -0 and +0 is not specified), inputs v1..v3.
+fn ftz_driver_minmax(v: &[u32; 8]) -> bool {
+    v[..3].iter().any(|&x| dn(x)) || v[..3].iter().filter(|&&x| zd(x)).count() >= 2
 }
 
 /// Up to eight ops, one output VGPR each (v10..v17).
@@ -209,7 +249,8 @@ fn valu(name: &str, ops: Vec<Op>, pool: &'static [u32], check: Check, ftz32: boo
                 body.push_str(&op.asm.replace("{d}", &format!("v{}", 10 + k)));
                 body.push('\n');
             }
-            let fs: Vec<fn(&[u32; 8]) -> Option<u32>> = chunk.iter().map(|o| o.f).collect();
+            let fs: Vec<OpRef> = chunk.iter().map(|o| o.f).collect();
+            let ks: Vec<fn(&[u32; 8]) -> bool> = chunk.iter().map(|o| o.known).collect();
             Case {
                 name: leak(format!("{name} #{g}")),
                 body: leak(body),
@@ -227,6 +268,7 @@ fn valu(name: &str, ops: Vec<Op>, pool: &'static [u32], check: Check, ftz32: boo
                         })
                         .collect()
                 })),
+                gpu_known: Some(Rc::new(move |v, k| ks.get(k).is_some_and(|f| f(v)))),
                 ..Default::default()
             }
         })
@@ -241,7 +283,7 @@ fn valu(name: &str, ops: Vec<Op>, pool: &'static [u32], check: Check, ftz32: boo
 struct SOp {
     asm: &'static str,
     /// (inputs v1..v8, SCC in) -> (s32, s33, SCC out).
-    f: fn(&[u32; 8], bool) -> (Option<u32>, Option<u32>, Option<bool>),
+    f: SOpRef,
 }
 
 const S32_INIT: u32 = 0x5a5a_5a5a;
@@ -328,6 +370,14 @@ macro_rules! op {
         Op {
             asm: $asm,
             f: |$v| $body,
+            known: |_| false,
+        }
+    };
+    ($asm:expr, known $k:expr, |$v:ident| $body:expr) => {
+        Op {
+            asm: $asm,
+            f: |$v| $body,
+            known: $k,
         }
     };
 }
@@ -459,11 +509,19 @@ fn salu_cases() -> Vec<Case> {
                 let s = ((v[0] as u64) << 1) + v[1] as u64;
                 // SCC from the 64-bit sum; only checked when no bits are
                 // shifted out (the shifted-out bits' role is not specified).
-                (Some(s as u32), None, (v[0] >> 31 == 0).then_some(s >> 32 != 0))
+                (
+                    Some(s as u32),
+                    None,
+                    (v[0] >> 31 == 0).then_some(s >> 32 != 0),
+                )
             }),
             sop!("  s_lshl4_add_u32 s32, s30, s31", |v, _c| {
                 let s = ((v[0] as u64) << 4) + v[1] as u64;
-                (Some(s as u32), None, (v[0] >> 28 == 0).then_some(s >> 32 != 0))
+                (
+                    Some(s as u32),
+                    None,
+                    (v[0] >> 28 == 0).then_some(s >> 32 != 0),
+                )
             }),
         ],
         INT,
@@ -541,18 +599,15 @@ fn salu_cases() -> Vec<Case> {
                 v[0] >> 16 | v[1] & 0xffff_0000,
                 c
             )),
-            sop!("  s_mov_b32 s32, s31\n  s_bitset1_b32 s32, s30", |v, c| r32k(
-                v[1] | 1 << (v[0] & 31),
-                c
-            )),
-            sop!("  s_mov_b32 s32, s31\n  s_bitset0_b32 s32, s30", |v, c| r32k(
-                v[1] & !(1 << (v[0] & 31)),
-                c
-            )),
-            sop!("  s_mov_b32 s32, s31\n  s_cmovk_i32 s32, 0x8001", |v, c| r32k(
-                if c { 0xffff_8001 } else { v[1] },
-                c
-            )),
+            sop!("  s_mov_b32 s32, s31\n  s_bitset1_b32 s32, s30", |v, c| {
+                r32k(v[1] | 1 << (v[0] & 31), c)
+            }),
+            sop!("  s_mov_b32 s32, s31\n  s_bitset0_b32 s32, s30", |v, c| {
+                r32k(v[1] & !(1 << (v[0] & 31)), c)
+            }),
+            sop!("  s_mov_b32 s32, s31\n  s_cmovk_i32 s32, 0x8001", |v, c| {
+                r32k(if c { 0xffff_8001 } else { v[1] }, c)
+            }),
         ],
         INT,
         false,
@@ -583,44 +638,29 @@ fn salu_cases() -> Vec<Case> {
             }),
             sop!("  s_wqm_b32 s32, s30", |v, _c| {
                 let r = (0..8).fold(0u32, |r, q| {
-                    r | if v[0] >> (4 * q) & 0xf != 0 { 0xf << (4 * q) } else { 0 }
+                    r | if v[0] >> (4 * q) & 0xf != 0 {
+                        0xf << (4 * q)
+                    } else {
+                        0
+                    }
                 });
                 r32(r, r != 0)
             }),
             sop!("  s_movk_i32 s32, 0x8000", |_v, c| r32k(0xffff_8000, c)),
-            sop!("  s_mov_b32 s32, s30\n  s_addk_i32 s32, 0x8000", |v, _c| r32(
-                v[0].wrapping_add(0xffff_8000),
-                sovf_add(v[0], 0xffff_8000)
-            )),
-            sop!("  s_mov_b32 s32, s30\n  s_addk_i32 s32, 0x7fff", |v, _c| r32(
-                v[0].wrapping_add(0x7fff),
-                sovf_add(v[0], 0x7fff)
-            )),
-            sop!("  s_mov_b32 s32, s30\n  s_mulk_i32 s32, 0xfffd", |v, c| r32k(
-                v[0].wrapping_mul(0xffff_fffd),
-                c
-            )),
+            sop!("  s_mov_b32 s32, s30\n  s_addk_i32 s32, 0x8000", |v, _c| {
+                r32(v[0].wrapping_add(0xffff_8000), sovf_add(v[0], 0xffff_8000))
+            }),
+            sop!("  s_mov_b32 s32, s30\n  s_addk_i32 s32, 0x7fff", |v, _c| {
+                r32(v[0].wrapping_add(0x7fff), sovf_add(v[0], 0x7fff))
+            }),
+            sop!("  s_mov_b32 s32, s30\n  s_mulk_i32 s32, 0xfffd", |v, c| {
+                r32k(v[0].wrapping_mul(0xffff_fffd), c)
+            }),
         ],
         INT,
         false,
     ));
     // SOPC / SOPK compares: SCC only.
-    let cmp = |cc: &str, a: u32, b: u32, signed: bool| -> bool {
-        let (sa, sb) = (a as i32, b as i32);
-        match (cc, signed) {
-            ("eq", _) => a == b,
-            ("lg", _) => a != b,
-            ("gt", true) => sa > sb,
-            ("ge", true) => sa >= sb,
-            ("lt", true) => sa < sb,
-            ("le", true) => sa <= sb,
-            ("gt", false) => a > b,
-            ("ge", false) => a >= b,
-            ("lt", false) => a < b,
-            _ => a <= b,
-        }
-    };
-    let _ = cmp;
     v.extend(salu(
         "SOPC compares",
         vec![
@@ -646,9 +686,13 @@ fn salu_cases() -> Vec<Case> {
             )),
             // SOPK: the u32 forms zero-extend SIMM16, the i32 forms sign-extend.
             sop!("  s_cmpk_eq_u32 s30, 0x8000", |v, _c| rscc(v[0] == 0x8000)),
-            sop!("  s_cmpk_eq_i32 s30, 0x8000", |v, _c| rscc(v[0] == 0xffff_8000)),
+            sop!("  s_cmpk_eq_i32 s30, 0x8000", |v, _c| rscc(
+                v[0] == 0xffff_8000
+            )),
             sop!("  s_cmpk_lt_u32 s30, 0xffff", |v, _c| rscc(v[0] < 0xffff)),
-            sop!("  s_cmpk_lt_i32 s30, 0xffff", |v, _c| rscc((v[0] as i32) < -1)),
+            sop!("  s_cmpk_lt_i32 s30, 0xffff", |v, _c| rscc(
+                (v[0] as i32) < -1
+            )),
             sop!("  s_cmpk_gt_i32 s30, 0x7fff", |v, _c| rscc(
                 (v[0] as i32) > 0x7fff
             )),
@@ -721,6 +765,17 @@ fn salu_cases() -> Vec<Case> {
                 Some(S33_INIT),
                 Some(a64(v) != b64(v))
             )),
+            // The title's form (wave64 "lane mask empty" tests).
+            sop!("  s_cmp_eq_u64 s[30:31], 0", |v, _c| (
+                Some(S32_INIT),
+                Some(S33_INIT),
+                Some(a64(v) == 0)
+            )),
+            sop!("  s_cmp_lg_u64 s[30:31], 0", |v, _c| (
+                Some(S32_INIT),
+                Some(S33_INIT),
+                Some(a64(v) != 0)
+            )),
             sop!("  s_bcnt1_i32_b64 s32, s[30:31]", |v, _c| (
                 Some(a64(v).count_ones()),
                 Some(S33_INIT),
@@ -747,7 +802,11 @@ fn salu_cases() -> Vec<Case> {
             sop!("  s_wqm_b64 s[32:33], s[30:31]", |v, _c| {
                 let x = a64(v);
                 let r = (0..16).fold(0u64, |r, q| {
-                    r | if x >> (4 * q) & 0xf != 0 { 0xf << (4 * q) } else { 0 }
+                    r | if x >> (4 * q) & 0xf != 0 {
+                        0xf << (4 * q)
+                    } else {
+                        0
+                    }
                 });
                 r64(r, Some(r != 0))
             }),
@@ -798,7 +857,9 @@ fn valu_int_cases() -> Vec<Case> {
     v.extend(valu(
         "VALU int multiply",
         vec![
-            op!("  v_mul_lo_u32 {d}, v1, v2", |v| Some(v[0].wrapping_mul(v[1]))),
+            op!("  v_mul_lo_u32 {d}, v1, v2", |v| Some(
+                v[0].wrapping_mul(v[1])
+            )),
             op!("  v_mul_hi_u32 {d}, v1, v2", |v| Some(
                 ((v[0] as u64 * v[1] as u64) >> 32) as u32
             )),
@@ -829,18 +890,22 @@ fn valu_int_cases() -> Vec<Case> {
                     .wrapping_add(v[2])
             )),
             op!("  v_mad_u32_u16 {d}, v1, v2, v3", |v| Some(
-                (v[0] & 0xffff).wrapping_mul(v[1] & 0xffff).wrapping_add(v[2])
-            )),
-            op!("  v_mad_i32_i16 {d}, v1, v2, v3 op_sel:[1,0,0,0]", |v| Some(
-                ((v[0] >> 16) as u16 as i16 as i32)
-                    .wrapping_mul(v[1] as u16 as i16 as i32)
-                    .wrapping_add(v[2] as i32) as u32
-            )),
-            op!("  v_mad_u32_u16 {d}, v1, v2, v3 op_sel:[0,1,0,0]", |v| Some(
                 (v[0] & 0xffff)
-                    .wrapping_mul(v[1] >> 16)
+                    .wrapping_mul(v[1] & 0xffff)
                     .wrapping_add(v[2])
             )),
+            op!(
+                "  v_mad_i32_i16 {d}, v1, v2, v3 op_sel:[1,0,0,0]",
+                |v| Some(
+                    ((v[0] >> 16) as u16 as i16 as i32)
+                        .wrapping_mul(v[1] as u16 as i16 as i32)
+                        .wrapping_add(v[2] as i32) as u32
+                )
+            ),
+            op!(
+                "  v_mad_u32_u16 {d}, v1, v2, v3 op_sel:[0,1,0,0]",
+                |v| Some((v[0] & 0xffff).wrapping_mul(v[1] >> 16).wrapping_add(v[2]))
+            ),
         ],
         INT,
         Check::Exact,
@@ -856,25 +921,36 @@ fn valu_int_cases() -> Vec<Case> {
                 ((v[1] as i32) >> (v[0] & 31)) as u32
             )),
             // 64-bit: amount in S0[5:0].
-            op!("  v_lshlrev_b64 v[20:21], v1, v[2:3]\n  v_mov_b32 {d}, v21", |v| {
-                let x = v[1] as u64 | (v[2] as u64) << 32;
-                Some(((x << (v[0] & 63)) >> 32) as u32)
-            }),
-            op!("  v_lshrrev_b64 v[20:21], v1, v[2:3]\n  v_mov_b32 {d}, v20", |v| {
-                let x = v[1] as u64 | (v[2] as u64) << 32;
-                Some((x >> (v[0] & 63)) as u32)
-            }),
-            op!("  v_ashrrev_i64 v[20:21], v1, v[2:3]\n  v_mov_b32 {d}, v21", |v| {
-                let x = v[1] as u64 | (v[2] as u64) << 32;
-                Some((((x as i64) >> (v[0] & 63)) >> 32) as u32)
-            }),
+            op!(
+                "  v_lshlrev_b64 v[20:21], v1, v[2:3]\n  v_mov_b32 {d}, v21",
+                |v| {
+                    let x = v[1] as u64 | (v[2] as u64) << 32;
+                    Some(((x << (v[0] & 63)) >> 32) as u32)
+                }
+            ),
+            op!(
+                "  v_lshrrev_b64 v[20:21], v1, v[2:3]\n  v_mov_b32 {d}, v20",
+                |v| {
+                    let x = v[1] as u64 | (v[2] as u64) << 32;
+                    Some((x >> (v[0] & 63)) as u32)
+                }
+            ),
+            op!(
+                "  v_ashrrev_i64 v[20:21], v1, v[2:3]\n  v_mov_b32 {d}, v21",
+                |v| {
+                    let x = v[1] as u64 | (v[2] as u64) << 32;
+                    Some((((x as i64) >> (v[0] & 63)) >> 32) as u32)
+                }
+            ),
             // 16-bit: amount in S0[3:0]; the low half is specified.
-            op!("  v_lshlrev_b16 v20, v1, v2\n  v_and_b32 {d}, 0xffff, v20", |v| Some(
-                (v[1] << (v[0] & 15)) & 0xffff
-            )),
-            op!("  v_ashrrev_i16 v20, v1, v2\n  v_and_b32 {d}, 0xffff, v20", |v| Some(
-                ((v[1] as u16 as i16 >> (v[0] & 15)) as u16) as u32
-            )),
+            op!(
+                "  v_lshlrev_b16 v20, v1, v2\n  v_and_b32 {d}, 0xffff, v20",
+                |v| Some((v[1] << (v[0] & 15)) & 0xffff)
+            ),
+            op!(
+                "  v_ashrrev_i16 v20, v1, v2\n  v_and_b32 {d}, 0xffff, v20",
+                |v| Some(((v[1] as u16 as i16 >> (v[0] & 15)) as u16) as u32)
+            ),
             op!("  v_lshl_add_u32 {d}, v1, v2, v3", |v| Some(
                 (v[0] << (v[1] & 31)).wrapping_add(v[2])
             )),
@@ -884,9 +960,10 @@ fn valu_int_cases() -> Vec<Case> {
             op!("  v_lshl_or_b32 {d}, v1, v2, v3", |v| Some(
                 (v[0] << (v[1] & 31)) | v[2]
             )),
-            op!("  v_lshrrev_b16 v20, v1, v2\n  v_and_b32 {d}, 0xffff, v20", |v| Some(
-                (v[1] & 0xffff) >> (v[0] & 15)
-            )),
+            op!(
+                "  v_lshrrev_b16 v20, v1, v2\n  v_and_b32 {d}, 0xffff, v20",
+                |v| Some((v[1] & 0xffff) >> (v[0] & 15))
+            ),
         ],
         INT,
         Check::Exact,
@@ -956,7 +1033,9 @@ fn valu_int_cases() -> Vec<Case> {
             op!("  v_xad_u32 {d}, v1, v2, v3", |v| Some(
                 (v[0] ^ v[1]).wrapping_add(v[2])
             )),
-            op!("  v_and_or_b32 {d}, v1, v2, v3", |v| Some((v[0] & v[1]) | v[2])),
+            op!("  v_and_or_b32 {d}, v1, v2, v3", |v| Some(
+                (v[0] & v[1]) | v[2]
+            )),
             op!("  v_xor3_b32 {d}, v1, v2, v3", |v| Some(v[0] ^ v[1] ^ v[2])),
             op!("  v_add3_u32 {d}, v1, v2, v3", |v| Some(
                 v[0].wrapping_add(v[1]).wrapping_add(v[2])
@@ -972,7 +1051,9 @@ fn valu_int_cases() -> Vec<Case> {
             op!("  v_min3_i32 {d}, v1, v2, v3", |v| Some(
                 (v[0] as i32).min(v[1] as i32).min(v[2] as i32) as u32
             )),
-            op!("  v_max3_u32 {d}, v1, v2, v3", |v| Some(v[0].max(v[1]).max(v[2]))),
+            op!("  v_max3_u32 {d}, v1, v2, v3", |v| Some(
+                v[0].max(v[1]).max(v[2])
+            )),
             op!("  v_med3_i32 {d}, v1, v2, v3", |v| {
                 let mut x = [v[0] as i32, v[1] as i32, v[2] as i32];
                 x.sort();
@@ -998,7 +1079,9 @@ fn valu_int_cases() -> Vec<Case> {
                 (v[0] as i32).min(v[1] as i32) as u32
             )),
             op!("  v_max_u32 {d}, v1, v2", |v| Some(v[0].max(v[1]))),
-            op!("  v_min3_u32 {d}, v1, v2, v3", |v| Some(v[0].min(v[1]).min(v[2]))),
+            op!("  v_min3_u32 {d}, v1, v2, v3", |v| Some(
+                v[0].min(v[1]).min(v[2])
+            )),
             op!("  v_max3_i32 {d}, v1, v2, v3", |v| Some(
                 (v[0] as i32).max(v[1] as i32).max(v[2] as i32) as u32
             )),
@@ -1012,30 +1095,46 @@ fn valu_int_cases() -> Vec<Case> {
     v.extend(valu(
         "VOPC int compares",
         vec![
-            op!("  v_cmp_lt_i32 VCC, v1, v2\n  v_cndmask_b32_e64 {d}, 0, 1, VCC", |v| Some(
-                ((v[0] as i32) < v[1] as i32) as u32
-            )),
-            op!("  v_cmp_ge_u32_e64 SM40, v1, v2\n  v_cndmask_b32_e64 {d}, 0, 1, SM40", |v| {
-                Some((v[0] >= v[1]) as u32)
-            }),
-            op!("  v_cmp_ne_i32 VCC, v1, v2\n  v_cndmask_b32_e64 {d}, 0, 1, VCC", |v| Some(
-                (v[0] != v[1]) as u32
-            )),
-            op!("  v_cmp_t_u32 VCC, v1, v2\n  v_cndmask_b32_e64 {d}, 0, 1, VCC", |_v| Some(1)),
-            op!("  v_cmp_f_i32 VCC, v1, v2\n  v_cndmask_b32_e64 {d}, 0, 1, VCC", |_v| Some(0)),
-            op!("  v_cmp_lt_i64 VCC, v[1:2], v[3:4]\n  v_cndmask_b32_e64 {d}, 0, 1, VCC", |v| {
-                let a = (v[0] as u64 | (v[1] as u64) << 32) as i64;
-                let b = (v[2] as u64 | (v[3] as u64) << 32) as i64;
-                Some((a < b) as u32)
-            }),
-            op!("  v_cmp_gt_u64 VCC, v[1:2], v[3:4]\n  v_cndmask_b32_e64 {d}, 0, 1, VCC", |v| {
-                let a = v[0] as u64 | (v[1] as u64) << 32;
-                let b = v[2] as u64 | (v[3] as u64) << 32;
-                Some((a > b) as u32)
-            }),
-            op!("  v_cmp_lt_i16 VCC, v1, v2\n  v_cndmask_b32_e64 {d}, 0, 1, VCC", |v| Some(
-                ((v[0] as u16 as i16) < v[1] as u16 as i16) as u32
-            )),
+            op!(
+                "  v_cmp_lt_i32 VCC, v1, v2\n  v_cndmask_b32_e64 {d}, 0, 1, VCC",
+                |v| Some(((v[0] as i32) < v[1] as i32) as u32)
+            ),
+            op!(
+                "  v_cmp_ge_u32_e64 SM40, v1, v2\n  v_cndmask_b32_e64 {d}, 0, 1, SM40",
+                |v| { Some((v[0] >= v[1]) as u32) }
+            ),
+            op!(
+                "  v_cmp_ne_i32 VCC, v1, v2\n  v_cndmask_b32_e64 {d}, 0, 1, VCC",
+                |v| Some((v[0] != v[1]) as u32)
+            ),
+            op!(
+                "  v_cmp_t_u32 VCC, v1, v2\n  v_cndmask_b32_e64 {d}, 0, 1, VCC",
+                |_v| Some(1)
+            ),
+            op!(
+                "  v_cmp_f_i32 VCC, v1, v2\n  v_cndmask_b32_e64 {d}, 0, 1, VCC",
+                |_v| Some(0)
+            ),
+            op!(
+                "  v_cmp_lt_i64 VCC, v[1:2], v[3:4]\n  v_cndmask_b32_e64 {d}, 0, 1, VCC",
+                |v| {
+                    let a = (v[0] as u64 | (v[1] as u64) << 32) as i64;
+                    let b = (v[2] as u64 | (v[3] as u64) << 32) as i64;
+                    Some((a < b) as u32)
+                }
+            ),
+            op!(
+                "  v_cmp_gt_u64 VCC, v[1:2], v[3:4]\n  v_cndmask_b32_e64 {d}, 0, 1, VCC",
+                |v| {
+                    let a = v[0] as u64 | (v[1] as u64) << 32;
+                    let b = v[2] as u64 | (v[3] as u64) << 32;
+                    Some((a > b) as u32)
+                }
+            ),
+            op!(
+                "  v_cmp_lt_i16 VCC, v1, v2\n  v_cndmask_b32_e64 {d}, 0, 1, VCC",
+                |v| Some(((v[0] as u16 as i16) < v[1] as u16 as i16) as u32)
+            ),
         ],
         INT,
         Check::Exact,
@@ -1075,9 +1174,30 @@ fn fmax_nonieee(a: f32, b: f32) -> Option<f32> {
         b
     })
 }
-/// Output clamp with DX10_CLAMP (title RSRC1): NaN -> 0, then [0, 1].
+/// The sin/cos input after the test's [-255, 255] clamp (NaN -> 255).
+fn trig_in(x: u32) -> f32 {
+    let a = fin(x);
+    if a.is_nan() {
+        255.0
+    } else {
+        a.clamp(-255.0, 255.0)
+    }
+}
+
+/// Output modifier on an unflushed result; `None` when the result before
+/// the modifier is a denormal.
+fn omod(r: f32, m: f32) -> Option<u32> {
+    (!r.is_subnormal()).then(|| fout(r * m))
+}
+
+/// Output clamp with DX10_CLAMP (title RSRC1): NaN -> 0, then [0, 1];
+/// -0 -> +0 (D3D saturate).
 fn clamp01(x: f32) -> f32 {
-    if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }
+    if x.is_nan() {
+        0.0
+    } else {
+        x.clamp(0.0, 1.0) + 0.0
+    }
 }
 
 fn f32_exact() -> Check {
@@ -1093,7 +1213,10 @@ fn valu_float_cases() -> Vec<Case> {
             op!("  v_sub_f32 {d}, v1, v2", |v| ff(|a, b, _| a - b, v)),
             op!("  v_subrev_f32 {d}, v1, v2", |v| ff(|a, b, _| b - a, v)),
             op!("  v_mul_f32 {d}, v1, v2", |v| ff(|a, b, _| a * b, v)),
-            op!("  v_fma_f32 {d}, v1, v2, v3", |v| ff(|a, b, c| a.mul_add(b, c), v)),
+            op!("  v_fma_f32 {d}, v1, v2, v3", |v| ff(
+                |a, b, c| a.mul_add(b, c),
+                v
+            )),
             op!("  v_mov_b32 {d}, v3\n  v_fmac_f32 {d}, v1, v2", |v| ff(
                 |a, b, c| a.mul_add(b, c),
                 v
@@ -1116,9 +1239,17 @@ fn valu_float_cases() -> Vec<Case> {
                     Some(fout(a * b))
                 }
             }),
-            op!("  v_min_f32 {d}, v1, v2", |v| fmin_nonieee(fin(v[0]), fin(v[1])).map(fout)),
-            op!("  v_max_f32 {d}, v1, v2", |v| fmax_nonieee(fin(v[0]), fin(v[1])).map(fout)),
-            op!("  v_ldexp_f32 {d}, v1, v2", |v| {
+            op!("  v_min_f32 {d}, v1, v2", known ftz_driver_minmax, |v| fmin_nonieee(
+                fin(v[0]),
+                fin(v[1])
+            )
+            .map(fout)),
+            op!("  v_max_f32 {d}, v1, v2", known ftz_driver_minmax, |v| fmax_nonieee(
+                fin(v[0]),
+                fin(v[1])
+            )
+            .map(fout)),
+            op!("  v_ldexp_f32 {d}, v1, v2", known ftz_driver1, |v| {
                 let (a, e) = (fin(v[0]), v[1] as i32);
                 if a.is_nan() || a.is_infinite() || a == 0.0 {
                     return Some(fout(a));
@@ -1126,16 +1257,16 @@ fn valu_float_cases() -> Vec<Case> {
                 let r = a as f64 * 2f64.powi(e.clamp(-400, 400));
                 Some(fout(r as f32))
             }),
-            op!("  v_min3_f32 {d}, v1, v2, v3", |v| {
+            op!("  v_min3_f32 {d}, v1, v2, v3", known ftz_driver_minmax, |v| {
                 let r = fmin_nonieee(fin(v[0]), fin(v[1]))?;
                 fmin_nonieee(r, fin(v[2])).map(fout)
             }),
-            op!("  v_max3_f32 {d}, v1, v2, v3", |v| {
+            op!("  v_max3_f32 {d}, v1, v2, v3", known ftz_driver_minmax, |v| {
                 let r = fmax_nonieee(fin(v[0]), fin(v[1]))?;
                 fmax_nonieee(r, fin(v[2])).map(fout)
             }),
             // V_MED3_F32 with a NaN operand is not specified here.
-            op!("  v_med3_f32 {d}, v1, v2, v3", |v| {
+            op!("  v_med3_f32 {d}, v1, v2, v3", known ftz_driver_minmax, |v| {
                 let x = [fin(v[0]), fin(v[1]), fin(v[2])];
                 if x.iter().any(|f| f.is_nan()) || x.iter().filter(|f| **f == 0.0).count() > 1 {
                     return None;
@@ -1152,21 +1283,40 @@ fn valu_float_cases() -> Vec<Case> {
     v.extend(valu(
         "VALU f32 modifiers (abs/neg/clamp/omod)",
         vec![
-            op!("  v_add_f32_e64 {d}, -v1, |v2|", |v| ff(|a, b, _| -a + b.abs(), v)),
-            op!("  v_mul_f32_e64 {d}, -|v1|, v2", |v| ff(|a, b, _| -a.abs() * b, v)),
-            op!("  v_add_f32_e64 {d}, v1, v2 clamp", |v| Some(fout(clamp01(
-                fin(v[0]) + fin(v[1])
-            )))),
-            op!("  v_mul_f32_e64 {d}, v1, v2 mul:2", |v| ff(|a, b, _| (a * b) * 2.0, v)),
-            op!("  v_add_f32_e64 {d}, v1, v2 div:2", |v| ff(|a, b, _| (a + b) * 0.5, v)),
-            op!("  v_add_f32_e64 {d}, v1, v2 clamp mul:4", |v| Some(fout(clamp01(
-                fin(fout((fin(v[0]) + fin(v[1])) * 4.0))
-            )))),
-            op!("  v_fma_f32 {d}, v1, -v2, |v3| clamp", |v| Some(fout(clamp01(
-                fin(v[0]).mul_add(-fin(v[1]), fin(v[2]).abs())
-            )))),
-            op!("  v_max_f32_e64 {d}, v1, v2 clamp", |v| fmax_nonieee(fin(v[0]), fin(v[1]))
-                .map(|r| fout(clamp01(r)))),
+            op!("  v_add_f32_e64 {d}, -v1, |v2|", |v| ff(
+                |a, b, _| -a + b.abs(),
+                v
+            )),
+            op!("  v_mul_f32_e64 {d}, -|v1|, v2", |v| ff(
+                |a, b, _| -a.abs() * b,
+                v
+            )),
+            op!("  v_add_f32_e64 {d}, v1, v2 clamp", |v| Some(fout(
+                clamp01(fin(v[0]) + fin(v[1]))
+            ))),
+            // Whether omod sees a denormal intermediate before or after the
+            // flush is not specified: such lanes are not checked.
+            op!("  v_mul_f32_e64 {d}, v1, v2 mul:2", |v| omod(
+                fin(v[0]) * fin(v[1]),
+                2.0
+            )),
+            op!("  v_add_f32_e64 {d}, v1, v2 div:2", |v| omod(
+                fin(v[0]) + fin(v[1]),
+                0.5
+            )),
+            op!("  v_add_f32_e64 {d}, v1, v2 clamp mul:4", |v| omod(
+                fin(v[0]) + fin(v[1]),
+                4.0
+            )
+            .map(|r| fout(clamp01(f32::from_bits(r))))),
+            op!("  v_fma_f32 {d}, v1, -v2, |v3| clamp", |v| Some(fout(
+                clamp01(fin(v[0]).mul_add(-fin(v[1]), fin(v[2]).abs()))
+            ))),
+            op!("  v_max_f32_e64 {d}, v1, v2 clamp", known ftz_driver_minmax, |v| fmax_nonieee(
+                fin(v[0]),
+                fin(v[1])
+            )
+            .map(|r| fout(clamp01(r)))),
             // abs/neg on a NaN/denormal input: the modifier is a sign-bit
             // operation; a plain move is a bit copy.
             op!("  v_mov_b32 {d}, v1", |v| Some(v[0])),
@@ -1182,22 +1332,30 @@ fn valu_float_cases() -> Vec<Case> {
     v.extend(valu(
         "VALU f32 rounding and unary",
         vec![
-            op!("  v_floor_f32 {d}, v1", |v| ff(|a, _, _| a.floor(), v)),
-            op!("  v_ceil_f32 {d}, v1", |v| ff(|a, _, _| a.ceil(), v)),
-            op!("  v_trunc_f32 {d}, v1", |v| ff(|a, _, _| a.trunc(), v)),
-            op!("  v_rndne_f32 {d}, v1", |v| ff(|a, _, _| a.round_ties_even(), v)),
-            // V_FRACT_F32: S0 - floor(S0), at most 0x3f7fffff; +-Inf -> NaN.
-            // The sign of a zero result is not specified.
-            op!("  v_fract_f32 {d}, v1", |v| {
+            op!("  v_floor_f32 {d}, v1", known ftz_driver1, |v| ff(|a, _, _| a.floor(), v)),
+            op!("  v_ceil_f32 {d}, v1", known ftz_driver1, |v| ff(|a, _, _| a.ceil(), v)),
+            op!("  v_trunc_f32 {d}, v1", known ftz_driver1, |v| ff(|a, _, _| a.trunc(), v)),
+            op!("  v_rndne_f32 {d}, v1", known ftz_driver1, |v| ff(
+                |a, _, _| a.round_ties_even(),
+                v
+            )),
+            // V_FRACT_F32: S0 - floor(S0); +-Inf -> NaN. Not specified: the
+            // sign of a zero result, and a tiny negative input whose result
+            // rounds to 1.0 (hardware may return 0x3f7fffff).
+            op!("  v_fract_f32 {d}, v1", known ftz_driver1, |v| {
                 let a = fin(v[0]);
                 if a.is_infinite() || a.is_nan() {
                     return Some(QNAN);
                 }
-                let r = (a - a.floor()).min(f32::from_bits(0x3f7f_ffff));
-                (r != 0.0).then(|| fout(r))
+                let r = a - a.floor();
+                (r != 0.0 && r < 1.0).then(|| fout(r))
             }),
-            op!("  v_cvt_f32_ubyte0 {d}, v2", |v| Some(((v[1] & 0xff) as f32).to_bits())),
-            op!("  v_cvt_f32_ubyte3 {d}, v2", |v| Some(((v[1] >> 24) as f32).to_bits())),
+            op!("  v_cvt_f32_ubyte0 {d}, v2", |v| Some(
+                ((v[1] & 0xff) as f32).to_bits()
+            )),
+            op!("  v_cvt_f32_ubyte3 {d}, v2", |v| Some(
+                ((v[1] >> 24) as f32).to_bits()
+            )),
             op!("  v_cvt_f32_ubyte1 {d}, v2", |v| Some(
                 ((v[1] >> 8 & 0xff) as f32).to_bits()
             )),
@@ -1218,14 +1376,15 @@ fn valu_float_cases() -> Vec<Case> {
             }),
             op!("  v_log_f32 {d}, v1", |v| ff(|a, _, _| a.log2(), v)),
             // Revolutions: sin(2 pi x), valid for |x| < 256.
-            op!("  v_sin_f32 {d}, v1", |v| {
-                let a = fin(v[0]);
-                (a.abs() < 256.0).then(|| fout((a as f64 * std::f64::consts::TAU).sin() as f32))
-            }),
-            op!("  v_cos_f32 {d}, v1", |v| {
-                let a = fin(v[0]);
-                (a.abs() < 256.0).then(|| fout((a as f64 * std::f64::consts::TAU).cos() as f32))
-            }),
+            // Inputs kept inside +-255 (min/max: NaN gives the bound).
+            op!(
+                "  v_min_f32 v20, 0x437f0000, v1\n  v_max_f32 v20, 0xc37f0000, v20\n  v_sin_f32 {d}, v20",
+                |v| Some(fout((trig_in(v[0]) as f64 * std::f64::consts::TAU).sin() as f32))
+            ),
+            op!(
+                "  v_min_f32 v20, 0x437f0000, v1\n  v_max_f32 v20, 0xc37f0000, v20\n  v_cos_f32 {d}, v20",
+                |v| Some(fout((trig_in(v[0]) as f64 * std::f64::consts::TAU).cos() as f32))
+            ),
             op!("  v_rcp_iflag_f32 {d}, v1", |v| ff(|a, _, _| 1.0 / a, v)),
         ],
         F32,
@@ -1239,7 +1398,7 @@ fn valu_float_cases() -> Vec<Case> {
         "VALU f32 conversions",
         vec![
             // Float -> int: truncate, saturate, NaN -> 0.
-            op!("  v_cvt_i32_f32 {d}, v1", |v| {
+            op!("  v_cvt_i32_f32 {d}, v1", known ftz_driver1, |v| {
                 let a = fin(v[0]);
                 Some(if a.is_nan() {
                     0
@@ -1247,7 +1406,7 @@ fn valu_float_cases() -> Vec<Case> {
                     a.trunc().clamp(i32::MIN as f32, i32::MAX as f32) as i32 as u32
                 })
             }),
-            op!("  v_cvt_u32_f32 {d}, v1", |v| {
+            op!("  v_cvt_u32_f32 {d}, v1", known ftz_driver1, |v| {
                 let a = fin(v[0]);
                 Some(if a.is_nan() {
                     0
@@ -1255,15 +1414,17 @@ fn valu_float_cases() -> Vec<Case> {
                     a.trunc().clamp(0.0, u32::MAX as f32) as u32
                 })
             }),
-            op!("  v_cvt_rpi_i32_f32 {d}, v1", |v| {
+            op!("  v_cvt_rpi_i32_f32 {d}, v1", known ftz_driver1, |v| {
                 let a = fin(v[0]);
                 Some(if a.is_nan() {
                     0
                 } else {
-                    (a as f64 + 0.5).floor().clamp(i32::MIN as f64, i32::MAX as f64) as i32 as u32
+                    (a as f64 + 0.5)
+                        .floor()
+                        .clamp(i32::MIN as f64, i32::MAX as f64) as i32 as u32
                 })
             }),
-            op!("  v_cvt_flr_i32_f32 {d}, v1", |v| {
+            op!("  v_cvt_flr_i32_f32 {d}, v1", known ftz_driver1, |v| {
                 let a = fin(v[0]);
                 Some(if a.is_nan() {
                     0
@@ -1271,13 +1432,16 @@ fn valu_float_cases() -> Vec<Case> {
                     a.floor().clamp(i32::MIN as f32, i32::MAX as f32) as i32 as u32
                 })
             }),
-            op!("  v_cvt_f32_i32 {d}, v2", |v| Some((v[1] as i32 as f32).to_bits())),
+            op!("  v_cvt_f32_i32 {d}, v2", |v| Some(
+                (v[1] as i32 as f32).to_bits()
+            )),
             op!("  v_cvt_f32_u32 {d}, v2", |v| Some((v[1] as f32).to_bits())),
             // f32 -> f16 (round to nearest even, f16 denormals kept); the
             // low half is specified.
-            op!("  v_cvt_f16_f32 v20, v1\n  v_and_b32 {d}, 0xffff, v20", |v| Some(
-                f2h(fin(v[0]), false) as u32
-            )),
+            op!(
+                "  v_cvt_f16_f32 v20, v1\n  v_and_b32 {d}, 0xffff, v20",
+                |v| Some(f2h(fin(v[0]), false) as u32)
+            ),
             // Round toward zero; finite overflow saturates to the max finite.
             op!("  v_cvt_pkrtz_f16_f32 {d}, v1, v2", |v| Some(
                 f2h(fin(v[0]), true) as u32 | (f2h(fin(v[1]), true) as u32) << 16
@@ -1297,7 +1461,7 @@ fn valu_float_cases() -> Vec<Case> {
                     if x.is_nan() {
                         return Some(0);
                     }
-                    let y = x.clamp(-1.0, 1.0) as f64 * 32767.0;
+                    let y = x.clamp(-1.0, 1.0) * 32767.0;
                     if (y - y.trunc()).abs() == 0.5 {
                         return None;
                     }
@@ -1310,7 +1474,7 @@ fn valu_float_cases() -> Vec<Case> {
                     if x.is_nan() {
                         return Some(0);
                     }
-                    let y = x.clamp(0.0, 1.0) as f64 * 65535.0;
+                    let y = x.clamp(0.0, 1.0) * 65535.0;
                     if (y - y.trunc()).abs() == 0.5 {
                         return None;
                     }
@@ -1325,27 +1489,6 @@ fn valu_float_cases() -> Vec<Case> {
     ));
     // f32 compares with NaN, signed zeros and denormals (flushed: a
     // denormal compares equal to 0 under FLOAT_MODE flush).
-    let cmpf = |cc: &str, a: f32, b: f32| -> bool {
-        let u = a.is_nan() || b.is_nan();
-        match cc {
-            "lt" => a < b,
-            "eq" => a == b,
-            "le" => a <= b,
-            "gt" => a > b,
-            "lg" => !u && a != b,
-            "ge" => a >= b,
-            "o" => !u,
-            "u" => u,
-            "nge" => !(a >= b),
-            "nlg" => u || a == b,
-            "ngt" => !(a > b),
-            "nle" => !(a <= b),
-            "neq" => !(a == b),
-            "nlt" => !(a < b),
-            _ => unreachable!(),
-        }
-    };
-    let _ = cmpf;
     macro_rules! fcmp {
         ($cc:literal) => {
             op!(
@@ -1429,19 +1572,41 @@ fn valu_float_cases() -> Vec<Case> {
         true,
     ));
     v.extend(valu(
+        "VALU f16 -> f32",
+        vec![
+            // f16 denormals are exact f32 normals; NaNs stay NaN.
+            op!("  v_cvt_f32_f16 {d}, v1", |v| {
+                let x = h2f(v[0] as u16);
+                Some(if x.is_nan() { QNAN } else { x.to_bits() })
+            }),
+            op!(
+                "  v_cvt_f32_f16_sdwa {d}, v1 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_1",
+                |v| {
+                    let x = h2f((v[0] >> 16) as u16);
+                    Some(if x.is_nan() { QNAN } else { x.to_bits() })
+                }
+            ),
+            op!("  v_cvt_f32_f16_e64 {d}, -|v2|", |v| {
+                let x = -h2f(v[1] as u16).abs();
+                Some(if x.is_nan() { QNAN } else { x.to_bits() })
+            }),
+        ],
+        f16_pool(),
+        f32_exact(),
+        true,
+    ));
+    v.extend(valu(
         "VALU f16",
         vec![
             // f16 results in the low half; f16 denormals are kept.
-            op!("  v_add_f16 v20, v1, v2\n  v_and_b32 {d}, 0xffff, v20", |v| Some(f2h(
-                h2f(v[0] as u16) + h2f(v[1] as u16),
-                false
-            )
-                as u32)),
-            op!("  v_mul_f16 v20, v1, v2\n  v_and_b32 {d}, 0xffff, v20", |v| Some(f2h(
-                h2f(v[0] as u16) * h2f(v[1] as u16),
-                false
-            )
-                as u32)),
+            op!(
+                "  v_add_f16 v20, v1, v2\n  v_and_b32 {d}, 0xffff, v20",
+                |v| Some(f2h(h2f(v[0] as u16) + h2f(v[1] as u16), false) as u32)
+            ),
+            op!(
+                "  v_mul_f16 v20, v1, v2\n  v_and_b32 {d}, 0xffff, v20",
+                |v| Some(f2h(h2f(v[0] as u16) * h2f(v[1] as u16), false) as u32)
+            ),
             op!(
                 "  v_fma_f16 v20, v1, v2, v3\n  v_and_b32 {d}, 0xffff, v20",
                 |v| Some(f2h(
@@ -1450,13 +1615,10 @@ fn valu_float_cases() -> Vec<Case> {
                     false
                 ) as u32)
             ),
-            op!("  v_add_f16_e64 v20, v1, v2 clamp\n  v_and_b32 {d}, 0xffff, v20", |v| {
-                Some(f2h(clamp01(h2f(v[0] as u16) + h2f(v[1] as u16)), false) as u32)
-            }),
-            op!("  v_cvt_f32_f16 {d}, v1", |v| {
-                let x = h2f(v[0] as u16);
-                Some(if x.is_nan() { QNAN } else { x.to_bits() })
-            }),
+            op!(
+                "  v_add_f16_e64 v20, v1, v2 clamp\n  v_and_b32 {d}, 0xffff, v20",
+                |v| { Some(f2h(clamp01(h2f(v[0] as u16) + h2f(v[1] as u16)), false) as u32) }
+            ),
             op!("  v_pk_add_f16 {d}, v1, v2", |v| {
                 let h = |k: u32| {
                     f2h(
@@ -1466,19 +1628,22 @@ fn valu_float_cases() -> Vec<Case> {
                 };
                 Some(h(0) | h(1) << 16)
             }),
-            op!("  v_pk_mul_f16 {d}, v1, v2 op_sel:[1,0] op_sel_hi:[0,1]", |v| {
-                let a = [v[0] >> 16, v[0]];
-                let h = |k: usize| {
-                    f2h(
-                        h2f(a[k] as u16) * h2f((v[1] >> (16 * k)) as u16),
-                        false,
-                    ) as u32
-                };
-                Some(h(0) | h(1) << 16)
-            }),
-            op!("  v_max_f16 v20, v1, v2\n  v_and_b32 {d}, 0xffff, v20", |v| {
-                fmax_nonieee(h2f(v[0] as u16), h2f(v[1] as u16)).map(|r| f2h(r, false) as u32)
-            }),
+            op!(
+                "  v_pk_mul_f16 {d}, v1, v2 op_sel:[1,0] op_sel_hi:[0,1]",
+                |v| {
+                    let a = [v[0] >> 16, v[0]];
+                    let h = |k: usize| {
+                        f2h(h2f(a[k] as u16) * h2f((v[1] >> (16 * k)) as u16), false) as u32
+                    };
+                    Some(h(0) | h(1) << 16)
+                }
+            ),
+            op!(
+                "  v_max_f16 v20, v1, v2\n  v_and_b32 {d}, 0xffff, v20",
+                |v| {
+                    fmax_nonieee(h2f(v[0] as u16), h2f(v[1] as u16)).map(|r| f2h(r, false) as u32)
+                }
+            ),
         ],
         f16_pool(),
         Check::F16(0),
@@ -1492,7 +1657,7 @@ fn valu_float_cases() -> Vec<Case> {
 /// v1..v8, scalars at 0x1000).
 fn in_byte(lv: &Lanes, sc: &[u32; 8], a: u64) -> u8 {
     let a = a as usize;
-    if a >= SCALAR_AT && a < SCALAR_AT + 32 {
+    if (SCALAR_AT..SCALAR_AT + 32).contains(&a) {
         let k = (a - SCALAR_AT) / 4;
         return (sc[k] >> (8 * (a % 4))) as u8;
     }
@@ -1548,7 +1713,11 @@ fn memory_cases() -> Vec<Case> {
                         Some(d(off + 12)),
                         Some(d(off + 16)),
                         Some(d(off + 0x18)),
-                        Some(if b < 0x30 { in_byte(lv, sc, b) as u32 } else { 0 }),
+                        Some(if b < 0x30 {
+                            in_byte(lv, sc, b) as u32
+                        } else {
+                            0
+                        }),
                         Some(0),
                     ]
                 })
@@ -1714,10 +1883,6 @@ fn memory_cases() -> Vec<Case> {
     // Typed loads with the instruction's format (MTBUF): conversions per
     // numeric format, absent components (0, 0, 0, 1). Element at the lane's
     // input slot (v1 bytes).
-    let tfmt = |fmt: &str, comps: &str| -> String {
-        format!("  tbuffer_load_format_{comps} {{r}}, v100, s[40:43], 0 format:[{fmt}] offen\n")
-    };
-    let _ = tfmt;
     v.push(Case {
         name: "MTBUF typed load formats",
         body: "
@@ -1731,10 +1896,7 @@ fn memory_cases() -> Vec<Case> {
   tbuffer_load_format_x v13, v100, s[40:43], 0 format:[BUF_FMT_16_USCALED] offen
   tbuffer_load_format_xyzw v[14:17], v100, s[40:43], 0 format:[BUF_FMT_10_10_10_2_UNORM] offen
   s_waitcnt vmcnt(0)",
-        check: Check::F32 {
-            ulps: 1,
-            abs: 0.0,
-        },
+        check: Check::F32 { ulps: 1, abs: 0.0 },
         reference: Some(|lv, _, _| {
             lv.iter()
                 .map(|v| {
@@ -1747,10 +1909,13 @@ fn memory_cases() -> Vec<Case> {
                         Some(sn(x as u16 as i16 as i32, 16).to_bits()),
                         Some((x as u8 as i8 as f32).to_bits()),
                         Some((x as u16 as f32).to_bits()),
-                        Some(un(x & 0x3ff, 10).to_bits()),
-                        Some(un(x >> 10 & 0x3ff, 10).to_bits()),
-                        Some(un(x >> 20 & 0x3ff, 10).to_bits()),
-                        Some(un(x >> 30, 2).to_bits()),
+                        // AMD format names list fields from the MSB
+                        // (2_10_10_10 is DXGI R10G10B10A2): in 10_10_10_2,
+                        // x is the 2-bit field at bit 0.
+                        Some(un(x & 3, 2).to_bits()),
+                        Some(un(x >> 2 & 0x3ff, 10).to_bits()),
+                        Some(un(x >> 12 & 0x3ff, 10).to_bits()),
+                        Some(un(x >> 22 & 0x3ff, 10).to_bits()),
                     ]
                 })
                 .collect()
@@ -1796,50 +1961,47 @@ fn memory_cases() -> Vec<Case> {
     v.push(Case {
         name: "DS offsets, read2/write2, out-of-range LDS",
         body: "
-  v_lshlrev_b32 v20, 2, v0
+  v_lshlrev_b32 v20, 4, v0
   v_mov_b32 v30, 0
-  ds_write_b32 v20, v30
-  ds_write_b32 v20, v30 offset:256
-  ds_write_b32 v20, v30 offset:512
-  ds_write_b32 v20, v30 offset:768
+  v_mov_b32 v31, 0
+  v_mov_b32 v32, 0
+  v_mov_b32 v33, 0
+  ds_write_b128 v20, v[30:33]
+  ds_write_b128 v20, v[30:33] offset:512
   s_waitcnt lgkmcnt(0)
   s_barrier
-  ds_write_b32 v20, v1 offset:4
+  v_mov_b32 v22, 0x400
+  ds_write_b32 v22, v4
+  v_mov_b32 v23, 0x3fc
+  ds_write_b32 v23, v5 offset:4
   s_waitcnt lgkmcnt(0)
   s_barrier
-  ds_read_b32 v10, v20 offset:4
-  v_lshlrev_b32 v21, 3, v0
-  ds_write2_b32 v21, v2, v3 offset1:1
+  v_mov_b32 v24, 0
+  ds_read_b32 v13, v24
+  ds_read_b32 v14, v22
+  ds_read_b32 v15, v23 offset:4
+  ds_read_b32 v16, v23
   s_waitcnt lgkmcnt(0)
-  ds_read2_b32 v[11:12], v21 offset1:1
+  s_barrier
+  v_lshlrev_b32 v21, 2, v0
+  ds_write_b32 v21, v1 offset:4
   s_waitcnt lgkmcnt(0)
-  v_mov_b32 v22, 0x3f8
-  ds_write_b32 v22, v4 offset:4
-  ds_read_b32 v13, v22 offset:4
-  v_mov_b32 v23, 0x400
-  ds_read_b32 v14, v23
-  ds_read_b32 v15, v23 offset:0xfffc
+  s_barrier
+  ds_read_b32 v10, v21 offset:4
   s_waitcnt lgkmcnt(0)
-  s_barrier",
+  s_barrier
+  v_lshlrev_b32 v25, 3, v0
+  ds_write2_b32 v25, v2, v3 offset1:1
+  s_waitcnt lgkmcnt(0)
+  s_barrier
+  ds_read2_b32 v[11:12], v25 offset1:1
+  s_waitcnt lgkmcnt(0)",
         lds: true,
+        // LDS_SIZE 1 KiB: accesses at or past 0x400 drop writes and read 0
+        // (no wrap to 0); dword offsets of write2/read2 are in 4-byte units.
         reference: Some(|lv, _, _| {
             lv.iter()
-                .enumerate()
-                .map(|(l, v)| {
-                    // v10: lane l reads dword l+1 written by lane l (the dword
-                    // at offset 4 of lane l's address).
-                    let _ = l;
-                    [
-                        Some(v[0]),
-                        Some(v[1]),
-                        Some(v[2]),
-                        Some(0),
-                        Some(0),
-                        Some(0),
-                        Some(v[6]),
-                        Some(v[7]),
-                    ]
-                })
+                .map(|v| [v[0], v[1], v[2], 0, 0, 0, 0, v[7]].map(Some))
                 .collect()
         }),
         ..Default::default()
@@ -2037,6 +2199,31 @@ fn exec_cases() -> Vec<Case> {
                         let q = rd(Some((rl & !3) | (3 - (rl & 3))), false);
                         o[5] = Some(q.unwrap_or(0).wrapping_add(v[2]));
                     }
+                    o
+                })
+                .collect()
+        }),
+        ..Default::default()
+    });
+    // A lane mask set only in lanes 32..63 is not empty (wave64): the
+    // title's `s_cmp_eq_u64 s[..], 0` branch shape.
+    v.push(Case {
+        name: "s_cmp_eq_u64 on a lane mask with only upper lanes",
+        body: "
+  v_cmp_le_u32 VCC, 32, v0
+  s_mov_bM SM40, VCC
+  s_cmp_eq_u64 s[40:41], 0
+  s_cbranch_scc1 .Lempty
+  v_mov_b32 v10, 1
+  s_branch .Ldone
+.Lempty:
+  v_mov_b32 v10, 2
+.Ldone:",
+        reference: Some(|lv, _, ws| {
+            lv.iter()
+                .map(|v| {
+                    let mut o: Out = v.map(Some);
+                    o[0] = Some(if ws == 64 { 1 } else { 2 });
                     o
                 })
                 .collect()

@@ -1089,3 +1089,124 @@ access. Inlined, two title programs exceeded the 4,194,303 id bound (title_corpu
 (reserved since ABI 1) is now an optional record address. The first invocation that reaches 2^16
 dispatch-loop trips writes its block, trip count and s0..s103. This named the 4e7588 bound
 (`s26` = 705.0f) in one run (story-loading.md §12.4).
+
+## 17. ISA conformance: census and spec-driven tests (emitter revision 8, 2026-12-01)
+
+Section 16's typed-buffer bug stayed hidden because the per-opcode tests covered only instruction
+patterns already seen in title shaders. This tranche adds tests derived from the ISA reference,
+so that semantic gaps fail a test before they hang the GPU.
+
+**Files.**
+- `tests/isa_census.rs` (no tools, no game data): every opcode in the decoder tables, taken from
+  the synthetic vectors (plus canonical DS encodings built in the test), run alone through
+  `spirv::emit` and `interp::run`. It fails on a panic, or when the emitter accepts an
+  instruction that the interpreter rejects (or the reverse). Such an instruction cannot be
+  checked three ways. `VISPOT_CENSUS_OUT=<file>` writes the per-mnemonic table.
+- `tests/isa_conformance.rs`: 64 cases, wave32 and wave64, 3 seeds, edge-value pools. Each
+  reference is written from the ISA text in the test, not from crate code. Each case is checked
+  reference vs interpreter, and interpreter vs translated SPIR-V on the GPU.
+  - Where the ISA leaves a result open, the reference is `None` and only the interpreter and
+    the GPU are compared.
+  - Driver-defined GPU differences are counted per case (`gpu_known`), not failed.
+- `tests/ops_harness/mod.rs`: the `gpu_ops.rs` harness, shared. It adds the `F32{ulps, abs}`
+  check, value pools, interpreter FTZ, `WAVESIZE`, `VISPOT_OPS_CPU_ONLY` and
+  `VISPOT_OPS_MAX_FAILURES`.
+- `examples/conformance_usage.rs`: how many title programs use each corrected form (counts only).
+
+**Census** (gfx1030; the same in wave32 and wave64). 1,097 mnemonics: 638 accepted by both sides,
+14 refused by the front end (branches and PC writes out of context), 24 without a vector (image
+atomics and `*_pck`, and gfx10.3's absent `v_mad/mac_f32`). Accepted by both, per encoding:
+
+| SOP1 | SOP2 | SOPK | SOPC | SOPP | SMEM | VOP1 | VOP2 | VOP3 | VOP3P | VOPC | DS | MUBUF | MTBUF | FLAT/GLOBAL |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 32/65 | 48/51 | 23/27 | 18/18 | 14/36 | 10/16 | 51/79 | 39/44 | 74/122 | 14/29 | 144/186 | 54/123 | 51/74 | 16/16 | 50/132 |
+
+Rejected by both sides (fail closed; the census lists every one):
+- f64 ALU and compares;
+- `v_div_scale/fmas/fixup`, `v_frexp_*`, the `v_sad_u8/msad/qsad` family, 16-bit `v_*_i16/u16`
+  min/max/mad;
+- `s_bfe_*64`, `s_mul_hi_i32`, `s_cmov_b32`, `s_ff0`, `s_bcnt0`, `s_quadmask`, `s_movrel*`, the
+  `nand/nor/xnor/orn*/andn1` saveexec forms;
+- 64-bit and float LDS/buffer/global atomics, `ds_permute/bpermute`, `addtid` ops, scratch.
+
+MIMG shows 0/75 only because the census context has no image or sampler binding. Images are
+covered by `gpu.rs` and `gpu_graphics.rs`; the interpreter models table-resolved 2D images only.
+
+**Coverage** (`isa_conformance.rs` + `gpu_ops.rs`). ✓ = checked against an ISA reference, on
+the CPU and on the GPU; – = not applicable.
+
+| Instructions | Edge values | Modifiers | SCC/VCC/carry | EXEC, inactive lanes | Range/OOB | Formats |
+|---|---|---|---|---|---|---|
+| SOP2 add/sub/addc/subb/absdiff/mul/min/max/lshlN_add | ✓ signed/unsigned overflow | – | ✓ SCC in and out | – | – | – |
+| SOP2/SOP1 bitwise, shifts (amount ≥ 32/64), bfe/bfm, pack, bitset, not/brev/bcnt/ff1/flbit/sext/abs/wqm | ✓ | – | ✓ | – | – | – |
+| SOPC/SOPK compares, bitcmp b32/b64, cmp u64; cmpk imm zero/sign extension; movk/addk/mulk/cmovk | ✓ | – | ✓ | – | – | – |
+| saveexec/wrexec (and, andn2, xor, andn2_wrexec) | ✓ | – | ✓ SCC | ✓ | – | – |
+| VALU int add/sub/co/co_ci | ✓ | ✓ clamp | ✓ carry in/out | ✓ | – | – |
+| VALU int mul (lo/hi, u24/i24, mad u16/i16 op_sel) | ✓ | ✓ op_sel | – | – | – | – |
+| VALU shifts b16/b32/b64, bitfields, perm, align, bcnt/ffb*, min/max/med3, sad, pk sat | ✓ | – | – | – | – | – |
+| VOPC int (i16/i32/u32/i64/u64, f/t) | ✓ | – | ✓ VCC/SGPR mask | ✓ inactive bits 0, cmpx | – | – |
+| VALU f32 add/sub/mul/fma/fmac/fmaak/fmamk/mul_legacy/min/max/min3/max3/med3/ldexp | ✓ NaN/Inf/±0/denormal (FTZ) | ✓ abs/neg/clamp/omod | – | – | – | – |
+| VALU f32 floor/ceil/trunc/rndne/fract, rcp/rsq/sqrt/exp/log/sin/cos | ✓ | – | – | – | – | – |
+| f32↔int/f16 conversions, pkrtz, pknorm, ubyte0-3 | ✓ saturation, NaN | – | – | – | – | – |
+| VOPC f32 (all 14 predicates), class | ✓ NaN, ±0, FTZ | – | ✓ | – | – | – |
+| f16 add/mul/fma/max, pk_add/pk_mul (op_sel), cvt f16↔f32 (SDWA) | ✓ denormals kept | ✓ clamp, op_sel, SDWA | – | – | – | – |
+| DPP16 (shl/shr/ror/mirror/quad_perm), permlane16/x16 | – | ✓ bound_ctrl, fi, row/bank mask | – | ✓ | – | – |
+| readlane/readfirstlane/writelane, mbcnt, cndmask | – | – | ✓ | ✓ | – | – |
+| Branches: execz/vccz/scc loops, if/else, s_cmp_eq_u64 on lane masks | – | – | ✓ | ✓ wave64 upper lanes | – | – |
+| MUBUF dword/x2/x3/x4, ubyte | – | ✓ offen/idxen/soffset/imm | – | – | ✓ OOB_SELECT 0/1/2/3, per dword, stores dropped | – |
+| MUBUF/MTBUF typed and sub-dword (§16) | – | ✓ DST_SEL, d16/d16_hi | – | – | ✓ | ✓ 8/16/32, SNORM/USCALED/SSCALED/SINT/FLOAT, 10_10_10_2, defaults |
+| SMEM s_buffer_load | – | ✓ imm/stride | – | – | ✓ range, stride | – |
+| GLOBAL loads/stores (x3), saddr/vaddr/negative offset, atomics | – | ✓ | – | – | – | – |
+| DS read/write/read2/write2/b128, add_rtn, cmpst | – | ✓ offsets, units | – | – | ✓ past LDS_SIZE: 0 / dropped | – |
+
+**Findings and fixes** (each covered by a conformance case; corpus counts are over 26,503 title
+programs from `conformance_usage`):
+
+| # | Finding | Side | Title impact | Fix |
+|---|---|---|---|---|
+| 1 | `s_cmp_eq_u64`/`s_cmp_lg_u64` compared only the low dword | emitter + interpreter | **220 programs, 1,202 instructions**, all wave64 `s_cmp_eq_u64 s[..], 0` (is a lane mask empty?). A mask with active lanes only in 32..63 counted as empty, so the branch went the wrong way for those lanes. | both dwords |
+| 2 | VOP3 `clamp` on unsigned integer add/sub ignored (ISA: saturate) | both | 0 programs | saturate |
+| 3 | `v_cvt_pkrtz_f16_f32` rounded to nearest (ISA: toward zero). Finite values ≥ 65520 gave +Inf, not 65504. A first fix by f16 round trip was folded away by the NVIDIA driver, so the emitter now truncates in integer arithmetic. | both | 10,500 programs, 53,914 instructions: results differ by ≤ 1 ulp toward zero, and HDR overflow no longer becomes Inf | integer RTZ |
+| 4 | DPP16 `bank_mask` bank = lane & 3 (ISA: bank k = lanes 4k..4k+3 of a row) | both | 0 programs (4,296 use DPP16, all masks 0xf) | lane bits 3:2 |
+| 5 | `v_cvt_pknorm_i16_f32(NaN)` = 0x8001 (NClamp gives -1; ISA: 0) | emitter | not counted | NaN → 0 |
+| 6 | 10 instructions panicked instead of returning `Unsupported`: `s_dcache_inv`, `s_gl1_inv`, `s_memtime`, `s_memrealtime`, `s_atc_probe*`, `buffer_gl0/gl1_inv`, `ds_write_addtid_b32`, `s_version` | both | none (a panic would abort translation) | `Unsupported`; `s_version` is a no-op |
+| 7 | The interpreter rejected ops the emitter translates: `s_lshl/lshr/ashr_64`, `s_pack_*`, `s_bitcmp*` (used by 4e7588, story-loading §12.4), SOPK `s_waitcnt_*`, `s_endpgm_saved`, `v_mad_u32_u16/i32_i16`. The emitter rejected f16 `f/o/u/tru` compares that the interpreter accepted. | interpreter, emitter | interpreter checks were impossible | implemented from the ISA |
+| 8 | Interpreter only: `v_ldexp_f32` gave NaN for Inf or 0 with a huge exponent; clamp passed NaN (the emitter and title DX10_CLAMP give 0) and -0; `v_cmp_class_f64` tested the low dword as f32 | interpreter | – | fixed; class_f64 rejected |
+
+Emitted SPIR-V changes for #1, #3, #4 and #5, so `EMITTER_REVISION` is 8 (cache keys change).
+The translator ABI is unchanged.
+
+**Ambiguous** (not specified by the ISA text used here; only interpreter vs GPU is compared, or
+the lane is skipped):
+- `s_bfe` widths ≥ 32; `v_bfe` with offset + width > 32;
+- SCC of `s_lshlN_add_u32` when bits shift out;
+- sign of zero results: min/max of ±0, `v_mul_legacy` 0·x, `v_fract`;
+- `v_fract` of tiny negative inputs: 1.0, or 0x3f7fffff on hardware?
+- omod applied to a denormal intermediate;
+- `v_med3_f32` with NaN;
+- normalized-pack ties;
+- f16-op upper halves (only the low half is checked);
+- DPP8 with inactive sources;
+- raw buffers with `idxen` and stride (OOB_SELECT 3);
+- untyped access through a V# whose FORMAT is INVALID (0).
+
+AMD buffer format names list fields from the MSB: `2_10_10_10` is DXGI R10G10B10A2, and in
+`10_10_10_2` x is the 2-bit field at bit 0 (Mesa ac_formats agrees). The `abi.rs` table follows
+that convention.
+
+**Known GPU divergence (not fixed).** The emitter implements FLOAT_MODE fp32 flush with the
+`DenormFlushToZero` execution mode. On the RTX 3050 the driver flushes the inputs of arithmetic
+and compares, but not the inputs of floor/ceil/trunc/rndne/fract, min/max/min3/max3/med3,
+float→int conversions or ldexp. For example, `v_floor_f32(-denormal)` is -1 on the GPU and -0 on
+RDNA2. 152 of 147,456 compared dwords. The fix would be an explicit input flush (3 integer ops
+per source) on those ops in every title program. That is a large emitted-code change for
+denormal inputs only, so it is left open.
+
+**Not covered yet.** Image ops by property class, VINTRP and exports (`gpu_graphics.rs`), DS
+atomics other than add/cmpst, f16 transcendentals, SDWA integer forms, `s_setreg` mode effects
+(rounding/denorm modes are fixed at the title's 0xc0), and wave64 programs that use both halves'
+VCC from VOP3b in one instruction.
+
+**Results.** `isa_conformance`: 384 runs, 146,186 dwords match the references, and 147,456
+dwords match CPU vs GPU (RTX 3050, wave32 and wave64), with 152 known divergences.
+`gpu_ops`: unchanged, passing.
