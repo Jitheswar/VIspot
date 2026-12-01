@@ -1195,3 +1195,26 @@ compute dispatches are still skipped (untranslated), so some data buffers are ne
   3. Clamp num_records of a V# whose base is `{User(u), User(u+1)}` of a root-VA binding to it.
   Robust buffer access cannot help here, because the reads are raw `PhysicalStorageBuffer`
   loads.
+
+**Concrete fix design for aa2a (2026-12-01 19:25), smallest change that bounds it.**
+1. **Host size.** In memory.c, add `uint64_t mem_translate_va_bytes(uint64_t va, uint64_t *bytes)`:
+   `translate_buffer_range` plus the remaining length of the range it hit (range end minus va;
+   0 if unknown). `gfx_set_va` (vkexec.c) stores it as `gfx_args[param].bytes`.
+2. **Host V# word 2.** In `vkx_graphics_begin` the 4-dword root V# case writes
+   `user[reg + 2] = type == GFX_ARG_CBV ? 65536 : UINT32_MAX` (vkexec.c ~2309). Write
+   `min(that, bytes)` when bytes is known. That is also the correct num_records for shaders that
+   read s(u+2) as the V#.
+3. **Emitter.** In `spirv_vkd3d.rs` `vkd3d_user_word`, d == 2 for a 4-dword `RootData::Address`
+   binding returns a constant (65536 / u32::MAX). Read push word `word + 2` instead, so the host
+   value reaches the shader.
+4. **Inline V# clamp** (the aa2a case: the shader writes `s_mov s2, -1` itself).
+   - resources.rs: when a buffer access's V# base pair is `{User(u), User(u+1)}` (the high word
+     possibly through `s_bitset1` / `s_or` of stride bits) and u starts a 4-dword root-VA
+     binding, report it, e.g. a new `Origin::RootVsharp { user_sgpr: u }`.
+   - spirv.rs `vsharp()`: for that origin, use num_records = umin(w2, user word u+2).
+   - Bump EMITTER_REVISION. If the push layout meaning changes, bump the ABI.
+5. **Tests.**
+   - A GPU test with an inline V# `{s_root, s_root+1 | stride bit}`, `s2 = -1`, a root size of
+     N bytes, and loads at offsets below and above N. The read above N returns 0 (no unbounded
+     access), on both the CPU interpreter and the GPU.
+   - Then run the 1200 s title run and check that frame 6,830-6,980 passes.
