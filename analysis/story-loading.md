@@ -1465,3 +1465,28 @@ No graphics variant exists. A hybrid graphics PSO needs a title-format VS/PS DXB
 synthetic builder for one. The graphics raw-table path goes through the same `vkx_list_submit`
 code (the `gfx` flag picks `raw_table_fill`). In-title telemetry counts graphics tables
 separately.
+
+### 12.17 Run slow1: the hang does not need the culling family; ExecuteIndirect is the common factor (2026-12-02)
+
+Run slow1: master 9c345c7, `VISPOT_GPU_CRUMBS=1 VISPOT_GPU_CRUMBS_SLOW_MS=40`, log `.cache/logs/q-slow1.log`.
+- **Xid 109 at frame 6,868.** The first item in flight was `indirect id 5e17e686f0db9f84 (1, 1, 0)`, running with
+  all earlier work done. It is followed by ~14 more 5e17 ExecuteIndirect items in the same list, all waiting.
+  The same id hung csprobe2 (12.15) at frame 6,722.
+- **The culling family 07e8 / e24ef / 15610435 did not run at all** before the hang (no crumb, no slow
+  line). The hang therefore does not depend on them. The window is the same in every run (frames
+  6,700-9,600, the first story cutscene), but the hanging item differs.
+- **The only long item** before the hang was `slow indirect id 12527e9642d4d991 (1, 2, 0) in flight 510.4 ms`,
+  just before it in the same list. No direct dispatch or draw exceeded ~100 ms.
+- **No loop-diag record**, again. No invocation ran 2^16 blocks, so the work is wide, not long.
+- **Static (15610435 disasm, `examples/cs_dump`).**
+  - Its loop bounds come from records in a 182 MB arena: placed buffer va 0x103a50000, flags 0x20004,
+    imported title memory (sysmem). The arena is GPU VA 0x0c650000, heap views 11 and 12.
+  - Per-workgroup record offsets come from the root1+0 buffer.
+  - The `buffer_atomic_add` in the loops target the same arena, over PCIe.
+- **Lead for the next step.** The commonest factor is GPU-generated indirect work. The argument and count
+  buffers are written by earlier GPU passes, some of which are skipped or untranslated (~1,500 skipped
+  compute dispatches per run). If they are wrong, an indirect dispatch launches an enormous grid, and the
+  510 ms indirect fits that.
+  - To check: log, at hang time, the ExecuteIndirect argument buffer contents (thread-group counts, count
+    buffer) for the in-flight items. Their backing is CPU-readable when it is imported title memory.
+  - Then find which producer wrote them, and whether that producer was skipped or mistranslated.
