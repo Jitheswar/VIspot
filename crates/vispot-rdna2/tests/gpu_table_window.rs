@@ -9,6 +9,7 @@
 use ash::vk;
 use vispot_rdna2::abi;
 use vispot_rdna2::fssm::ComputeProgram;
+use vispot_rdna2::interp::{Dispatch, Images, Memory, run as run_interp};
 use vispot_rdna2::spirv::{EmitOptions, emit};
 use vispot_rdna2::translator::title_compute_frontend;
 
@@ -58,6 +59,47 @@ const PROG_CARRY: [u32; 13] = [
     0xbf8c_c07f,
     0x7e02_020c,
     0x7e04_020d,
+    0x7e06_0280,
+    0xdc74_8000,
+    0x0002_0103,
+    0xbf81_0000,
+];
+
+/// VGPR-path table fetch (compute 79dd6fcaf1200e1f, story-loading.md §12.10):
+/// `{s_table + v_offset, 0}` loaded with `global_load_dwordx2 ... off`.
+/// ```text
+/// v_mov_b32 v1, s0 ; v_mov_b32 v35, 0 ; v_add_nc_u32 v34, s4, v1
+/// global_load_dwordx2 v[1:2], v[34:35], off ; s_waitcnt vmcnt(0)
+/// v_mov_b32 v3, 0 ; global_store_dwordx2 v3, v[1:2], s[2:3] ; s_endpgm
+/// ```
+const PROG_FLAT: [u32; 10] = [
+    0x7e02_0200,
+    0x7e46_0280,
+    0x4a44_0204,
+    0xdc34_8000,
+    0x017d_0022,
+    0xbf8c_3f70,
+    0x7e06_0280,
+    0xdc74_8000,
+    0x0002_0103,
+    0xbf81_0000,
+];
+
+/// Exact 79dd6fcaf1200e1f block-107 form: `global_load_dword ... off offset:8`.
+/// ```text
+/// v_mov_b32 v1, s0 ; v_mov_b32 v35, 0 ; v_add_nc_u32 v34, s4, v1
+/// global_load_dword v1, v[34:35], off offset:8 ; s_waitcnt vmcnt(0)
+/// v_mov_b32 v2, 0 ; v_mov_b32 v3, 0
+/// global_store_dwordx2 v3, v[1:2], s[2:3] ; s_endpgm
+/// ```
+const PROG_FLAT_OFF8: [u32; 11] = [
+    0x7e02_0200,
+    0x7e46_0280,
+    0x4a44_0204,
+    0xdc30_8008,
+    0x017d_0022,
+    0xbf8c_3f70,
+    0x7e04_0280,
     0x7e06_0280,
     0xdc74_8000,
     0x0002_0103,
@@ -427,6 +469,82 @@ fn table_window_fetches_past_the_window_read_zero_on_the_gpu() {
 #[test]
 fn pointer_plus_index_with_carry_is_a_bounded_window_fetch() {
     window_fetch_case(&PROG_CARRY);
+}
+
+#[test]
+fn flat_load_from_table_plus_vgpr_is_a_bounded_window_fetch() {
+    window_fetch_case(&PROG_FLAT);
+
+    // Also verify the exact 79dd6f shape (`global_load_dword ... offset:8`)
+    // on both the CPU interpreter and the GPU.
+    let code: Vec<u8> = PROG_FLAT_OFF8
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let cs = ComputeProgram {
+        record: 0,
+        code: &code,
+        wave32: true,
+        user_sgprs: 5,
+        rsrc2: 0x98a,
+        threads: [32, 1, 1],
+        bindings: vec![],
+    };
+    let fe = title_compute_frontend(&cs).unwrap();
+    assert!(
+        fe.resources
+            .fetches
+            .iter()
+            .any(|f| f.user_sgpr == 4 && f.byte_offset.is_none()),
+        "global_load_dword from {{s4 + v1, 0}} must be a run-time table fetch: {:?}",
+        fe.resources.fetches
+    );
+    // CPU interpreter check (in-window offset).
+    let win_base = 0x1000_0000u64;
+    let out_base = 0x2000_0000u64;
+    let win_bytes: Vec<u8> = (0..WINDOW_BYTES / 4)
+        .flat_map(|k| (0x100 + k).to_le_bytes())
+        .collect();
+    let mut mem = Memory {
+        regions: vec![(win_base, win_bytes), (out_base, vec![0xee; 8])],
+    };
+    let mut imgs = Images::default();
+    let mut user_sgprs = [0u32; 16];
+    user_sgprs[0] = 8; // lo = 8, + offset:8 = 16 -> dword 4 = 0x104
+    user_sgprs[2] = out_base as u32;
+    user_sgprs[3] = (out_base >> 32) as u32;
+    user_sgprs[4] = 0; // table at window byte 0
+    run_interp(
+        &fe,
+        &mut mem,
+        &mut imgs,
+        &Dispatch {
+            user_sgprs,
+            table_window: win_base,
+            groups: [1, 1, 1],
+            budget: 1000,
+            ftz32: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(mem.read32(out_base).unwrap(), 0x104);
+    assert_eq!(mem.read32(out_base + 4).unwrap(), 0);
+
+    let m = emit(&fe, EmitOptions::default()).unwrap();
+    let Some(g) = Gpu::new() else {
+        eprintln!("SKIP: no Vulkan 1.3 device with 32-wide subgroups");
+        return;
+    };
+    // offset:8 added to each s0: 0->8 (0x102), 52->60 (0x10f), 60->68 (OOB),
+    // garbage, wrapping.
+    let offsets = [0, 52, 60, 0x3f80_0000, 0xffff_fffc];
+    let r = unsafe { run(&g, &m.words, &offsets) };
+    eprintln!("flat table window (offset:8): {r:x?}");
+    assert_eq!(r[0], [0x102, 0]);
+    assert_eq!(r[1], [0x10f, 0]);
+    assert_eq!(r[2], [0, 0]);
+    assert_eq!(r[3], [0, 0]);
+    assert_eq!(r[4], [0, 0]);
 }
 
 fn window_fetch_case(prog: &[u32]) {

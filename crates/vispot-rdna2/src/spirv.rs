@@ -3260,7 +3260,7 @@ impl<'a> E<'a> {
         // window offset in the table SGPR that is unmapped: Xid 109,
         // story-loading.md §12.10).
         if self.vkd3d.is_none() && self.window_fetch.contains(&k) && !store && !atomic {
-            return self.flat_table_load(i, op, lo, offset, act);
+            return self.flat_table_load(i, op, lo, offset as i32, act);
         }
         let base = match saddr {
             Some(sa) => {
@@ -3454,24 +3454,39 @@ impl<'a> E<'a> {
         let lo64 = self.op(Op::UConvert, u64t, &[lo])?;
         let o = self.c(u64t, offset as i64 as u64);
         let rel = self.op(Op::IAdd, u64t, &[lo64, o])?;
-        let mut ok = act;
-        if let Some(limit) = limit {
-            let n = self.c(u64t, bytes as u64);
-            let end = self.op(Op::IAdd, u64t, &[rel, n])?;
-            let lim = self.op(Op::UConvert, u64t, &[limit])?;
-            let inside = self.bin(Op::ULessThanEqual, end, lim)?;
-            // Compute: a window size of 0 means unbounded (hosts before ABI 6).
-            let inside = if self.hybrid {
-                inside
-            } else {
-                let z = self.u(0);
-                let unbounded = self.bin(Op::IEqual, limit, z)?;
-                self.bin(Op::LogicalOr, unbounded, inside)?
+        let bound = match limit {
+            Some(limit) => {
+                let lim = self.op(Op::UConvert, u64t, &[limit])?;
+                let unbounded = if self.hybrid {
+                    None
+                } else {
+                    let z = self.u(0);
+                    Some(self.bin(Op::IEqual, limit, z)?)
+                };
+                Some((lim, unbounded))
+            }
+            None => None,
+        };
+        let check = |e: &mut Self, at: Word, nbytes: u32| -> R<Word> {
+            let Some((lim, unbounded)) = bound else {
+                return Ok(act);
             };
-            ok = self.bin(Op::LogicalAnd, act, inside)?;
-        }
-        let addr = self.op(Op::IAdd, u64t, &[window, rel])?;
+            let n = e.c(u64t, nbytes as u64);
+            let end = e.op(Op::IAdd, u64t, &[at, n])?;
+            // `at < lim` rejects negative `offset` underflow (where `at` wraps
+            // near u64::MAX and `at + n` would wrap back below `lim`).
+            let no_underflow = e.bin(Op::ULessThan, at, lim)?;
+            let end_ok = e.bin(Op::ULessThanEqual, end, lim)?;
+            let inside = e.bin(Op::LogicalAnd, no_underflow, end_ok)?;
+            let inside = match unbounded {
+                Some(u) => e.bin(Op::LogicalOr, u, inside)?,
+                None => inside,
+            };
+            e.bin(Op::LogicalAnd, act, inside)
+        };
         if let Some((bits, signed)) = small {
+            let ok = check(self, rel, bytes)?;
+            let addr = self.op(Op::IAdd, u64t, &[window, rel])?;
             let v = self.if_load(ok, 1, |e| {
                 let m = e.c(e.t.u64, !3u64);
                 let al = e.op(Op::BitwiseAnd, e.t.u64, &[addr, m])?;
@@ -3491,17 +3506,15 @@ impl<'a> E<'a> {
             return self.wr_v_pred(vd as u32, v[0], act);
         }
         let nd = (crate::isa::mem_dwords(i.name) as u32).min(count as u32);
-        let vals = self.if_load(ok, nd as usize, |e| {
-            let mut v = vec![];
-            for d in 0..nd {
-                let c = e.u(4 * d);
-                let a = e.add64(addr, c)?;
-                v.push(e.psb_load(a)?);
-            }
-            Ok(v)
-        })?;
-        for (d, v) in vals.into_iter().enumerate() {
-            self.wr_v_pred(vd as u32 + d as u32, v, act)?;
+        for d in 0..nd {
+            let c = self.u(4 * d);
+            let at = self.add64(rel, c)?;
+            let ok = check(self, at, 4)?;
+            let v = self.if_load(ok, 1, |e| {
+                let a = e.op(Op::IAdd, u64t, &[window, at])?;
+                Ok(vec![e.psb_load(a)?])
+            })?[0];
+            self.wr_v_pred(vd as u32 + d, v, act)?;
         }
         Ok(())
     }

@@ -25,6 +25,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Abstract value of one 32-bit SGPR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Sv {
+    /// Never written since shader entry (lattice top): joining with a value
+    /// defined on a taken branch keeps that value (e.g. WQM `s_cbranch_execz`
+    /// guarding `s_mov_b32 hi, 0` when at least one real lane is active).
+    Undef,
     Unknown,
     Const(u32),
     /// Initial value of user SGPR `n`.
@@ -66,6 +70,7 @@ pub enum Sv {
 fn join(a: Sv, b: Sv) -> Sv {
     match (a, b) {
         _ if a == b => a,
+        (Sv::Undef, x) | (x, Sv::Undef) => x,
         // Descriptors fetched from the same table at different offsets (e.g.
         // a sampler chosen per branch): still that table, at a run-time slot.
         (Sv::Desc { user: u, .. } | Sv::DynDesc { user: u }, Sv::Desc { user: v, .. })
@@ -77,8 +82,8 @@ fn join(a: Sv, b: Sv) -> Sv {
         // A pointer into the same table at different offsets (a loop that
         // advances it): that table at a run-time offset.
         (
-            Sv::Ptr { user: u, .. } | Sv::DynPtr { user: u },
-            Sv::Ptr { user: v, .. } | Sv::DynPtr { user: v },
+            Sv::User(u) | Sv::Ptr { user: u, .. } | Sv::DynPtr { user: u },
+            Sv::User(v) | Sv::Ptr { user: v, .. } | Sv::DynPtr { user: v },
         ) if u == v => Sv::DynPtr { user: u },
         // The high half of a 32-bit table pointer, with or without a carry.
         (Sv::Const(0) | Sv::Carry, Sv::Const(0) | Sv::Carry) => Sv::Carry,
@@ -381,8 +386,12 @@ fn vector_address(st: &State, i: &Instruction) -> Option<Option<Vv>> {
         Operand::Sreg { .. } => is_offset(read(st, o)),
         _ => o.const_u32().is_some(),
     };
-    let sgpr_table = |o: &Operand| match *o {
+    let table = |o: &Operand| match *o {
         Operand::Sreg { count: 1, .. } => table_sgpr(read(st, o)),
+        Operand::Vreg { idx, count: 1 } => match st.v.get(&idx).copied() {
+            Some(Vv::TablePlus(u)) => Some(u),
+            _ => None,
+        },
         _ => None,
     };
     let plain = i.mods.iter().all(|m| *m == crate::isa::SrcMods::default())
@@ -407,7 +416,7 @@ fn vector_address(st: &State, i: &Instruction) -> Option<Option<Vv>> {
     Some(match i.name {
         "v_mov_b32" => i.src.first().and_then(vread),
         "v_add_nc_u32" | "v_add_u32" => match (i.src.first(), i.src.get(1)) {
-            (Some(a), Some(b)) => match (sgpr_table(a), sgpr_table(b)) {
+            (Some(a), Some(b)) => match (table(a), table(b)) {
                 (Some(u), None) if offset(b) => Some(Vv::TablePlus(u)),
                 (None, Some(u)) if offset(a) => Some(Vv::TablePlus(u)),
                 _ => None,
@@ -415,7 +424,7 @@ fn vector_address(st: &State, i: &Instruction) -> Option<Option<Vv>> {
             _ => None,
         },
         "v_lshl_add_u32" => match (i.src.first(), i.src.get(2)) {
-            (Some(a), Some(c)) => sgpr_table(c).filter(|_| offset(a)).map(Vv::TablePlus),
+            (Some(a), Some(c)) => table(c).filter(|_| offset(a)).map(Vv::TablePlus),
             _ => None,
         },
         _ => return None,
@@ -541,17 +550,19 @@ fn transfer(
             let Some(&Operand::Vreg { idx, .. }) = i.dst.first() else {
                 unreachable!()
             };
-            match v {
-                Some(v) => {
-                    st.v.insert(idx, v);
-                }
-                None => clobber(st, &i.dst[0]),
+            for d in &i.dst {
+                clobber(st, d);
+            }
+            if let Some(v) = v {
+                st.v.insert(idx, v);
             }
         }
         // FLAT/GLOBAL load from `{s_table + v, 0}` (no SGPR base): a table
         // fetch at a run-time per-lane offset, like an `s_load` from a
         // `DynPtr` (eb53b2's waterfall; 79dd6fcaf1200e1f reads a heap V#'s
         // dword 2 this way, story-loading.md §12.10).
+        // Note: `global_load_* ..., off` decodes with `i.src = [vaddr64, Off]`,
+        // while `flat_load_*` decodes with `i.src = [vaddr64]`.
         (Encoding::Flat, n)
             if n.contains("load")
                 && !matches!(
@@ -561,7 +572,7 @@ fn transfer(
                         ..
                     }
                 )
-                && i.src.len() == 1
+                && matches!(i.src.get(1), None | Some(Operand::Off))
                 && let Some(Operand::Vreg { idx, count: 2 }) = i.src.first().copied()
                 && let (Some(Vv::TablePlus(u)), Some(Vv::Const(0))) =
                     (st.v.get(&idx).copied(), st.v.get(&(idx + 1)).copied()) =>
@@ -578,8 +589,8 @@ fn transfer(
         }
         (Encoding::Vop3, "v_writelane_b32") => {
             if let (Operand::Vreg { idx, .. }, Some(lane)) = (i.dst[0], i.src[1].const_u32()) {
-                st.v.remove(&idx);
                 let v = src(0);
+                st.v.remove(&idx);
                 st.lanes.insert((idx, lane as u8), v);
             } else {
                 clobber(st, &i.dst[0]);
@@ -902,18 +913,21 @@ fn decl_for(accc: &Accc, b: &HwBinding) -> Option<ResourceDecl> {
 /// Runs the analysis on a decoded program.
 pub fn analyze(accc: &Accc, insts: &[Instruction], cfg: &Cfg) -> Report {
     let mut entry = State {
-        s: [Sv::Unknown; NREG],
+        s: [Sv::Undef; NREG],
         lanes: BTreeMap::new(),
         v: BTreeMap::new(),
     };
-    for (u, v) in entry
-        .s
-        .iter_mut()
-        .enumerate()
-        .take(accc.hw.rsrc2.user_sgpr as usize)
-    {
+    let ucount = accc.hw.rsrc2.user_sgpr as usize;
+    for (u, v) in entry.s.iter_mut().enumerate().take(ucount) {
         *v = Sv::User(u as u8);
     }
+    // System SGPRs initialised by hardware after user SGPRs (tgid, tg_size,
+    // scratch_offset, graphics prim_mask/merged_wave_info) and VCC start live.
+    for v in entry.s.iter_mut().take((ucount + 6).min(NREG)).skip(ucount) {
+        *v = Sv::Unknown;
+    }
+    entry.s[106] = Sv::Unknown;
+    entry.s[107] = Sv::Unknown;
     for (axis, s) in accc.hw.rsrc2.system_sgprs().tgid.iter().enumerate() {
         if let Some(s) = s {
             entry.s[*s as usize] = Sv::TgId(axis as u8);
@@ -1196,5 +1210,68 @@ mod tests {
         assert_eq!(fold("s_bfm_b32", 12, 12), Some(0x00ff_f000));
         assert_eq!(fold("s_lshl_b32", 1, 33), Some(2));
         assert_eq!(fold("s_nand_b32", 1, 1), None);
+    }
+
+    #[test]
+    fn undef_join_tracks_guarded_table_hi_zero_and_keeps_64bit_va_raw() {
+        assert_eq!(join(Sv::Undef, Sv::Const(0)), Sv::Const(0));
+        assert_eq!(join(Sv::Const(0), Sv::Undef), Sv::Const(0));
+        assert_eq!(join(Sv::Unknown, Sv::Const(0)), Sv::Unknown);
+        assert_eq!(
+            join(
+                Sv::User(10),
+                Sv::Ptr {
+                    user: 10,
+                    offset: 32
+                }
+            ),
+            Sv::DynPtr { user: 10 }
+        );
+
+        // WQM-guarded `s_mov_b32 s25, 0` (rpf@0xc362a5f CS): `s25` is unassigned
+        // on the skipped edge, so joining with `Const(0)` preserves `Const(0)`.
+        let words: [u32; 6] = [
+            0xbe98_0305, // s_mov_b32 s24, s5
+            0xbf88_0001, // s_cbranch_execz +1 (skips s_mov_b32 s25, 0)
+            0xbe99_0380, // s_mov_b32 s25, 0
+            0xf408_020c,
+            0xfa00_0000, // s_load_dwordx4 s[8:11], s[24:25], null
+            0xbf81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let insts = decode_all(&code, true).unwrap();
+        let cfg = Cfg::build(&insts).unwrap();
+        let blob = build_fspx(&[2; 16], &words, true);
+        let accc = Accc::parse(&blob).unwrap();
+        let r = analyze(&accc, &insts, &cfg);
+        assert_eq!(
+            r.fetches,
+            vec![DescFetch {
+                inst: 3,
+                user_sgpr: 5,
+                byte_offset: Some(0),
+                dwords: 4,
+            }]
+        );
+
+        // 64-bit root VA in VGPR pair (`v35 = s7`, NOT 0): stays a raw address.
+        let va64: [u32; 5] = [
+            0x7e46_0207, // v_mov_b32 v35, s7
+            0x4a44_0206, // v_add_nc_u32 v34, s6, v1
+            0xdc30_8008,
+            0x047d_0022, // global_load_dword v4, v[34:35], off offset:8
+            0xbf81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = va64.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let insts = decode_all(&code, true).unwrap();
+        let cfg = Cfg::build(&insts).unwrap();
+        let blob = build_fspx(&[3; 16], &va64, true);
+        let accc = Accc::parse(&blob).unwrap();
+        let r = analyze(&accc, &insts, &cfg);
+        assert!(
+            r.fetches.is_empty(),
+            "64-bit root VA must not be treated as a table fetch: {:?}",
+            r.fetches
+        );
     }
 }

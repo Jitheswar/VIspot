@@ -32,7 +32,10 @@ use std::path::{Path, PathBuf};
 /// 8: a table pointer advanced by a run-time value with the carry in the high
 /// half (`s_add_u32 lo, s_heap, s_idx` / `s_add_u32 hi, 0, src_scc`) is a
 /// bounded table-window fetch, not a raw device address.
-pub const EMITTER_REVISION: u32 = 8;
+/// 9: FLAT/GLOBAL loads from `{table + lane value, 0}` read the bounded table
+/// window, not a raw device address (79dd6fcaf1200e1f); unassigned temp SGPRs
+/// join as `Sv::Undef` so WQM-guarded `s_mov hi, 0` keeps table provenance.
+pub const EMITTER_REVISION: u32 = 9;
 
 pub struct ShaderCache {
     dir: PathBuf,
