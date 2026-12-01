@@ -35,6 +35,11 @@ uint64_t mem_translate_va(uint64_t va);
  * that maps it (0 when unmapped): bounds raw V#s so the GPU never reads past
  * the memory that backs them (an unmapped device address stalls NVIDIA). */
 uint64_t mem_backing_bytes(uint64_t va);
+/* Diagnostics (VISPOT_CS_PROBE): title VA of a resource (0 if none), and
+ * remaining bytes behind a backend GPU VA in the live range map. */
+uint64_t mem_resource_title_va(void *res);
+uint64_t mem_lookup_va(uint64_t va);
+uint64_t mem_backing_bytes_by_gpu(uint64_t gpu, void **res_out, uint64_t *title_va_out);
 uint64_t mem_translate_vertex_va(uint64_t va, UINT size);
 const void *mem_cpu_view(uint64_t va, size_t n); /* diagnostics: title VA -> CPU bytes, or NULL */
 void mem_sync_placements(void); /* before each submission: refresh placements over remapped memory */
@@ -121,6 +126,7 @@ void mem_ledger_committed(void *obj, const D3D12_HEAP_PROPERTIES *hp, void *out)
 int mem_device_demand(uint64_t *demand, uint64_t *budget);
 ID3D12Resource *mem_materialize_texture(void *device, uint64_t va, const D3D12_RESOURCE_DESC *desc);
 void desc_log_views_of(void *res);
+void desc_probe_audit_heap(uint64_t gpu_start);
 /* Xbox list WaitOnMemory (fence.c). */
 void memwait_record(void *list, uint64_t va, int cmp, uint64_t ref, int size);
 void memwait_before_submit(UINT n, void *const *lists);

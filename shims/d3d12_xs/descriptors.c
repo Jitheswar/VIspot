@@ -163,6 +163,17 @@ static struct {
 static void shadow_update(dheap_t *h, uint32_t index, uint32_t id) {
     if (!h->shadow_gpu || index >= h->shadow_n || h->slot_view[index] == id) return;
     if (ds.in_sync) ds.sync_changed++; else ds.other_changed++;
+    if (index >= 327680u && index <= 327900u) {
+        static int probe_on = -1;
+        static volatile LONG slot_logs;
+        if (probe_on < 0) probe_on = GetEnvironmentVariableA("VISPOT_CS_PROBE", NULL, 0) != 0;
+        if (probe_on && InterlockedIncrement(&slot_logs) <= 24) {
+            void *res = id < id_res_cap ? id_res[id] : NULL;
+            vs_log("d3d12_xs: cs probe slot write: heap gpu %#llx slot %u <- view %u (kind %u res %p) via %s (frame %lld)",
+                   (unsigned long long)h->shadow_gpu, index, id, id < id_res_cap ? (unsigned)id_kind[id] : 99u, res,
+                   ds.in_sync ? "desc_sync(write-watch)" : "direct(create/copy)", (long long)d3d12_present_count);
+        }
+    }
     if (h->slot_view[index] == UINT32_MAX) { /* reserved for raw-table textures */
         static volatile LONG n;
         if (InterlockedIncrement(&n) <= 4) vs_log("d3d12_xs: WARNING title view in reserved raw-table slot %u", index);
@@ -464,6 +475,42 @@ void desc_log_views_of(void *res) {
         if (id_res[i] == res) n[id_kind[i]]++;
     ReleaseSRWLockShared(&lock);
     vs_log("d3d12_xs: present source %p has views: SRV %u UAV %u RTV %u", res, n[V_SRV], n[V_UAV], n[V_RTV]);
+}
+
+/* Diagnostics (VISPOT_CS_PROBE stall dump): audits title heap memory `h->mem`
+ * against `h->slot_view` (counts raw/non-VSDV non-zero slots, unsynced VSDV
+ * slots, and zeroed slots whose shadow still holds a view). */
+void desc_probe_audit_heap(uint64_t gpu_start) {
+    AcquireSRWLockShared(&lock);
+    dheap_t *h = NULL;
+    for (uint32_t i = 0; i < nheaps && !h; i++)
+        if (heaps[i]->shadow_gpu == gpu_start) h = heaps[i];
+    if (!h || !h->mem || !h->slot_view) { ReleaseSRWLockShared(&lock); return; }
+    uint32_t vsdv = 0, raw_nz = 0, unsynced = 0, cleared_still_shadow = 0, logged_raw = 0;
+    uint32_t n = h->shadow_n;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t *p = (const uint32_t *)(h->mem + (uint64_t)i * SLOT);
+        uint32_t id = 0;
+        if (read_rec((const uint8_t *)p, &id)) {
+            vsdv++;
+            if (h->slot_view[i] != id) unsynced++;
+        } else {
+            int nz = (p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7]) != 0;
+            if (nz) {
+                raw_nz++;
+                if (logged_raw < 12) {
+                    vs_log("d3d12_xs: cs stall heap mem non-VSDV slot %u (shadow view %u): %08x %08x %08x %08x | %08x %08x %08x %08x",
+                           i, h->slot_view[i], p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+                    logged_raw++;
+                }
+            }
+            if (h->slot_view[i] && h->slot_view[i] != UINT32_MAX) cleared_still_shadow++;
+        }
+    }
+    vs_log("d3d12_xs: cs stall heap mem audit gpu %#llx (shadow_n %u, desc.NumDescriptors %u): VSDV %u (unsynced %u), "
+           "non-VSDV non-zero %u, non-VSDV with stale shadow view %u",
+           (unsigned long long)gpu_start, n, h->desc.NumDescriptors, vsdv, unsynced, raw_nz, cleared_still_shadow);
+    ReleaseSRWLockShared(&lock);
 }
 
 /* Creates the backend view in staging and writes the record into `dst`. */

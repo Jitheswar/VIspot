@@ -121,14 +121,23 @@ static struct {
 static volatile LONG n_translated, n_placeholder, n_dispatched, n_skipped;
 
 /* ---- views (indexed by descriptors.c view id; chunked, never moves) ----- */
+/* Diagnostics (VISPOT_CS_PROBE): per-resource liveness flag set when the
+ * backend ID3D12Resource is destroyed (via SetPrivateDataInterface). */
+typedef struct {
+    volatile LONG dead;
+    uint64_t width;
+} probe_life;
 typedef struct {
     uint32_t w[8];               /* AMD slot image (V# for buffer views) */
     VkImageView view[3];         /* abi.rs bindings 0 sampled, 1 storage, 2 storage r32ui */
     VkImageLayout layout[3];
     uint32_t image_class, image, structured_stride;
     VkSampler sampler; /* sampler views (compute sampler heap, ABI 4) */
-    uint64_t title_va; /* CBVs: the title's BufferLocation (diagnostics: VISPOT_CS_PROBE) */
+    uint64_t title_va; /* buffer views: title VA (diagnostics: VISPOT_CS_PROBE) */
     const uint8_t *cpu; /* buffer SRV/UAV: CPU bytes of the view's first element, if mappable (VISPOT_CS_PROBE) */
+    void *res;          /* backend ID3D12Resource (diagnostics: VISPOT_CS_PROBE) */
+    probe_life *life;   /* liveness token for `res` (diagnostics: VISPOT_CS_PROBE) */
+    uint64_t view_off, view_bytes; /* buffer view offset and byte size (diagnostics: VISPOT_CS_PROBE) */
 } vview;
 #define VCHUNK 65536u
 static vview *vchunk[65536];
@@ -670,10 +679,63 @@ static void encode_buffer(vview *v, uint64_t va, uint64_t size) {
 /* VISPOT_CS_PROBE diagnostics: CPU address of a buffer view's bytes (the
  * resource's persistent Map pointer: upload/readback heaps and title
  * placed buffers), NULL for GPU-only memory. Never set without the probe. */
-static const uint8_t *probe_view_cpu(ID3D12Resource *res, uint64_t off) {
+static int cs_probe_on(void) {
     static int on = -1;
     if (on < 0) on = GetEnvironmentVariableA("VISPOT_CS_PROBE", NULL, 0) != 0;
-    if (!on || !res) return NULL;
+    return on;
+}
+static const GUID probe_life_id = {0x9a1c4f20, 0x7e3b, 0x4b12, {0x8d, 0x41, 0x22, 0x5f, 0x19, 0x7c, 0xa3, 0x01}};
+static const GUID probe_life_tok_id = {0x9a1c4f21, 0x7e3b, 0x4b12, {0x8d, 0x41, 0x22, 0x5f, 0x19, 0x7c, 0xa3, 0x01}};
+typedef struct { IUnknownVtbl *vt; LONG refs; probe_life *life; } probe_life_tok;
+static HRESULT WINAPI pl_qi(IUnknown *u, REFIID iid, void **out) {
+    if (IsEqualGUID(iid, &IID_IUnknown)) { *out = u; u->lpVtbl->AddRef(u); return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI pl_addref(IUnknown *u) { return InterlockedIncrement(&((probe_life_tok *)u)->refs); }
+static ULONG WINAPI pl_release(IUnknown *u) {
+    probe_life_tok *t = (probe_life_tok *)u;
+    LONG r = InterlockedDecrement(&t->refs);
+    if (r) return r;
+    InterlockedExchange(&t->life->dead, 1);
+    HeapFree(GetProcessHeap(), 0, t);
+    return 0;
+}
+static IUnknownVtbl pl_vtbl = {pl_qi, pl_addref, pl_release};
+static SRWLOCK probe_life_lk = SRWLOCK_INIT;
+static probe_life *probe_res_life(ID3D12Resource *res) {
+    if (!cs_probe_on() || !res) return NULL;
+    probe_life *l = NULL;
+    UINT sz = sizeof l;
+    if (SUCCEEDED(ID3D12Resource_GetPrivateData(res, &probe_life_id, &sz, &l)) && sz == sizeof l && l) return l;
+    AcquireSRWLockExclusive(&probe_life_lk);
+    sz = sizeof l;
+    if (FAILED(ID3D12Resource_GetPrivateData(res, &probe_life_id, &sz, &l)) || sz != sizeof l || !l) {
+        l = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *l);
+        probe_life_tok *t = l ? HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *t) : NULL;
+        if (l && t) {
+            D3D12_RESOURCE_DESC rd = {0};
+            void **vt = *(void ***)res;
+            void *fn = abi_original(vt, 10);
+            ((D3D12_RESOURCE_DESC * (WINAPI *)(void *, D3D12_RESOURCE_DESC *))(fn ? fn : vt[10]))(res, &rd);
+            l->width = rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? rd.Width : 0;
+            t->vt = &pl_vtbl;
+            t->refs = 1;
+            t->life = l;
+            ID3D12Resource_SetPrivateData(res, &probe_life_id, sizeof l, &l);
+            ID3D12Resource_SetPrivateDataInterface(res, &probe_life_tok_id, (IUnknown *)t);
+            pl_release((IUnknown *)t); /* only `res` owns `t` now */
+        } else {
+            if (l) HeapFree(GetProcessHeap(), 0, l);
+            if (t) HeapFree(GetProcessHeap(), 0, t);
+            l = NULL;
+        }
+    }
+    ReleaseSRWLockExclusive(&probe_life_lk);
+    return l;
+}
+static const uint8_t *probe_view_cpu(ID3D12Resource *res, uint64_t off) {
+    if (!cs_probe_on() || !res) return NULL;
     void *p = NULL;
     const D3D12_RANGE none = {0, 0};
     if (FAILED(ID3D12Resource_Map(res, 0, &none, &p)) || !p) return NULL;
@@ -931,19 +993,30 @@ void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const
     ID3D12Resource *res = (ID3D12Resource *)a;
     if (kind == 0) { /* CBV: BufferLocation already translated to a backend VA */
         const D3D12_CONSTANT_BUFFER_VIEW_DESC *d = a;
-        if (d && d->BufferLocation) encode_buffer(v, d->BufferLocation, d->SizeInBytes);
+        if (d && d->BufferLocation) {
+            encode_buffer(v, d->BufferLocation, d->SizeInBytes);
+            if (cs_probe_on()) v->view_bytes = d->SizeInBytes;
+        }
     } else if (kind == 1) {
         const D3D12_SHADER_RESOURCE_VIEW_DESC *d = b;
         if (!res) return; /* null descriptor: zero V# (num_records 0) */
+        if (cs_probe_on()) { v->res = res; v->life = probe_res_life(res); }
         if (!d) {
             if (!default_image(v, res, 0)) unsupported_view("SRV(default)", -1);
         } else if (d->ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
             UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride
                           : (d->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4 : fmt_bytes(d->Format);
-            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + d->Buffer.FirstElement * stride + extra,
-                          (uint64_t)d->Buffer.NumElements * stride);
+            uint64_t off = d->Buffer.FirstElement * stride + extra;
+            uint64_t bytes = (uint64_t)d->Buffer.NumElements * stride;
+            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + off, bytes);
             v->structured_stride = d->Buffer.StructureByteStride;
-            v->cpu = probe_view_cpu(res, d->Buffer.FirstElement * stride + extra);
+            v->cpu = probe_view_cpu(res, off);
+            if (cs_probe_on()) {
+                v->view_off = off;
+                v->view_bytes = bytes;
+                uint64_t rva = mem_resource_title_va(res);
+                if (rva) v->title_va = rva + off;
+            }
             if (!d->Buffer.StructureByteStride && !(d->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW))
                 encode_typed(v, d->Format, stride, d->Buffer.NumElements);
         } else {
@@ -977,15 +1050,23 @@ void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const
     } else if (kind == 2) {
         const D3D12_UNORDERED_ACCESS_VIEW_DESC *d = c;
         if (!res) return;
+        if (cs_probe_on()) { v->res = res; v->life = probe_res_life(res); }
         if (!d) {
             if (!default_image(v, res, 1)) unsupported_view("UAV(default)", -1);
         } else if (d->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
             UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride
                           : (d->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) ? 4 : fmt_bytes(d->Format);
-            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + d->Buffer.FirstElement * stride + extra,
-                          (uint64_t)d->Buffer.NumElements * stride);
+            uint64_t off = d->Buffer.FirstElement * stride + extra;
+            uint64_t bytes = (uint64_t)d->Buffer.NumElements * stride;
+            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + off, bytes);
             v->structured_stride = d->Buffer.StructureByteStride;
-            v->cpu = probe_view_cpu(res, d->Buffer.FirstElement * stride + extra);
+            v->cpu = probe_view_cpu(res, off);
+            if (cs_probe_on()) {
+                v->view_off = off;
+                v->view_bytes = bytes;
+                uint64_t rva = mem_resource_title_va(res);
+                if (rva) v->title_va = rva + off;
+            }
             if (!d->Buffer.StructureByteStride && !(d->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW))
                 encode_typed(v, d->Format, stride, d->Buffer.NumElements);
         } else {
@@ -1221,9 +1302,21 @@ static uint64_t translate_any_alias(uint64_t va) {
     t = mem_translate_va(va);
     return t != va ? t : 0;
 }
+/* Diagnostics (VISPOT_CS_PROBE): captures raw_vsharp() translations during
+ * cs_raw_table() so a stalling compute dispatch logs every raw V# it received. */
+#define PROBE_RAW_MAX 32u
+typedef struct {
+    uint32_t root, slot_k, q;
+    uint32_t orig[4], post[4];
+    uint64_t base, cpu, t, avail;
+} probe_raw_rec;
+static _Thread_local probe_raw_rec *probe_raw_cur;
+static _Thread_local uint32_t probe_raw_n, probe_raw_root, probe_raw_slot, probe_raw_q;
+
 static void raw_vsharp(uint32_t *w) {
     uint64_t base = w[0] | (uint64_t)(w[1] & 0xffff) << 32;
     if (!base) return;
+    uint32_t orig[4] = {w[0], w[1], w[2], w[3]};
     uint64_t t = translate_any_alias(base);
     if (GetEnvironmentVariableA("VISPOT_RAW_TABLE_TRACE", NULL, 0)) {
         static volatile LONG n;
@@ -1238,6 +1331,13 @@ static void raw_vsharp(uint32_t *w) {
         /* A title VA that could not be imported is not a Vulkan BDA. Make
          * this a zero-length view so lifted buffer accesses are suppressed. */
         memset(w, 0, 4 * sizeof *w);
+        if (probe_raw_cur && probe_raw_n < PROBE_RAW_MAX) {
+            probe_raw_rec *r = &probe_raw_cur[probe_raw_n++];
+            r->root = probe_raw_root; r->slot_k = probe_raw_slot; r->q = probe_raw_q;
+            memcpy(r->orig, orig, sizeof orig);
+            memset(r->post, 0, sizeof r->post);
+            r->base = base; r->cpu = raw_cpu_of(base, 1); r->t = t; r->avail = 0;
+        }
         return;
     }
     w[0] = (uint32_t)t;
@@ -1247,10 +1347,18 @@ static void raw_vsharp(uint32_t *w) {
      * an unmapped device address, which stalls NVIDIA for good (Xid 109;
      * compute 4e7588021fe867a8 at the first story cutscene). Exact for any
      * view that stays inside its buffer. */
-    uint64_t avail = mem_backing_bytes(raw_cpu_of(base, 1) ? raw_cpu_of(base, 1) : base);
+    uint64_t cpu = raw_cpu_of(base, 1);
+    uint64_t avail = mem_backing_bytes(cpu ? cpu : base);
     uint32_t stride = (w[1] >> 16) & 0x3fff;
     uint64_t cap = stride ? avail / stride : avail;
     if (avail && cap < w[2]) w[2] = (uint32_t)cap; /* 0: range unknown (backend VA), left as is */
+    if (probe_raw_cur && probe_raw_n < PROBE_RAW_MAX) {
+        probe_raw_rec *r = &probe_raw_cur[probe_raw_n++];
+        r->root = probe_raw_root; r->slot_k = probe_raw_slot; r->q = probe_raw_q;
+        memcpy(r->orig, orig, sizeof orig);
+        memcpy(r->post, w, sizeof r->post);
+        r->base = base; r->cpu = cpu; r->t = t; r->avail = avail;
+    }
 }
 static volatile uint64_t raw_trace_va;
 
@@ -1452,7 +1560,10 @@ static uint64_t raw_table(vkx_heap *h, uint64_t va, uint32_t slots) {
                        (unsigned long long)tva, (long)images);
             }
         } else {
+            probe_raw_slot = k;
+            probe_raw_q = 0;
             raw_vsharp(w);
+            probe_raw_q = 1;
             raw_vsharp(w + 4);
         }
         memcpy(dst + 8 * k, w, sizeof w);
@@ -1559,7 +1670,10 @@ static uint64_t cs_raw_table(vkx_heap *h, uint64_t va, uint32_t slots) {
         } else if (w[3] >> 28 >= 8) { /* raw T#: no compute view for it yet */
             memset(w, 0, sizeof w);
         } else {
+            probe_raw_slot = k;
+            probe_raw_q = 0;
             raw_vsharp(w);
+            probe_raw_q = 1;
             raw_vsharp(w + 4);
         }
         memcpy(dst + 8 * k, w, sizeof w);
@@ -2574,12 +2688,17 @@ static void cs_probe(const vpso *p, const lstate *s, vkx_heap *heap, const uint6
 }
 
 static void crumb_diag_pc(uint32_t crumb, uint32_t *pc);
+static void cs_snap_record(uint32_t crumb, const vpso *p, const lstate *s, vkx_heap *heap, const uint64_t *raw_off,
+                           const probe_raw_rec *raws, uint32_t nraws, unsigned x, unsigned y, unsigned z);
 int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     lstate *s = list_state(list, 0);
     if (!s || !vkx_is_pso(s->pso)) return skip("no translated PSO state", NULL, 0);
     const vpso *p = (const vpso *)(uintptr_t)vs_meta(s->pso)->flags;
     uint32_t pc[PC_WORDS] = {0};
     vkx_heap *heap = NULL;
+    probe_raw_rec raw_recs[PROBE_RAW_MAX];
+    uint32_t nraw_cap = 0;
+    int cap_raw = cs_probe_on();
     /* abi.rs ABI 4: the bound sampler heap behind sampler tables / the bindless sampler heap. */
     vkx_heap *sheap = p->sampler_heap ? s->gfx_heaps[1] : NULL;
     if (p->sampler_heap && (!sheap || !materialize(sheap))) return skip("no sampler heap bound", p, 0);
@@ -2664,7 +2783,9 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
                 /* Raw descriptor table in title memory (graphics: raw_table). */
                 if (!raw_off[b->root_param]) {
                     uint32_t slots = p->table_slots[b->root_param];
+                    if (cap_raw) { probe_raw_cur = raw_recs; probe_raw_n = nraw_cap; probe_raw_root = b->root_param; }
                     raw_off[b->root_param] = cs_raw_table(heap, t, slots ? slots : RAW_TABLE_DEFAULT_SLOTS) + 1;
+                    if (cap_raw) { nraw_cap = probe_raw_n; probe_raw_cur = NULL; }
                 }
                 if (!raw_off[b->root_param]) return skip("raw descriptor table unreadable", p, b->root_param);
                 pc[b->user_sgpr] = (uint32_t)(raw_off[b->root_param] - 1);
@@ -2748,6 +2869,7 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     }
     cs_probe(p, s, heap, raw_off, x, y, z);
     uint32_t crumb = vkx_crumb_begin(list, real, 0, p->code_id, p->serial, x, y, z);
+    if (cap_raw && crumb) cs_snap_record(crumb, p, s, heap, raw_off, raw_recs, nraw_cap, x, y, z);
     crumb_diag_pc(crumb, pc);
     VkCommandBuffer cb = VK_NULL_HANDLE;
     if (FAILED(IOP(PFN_IopBegin, IOP_BEGIN_CB)(g.interop, (ID3D12CommandList *)real, &cb)) || !cb) {
@@ -2851,6 +2973,251 @@ static void diag_scan(void) {
     }
 }
 
+/* Diagnostics (VISPOT_CS_PROBE): per-crumb compute dispatch snapshot so
+ * crumb_watch can audit the exact stalling dispatch's s4/s5/s7 descriptors
+ * and raw V#s at hang time. Allocated lazily only when VISPOT_CS_PROBE is set. */
+typedef struct {
+    uint32_t crumb;
+    const vpso *p;
+    vkx_heap *heap;
+    unsigned x, y, z;
+    uint64_t table[MAX_ROOT], raw_off[MAX_ROOT], cbv[MAX_ROOT], cbv_title[MAX_ROOT];
+    uint32_t nraws;
+    probe_raw_rec raws[PROBE_RAW_MAX];
+} cs_snap;
+static cs_snap *cs_snaps;
+static SRWLOCK cs_snap_lk = SRWLOCK_INIT;
+
+static void cs_snap_record(uint32_t crumb, const vpso *p, const lstate *s, vkx_heap *heap, const uint64_t *raw_off,
+                           const probe_raw_rec *raws, uint32_t nraws, unsigned x, unsigned y, unsigned z) {
+    if (!cs_snaps) {
+        AcquireSRWLockExclusive(&cs_snap_lk);
+        if (!cs_snaps) cs_snaps = VirtualAlloc(NULL, DIAG_N * sizeof *cs_snaps, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        ReleaseSRWLockExclusive(&cs_snap_lk);
+        if (!cs_snaps) return;
+    }
+    cs_snap *sn = &cs_snaps[crumb & (DIAG_N - 1)];
+    sn->crumb = 0; /* hide while writing */
+    sn->p = p;
+    sn->heap = heap;
+    sn->x = x; sn->y = y; sn->z = z;
+    memcpy(sn->table, s->table, sizeof sn->table);
+    memcpy(sn->raw_off, raw_off, sizeof sn->raw_off);
+    memcpy(sn->cbv, s->cbv, sizeof sn->cbv);
+    memcpy(sn->cbv_title, s->cbv_title, sizeof sn->cbv_title);
+    sn->nraws = nraws > PROBE_RAW_MAX ? PROBE_RAW_MAX : nraws;
+    if (sn->nraws) memcpy(sn->raws, raws, sn->nraws * sizeof *raws);
+    MemoryBarrier();
+    sn->crumb = crumb;
+}
+
+static uint64_t vsharp_byte_span(const uint32_t w[4]) {
+    uint32_t stride = (w[1] >> 16) & 0x3fff;
+    return stride ? (uint64_t)w[2] * stride : (uint64_t)w[2];
+}
+
+static void cs_probe_log_s7_slot(const char *tag, vkx_heap *heap, uint32_t slot) {
+    if (!heap || !heap->map || slot >= heap->n) {
+        vs_log("d3d12_xs: cs stall %s s7 slot %u: OUT OF HEAP (n=%u)", tag, slot, heap ? heap->n : 0);
+        return;
+    }
+    uint32_t w[8];
+    memcpy(w, heap->map + (uint64_t)slot * SLOT, sizeof w);
+    uint32_t id = heap->slot_id[slot];
+    const vview *v = id ? view_get(id, 0) : NULL;
+    int dead = v && v->life ? (int)v->life->dead : -1;
+    uint64_t rwidth = v && v->life ? v->life->width : 0;
+    uint64_t base = w[0] | (uint64_t)(w[1] & 0xffff) << 32;
+    uint64_t vspan = vsharp_byte_span(w);
+    void *gres = NULL;
+    uint64_t gtitle = 0;
+    uint64_t gavail = (!v || !v->image) && base ? mem_backing_bytes_by_gpu(base, &gres, &gtitle) : 0;
+    uint64_t tva = v && v->title_va ? v->title_va : gtitle;
+    uint64_t tnow = tva ? mem_lookup_va(tva) : 0;
+    uint64_t tavail = tva ? mem_backing_bytes(tva) : 0;
+    vs_log("d3d12_xs: cs stall %s s7 slot %u id %u %s res %p (%s, width %#llx): V# %08x %08x %08x %08x span %#llx "
+           "voff %#llx vbytes %#llx title %#llx now %#llx%s tavail %#llx gavail %#llx (gres %p)",
+           tag, slot, id, v ? (v->image ? "IMG" : "BUF") : "EMPTY", v ? v->res : NULL,
+           dead < 0 ? "life?" : dead ? "DEAD" : "alive", (unsigned long long)rwidth, w[0], w[1], w[2], w[3],
+           (unsigned long long)vspan, (unsigned long long)(v ? v->view_off : 0),
+           (unsigned long long)(v ? v->view_bytes : 0), (unsigned long long)tva, (unsigned long long)tnow,
+           (!v || !v->image) && tva && base && tnow != base ? " STALE" : "", (unsigned long long)tavail,
+           (unsigned long long)gavail, gres);
+}
+
+static void cs_probe_stall_dump(uint32_t s) {
+    static volatile LONG dumped;
+    if (!cs_probe_on() || !cs_snaps || InterlockedIncrement(&dumped) > 2) return;
+    const cs_snap *sn = &cs_snaps[s & (DIAG_N - 1)];
+    if (sn->crumb != s || !sn->p) {
+        vs_log("d3d12_xs: cs stall dump #%u: snapshot overwritten or missing (got crumb %u)", s, sn->crumb);
+        return;
+    }
+    const vpso *p = sn->p;
+    vkx_heap *heap = sn->heap;
+    vs_log("d3d12_xs: === CS STALL AUDIT #%u compute %016llx serial %u (%ux%ux%u) heap %p (gpu %#llx n=%u) ===",
+           s, (unsigned long long)p->code_id, p->serial, sn->x, sn->y, sn->z, (void *)heap,
+           (unsigned long long)(heap ? heap->gpu_start : 0), heap ? heap->n : 0);
+
+    const uint8_t *s5_0_cpu = NULL, *s4_ac0_cpu = NULL;
+    uint64_t s5_0_bytes = 0, s4_ac0_bytes = 0;
+
+    /* 1. Every static binding of the stalling dispatch at hang time. */
+    for (uint32_t i = 0; i < p->nb && i < 64; i++) {
+        const vr2_binding *b = &p->b[i];
+        if (b->root_param >= MAX_ROOT || b->kind == VR2_BIND_STATIC_SAMPLER || b->kind == VR2_BIND_SAMPLER_TABLE ||
+            b->kind == VR2_BIND_SAMPLER_HEAP || b->kind == VR2_BIND_RESOURCE_HEAP)
+            continue;
+        uint32_t w[8] = {0}, id = 0, slot = UINT32_MAX;
+        const char *where = "heap";
+        uint64_t tva = 0;
+        if (b->kind == VR2_BIND_ROOT_CBV || b->kind == VR2_BIND_ROOT_VSHARP) {
+            where = "root";
+            w[0] = (uint32_t)sn->cbv[b->root_param];
+            w[1] = (uint32_t)(sn->cbv[b->root_param] >> 32);
+            tva = sn->cbv_title[b->root_param];
+        } else {
+            uint64_t t = sn->table[b->root_param];
+            vkx_heap *h = t ? heap_for(t) : NULL;
+            if (h && h->map) {
+                slot = (uint32_t)((t - h->gpu_start) / g.inc) + b->table_byte_offset / SLOT;
+                if (slot >= h->n) continue;
+                memcpy(w, h->map + (uint64_t)slot * SLOT, sizeof w);
+                id = h->slot_id[slot];
+            } else if (sn->raw_off[b->root_param] && heap && heap->map) {
+                where = "raw";
+                uint64_t at = sn->raw_off[b->root_param] - 1 + b->table_byte_offset;
+                if (at + SLOT > ((uint64_t)heap->n + RAW_RING_SLOTS) * SLOT) continue;
+                memcpy(w, heap->map + at, sizeof w);
+                uint64_t tc = raw_cpu_of(t + b->table_byte_offset, SLOT);
+                uint32_t rec[8];
+                if (tc) {
+                    memcpy(rec, (const void *)(uintptr_t)tc, sizeof rec);
+                    if (!desc_rec_id(rec, &id)) id = 0;
+                }
+            } else {
+                continue;
+            }
+        }
+        const vview *v = id ? view_get(id, 0) : NULL;
+        int dead = v && v->life ? (int)v->life->dead : -1;
+        uint64_t rwidth = v && v->life ? v->life->width : 0;
+        uint64_t base = (where[0] == 'r' && where[1] == 'o') ? (w[0] | (uint64_t)w[1] << 32)
+                                                             : (w[0] | (uint64_t)(w[1] & 0xffff) << 32);
+        uint64_t vspan = (where[0] == 'r' && where[1] == 'o') ? 0 : vsharp_byte_span(w);
+        void *gres = NULL;
+        uint64_t gtitle = 0;
+        uint64_t gavail = (!v || !v->image) && base ? mem_backing_bytes_by_gpu(base, &gres, &gtitle) : 0;
+        if (!tva && v && v->title_va) tva = v->title_va;
+        if (!tva) tva = gtitle;
+        uint64_t tnow = tva ? mem_lookup_va(tva) : 0;
+        uint64_t tavail = tva ? mem_backing_bytes(tva) : 0;
+        vs_log("d3d12_xs: cs stall bind root %u +%#x %s slot %d id %u %s res %p (%s, width %#llx): "
+               "V# %08x %08x %08x %08x span %#llx title %#llx now %#llx%s tavail %#llx gavail %#llx (gres %p)",
+               b->root_param, b->table_byte_offset, where, (int)slot, id,
+               v ? (v->image ? "IMG" : "BUF") : (where[0] == 'r' ? "RAW" : "EMPTY"), v ? v->res : NULL,
+               dead < 0 ? "life?" : dead ? "DEAD" : "alive", (unsigned long long)rwidth, w[0], w[1], w[2], w[3],
+               (unsigned long long)vspan, (unsigned long long)tva, (unsigned long long)tnow,
+               (!v || !v->image) && tva && base && tnow != base ? " STALE" : "", (unsigned long long)tavail,
+               (unsigned long long)gavail, gres);
+        if (b->root_param == 1 && b->table_byte_offset == 0 && v && v->cpu) { s5_0_cpu = v->cpu; s5_0_bytes = v->view_bytes; }
+        if (b->root_param == 0 && b->table_byte_offset == 0xac0 && v && v->cpu) { s4_ac0_cpu = v->cpu; s4_ac0_bytes = v->view_bytes; }
+    }
+
+    /* 2. Every raw V# captured during cs_raw_table for this dispatch. */
+    vs_log("d3d12_xs: cs stall raw V#s captured: %u", sn->nraws);
+    for (uint32_t i = 0; i < sn->nraws; i++) {
+        const probe_raw_rec *r = &sn->raws[i];
+        void *gres = NULL;
+        uint64_t gtitle = 0;
+        uint64_t gavail = r->t ? mem_backing_bytes_by_gpu(r->t, &gres, &gtitle) : 0;
+        uint64_t post_span = vsharp_byte_span(r->post);
+        vs_log("d3d12_xs: cs stall raw[%u] root %u +%#x q%u: orig %08x %08x %08x %08x (base %#llx cpu %#llx) -> "
+               "post %08x %08x %08x %08x (t %#llx span %#llx avail_rec %#llx gavail_now %#llx gres %p)%s",
+               i, r->root, r->slot_k * SLOT + r->q * 16, r->q, r->orig[0], r->orig[1], r->orig[2], r->orig[3],
+               (unsigned long long)r->base, (unsigned long long)r->cpu, r->post[0], r->post[1], r->post[2], r->post[3],
+               (unsigned long long)r->t, (unsigned long long)post_span, (unsigned long long)r->avail,
+               (unsigned long long)gavail, gres, (!r->avail && r->t) ? " UNBOUNDED_AT_REC" : "");
+    }
+
+    /* 3. For culling shaders (07e8/e24ef/1561): walk workgroups' s5+0 -> s4+0xac0 -> s33 bindless s7 indices. */
+    if (s5_0_cpu && s4_ac0_cpu && heap) {
+        uint32_t uniq[64], nuniq = 0, bad_s8 = 0;
+        uint32_t max_wg = sn->x < 8192 ? sn->x : 8192;
+        for (uint32_t wg = 0; wg < max_wg && (uint64_t)(wg + 1) * 4 <= s5_0_bytes; wg++) {
+            uint32_t s8 = ((const uint32_t *)s5_0_cpu)[wg] & ~3u;
+            if ((uint64_t)s8 + 72 > s4_ac0_bytes) { bad_s8++; continue; }
+            uint32_t s33 = ((const uint32_t *)(s4_ac0_cpu + s8))[10]; /* s[32:39] starts at s8+36, s33 = +40 */
+            if (!s33) continue;
+            uint32_t j = 0;
+            while (j < nuniq && uniq[j] != s33) j++;
+            if (j == nuniq && nuniq < 64) uniq[nuniq++] = s33;
+        }
+        vs_log("d3d12_xs: cs stall culling walk (%u wgs): %u unique non-zero s33 indices (%u s8 OOB)",
+               max_wg, nuniq, bad_s8);
+        for (uint32_t j = 0; j < nuniq; j++) cs_probe_log_s7_slot("reached-s33", heap, uniq[j]);
+    }
+
+    /* 4. Full audit of bindless s7 heap slots and raw_img entries. */
+    if (heap && heap->map && heap->slot_id) {
+        uint32_t used = 0, bufs = 0, imgs = 0, dead_buf = 0, dead_img = 0, stale_buf = 0, over_buf = 0, nogpu_buf = 0,
+                 img_oob = 0;
+        for (uint32_t slot = 0; slot < heap->n; slot++) {
+            uint32_t id = heap->slot_id[slot];
+            if (!id) continue;
+            used++;
+            const vview *v = view_get(id, 0);
+            if (!v) continue;
+            int dead = v->life ? (int)v->life->dead : 0;
+            if (v->image) {
+                imgs++;
+                if (dead) {
+                    if (dead_img < 20) cs_probe_log_s7_slot("DEAD-IMG", heap, slot);
+                    dead_img++;
+                }
+                if (slot >= g.max_images) {
+                    if (img_oob < 10) cs_probe_log_s7_slot("IMG>=MAX", heap, slot);
+                    img_oob++;
+                }
+            } else {
+                bufs++;
+                uint32_t w[4];
+                memcpy(w, heap->map + (uint64_t)slot * SLOT, sizeof w);
+                uint64_t base = w[0] | (uint64_t)(w[1] & 0xffff) << 32;
+                uint64_t span = vsharp_byte_span(w);
+                if (dead) {
+                    if (dead_buf < 20) cs_probe_log_s7_slot("DEAD-BUF", heap, slot);
+                    dead_buf++;
+                }
+                if (base && span) {
+                    uint64_t gavail = mem_backing_bytes_by_gpu(base, NULL, NULL);
+                    if (!gavail) {
+                        if (nogpu_buf < 20) cs_probe_log_s7_slot("NOGPU-BUF", heap, slot);
+                        nogpu_buf++;
+                    } else if (span > gavail) {
+                        if (over_buf < 20) cs_probe_log_s7_slot("OVER-BUF", heap, slot);
+                        over_buf++;
+                    }
+                    if (v->title_va && mem_lookup_va(v->title_va) != base) {
+                        if (stale_buf < 20) cs_probe_log_s7_slot("STALE-BUF", heap, slot);
+                        stale_buf++;
+                    }
+                }
+            }
+        }
+        uint32_t raw_img_dead = 0;
+        for (uint32_t r = 0; r < heap->raw_used; r++) {
+            const vview *v = view_get(heap->raw_img[r].id, 0);
+            if (v && v->life && v->life->dead) raw_img_dead++;
+        }
+        vs_log("d3d12_xs: cs stall s7 heap audit (n=%u): used %u (buf %u, img %u) | DEAD buf %u img %u | "
+               "STALE buf %u | OVER-SIZED buf %u | NO-GPU-RANGE buf %u | IMG>=max %u | raw_img %u (dead %u)",
+               heap->n, used, bufs, imgs, dead_buf, dead_img, stale_buf, over_buf, nogpu_buf, img_oob,
+               heap->raw_used, raw_img_dead);
+        desc_probe_audit_heap(heap->gpu_start);
+    }
+}
+
 static DWORD WINAPI crumb_watch(void *arg) {
     (void)arg;
     char v[8];
@@ -2912,6 +3279,7 @@ static DWORD WINAPI crumb_watch(void *arg) {
                    (unsigned long long)id, m->serial, m->x, m->y, m->z, m->tid, (long long)m->frame,
                    cr.map[4 * k + 2] == s ? " RUNNING (all earlier work done)"
                                           : " waiting on earlier work (not this one)");
+            if (first && m->kind == 0 && cr.map[4 * k + 2] == s) cs_probe_stall_dump(s);
             logged++;
         }
     }

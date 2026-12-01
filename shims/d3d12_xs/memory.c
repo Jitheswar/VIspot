@@ -652,6 +652,35 @@ uint64_t mem_backing_bytes(uint64_t va) {
     return n;
 }
 
+uint64_t mem_lookup_va(uint64_t va) {
+    if (!va) return 0;
+    AcquireSRWLockShared(&lock);
+    const range_ent *r = buffer_range_for(va, 1);
+    uint64_t out = r ? r->gpu + (va - r->va) : 0;
+    ReleaseSRWLockShared(&lock);
+    return out;
+}
+
+uint64_t mem_backing_bytes_by_gpu(uint64_t gpu, void **res_out, uint64_t *title_va_out) {
+    if (res_out) *res_out = NULL;
+    if (title_va_out) *title_va_out = 0;
+    if (!gpu) return 0;
+    uint64_t n = 0;
+    AcquireSRWLockShared(&lock);
+    for (unsigned j = 0; j < nranges; ++j) {
+        const range_ent *r = &ranges[j];
+        if (!r->buffer || gpu < r->gpu || gpu - r->gpu >= r->size) continue;
+        uint64_t rem = r->size - (gpu - r->gpu);
+        if (rem > n) {
+            n = rem;
+            if (res_out) *res_out = r->res;
+            if (title_va_out) *title_va_out = r->va + (gpu - r->gpu);
+        }
+    }
+    ReleaseSRWLockShared(&lock);
+    return n;
+}
+
 uint64_t mem_translate_va(uint64_t va) {
     uint64_t gpu = translate_buffer_range(va, 1);
     if (gpu != va || !va || !mem_device) return gpu;
@@ -1298,6 +1327,10 @@ static uint64_t stored_title_va(void *res) {
     UINT n = sizeof va;
     if (FAILED(ID3D12Resource_GetPrivateData((ID3D12Resource *)res, &title_va_id, &n, &va)) || n != sizeof va) return 0;
     return va;
+}
+
+uint64_t mem_resource_title_va(void *res) {
+    return res ? stored_title_va(res) : 0;
 }
 
 static uint64_t title_buffer_va(void *res, LONG hook, uint64_t backend) {
