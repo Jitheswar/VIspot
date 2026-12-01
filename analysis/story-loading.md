@@ -832,9 +832,8 @@ earlier work done)`. 4e7588 has no typed ops. It has one loop, block 3: `s27 = 0
     completion block through `[p+0x68]` = NULL.
   - Just before the fault, on the same thread: `chad: XDspSubmitCommand first call -> S_OK`.
   - The `chad.dll` stub accepted a command that nothing executes. That is a separate subsystem
-    (XDsp FFT/convolution, `target/gdkx/docs/.../xdsp-overview*.md`) and still open. The
-    diagnostic switch `VISPOT_XDSP_SUBMIT_FAIL=1` refuses submissions, so the title keeps its
-    non-DSP path; the default still accepts them.
+    (XDsp FFT/convolution, `target/gdkx/docs/.../xdsp-overview*.md`). **Fixed in §12.8.** The
+    diagnostic switch `VISPOT_XDSP_SUBMIT_FAIL=1` still refuses submissions.
 - **hrJ** (XDsp refused) hung at frame 6,908 on `ea26413226671308` (16x16x8, the same froxel shape
   as 4e7588). The loop record: 22,560 invocations past 2^16 trips in ISA block 74. That block is
   the outer loop `s14 = 0 .. s6` (`s_cmp_lg_i32 s6, 0`, `s_cmp_eq_i32 s14, s6`), with
@@ -893,8 +892,7 @@ earlier work done)`. 4e7588 has no typed ops. It has one loop, block 3: `s27 = 0
     title memory stays mapped; here a destroyed vkd3d buffer is an unmapped address (§9).
   - Next: log the heap slots the waterfall reads (the index is at instance record `+72`),
     together with the liveness of the resource behind each view.
-- **Audio DSP (`chad.dll` XDsp).** It needs a real `XDspSubmitCommand` (FFT/convolution per the
-  GDKX docs), or a fail-closed default once the title's fallback is verified to keep the sound.
+- **Audio DSP (`chad.dll` XDsp).** Implemented on the CPU (§12.8, analysis/xdsp.md).
 - **Graphics root constants.** The skip2 slot-57 hang (144 vertices x 13,460 instances) may share
   root cause 3: graphics passes root constants as a V# to an upload. Run
   `examples/root_binding_use.rs` on the graphics stages next.
@@ -1000,3 +998,34 @@ The first story cutscene is the first time this program runs.
     those words.
   - A root CBV/SRV/UAV still gives the VA V#.
   - Two-dword root CBVs (`0x102`) keep the upload path.
+
+### 12.12 XDsp executed on the CPU (2026-12-01, branch t3/xdsp-submit)
+
+- **Cause of the hrI fault.** It was `XDspActivate`, not the first submission. The stub
+  returned S_OK but never wrote the `XDspStatus*` and stream-handle out-parameters.
+  - The title's audio job (`FUN_144e5acc0`) keeps the status pointer at `+0x68`. Its state 5
+    reads `status->result` (offset 0xc), which faulted at NULL.
+  - Every submission went to stream handle 0.
+- **Fix.** `chad.dll` now implements XDsp: clients, streams, per-stream status, sequences,
+  convolution in the GDK impulse-response layout, and forward/inverse FFT. Commands run
+  synchronously inside Submit. The title checks on its next audio tick that lastProcessed equals
+  the last sequence it submitted and that result is S_OK; both hold when Submit returns.
+  - Contract, IR layout (measured with the GDKX tool) and title call sites: analysis/xdsp.md.
+  - `tests/win/xdsp.c` passes.
+- **Title runs** (`VISPOT_GPU_CRUMBS=1`, 900 s quality runs):
+  - **xdsp1.** Connect -> S_OK. At the cutscene the title activated two mono convolution streams:
+    block 1024, 71 and 81 IR blocks (about 1.5 and 1.7 s of reverb). Both got valid status
+    blocks and handles.
+    - Before its first DSP command the GPU hung: Xid 109 on `eb53b2276964d7db` at frame 6,787,
+      the open §12.6 lead. Then the title's 30 s watchdog fired (`game+0x23cf683`).
+    - No fault in the audio path.
+  - **xdsp3** (+ `VISPOT_CS_SKIP=eb53b2276964d7db`). The same two activations, then another
+    Xid 109 shortly after the skipped dispatches. The xmem stall monitor then faulted inside
+    ntdll while unwinding thread stacks (`xmem.dll+0x72eb`, AV read 0x1a), which is a separate
+    diagnostics bug. No crumb record was logged. (xdsp2 was cut short by a host restart.)
+- **Not yet observed in the title:** a DSP command submission. Every run so far reaches the
+  cutscene's GPU hang before the audio job submits. The submit/complete path is verified by
+  `tests/win/xdsp.c`, which drives the title's exact call shape. Re-check with the first run
+  that passes the cutscene: look for `chad: XDspSubmitCommand first command on stream` in the
+  log, with no fault at `game+0x4e5ad4d`.
+

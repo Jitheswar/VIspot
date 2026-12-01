@@ -139,4 +139,50 @@ Commands cannot fail on the CPU.
   - forward FFT with a Hann multiplier, Cartesian and polar, and the inverse FFT round trip;
   - status and sequence after every Submit;
   - Disconnect with an active stream, double Deactivate, Submit after Deactivate.
-- Title run: see story-loading.md §12.8.
+- **Title runs** (story-loading.md §12.12): the boot Connect and the cutscene's two convolution
+  activations (block 1024, 71 and 81 IR blocks) now succeed with valid status blocks. hrI faulted
+  on exactly these. Both complete runs then hit an unrelated GPU hang (Xid 109) before the audio
+  job submitted its first command, so in-title submission is still to be observed.
+
+## 6. Handoff (2026-12-01)
+
+- **Implemented** (`shims/chad/chad.c`, all exports the title imports, plus `XDspConnect` and
+  `XDspSubmitCommandWithEnvelope`):
+  - clients, and streams with a valid `XDspStatus*` and handle;
+  - sequences, completed synchronously inside Submit;
+  - convolution in the measured GDK IR layout (§3), including reduction tables, ramps, stereo
+    and envelopes;
+  - forward and inverse FFT (Cartesian and polar);
+  - the documented argument and lifecycle errors.
+- **Verified.**
+  - `tests/win/xdsp.c` passes: about 2e-7 relative error against direct convolution with the
+    dropped Nyquist bin modelled, plus the status/sequence contract after every Submit,
+    FFT/IFFT and lifecycle. The parent reports that it also passes on x109-title-va.
+  - `shims/build.sh` builds with -Werror.
+  - The IR layout matches the GDKX TransformImpulseResponseTool output to 1.6e-7.
+- **Unverified.**
+  - No in-title `XDspSubmitCommand` has been seen yet, so the audio-job state 5 path is
+    unexercised.
+  - The polar layout and the DC/Nyquist handling of the FFT types are guesses; the title does
+    not use polar.
+  - That audio stays intact: the xapu, acphal and FAudio code is unchanged, but no audio was
+    checked in these runs.
+  - The full `tests/win/run.sh` pass was started on this branch; its result was not collected
+    before the handoff.
+- **Runs so far** (900 s quality runs; story-loading.md §12.12). Did the title get past the
+  cutscene audio crash? **Not shown yet.**
+  - Boot Connect and the cutscene's two convolution activations (block 1024, 71 and 81 IR
+    blocks) now succeed with valid status blocks, where hrI faulted.
+  - Then xdsp1 died on Xid 109 on `eb53b2276964d7db` at frame 6,787, followed by the title's
+    watchdog at `game+0x23cf683`.
+  - xdsp3 (with `VISPOT_CS_SKIP=eb53b2276964d7db`) hit another Xid 109, then the xmem stall
+    monitor faulted while unwinding stacks.
+  - Neither run submitted a DSP command. No AV in the audio path.
+- **Next steps.**
+  1. Collect or re-run `tests/win/run.sh` on this branch; the d3d12_texture_upload and
+     d3d12_residency failures are pre-existing on x109-title-va.
+  2. Once the eb53b2 hang is fixed, or on any run that passes frame ~6,900, confirm the log shows
+     `chad: XDspSubmitCommand first command on stream` with no fault at `game+0x4e5ad4d`, and
+     listen to the cutscene audio (reverb present, no silence).
+  3. Fix the xmem stall-monitor unwind fault (`xmem.dll+0x72eb` -> ntdll AV read 0x1a during
+     `stall:` stack dumps): it kills runs that would otherwise survive a GPU stall.
