@@ -1229,3 +1229,79 @@ compute dispatches are still skipped (untranslated), so some data buffers are ne
 - Before steps 2-4, confirm which path translates slot-86 aa2a (`hybrid` in pso_stream.c, the
   vr2 modules). Put the size where that path reads s(u+2). For the vkd3d path, the root size
   would need an extra push word or a buffer-length query on the root descriptor.
+
+### 12.14 Root-descriptor bound for inline V#s (2026-12-01, branch t3/aa2a-bound; ABI 8, emitter rev 12)
+
+**Layout check.** Slot-86 mesh PSOs use the **hybrid** path. pso_stream.c picks it unless
+`VISPOT_GFX_BACKEND=1`, and `emit_hybrid` runs with `e.vkd3d = None`. User SGPRs therefore come
+straight from the push constants (`pc + 4 + stage*GFX_USER_WORDS + reg`), and all four words of
+the 4-SGPR root binding exist. No new push word was needed. The vkd3d path is unchanged: its
+d == 2 word is still a constant, so V#s stay unbounded there.
+
+**Fix.**
+- **Host** (vkexec.c). `gfx_set_va` records `mem_backing_bytes(title VA)` right after the
+  translation (the same range lookup). `vkx_graphics_begin` then writes it as word 2 of a
+  4-SGPR root V#. If it is unknown, the old 65536 (CBV) / `UINT32_MAX` stays. Compute already
+  did this (`pc[u+2]` from `cbv_title`).
+- **Analysis** (resources.rs).
+  - New `Sv::UserHi(u)`: user SGPR `u` with only bits 16..31 changed (`s_bitset1/0` with a bit
+    of 16 or more, `s_or` with a constant whose low 16 bits are 0, `s_and` with a constant whose
+    low 16 bits are 0xffff). It joins with `User(u)`.
+  - A V# `{User(u) [+c], UserHi(u+1)}` is now `Origin::RootVa`. Before, it was `Unknown`.
+  - When such a buffer access (`buffer_*`, `tbuffer_*`, `s_buffer_load*`) has a 4-SGPR root
+    binding at `u` (kind 0x2/0x100, `HwBinding::is_root_vsharp`), it is listed in
+    `Report::root_bounds` (`RootBound { user_sgpr, byte_offset }`).
+- **Emitter and interpreter.** Such an access reads 0, or is dropped, unless
+  `index*stride + offset + element bytes + byte_offset <= user word u+2`. The check is skipped
+  when that word is `u32::MAX`, and it holds whatever num_records and OOB_SELECT the shader
+  wrote. Typed accesses pass it as the helper's `act`, so out-of-bound lanes still get zeros
+  written. The root V# word 3 of aa2a is 0x11014fac, which is OOB_SELECT 1. For `offen`
+  accesses only `index < num_records` is checked, so clamping num_records alone would not have
+  bounded these reads.
+- `TRANSLATOR_ABI` 7 -> 8 (abi.rs "Root descriptor size", `VR2_ABI` in vkexec.c).
+  `EMITTER_REVISION` 11 -> 12.
+
+**Scope** (`examples/smem_pointer_report.rs`, corpus plus pso-dump). The aa2a pattern is the
+common case:
+
+| Stage | Bounded accesses | Programs (of total) |
+|---|---|---|
+| MS | 119,668 | 9,178 of 9,282 |
+| VS | 12,877 | 1,026 of 2,041 |
+| CS | 624 | 46 |
+| PS | 0 | — |
+
+All 20 accesses in aa2a are bounded (`stage_dump` prints `root_bound` lines). Only 3 buffer
+accesses in the corpus still use an unknown V#. They are in one CS, and the V# is loaded through
+an unclassified raw `s_load` pointer, which is a different class.
+
+**Tests.**
+- `tests/gpu_root_bound.rs`: an inline V# from a root VA at s4 (`s_bitset1 s9, 16`, `s2 = -1`,
+  OOB_SELECT 1) with `buffer_load_dword`, `tbuffer_load_format_x` and `s_buffer_load_dword`.
+  The root size is 64 bytes in a 128-byte buffer. Offsets 0 and 60 read the data; 64,
+  0x3f800000 and 0xfffffffc read 0 on the interpreter and on the GPU. With an unknown size, or
+  without the binding, offset 64 reads 0x210, which proves the test can tell the two cases
+  apart. spirv-val passes.
+- Unit test `inline_vsharp_from_root_va_words_is_root_bounded`: bitset, or, and, a one-branch
+  bitset and `s_add` base offsets are bounded. An address-bit bitset, no binding, and a 2-dword
+  root CBV are not.
+- The translated aa2a module passes `spirv-val --target-env vulkan1.3`.
+
+**Verification.**
+- `cargo fmt`, `clippy -D warnings`, and `cargo test --release --workspace` all pass.
+- `--include-ignored` under the run lock: 107 passed, 0 failed.
+- `shims/build.sh`: OK. `tests/win/run.sh`: 28/28 OK.
+
+**Run aa2a1** (cold cache for rev 12, 1200 s, `VISPOT_GPU_CRUMBS=1
+VISPOT_MESH_TRACE=aa2a2ee0d26579bf`).
+- The host now records a size for each aa2a root SRV (`bytes 0x60000 / 0xd0000 / 0xe0000`).
+- The 92-group aa2a dispatch that hung in peekaa completed.
+- The run passed the old hang window (frames 6,830-6,980) and reached **frame 9,534**.
+- It then stopped on a new hang: `FIRST IN FLIGHT #183544 compute id 07e8dcfdd420edb4 serial
+  443 (4586, 1, 1) RUNNING (all earlier work done)`. That is compute PSO #443 (wave64,
+  13 bindings, 315k SPIR-V words).
+- After 3.5 s vkd3d reported `VK_ERROR_DEVICE_LOST`, but the kernel logged **no Xid**, so
+  run.sh did not stop the title. The title's 30 s watchdog then fired (AV write 0 at
+  game+0x23cf683).
+- No `gpu loop diag` record was logged, so no dispatch loop of 07e8 reached 2^16 trips.
+- Pictures were not judged (cold cache).
