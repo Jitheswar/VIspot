@@ -1,0 +1,79 @@
+# CodeRabbit configuration for VIspot (schema: https://coderabbit.ai/integrations/schema.v2.json)
+# Note: repositories under 10 stars are not auto-reviewed on the free tier;
+# comment "@coderabbitai review" on a pull request to start a review.
+language: en-US
+tone_instructions: "Be direct and specific. Prioritise correctness bugs over style. Cite file:line."
+early_access: false
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: true
+  sequence_diagrams: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches: ["master"]
+  path_filters:
+    - "!target/**"
+    - "!.cache/**"
+    - "!**/*.bin"
+    - "!**/*.spv"
+    - "!**/Cargo.lock"
+    - "!third_party/vkd3d-proton/**"
+    - "!third_party/addrlib/**"
+    - "!third_party/opus/**"
+  path_instructions:
+    - path: "**"
+      instructions: |
+        VIspot runs a legally dumped Xbox Series game on Linux (Wine + vkd3d-proton + own RDNA2->SPIR-V
+        translator). Hard rules to enforce in every change:
+        - Never commit game data or anything derived from it (executables, .rpf/.xvd contents, shader
+          dumps, pipeline caches, screenshots, decompiled game code, REA evidence). Flag any binary blob.
+        - Never hardcode the game path, user paths, GPU PCI IDs, VRAM sizes or thread counts; the game
+          directory comes from VISPOT_GAME_DIR / .vispot.local.
+        - No code copied from GPL projects (shadPS4, VIctory and its forks, WinDurango). Facts only.
+        - Nothing may write outside the repository (caches in .cache/, build output in target/).
+        - Network access is never allowed at runtime (the game must stay offline).
+        Prefer evidence: a fix should name the failing case and include or update a test.
+    - path: "shims/**/*.c"
+      instructions: |
+        PE DLLs built with MinGW (-Werror) and loaded by Wine in place of Xbox system DLLs.
+        Check especially:
+        - Lock ordering and deadlocks (d3d12_xs: `lock` in memory.c is taken before the texture lock in
+          texture_upload.c; a thread holding the texture lock must not take `lock`). Look for blocking
+          calls (waits on GPU fences, events) while holding a lock.
+        - Win64 calling convention for every exported/COM function (WINAPI / STDMETHODCALLTYPE), and
+          struct layouts that must match the Xbox GDK ABI exactly.
+        - Anything that can hand the GPU an unbounded or unmapped address: buffer descriptors (V#) must be
+          bounded to their backing memory; NVIDIA stalls (Xid 109) on reads from unmapped device addresses.
+        - Integer overflow in size/offset math, unchecked HRESULTs, leaks of COM references.
+        - Every unimplemented API must log its DLL and function name (rate-limited) before returning.
+        - New VISPOT_* environment switches: must be documented in analysis/env-switches.md; diagnostics
+          must be off by default; flag switches that turn on when set to "0".
+    - path: "crates/vispot-rdna2/src/**"
+      instructions: |
+        Clean-room AMD RDNA2 (gfx1030) to SPIR-V translator plus a CPU reference interpreter (interp.rs).
+        Judge changes against the documented RDNA2 ISA semantics, not just observed shaders: operand
+        modifiers, SCC/VCC/EXEC behaviour, wave32 vs wave64 (wave64 is emulated as lane pairs),
+        out-of-range buffer/image accesses returning 0, typed buffer FORMAT/DST_SEL, denormal modes.
+        The emitter and interpreter must agree; emitted SPIR-V must pass spirv-val (Vulkan 1.3).
+        Any change to emitted code must bump EMITTER_REVISION (cache.rs); ABI changes bump TRANSLATOR_ABI
+        and the host's VR2_ABI together.
+    - path: "crates/vispot-rdna2/tests/**"
+      instructions: |
+        Tests compare an independent reference, the CPU interpreter and the GPU. GPU tests are #[ignore]d
+        and need a Vulkan device; check that new behaviour has a reference-model test, not only a GPU run.
+    - path: "scripts/**"
+      instructions: |
+        Bash launch/test scripts. Never use `pgrep -f` / `pkill -f` patterns that can match the script's
+        own command line; waits for other runs use scripts/wait-idle.sh (shared run lock). Quote variables.
+    - path: "analysis/**/*.md"
+      instructions: "Engineering notes. Check that claims are backed by a run name, measurement or source; flag unsupported conclusions."
+chat:
+  auto_reply: true
+knowledge_base:
+  learnings:
+    scope: local
