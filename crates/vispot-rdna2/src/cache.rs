@@ -32,7 +32,12 @@ use std::path::{Path, PathBuf};
 /// 8: a table pointer advanced by a run-time value with the carry in the high
 /// half (`s_add_u32 lo, s_heap, s_idx` / `s_add_u32 hi, 0, src_scc`) is a
 /// bounded table-window fetch, not a raw device address.
-pub const EMITTER_REVISION: u32 = 8;
+/// 10: ISA conformance fixes: `s_cmp_eq/lg_u64` compare both dwords, VOP3
+/// clamp saturates unsigned integer add/sub, `v_cvt_pkrtz_f16_f32` rounds
+/// toward zero (integer arithmetic), `v_cvt_pknorm_i16_f32` NaN -> 0, DPP
+/// bank_mask bank k = lanes 4k..4k+3 of a row.
+/// (9 is reserved for t3/hang-79dd6f: FLAT/GLOBAL table + lane loads.)
+pub const EMITTER_REVISION: u32 = 10;
 
 pub struct ShaderCache {
     dir: PathBuf,

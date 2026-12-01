@@ -561,7 +561,7 @@ impl Ctx<'_> {
                 let target =
                     || self.by_offset[&((i.offset as i64 + 4 + 4 * simm as i16 as i64) as u32)];
                 match i.name {
-                    "s_endpgm" => w.done = true,
+                    "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" => w.done = true,
                     "s_barrier" => w.at_barrier = true,
                     "s_branch" => next = target(),
                     "s_cbranch_scc0" if !w.scc => next = target(),
@@ -926,11 +926,51 @@ impl Ctx<'_> {
                 _ => return None,
             })
         };
+        if i.enc == Encoding::Sopc && n.starts_with("s_bitcmp") {
+            // SCC = S0[S1[4:0]] (b32) / S0[S1[5:0]] (b64) == 0 / 1.
+            let b = sv(self, w, 1, 0);
+            let bit = if n.ends_with("_b64") {
+                let x = sv(self, w, 0, 0) as u64 | (sv(self, w, 0, 1) as u64) << 32;
+                (x >> (b & 63)) & 1
+            } else {
+                (sv(self, w, 0, 0) as u64 >> (b & 31)) & 1
+            };
+            w.scc = bit == n.starts_with("s_bitcmp1") as u64;
+            return Ok(());
+        }
+        if matches!(n, "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64") {
+            // 64-bit shifts by S1[5:0]; SCC = result != 0.
+            let x = sv(self, w, 0, 0) as u64 | (sv(self, w, 0, 1) as u64) << 32;
+            let sh = sv(self, w, 1, 0) & 63;
+            let r = match n {
+                "s_lshl_b64" => x << sh,
+                "s_lshr_b64" => x >> sh,
+                _ => ((x as i64) >> sh) as u64,
+            };
+            w.scc = r != 0;
+            wr64(self, w, r);
+            return Ok(());
+        }
+        if i.enc == Encoding::Sopc && n.ends_with("_u64") {
+            // s_cmp_eq_u64 / s_cmp_lg_u64: both dwords.
+            let a = sv(self, w, 0, 0) as u64 | (sv(self, w, 0, 1) as u64) << 32;
+            let b = sv(self, w, 1, 0) as u64 | (sv(self, w, 1, 1) as u64) << 32;
+            w.scc = match n {
+                "s_cmp_eq_u64" => a == b,
+                "s_cmp_lg_u64" => a != b,
+                _ => return unsup(i, "SOPC"),
+            };
+            return Ok(());
+        }
         if i.enc == Encoding::Sopc {
             let (a, b) = (sv(self, w, 0, 0), sv(self, w, 1, 0));
             w.scc = cmp(n.trim_start_matches("s_cmp_"), a, b)
                 .ok_or(())
                 .or_else(|_| unsup(i, "SOPC"))?;
+            return Ok(());
+        }
+        if i.enc == Encoding::Sopk && (n.starts_with("s_waitcnt_") || n == "s_version") {
+            // Counter waits and the version marker: no effect on results.
             return Ok(());
         }
         if i.enc == Encoding::Sopk {
@@ -1009,6 +1049,11 @@ impl Ctx<'_> {
                 a.wrapping_sub(b).wrapping_sub(c as u32)
             }
             "s_mul_i32" => a.wrapping_mul(b),
+            // D = {S1 half, S0 half}: ll = {S1.lo, S0.lo}, lh = {S1.hi, S0.lo},
+            // hh = {S1.hi, S0.hi}.
+            "s_pack_ll_b32_b16" => a & 0xffff | b << 16,
+            "s_pack_lh_b32_b16" => a & 0xffff | b & 0xffff_0000,
+            "s_pack_hh_b32_b16" => a >> 16 | b & 0xffff_0000,
             "s_mul_hi_u32" => ((a as u64 * b as u64) >> 32) as u32,
             "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" => {
                 let r = match n {
@@ -1160,11 +1205,13 @@ impl Ctx<'_> {
         let Extra::Smem { offset, .. } = i.extra else {
             return unsup(i, "SMEM");
         };
-        let Operand::Sreg { idx: dst, count } = i.dst[0] else {
-            return unsup(i, "SMEM dst");
+        // Cache controls and timers (s_dcache_inv, s_gl1_inv, s_memtime,
+        // s_atc_probe) have no data destination or no base: unsupported.
+        let Some(&Operand::Sreg { idx: dst, count }) = i.dst.first() else {
+            return unsup(i, "SMEM op");
         };
-        let Operand::Sreg { idx: base, .. } = i.src[0] else {
-            return unsup(i, "SMEM base");
+        let Some(&Operand::Sreg { idx: base, .. }) = i.src.first() else {
+            return unsup(i, "SMEM op");
         };
         let soff = if i.src.len() > 1 {
             self.cval(w, &i.src[1], 0, 0, false)
@@ -1222,6 +1269,10 @@ impl Ctx<'_> {
             return unsup(i, "DS");
         };
         let n = i.name;
+        if n.contains("addtid") {
+            // M0-based lane-addressed LDS ops: no address VGPR.
+            return unsup(i, "DS addtid");
+        }
         if n == "ds_swizzle_b32" {
             let off = (offset1 as u32) << 8 | offset0 as u32;
             let (Some(Operand::Vreg { idx: d, .. }), Some(Operand::Vreg { idx: a, .. })) =
@@ -1528,11 +1579,18 @@ impl Ctx<'_> {
         let n = i.name;
         let store = n.contains("store");
         let atomic = n.contains("atomic");
+        // buffer_gl0_inv / buffer_gl1_inv carry no operands.
+        if i.src.len() < 3 || (!store && !atomic && i.dst.is_empty()) {
+            return unsup(i, "MUBUF op");
+        }
         let (vdata, rest) = if store || atomic {
             (i.src[0], &i.src[1..])
         } else {
             (i.dst[0], &i.src[..])
         };
+        if rest.len() < 3 {
+            return unsup(i, "MUBUF op");
+        }
         let Operand::Sreg { idx: rs, .. } = rest[1] else {
             return unsup(i, "srsrc");
         };
@@ -1940,7 +1998,8 @@ impl Ctx<'_> {
                 let (_, valid) = self.dpp_lane(w, d, l);
                 (bound_ctrl || valid)
                     && row_mask >> (l / 16) & 1 != 0
-                    && bank_mask >> (l & 3) & 1 != 0
+                    // Bank k = lanes 4k..4k+3 of each row.
+                    && bank_mask >> (l >> 2 & 3) & 1 != 0
             }
             Extra::Valu {
                 dpp: Some(d @ Dpp::Dpp8 { .. }),
@@ -1967,7 +2026,7 @@ impl Ctx<'_> {
             f = ftz(f * [1.0, 2.0, 4.0, 0.5][omod as usize]);
         }
         if clamp {
-            f = f.clamp(0.0, 1.0);
+            f = clamp01(f);
         }
         f.to_bits()
     }
@@ -2029,6 +2088,7 @@ impl Ctx<'_> {
     fn valu(&mut self, w: &mut Wave, i: &Instruction) -> R<()> {
         let n = i.name;
         let ws = self.ws;
+        let iclamp = matches!(i.extra, Extra::Valu { clamp: true, .. });
         match n {
             "v_readlane_b32" => {
                 let Operand::Vreg { idx, .. } = i.src[0] else {
@@ -2244,7 +2304,7 @@ impl Ctx<'_> {
                     }]
                 }
                 "v_cvt_pkrtz_f16_f32" => {
-                    vec![f32_to_f16(f(0)) as u32 | (f32_to_f16(f(1)) as u32) << 16]
+                    vec![f32_to_f16_rtz(f(0)) as u32 | (f32_to_f16_rtz(f(1)) as u32) << 16]
                 }
                 "v_cvt_pknorm_u16_f32" | "v_cvt_pknorm_i16_f32" => {
                     let cv = |x: f32| -> u32 {
@@ -2265,7 +2325,12 @@ impl Ctx<'_> {
                     let c = |x: u32| ((x as i32).clamp(-32768, 32767) as u32) & 0xffff;
                     vec![c(s(0)) | c(s(1)) << 16]
                 }
-                "v_ldexp_f32" => vec![Self::fout(i, f(0) * 2f32.powi(s(1) as i32))],
+                // S0 * 2^S1 (S1 signed): computed in f64 so huge exponents
+                // give Inf / 0 instead of Inf * 0 = NaN.
+                "v_ldexp_f32" => {
+                    let e = (s(1) as i32).clamp(-400, 400);
+                    vec![Self::fout(i, (f(0) as f64 * 2f64.powi(e)) as f32)]
+                }
                 "v_bfi_b32" => vec![(s(0) & s(1)) | (!s(0) & s(2))],
                 "v_bfm_b32" => vec![((1u64 << (s(0) & 31)) as u32).wrapping_sub(1) << (s(1) & 31)],
                 "v_bfrev_b32" => vec![s(0).reverse_bits()],
@@ -2442,7 +2507,7 @@ impl Ctx<'_> {
                         r *= [1.0, 2.0, 4.0, 0.5][omod as usize];
                     }
                     if matches!(i.extra, Extra::Valu { clamp: true, .. }) {
-                        r = r.clamp(0.0, 1.0);
+                        r = clamp01(r);
                     }
                     let hv = f32_to_f16(r) as u32;
                     let Operand::Vreg { idx, .. } = i.dst[0] else {
@@ -2477,7 +2542,7 @@ impl Ctx<'_> {
                     let post = |mut r: f32| {
                         r *= [1.0, 2.0, 4.0, 0.5][omod as usize];
                         if clamp {
-                            r = r.clamp(0.0, 1.0);
+                            r = clamp01(r);
                         }
                         f32_to_f16(r) as u32
                     };
@@ -2618,6 +2683,10 @@ impl Ctx<'_> {
                     let b = (s(1) >> (16 * (op_sel >> 1 & 1) as u32)) & 0xffff;
                     vec![a | b << 16]
                 }
+                // VOP3 clamp on unsigned integer add/sub saturates.
+                "v_add_nc_u32" if iclamp => vec![s(0).saturating_add(s(1))],
+                "v_sub_nc_u32" if iclamp => vec![s(0).saturating_sub(s(1))],
+                "v_subrev_nc_u32" if iclamp => vec![s(1).saturating_sub(s(0))],
                 "v_add_nc_u32" => vec![s(0).wrapping_add(s(1))],
                 "v_sub_nc_u32" => vec![s(0).wrapping_sub(s(1))],
                 "v_subrev_nc_u32" => vec![s(1).wrapping_sub(s(0))],
@@ -2628,6 +2697,23 @@ impl Ctx<'_> {
                 "v_mul_lo_u32" => vec![s(0).wrapping_mul(s(1))],
                 "v_mul_hi_u32" => vec![((s(0) as u64 * s(1) as u64) >> 32) as u32],
                 "v_mul_u32_u24" => vec![(s(0) & 0xff_ffff).wrapping_mul(s(1) & 0xff_ffff)],
+                "v_mad_u32_u16" | "v_mad_i32_i16" => {
+                    // 16-bit sources (op_sel[k] selects the high half), 32-bit addend.
+                    let op_sel = if let Extra::Valu { op_sel, .. } = i.extra {
+                        op_sel
+                    } else {
+                        0
+                    };
+                    let h = |k: usize| {
+                        let x = s(k) >> if op_sel >> k & 1 != 0 { 16 } else { 0 };
+                        if n == "v_mad_i32_i16" {
+                            x as u16 as i16 as i32 as u32
+                        } else {
+                            x & 0xffff
+                        }
+                    };
+                    vec![h(0).wrapping_mul(h(1)).wrapping_add(s(2))]
+                }
                 "v_mad_u32_u24" => vec![
                     (s(0) & 0xff_ffff)
                         .wrapping_mul(s(1) & 0xff_ffff)
@@ -2685,6 +2771,12 @@ impl Ctx<'_> {
                         (s as u32, s > 0xffff_ffff)
                     } else {
                         (a.wrapping_sub(b + ci) as u32, a < b + ci)
+                    };
+                    // VOP3 clamp saturates the result (the carry is unchanged).
+                    let r = match (iclamp, co, n.starts_with("v_add")) {
+                        (true, true, true) => u32::MAX,
+                        (true, true, false) => 0,
+                        _ => r,
                     };
                     if co {
                         carry |= 1 << l;
@@ -2907,6 +2999,10 @@ impl Ctx<'_> {
             .trim_start_matches("v_cmpx_")
             .trim_start_matches("v_cmp_");
         let (cc, ty) = body.split_once('_').unwrap_or((body, ""));
+        if cc == "class" && ty == "f64" {
+            // The f32 bit test below would read the low dword only.
+            return unsup(i, "f64 compare");
+        }
         if cc == "class" {
             let x = self.src(w, i, 0, 0, l);
             let m = self.src(w, i, 1, 0, l);
@@ -3097,6 +3193,27 @@ fn sample_bilinear(img: &Image, u: f32, v: f32, s: &SamplerDesc) -> [f32; 4] {
 }
 
 /// f32 -> f16 bits, round to nearest even (handles subnormals, inf, NaN).
+/// Output clamp to [0, 1]; NaN gives 0 (RSRC1 DX10_CLAMP, set by title
+/// programs) and -0 gives +0 (D3D saturate), as the emitter's `NClamp`.
+fn clamp01(x: f32) -> f32 {
+    if x.is_nan() {
+        0.0
+    } else {
+        x.clamp(0.0, 1.0) + 0.0
+    }
+}
+
+/// f32 -> f16 rounding toward zero (`v_cvt_pkrtz_f16_f32`): a finite value
+/// past the f16 range gives the largest finite f16, not Inf.
+pub fn f32_to_f16_rtz(x: f32) -> u16 {
+    let h = f32_to_f16(x);
+    if !x.is_nan() && f16_to_f32(h).abs() > x.abs() {
+        h - 1
+    } else {
+        h
+    }
+}
+
 pub fn f32_to_f16(x: f32) -> u16 {
     let b = x.to_bits();
     let sign = ((b >> 16) & 0x8000) as u16;
@@ -3179,6 +3296,21 @@ mod tests {
         assert_eq!(f32_to_f16(1.0 + 3.0 / 2048.0), 0x3c02);
         assert_eq!(f32_to_f16(65520.0), 0x7c00);
         assert_eq!(f32_to_f16(1e-10), 0);
+    }
+
+    #[test]
+    fn f16_round_toward_zero() {
+        // 1 + 2^-11 + 2^-12 rounds up to nearest, down toward zero.
+        let x = f32::from_bits(0x3f80_3000);
+        assert_eq!(f32_to_f16(x), 0x3c02);
+        assert_eq!(f32_to_f16_rtz(x), 0x3c01);
+        assert_eq!(f32_to_f16_rtz(-x), 0xbc01);
+        // Finite overflow saturates; Inf and NaN stay.
+        assert_eq!(f32_to_f16_rtz(1.0e6), 0x7bff);
+        assert_eq!(f32_to_f16_rtz(-65520.0), 0xfbff);
+        assert_eq!(f32_to_f16_rtz(f32::INFINITY), 0x7c00);
+        assert!(f32_to_f16_rtz(f32::NAN) & 0x7fff > 0x7c00);
+        assert_eq!(clamp01(f32::NAN), 0.0);
     }
 
     #[test]
