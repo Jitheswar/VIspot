@@ -1073,3 +1073,19 @@ shows its data-dependent loop instead).
    (a GPU-side "bound reached" crumb would name the program).
 3. Register pressure (22/400 modules at >= 250 registers) is a performance topic, not a hang cause:
    the Function-variable register file is fully promoted (0 local memory) and no victim spills.
+
+## 16. Typed and sub-dword buffer accesses (ABI 7, 2026-12-01)
+
+`buffer_*_format_*` now convert per the V# FORMAT and DST_SEL. Sub-dword MUBUF ops (`ubyte`,
+`sshort`, `*_d16*`, `store_byte/short`) access exactly their bytes at any address. Hosts write
+typed buffer views as console V#s (stride, element count, format). Before this, all of these were
+raw dword accesses with stride 0: garbage loop counts and the Xid 109 hangs at the first story
+cutscene. Root-cause analysis, runs and tests: story-loading.md §12.
+
+Typed load and store bodies are SPIR-V helper functions, one per module and called once per
+access. Inlined, two title programs exceeded the 4,194,303 id bound (title_corpus spirv-val).
+
+**Loop diagnostics** (`abi::PC_DIAG`, emitter revision 7). The compute push-constant `va_map` u64
+(reserved since ABI 1) is now an optional record address. The first invocation that reaches 2^16
+dispatch-loop trips writes its block, trip count and s0..s103. This named the 4e7588 bound
+(`s26` = 705.0f) in one run (story-loading.md §12.4).
