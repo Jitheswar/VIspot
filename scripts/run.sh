@@ -144,6 +144,9 @@ export __GL_SHADER_DISK_CACHE_PATH="$c/driver" __GL_SHADER_DISK_CACHE=1
 # the driver's cleanup).
 [ "${VISPOT_DRIVER_CACHE_CLEANUP:-0}" = 1 ] || export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
 export MESA_SHADER_CACHE_DIR="$c/driver"
+# Cap glibc malloc arenas so libnvidia-glcore/libnvidia-gpucomp do not retain
+# dozens of sticky 64 MiB per-thread arenas on 15 GiB hosts.
+export MALLOC_ARENA_MAX="${VISPOT_MALLOC_ARENA_MAX:-4}"
 unset DISPLAY
 if [ "$headless" = 1 ]; then unset WAYLAND_DISPLAY; fi
 

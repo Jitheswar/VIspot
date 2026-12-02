@@ -62,34 +62,38 @@ static void path_for(const uint64_t key[2], char *out, size_t n) {
     snprintf(out, n, "%s/%016llx%016llx.bin", dir, (unsigned long long)key[0], (unsigned long long)key[1]);
 }
 
+static void *map_cache_file(const char *path, size_t *len) {
+    *len = 0;
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    LARGE_INTEGER size;
+    void *data = NULL;
+    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < (1ll << 31)) {
+        HANDLE mapping = CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL);
+        if (mapping) {
+            data = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, (SIZE_T)size.QuadPart);
+            CloseHandle(mapping);
+            if (data) *len = (size_t)size.QuadPart;
+        }
+    }
+    CloseHandle(f);
+    return data;
+}
+
 void *pcache_load(const uint64_t key[2], size_t *len) {
     *len = 0;
     if (!dir[0]) return NULL;
     char path[MAX_PATH + 80];
     path_for(key, path, sizeof path);
-    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) {
-        InterlockedIncrement(&misses);
-        return NULL;
-    }
-    LARGE_INTEGER size;
-    void *data = NULL;
-    DWORD got = 0;
-    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < (1ll << 31) &&
-        (data = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)size.QuadPart)) &&
-        ReadFile(f, data, (DWORD)size.QuadPart, &got, NULL) && got == (DWORD)size.QuadPart) {
-        *len = got;
-    } else if (data) {
-        HeapFree(GetProcessHeap(), 0, data);
-        data = NULL;
-    }
-    CloseHandle(f);
+    void *data = map_cache_file(path, len);
     if (data) InterlockedIncrement(&hits);
+    else InterlockedIncrement(&misses);
     return data;
 }
 
 void pcache_free(void *blob) {
-    if (blob) HeapFree(GetProcessHeap(), 0, blob);
+    if (blob) UnmapViewOfFile(blob);
 }
 
 void pcache_reject(const uint64_t key[2], HRESULT hr) {
@@ -364,7 +368,7 @@ int pstore_begin(const uint64_t key[2], pstore_ticket *t) {
     char path[MAX_PATH + 80];
     spath(key, path, sizeof path);
     size_t len = 0;
-    void *data = read_file(path, &len);
+    void *data = map_cache_file(path, &len);
     uint64_t cache = 0;
     if (data && vkx_pipeline_cache_create(data, len, &cache)) {
         t->hit = 1;
@@ -372,7 +376,7 @@ int pstore_begin(const uint64_t key[2], pstore_ticket *t) {
     } else if (data) {
         InterlockedIncrement(&s_rejected); /* driver refused the data: start empty, rewrite */
     }
-    if (data) HeapFree(GetProcessHeap(), 0, data);
+    if (data) UnmapViewOfFile(data);
     if (!cache && !vkx_pipeline_cache_create(NULL, 0, &cache)) return 0;
     t->marker = (pstore_marker){0x43505356u /* "VSPC" */, 1, cache};
     return 1;
@@ -388,13 +392,20 @@ void pstore_end(const uint64_t key[2], pstore_ticket *t, HRESULT hr, ULONGLONG m
         if (t->hit) InterlockedIncrement(&s_stale);
         else InterlockedIncrement(&s_misses);
         InterlockedAdd64(&s_miss_ms, (LONG64)ms);
-        size_t len = 0;
-        void *data = vkx_pipeline_cache_data(t->marker.cache, &len);
         char path[MAX_PATH + 80];
         spath(key, path, sizeof path);
-        if (data && async && store_write_async(path, data, len, ms, t->hit)) data = NULL;
-        else if (data && write_atomic(path, data, len)) store_written(len, ms, t->hit);
-        if (data) HeapFree(GetProcessHeap(), 0, data);
+        if (async) {
+            /* Title threads must not block on file I/O: copy and hand off. */
+            size_t len = 0;
+            void *data = vkx_pipeline_cache_data(t->marker.cache, &len);
+            if (data && store_write_async(path, data, len, ms, t->hit)) data = NULL;
+            else if (data && write_atomic(path, data, len)) store_written(len, ms, t->hit);
+            if (data) HeapFree(GetProcessHeap(), 0, data);
+        } else {
+            /* Workers serialize straight into the mapped file (no heap copy). */
+            size_t len = vkx_pipeline_cache_store(t->marker.cache, path);
+            if (len) store_written(len, ms, t->hit);
+        }
     }
     vkx_pipeline_cache_destroy(t->marker.cache);
     t->marker.cache = 0;

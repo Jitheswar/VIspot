@@ -41,7 +41,10 @@ int main(void) {
     PFN_SCAT sc = (PFN_SCAT)(void *)GetProcAddress(x, "XMemMapPhysicalPagesScatter");
     vispot_xmem_access_pages_fn access_pages =
         (vispot_xmem_access_pages_fn)(void *)GetProcAddress(x, "VispotXMemAccessPages");
-    CHECK(va && al && fr && map && sc && access_pages, "exports");
+    BOOL (WINAPI *resident)(uint64_t *) = (void *)GetProcAddress(x, "VispotXMemResidentBytes");
+    CHECK(va && al && fr && map && sc && access_pages && resident, "exports");
+    uint64_t empty, mapped, aliased;
+    CHECK(resident(&empty), "sample empty physical backing");
     char *r = va(NULL, (uint64_t)24 << 30, 0x20402000, 0x21, 4);
     CHECK(r, "24 GiB MEM_PHYSICAL reserve");
     uint64_t n = 8, p[8];
@@ -51,9 +54,11 @@ int main(void) {
     CHECK(map(r, 8, p), "map 8 pages");
     for (int i = 0; i < 8 * PG; i += 4096) CHECK(r[i] == 0, "fresh pages zeroed");
     memset(r, 0x42, 8 * PG);
+    CHECK(resident(&mapped) && mapped == empty + 8 * PG, "count populated physical backing");
     void *alias = r + ((uint64_t)16 << 30);
     CHECK(sc(&alias, 1, &p[3]), "scatter alias page 3");
     CHECK(((char *)alias)[100] == 0x42, "alias sees data");
+    CHECK(resident(&aliased) && aliased == mapped, "alias does not double count backing");
     void *expected_aliases[] = {r + 3 * PG, alias};
     CHECK(access_pages(&p[3], 1, check_aliases, expected_aliases) == S_OK, "enumerate both physical aliases");
     CHECK(r[3 * PG + 100] == 7 && ((char *)alias)[100] == 7, "backing write visible through both aliases");

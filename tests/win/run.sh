@@ -47,6 +47,7 @@ run d3d12_late_descriptors 'PASS d3d12 late descriptors' $R "$t/d3d12_late_descr
 # ExecuteIndirect with a translated RDNA2 compute PSO dispatches the recorded group counts (story-loading 12.19).
 run d3d12_indirect_dispatch 'PASS d3d12 indirect dispatch' $R "$t/d3d12_indirect_dispatch.exe"
 run d3d12_import_placement 'PASS d3d12 import placement' $R "$t/d3d12_import_placement.exe"
+run d3d12_import_growth 'PASS d3d12 import ledger grew' $R "$t/d3d12_import_placement.exe" --many-imports
 # Placements follow a remap of their pages (story-loading section 11); detect-only reproduces the old corruption.
 run d3d12_stale_placement 'PASS d3d12 stale placement: GPU' $R "$t/d3d12_stale_placement.exe"
 run d3d12_stale_placement_detect 'PASS d3d12 stale placement \(detect only\)' $R "$t/d3d12_stale_placement.exe" --detect-only
@@ -55,6 +56,12 @@ run d3d12_backend_va 'PASS d3d12 backend VA' $R "$t/d3d12_backend_va.exe"
 run xcrdapi_pages 'PASS XCRDAPI destination pages' $R "$t/xcrdapi_pages.exe"
 run xapu_opus 'PASS xapu opus' $R "$t/xapu_opus.exe"
 run xdsp 'PASS xdsp' $R "$t/xdsp.exe"
+# Requires a real Wine audio endpoint in the current desktop session.
+if command -v pactl >/dev/null && pactl info >/dev/null 2>&1; then
+  run xaudio2_pcm 'PASS XAudio2 stereo PCM' $R "$t/xaudio2_pcm.exe"
+else
+  echo "SKIP xaudio2_pcm: PulseAudio-compatible server unavailable"
+fi
 run d3d12_frame_events 'PASS D3D12.X frame events' $R "$t/d3d12_present.exe" --timing-only
 if [ -n "${WAYLAND_DISPLAY:-}" ]; then
   run d3d12_present 'PASS D3D12.X PresentX' "$root/scripts/run.sh" --timeout 90 -- "$t/d3d12_present.exe"

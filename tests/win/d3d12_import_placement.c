@@ -12,6 +12,7 @@
 #include <d3d12.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include "vs_xbox_list.h"
 
 #define CHECK(x) do { HRESULT hr_ = (x); if (FAILED(hr_)) { \
@@ -68,7 +69,44 @@ static int gpu_matches(ID3D12Resource *buf, const BYTE *cpu, UINT size, const ch
     return 0;
 }
 
-int main(void) {
+/* Use one import per physical page to cross the old 4,096-entry limit
+ * with only 256 MiB of host backing. Verify a placement on both sides. */
+static int many_imports(valloc_fn valloc) {
+    enum { PAGE_BYTES = 65536, COUNT = 4097 };
+    BYTE *arena = valloc(NULL, (uint64_t)COUNT * PAGE_BYTES, MEM_RESERVE | MEM_COMMIT | 0x400000, 0, PAGE_READWRITE);
+    REQUIRE(arena);
+    ID3D12Resource *first = NULL, *last = NULL;
+    for (UINT i = 0; i < COUNT; i++) {
+        BYTE *cpu = arena + (uint64_t)i * PAGE_BYTES;
+        const uint64_t pattern = UINT64_C(0xd15ea5e000000000) | i;
+        memcpy(cpu, &pattern, sizeof pattern);
+        ID3D12Resource *buf = NULL;
+        CHECK(place((UINT64)(uintptr_t)cpu, 8, &buf));
+        if (!i) first = buf;
+        else if (i == COUNT - 1) last = buf;
+        else ID3D12Resource_Release(buf);
+    }
+    if (gpu_matches(first, arena, 8, "first import after ledger growth") ||
+        gpu_matches(last, arena + (uint64_t)(COUNT - 1) * PAGE_BYTES, 8, "import beyond old ledger limit"))
+        return 1;
+    ID3D12Resource_Release(first);
+    ID3D12Resource_Release(last);
+    return 0;
+}
+
+/* gpu_matches waits for its final fence before returning success. */
+static void release_device_objects(void) {
+    ID3D12GraphicsCommandList_Release(list);
+    ID3D12CommandAllocator_Release(alloc);
+    ID3D12Resource_Release(readback);
+    ID3D12Fence_Release(fence);
+    ID3D12CommandQueue_Release(q);
+    ID3D12Device_Release(dev);
+}
+
+int main(int argc, char **argv) {
+    const int stress = argc == 2 && !strcmp(argv[1], "--many-imports");
+    if (stress) REQUIRE(SetEnvironmentVariableA("VISPOT_IMPORT_GRANULE", "65536"));
     HMODULE xmem = LoadLibraryA("xmem.dll"); /* before the device: d3d12_xs queries its exports */
     REQUIRE(xmem);
     valloc_fn valloc = (valloc_fn)(void *)GetProcAddress(xmem, "XMemVirtualAlloc");
@@ -95,6 +133,16 @@ int main(void) {
                                     .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     CHECK(ID3D12Device_CreateCommittedResource(dev, &rb, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
                                                NULL, &IID_ID3D12Resource, (void **)&readback));
+
+    if (stress) {
+        BOOL (WINAPI *release_imports)(void) = (void *)GetProcAddress(d3d, "VispotD3D12ReleaseTestImports");
+        REQUIRE(release_imports);
+        if (many_imports(valloc)) return 1;
+        release_device_objects();
+        REQUIRE(release_imports());
+        printf("PASS d3d12 import ledger grew beyond 4096 entries\n");
+        return 0;
+    }
 
     /* 1. Physical pages in a MEM_PHYSICAL reservation (PAGE_READWRITE). */
     const uint32_t MEM_PHYSICAL_ = 0x400000;
@@ -125,8 +173,14 @@ int main(void) {
     HRESULT hr = place((UINT64)(uintptr_t)(cpu + 0x1000), 0x1000, &cb);
     REQUIRE(FAILED(hr) && !cb);
 
+    /* 4. PE images are ineligible for a host import. */
+    ID3D12Resource *ib = NULL;
+    hr = place((UINT64)(uintptr_t)GetModuleHandleA(NULL), 0x1000, &ib);
+    REQUIRE(FAILED(hr) && !ib);
+
     ID3D12Resource_Release(pb);
     ID3D12Resource_Release(gb);
-    printf("PASS d3d12 import placement: physical chunk and graphics buffers GPU-exact, CPU-only memory refused\n");
+    release_device_objects();
+    printf("PASS d3d12 import placement: physical chunk and graphics buffers GPU-exact, CPU-only/image memory refused\n");
     return 0;
 }

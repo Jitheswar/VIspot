@@ -87,7 +87,20 @@ static NTSTATUS WINAPI traced_alloc(HANDLE process, PVOID *addr, ULONG_PTR zero_
                                     ULONG type, ULONG prot) {
     void *in_addr = addr ? *addr : NULL;
     NTSTATUS st = real_alloc(process, addr, zero_bits, size, type, prot);
-    if (st || process != GetCurrentProcess() || !addr || !size || TlsGetValue(tls_busy)) return st;
+    if (process != GetCurrentProcess() || !addr || !size || TlsGetValue(tls_busy)) return st;
+    if (st) {
+        if ((uint32_t)st == 0xc0000017u || (uint32_t)st == 0xc000012du) {
+            /* STATUS_NO_MEMORY or STATUS_COMMITMENT_LIMIT. */
+            static volatile LONG failures;
+            TlsSetValue(tls_busy, (void *)1);
+            VS_LOG_ONCE_PER_POW2(failures,
+                                 "alloc-trace: NtAllocateVirtualMemory(%p, %#zx, type=%#lx, prot=%#lx) "
+                                 "failed %#lx caller=%p", in_addr, *size, (unsigned long)type,
+                                 (unsigned long)prot, (unsigned long)(uint32_t)st, __builtin_return_address(0));
+            TlsSetValue(tls_busy, NULL);
+        }
+        return st;
+    }
     TlsSetValue(tls_busy, (void *)1);
     void *frames[FRAMES + 1] = {0};
     RtlCaptureStackBackTrace(1, FRAMES, frames, NULL);

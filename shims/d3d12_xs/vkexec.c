@@ -273,17 +273,6 @@ int vkx_pipeline_cache_header_valid(const void *data, size_t len) {
            !memcmp(header.pipelineCacheUUID, g.drv_id.cache_uuid, sizeof header.pipelineCacheUUID);
 }
 
-int vkx_pipeline_cache_create(const void *data, size_t len, uint64_t *cache) {
-    *cache = 0;
-    if (!g.vk || !g.vkCreatePipelineCache || !g.vkDestroyPipelineCache || !g.vkGetPipelineCacheData) return 0;
-    if (data && !vkx_pipeline_cache_header_valid(data, len)) return 0;
-    VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
-                                    .initialDataSize = data ? len : 0, .pInitialData = data};
-    VkPipelineCache c = VK_NULL_HANDLE;
-    if (g.vkCreatePipelineCache(g.vk, &ci, NULL, &c) != VK_SUCCESS) return 0;
-    *cache = (uint64_t)c;
-    return 1;
-}
 void *vkx_pipeline_cache_data(uint64_t cache, size_t *len) {
     *len = 0;
     size_t n = 0;
@@ -295,6 +284,52 @@ void *vkx_pipeline_cache_data(uint64_t cache, size_t *len) {
     }
     if (data) HeapFree(GetProcessHeap(), 0, data);
     return NULL;
+}
+
+/* Serialize directly into the temporary file's pages. Publish the file only
+ * after the driver has produced a complete cache blob and the view is gone. */
+size_t vkx_pipeline_cache_store(uint64_t handle, const char *path) {
+    VkPipelineCache cache = (VkPipelineCache)handle;
+    size_t size = 0;
+    if (!cache || g.vkGetPipelineCacheData(g.vk, cache, &size, NULL) != VK_SUCCESS ||
+        !size || size >= (1ull << 31)) return 0;
+    char tmp[1140];
+    snprintf(tmp, sizeof tmp, "%s.%lx.%lx.tmp", path, (unsigned long)GetCurrentProcessId(),
+             (unsigned long)GetCurrentThreadId());
+    HANDLE file = CreateFileA(tmp, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+
+    size_t got = size;
+    BOOL ok = FALSE;
+    HANDLE mapping = CreateFileMappingA(file, NULL, PAGE_READWRITE, 0, (DWORD)size, NULL);
+    if (mapping) {
+        void *data = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, size);
+        if (data) {
+            ok = g.vkGetPipelineCacheData(g.vk, cache, &got, data) == VK_SUCCESS && got > 0 && got <= size;
+            UnmapViewOfFile(data);
+        }
+        CloseHandle(mapping);
+    }
+    if (ok && got != size) {
+        LARGE_INTEGER end = {.QuadPart = (LONGLONG)got};
+        ok = SetFilePointerEx(file, end, NULL, FILE_BEGIN) && SetEndOfFile(file);
+    }
+    CloseHandle(file);
+    if (ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) return got;
+    DeleteFileA(tmp);
+    return 0;
+}
+
+int vkx_pipeline_cache_create(const void *data, size_t len, uint64_t *cache) {
+    *cache = 0;
+    if (!g.vk || !g.vkCreatePipelineCache || !g.vkDestroyPipelineCache || !g.vkGetPipelineCacheData) return 0;
+    if (data && !vkx_pipeline_cache_header_valid(data, len)) return 0;
+    VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                                    .initialDataSize = data ? len : 0, .pInitialData = data};
+    VkPipelineCache c = VK_NULL_HANDLE;
+    if (g.vkCreatePipelineCache(g.vk, &ci, NULL, &c) != VK_SUCCESS) return 0;
+    *cache = (uint64_t)c;
+    return 1;
 }
 void vkx_pipeline_cache_destroy(uint64_t cache) {
     if (cache) g.vkDestroyPipelineCache(g.vk, (VkPipelineCache)cache, NULL);
@@ -2578,14 +2613,22 @@ static int cs_wait_ready(vpso *p) {
 }
 
 static void *wrap_vpso(vpso *p) {
-    void *o = vs_xobj_new("d3d12_xs.dll", "ID3D12PipelineStateX(rdna2)", NULL, 0, 0x100);
+    /* One shared vtable for every RDNA2 PSO (host-memory: no per-object slots). */
+    static void *rdna2_pso_slots[VS_XSLOTS];
+    static INIT_ONCE rdna2_pso_once = INIT_ONCE_STATIC_INIT;
+    BOOL pending_init = FALSE;
+    if (InitOnceBeginInitialize(&rdna2_pso_once, 0, &pending_init, NULL) && pending_init) {
+        vs_xobj_init_vtable(rdna2_pso_slots, 0);
+        rdna2_pso_slots[0] = (void *)pso_qi;
+        rdna2_pso_slots[1] = (void *)pso_addref;
+        rdna2_pso_slots[2] = (void *)pso_release;
+        InitOnceComplete(&rdna2_pso_once, 0, NULL);
+    }
+    void *o = vs_xobj_new_shared("d3d12_xs.dll", "ID3D12PipelineStateX(rdna2)", NULL, rdna2_pso_slots, 0x100);
     if (!o) return NULL;
     vs_xmeta *xm = vs_meta(o);
     xm->user = (void *)pso_tag;
     xm->flags = (uint64_t)(uintptr_t)p;
-    xm->slots[0] = (void *)pso_qi;
-    xm->slots[1] = (void *)pso_addref;
-    xm->slots[2] = (void *)pso_release;
     xm->def_ret = S_OK;
     xm->refs = 1;
     return o;
