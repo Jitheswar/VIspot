@@ -71,9 +71,38 @@ sampler=$!
 
 shots=()
 for ((t = every; t < secs; t += every)); do shots+=("$t"); done
+# The run gets its own session (setsid without fork: pid == sid), so the
+# freeze watchdog can stop exactly this run and nothing else.
 VISPOT_INPUT_SCRIPT="$(tr -d '\n ' < scripts/inputs/auto.txt)" \
-  timeout $((secs + 1500)) scripts/nav-run.sh "q-$name" "$secs" "${shots[@]}" > "$out/run.txt" 2>&1
-kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null
+  setsid -w timeout $((secs + 1500)) scripts/nav-run.sh "q-$name" "$secs" "${shots[@]}" > "$out/run.txt" 2>&1 &
+run_sid=$!
+
+# Freeze watchdog: once the title has presented, a run with no new present
+# progress line (logged every 120 presents) for VISPOT_STALL_STOP seconds
+# (default 600, 0 = off) is frozen; stop it so it frees the GPU queue.
+stall=${VISPOT_STALL_STOP:-600}
+(
+  [ "$stall" -gt 0 ] || exit 0
+  live=.cache/logs/q-$name.log off=0 last=0 seen=0
+  while kill -0 "$run_sid" 2>/dev/null; do
+    sleep 30
+    [ -f "$live" ] || continue
+    size=$(stat -c %s "$live" 2>/dev/null || echo 0)
+    [ "$size" -lt "$off" ] && off=0
+    if tail -c +$((off + 1)) "$live" 2>/dev/null | head -c "$((size - off))" | grep -q "PresentX submitted"; then
+      seen=1 last=$SECONDS
+    fi
+    off=$size
+    if [ "$seen" = 1 ] && [ $((SECONDS - last)) -ge "$stall" ]; then
+      echo "quality-run.sh: no presents for ${stall} s, stopping frozen run" | tee -a "$out/run.txt" > "$out/frozen.txt"
+      pkill -TERM -s "$run_sid"; sleep 20; pkill -KILL -s "$run_sid"
+      exit 0
+    fi
+  done
+) &
+watchdog=$!
+wait "$run_sid"
+kill "$watchdog" "$sampler" 2>/dev/null; wait "$watchdog" "$sampler" 2>/dev/null
 mv .cache/logs/"q-$name".log "$log" 2>/dev/null || true
 journalctl -k --since "$start_iso" 2>/dev/null | grep -c "NV_ERR_NO_MEMORY" > "$out/nvrm_oom.txt" || echo 0 > "$out/nvrm_oom.txt"
 

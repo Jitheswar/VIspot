@@ -17,4 +17,6 @@ exe="$dll_dir/tools/vispot_precompile.exe"
 nm=$(find "$root/.cache/pipelines/corpus" -maxdepth 2 -name '*.mjob' 2>/dev/null | wc -l || true)
 nc=$(find "$root/.cache/pipelines/corpus" -maxdepth 2 -name '*.cjob' 2>/dev/null | wc -l || true)
 echo "precompile.sh: $nc compute (.cjob) + $nm mesh (.mjob) corpus records"
+# Long background work: queue behind tests and title runs.
+export VISPOT_RUN_PRIO=${VISPOT_RUN_PRIO:-2}
 exec "$root/scripts/run.sh" --headless --timeout "${2:-14400}" -- "$exe" "${1:-0}"
