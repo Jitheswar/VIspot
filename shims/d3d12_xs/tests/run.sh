@@ -32,8 +32,10 @@ for idx in ${VISPOT_E2E_SHADERS:-2 6}; do
   out="$("$root/scripts/run.sh" --headless --timeout 120 -- "$exe" "Z:${d//\//\\}" \
          'G:\amd_fidelityfx_upscaler_xbox.dll' $([ $mode = native ] && echo native) 2>&1)"
   grep -E '^(PASS|FAIL)|RDNA2 (compute|dispatch)' <<<"$out" | sed 's/^/  /'
-  want='RDNA2 compute PSO #1 translated (cs'; [ $mode = native ] && want='RDNA2 compute PSO #1 translated (native cs'
-  if ! grep -q '^PASS vkexec e2e' <<<"$out" || ! grep -qF "$want" <<<"$out" ||
+  origin=cs
+  [ "$mode" = native ] && origin='native cs'
+  want="RDNA2 compute PSO #[0-9]+ id [[:xdigit:]]+ translated \($origin "
+  if ! grep -q '^PASS vkexec e2e' <<<"$out" || ! grep -qE "$want" <<<"$out" ||
      ! grep -q 'RDNA2 dispatch #1 executed' <<<"$out"; then
     echo "FAIL shader $idx ($mode): executor path not taken"; fail=1; continue
   fi

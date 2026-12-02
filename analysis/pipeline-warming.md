@@ -161,7 +161,7 @@ CachedPSO marker. The compute path no longer loads or rewrites
 usable entries. Slow loads refresh the entry and a failed cached creation
 is retried without the rejected blob.
 
-Successful compute jobs record their inputs in the ignored `*.cjob` corpus.
+Compute requests record their inputs in the ignored `*.cjob` corpus.
 `VISPOT_PRECOMPILE_ONLY=compute scripts/precompile.sh` replays these records
 on the runtime's Vulkan device. The default replays compute and mesh.
 `VISPOT_CORPUS=0` disables recording. `VISPOT_CS_ASYNC=0` selects
@@ -198,9 +198,10 @@ loading spinner, which is still visible in the 720 s capture. At 840 s the
 capture is black again, during the transition out of loading.
 
 Direct compute was already executing and the present count increased by 600
-per 20 seconds between the 107 and 187 s telemetry samples. The two logged
-first-use waits before the first changed capture totaled about 1.7 s, so
-those waits do not explain the entire initial delay. The CPU and memory
+per 20 seconds between the 107 and 187 s telemetry samples. The only logged
+first-use wait before the first changed capture was 1.7 s. The first
+120 presents took about 83.6 s in cd1 and 7.1 s in ac2, accounting for
+about 76.5 s of the difference in early progress. The CPU and memory
 cost of background compilation was concurrent with startup. By 118 s there
 were 2,545 jobs queued and the shared memory gate logged below-reserve
 conditions. The timing alone cannot isolate the initial delay to compilation.
