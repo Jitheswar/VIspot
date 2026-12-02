@@ -629,7 +629,7 @@ bool data_usage(UINT usage) {
 INIT_ONCE official_once = INIT_ONCE_STATIC_INIT;
 HRESULT (*official_create)(const D3D12_RESOURCE_DESC *, XGOfficial **);
 HRESULT (*official_suggest)(const D3D12_RESOURCE_DESC *, UINT, UINT *);
-bool diff_enabled;
+bool diff_enabled, official_intern;
 // VISPOT_XG_OFFICIAL=suggest|computer limits forwarding to one API (diagnostics).
 bool official_suggest_on = true, official_computer_on = true;
 
@@ -667,6 +667,7 @@ BOOL CALLBACK load_official(PINIT_ONCE, PVOID, PVOID *) {
     official_create = create;
     official_suggest = suggest;
     diff_enabled = env_uint("VISPOT_XG_DIFF", 0) != 0;
+    official_intern = env_uint("VISPOT_XG_INTERN", 1) != 0;
     char only[16] = {};
     if (GetEnvironmentVariableA("VISPOT_XG_OFFICIAL", only, sizeof only)) {
         official_suggest_on = !strcmp(only, "suggest");
@@ -838,10 +839,8 @@ CleanComputer *as_clean(const VispotXGComputer *c) {
 
 HRESULT official_computer(const D3D12_RESOURCE_DESC &desc, OfficialComputer **out) {
     *out = nullptr;
-    static int intern = -1;
-    if (intern < 0) intern = env_uint("VISPOT_XG_INTERN", 1) != 0;
-    const UINT bucket = intern ? desc_bucket(desc) : 0;
-    if (intern) {
+    const UINT bucket = official_intern ? desc_bucket(desc) : 0;
+    if (official_intern) {
         AcquireSRWLockShared(&official_cache_lock);
         for (OfficialComputer *e = official_buckets[bucket]; e; e = e->cache_next) {
             if (desc_equal(e->desc, desc) && try_add_ref(e)) {
@@ -887,7 +886,7 @@ HRESULT official_computer(const D3D12_RESOURCE_DESC &desc, OfficialComputer **ou
             c->block_bytes[p] = static_cast<uint64_t>(info.block_width) * info.block_height * info.block_slices *
                                 plane.bytes_per_element * std::max(1u, plane.mip[0].samples);
     }
-    if (intern) {
+    if (official_intern) {
         AcquireSRWLockExclusive(&official_cache_lock);
         for (OfficialComputer *e = official_buckets[bucket]; e; e = e->cache_next) {
             if (desc_equal(e->desc, desc) && try_add_ref(e)) {

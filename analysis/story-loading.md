@@ -1490,3 +1490,85 @@ Run slow1: master 9c345c7, `VISPOT_GPU_CRUMBS=1 VISPOT_GPU_CRUMBS_SLOW_MS=40`, l
   - To check: log, at hang time, the ExecuteIndirect argument buffer contents (thread-group counts, count
     buffer) for the in-flight items. Their backing is CPU-readable when it is imported title memory.
   - Then find which producer wrote them, and whether that producer was skipped or mistranslated.
+
+## 13. Host memory and the story-cutscene object fault
+
+### Fault provenance
+
+REA/Ghidra confirms that the call at `game+0x4efc9f4` is a title-side table
+lookup. The caller at `game+0x4f8850b` passes a global table manager and an ID
+loaded from its input at +4. The lookup uses the upper 16 bits to select an
+entry in one of two pointer arrays, with IDs from 1000 onward using the second
+array. For the ac2 ID `0x062002d6`, this selects entry 568 of the second array.
+
+The lookup returned the nonzero pointer `0x21b10760` in RAX. The next
+instruction loaded RCX from the first qword of that object, then faulted on
+the virtual method fetch at `[RCX+0x78]`. RCX was zero. The object address is
+inside the Onion allocation range recorded in §11. The lookup at the crash
+site calls no shim or allocator. A failed host import therefore cannot
+directly explain this register state. The chain that left the object's first
+qword zero remains to be established. NVIDIA import failures in this run
+included addresses inside PE images, which are evidence of bad candidate
+addresses as well as memory pressure.
+
+### Host memory baseline
+
+MiB. RSS components are sampled at each run's peak RSS. Import and device
+figures come from the last ledger sample and may overlap resident pages.
+They cannot be added to process RSS. The historical hm0 capture is from an
+earlier session and stopped before the comparable ac2 cutscene workload.
+
+| Metric | ac2, cutscene entry | hm0, earlier diagnostic |
+|---|---:|---:|
+| Peak process RSS | 10,395 | 8,051 |
+| Lowest system MemAvailable with title present | 638 | 1,711 |
+| Anonymous RSS at peak | 3,554 | 6,058 |
+| File RSS at peak | 443 | 443 |
+| Shared RSS at peak, including xmem views | 6,368 | 1,551 |
+| NVIDIA host import span | 3,332 | 1,121 |
+| CPU-source texture device copies | 2,415 | 1,096 |
+| Tile pools | 512 | 192 |
+| Staging at last ledger sample | 1 | 0 |
+| Outcome | ~6,800 frames, object fault | Story loading, no comparable fault sample |
+
+The xmem mappings can count multiple times in shared RSS. The new sampler
+records proportional shared and anonymous RSS, swap, and
+locked memory from `smaps_rollup`. Vulkan host-import bytes are tracked
+separately because DMA pins need not appear in the kernel's Locked field.
+The aggregate anonymous RSS includes title heap, Wine, Vulkan driver and
+compile allocations. These totals do not resolve owners within anonymous
+RSS. The allocation trace attributes PE virtual allocations to call sites,
+and stall stacks separate compilation from submission and streaming stalls.
+
+ac2 reached the cutscene by audio and submission telemetry. The
+360-second capture was a flat green main image with a black border. It
+does not verify correct cutscene rendering.
+
+### Lossless memory changes under test
+
+- Compute pipelines use short-lived Vulkan caches seeded from individual disk
+  entries. They avoid loading the old 1.6 GiB monolithic cache into the driver.
+  Entries are keyed by the shader and pipeline settings and checked against
+  the Vulkan cache header. Cache load, compilation and save share the giant
+  compile admission window.
+- Xbox PSO wrappers share immutable vtables and per-class call counters.
+  Official XG computers with identical resource descriptions share one live
+  layout object. Zero remaining users removes an XG entry.
+- Physical chunk imports stop at the current contiguous physical run's
+  boundaries. The default 2 MiB import window and ordinary committed memory
+  support are preserved. PE image spans are refused.
+- The opt-in allocation tracer reports process commit failures. The fault
+  logger reports the containing allocation for non-null registers without
+  dereferencing the suspected object a second time.
+
+The historical hm0 allocation trace near 450 s reported title allocations of
+1,277 MiB and 1,162 MiB through xmem, and at least 310 MiB in two large
+official-XG call stacks. Those are virtual allocation sizes. A nearby
+`smaps` snapshot at 414 s attributed 538 MiB of RSS to the sampled Onion
+region, 371 MiB to the sampled Garlic region, and 1,093 MiB to the process
+brk heap. Anonymous arena mappings and driver compilation allocations
+remain mixed at that layer.
+
+`cargo test --workspace` passed 98 tests (15 ignored).
+`tests/win/run.sh` passed all 29 tests, including import placement, stale
+placement, texture residency and presentation.

@@ -565,20 +565,10 @@ static int readable_qword(uint64_t a) {
 }
 
 static void fault_dump_ptr(const char *reg, uint64_t a) {
-    if (!readable_qword(a)) return;
     MEMORY_BASIC_INFORMATION mbi = {0};
-    VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof mbi);
-    uint32_t xprot = 0;
-    uint64_t xattrs = 0;
-    BOOL cls = VispotXMemClassOf((const void *)(uintptr_t)a, &xprot, &xattrs);
-    uint64_t q[4] = {0};
-    SIZE_T avail = (SIZE_T)((uintptr_t)mbi.BaseAddress + mbi.RegionSize - (uintptr_t)a);
-    for (int i = 0; i < 4 && (SIZE_T)(i + 1) * 8 <= avail; i++)
-        q[i] = *(volatile uint64_t *)(uintptr_t)(a + (uint64_t)i * 8);
-    vs_log("fault:   %s=%#llx (alloc %p type %#lx prot %#lx xmem=%d/%#x): %016llx %016llx %016llx %016llx",
-           reg, (unsigned long long)a, mbi.AllocationBase, (unsigned long)mbi.Type, (unsigned long)mbi.Protect,
-           cls, xprot, (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2],
-           (unsigned long long)q[3]);
+    if (a < 0x10000 || !VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return;
+    vs_log("fault:   %s=%#llx (alloc %p type %#lx prot %#lx)", reg, (unsigned long long)a,
+           mbi.AllocationBase, (unsigned long)mbi.Type, (unsigned long)mbi.Protect);
 }
 
 static LONG CALLBACK fault_report(EXCEPTION_POINTERS *ep) {

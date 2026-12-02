@@ -914,14 +914,7 @@ static void WINAPI dev_create_srv_x(void *obj, const D3D12_RESOURCE_DESC *rdesc,
     uint64_t base = 0;
     BOOL buffer = d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER ||
                   d.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN;
-    uint64_t want = 1;
-    if (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
-        UINT stride = buffer_view_stride(d.Buffer.StructureByteStride, !!(d.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW),
-                                         d.Format);
-        uint64_t elems = d.Buffer.FirstElement + (uint64_t)d.Buffer.NumElements;
-        if (elems && elems <= (64ull << 20) / stride) want = elems * stride;
-    }
-    ID3D12Resource *res = buffer ? mem_resource_at_sized(va, want, &base) : mem_texture_at(va);
+    ID3D12Resource *res = buffer ? mem_resource_at(va, &base) : mem_texture_at(va);
     if (!res && !buffer) res = mem_materialize_texture(obj, va, rdesc);
     if (!res) {
         static volatile LONG n;

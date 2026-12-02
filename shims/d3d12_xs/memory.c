@@ -21,7 +21,7 @@
 #include "d3d12_xs_internal.h"
 
 #define PG ((uint64_t)64 * 1024)
-#define MAX_HEAPS 16384
+#define MAX_HEAPS 4096
 #define MAX_RANGES 65536
 
 typedef HRESULT(STDMETHODCALLTYPE *PFN_Open1)(void *, const void *, SIZE_T, REFIID, void **);
@@ -201,16 +201,15 @@ static void verify_alias(ID3D12Resource *buf, uint64_t buf_off, const uint8_t *c
 /* Physical memory backed by consecutive pages of one xmem chunk: the chunk's
  * permanent whole view is imported once (never re-imported as the title maps
  * more pages, so no overlapping or growing imports). Caller holds lock. */
-/* VISPOT_IMPORT_GRANULE: alignment of imported spans (default 256 KiB; 0 =
- * whole runs/chunks). A host import pins every page it covers; 2 MiB pinned
- * up to 31 unrelated 64 KiB texture/free pages beside every small buffer. */
+/* VISPOT_IMPORT_GRANULE: alignment of imported spans (default 2 MiB; 0 =
+ * whole runs). A host import pins every page it covers. */
 static uint64_t import_granule(void) {
     static int64_t granule = -1;
     if (granule < 0) {
         char v[24];
         DWORD n = GetEnvironmentVariableA("VISPOT_IMPORT_GRANULE", v, sizeof v);
-        int64_t g = n && n < sizeof v ? _atoi64(v) : 256 << 10;
-        granule = g > 0 && (g & (g - 1)) ? 256 << 10 : g; /* a power of two, or 0 */
+        int64_t g = n && n < sizeof v ? _atoi64(v) : 2 << 20;
+        granule = g < 0 || (g > 0 && (g & (g - 1))) ? 2 << 20 : g; /* a power of two, or 0 */
     }
     return (uint64_t)granule;
 }
@@ -358,17 +357,16 @@ static int heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
         uint32_t prot = 0;
         uint64_t attrs = 0;
         BOOL classed = class_of(va, &prot, &attrs);
-        /* VISPOT_IMPORT_STRICT (default 1): memory that xmem never allocated
+        /* VISPOT_IMPORT_STRICT=1 (diagnostic): memory that xmem never allocated
          * (plain VirtualAlloc/Wine heap/PE images: CPU-only on the console) is
          * never imported for the GPU. A misread descriptor whose base lands in
          * the Wine heap or a thread stack otherwise becomes a GPU-writable
-         * buffer and triggers 0x8007000e import errors. VISPOT_IMPORT_STRICT=0
-         * disables. */
+         * buffer and triggers 0x8007000e import errors. */
         static int strict = -1;
         if (strict < 0) {
             char v[4];
             DWORD n = GetEnvironmentVariableA("VISPOT_IMPORT_STRICT", v, sizeof v);
-            strict = !(n == 1 && v[0] == '0');
+            strict = n == 1 && v[0] == '1';
         }
         if (!classed && strict) {
             heap_why = "memory not allocated through xmem (strict)";
@@ -421,7 +419,7 @@ static heap_ent *heap_for_va(const uint8_t *va, uint64_t size) {
          * extra prefix (the interface vertex ring: intermittent black UI,
          * analysis/native-pso.md). VISPOT_IMPORT_WHOLE_ALLOCATION=0 restores
          * the per-query start. */
-        MEMORY_BASIC_INFORMATION mbi;
+        MEMORY_BASIC_INFORMATION mbi = {0};
         if (!VirtualQuery(va, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || mbi.Type == MEM_IMAGE) {
             heap_why = mbi.Type == MEM_IMAGE ? "PE image memory" : "memory neither a mapped physical run nor committed";
             return NULL;
@@ -1680,34 +1678,11 @@ ID3D12Resource *mem_materialize_texture(void *device, uint64_t va, const D3D12_R
     return res;
 }
 
-static uint64_t clamp_implicit_size(uint64_t va, uint64_t want) {
-    if (want <= 1) return 1;
-    if (want > (8ull << 20)) want = 2ull << 20; /* unbounded V# (0xffffffff): 2 MiB window */
-    void *view = NULL, *run_va = NULL;
-    uint64_t bytes = 0, run_len = 0, run_off = 0;
-    if (contig_run && contig_run((const void *)(uintptr_t)va, &view, &bytes, &run_va, &run_len, &run_off)) {
-        uint64_t avail = (uint64_t)((const uint8_t *)run_va + run_len - (const uint8_t *)(uintptr_t)va);
-        return avail ? (want < avail ? want : avail) : 1;
-    }
-    if (mapped_run && mapped_run((const void *)(uintptr_t)va, &run_va, &run_len)) {
-        uint64_t avail = (uint64_t)((const uint8_t *)run_va + run_len - (const uint8_t *)(uintptr_t)va);
-        return avail ? (want < avail ? want : avail) : 1;
-    }
-    MEMORY_BASIC_INFORMATION mbi;
-    if (VirtualQuery((const void *)(uintptr_t)va, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT) {
-        uint64_t avail = (uint64_t)((const uint8_t *)mbi.BaseAddress + mbi.RegionSize - (const uint8_t *)(uintptr_t)va);
-        return avail ? (want < avail ? want : avail) : 1;
-    }
-    return 1;
-}
-
-ID3D12Resource *mem_resource_at_sized(uint64_t va, uint64_t want, uint64_t *base) {
-    uint64_t sz = clamp_implicit_size(va, want);
+ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base) {
     ID3D12Resource *r0 = NULL;
     sync_maps("lookup");
     AcquireSRWLockShared(&lock);
-    const range_ent *r = buffer_range_for(va, sz);
-    if (!r && sz > 1) r = buffer_range_for(va, 1);
+    const range_ent *r = buffer_range_for(va, 1);
     if (r) {
         InterlockedIncrement((LONG *)&r->uses);
         r0 = r->res;
@@ -1715,13 +1690,9 @@ ID3D12Resource *mem_resource_at_sized(uint64_t va, uint64_t want, uint64_t *base
     }
     ReleaseSRWLockShared(&lock);
     if (r0) return r0;
-    ID3D12Resource *res = mem_device ? implicit_buffer(mem_device, va, sz, base) : NULL;
+    ID3D12Resource *res = mem_device ? implicit_buffer(mem_device, va, 1, base) : NULL;
     if (!res) note_untranslated(va, "resource lookup");
     return res;
-}
-
-ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base) {
-    return mem_resource_at_sized(va, 1, base);
 }
 
 static ID3D12Resource *implicit_buffer(ID3D12Device *real, uint64_t va, uint64_t size, uint64_t *base) {

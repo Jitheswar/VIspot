@@ -27,7 +27,7 @@
  * from >4 KiB to ~368 B (story loading keeps ~85,000 PSO wrappers live). */
 typedef struct vs_xclass {
     volatile LONG calls[VS_XSLOTS]; /* +0x00: indexed directly by VS_FWD(K) */
-    char name[48];
+    const char *name;
 } vs_xclass;
 
 typedef struct vs_xmeta {
@@ -43,7 +43,7 @@ typedef struct vs_xmeta {
     vs_xclass *cls;        /* +0x40: per-class call counters and name */
     void **slots;          /* +0x48: vtable pointer (owned or shared) */
     void *block;           /* +0x50: heap block holding this wrapper (vs_xobj_free) */
-    const char *name;      /* +0x58: class name (points into cls->name) */
+    const char *name;      /* +0x58: class name (static lifetime) */
     uint64_t own_slots;    /* +0x60: non-zero if vs_xobj_free frees slots */
 } vs_xmeta;
 
@@ -57,12 +57,12 @@ static inline vs_xclass *vs_xobj_class(const char *name) {
     vs_xclass *out = &table[63];
     AcquireSRWLockExclusive(&lk);
     for (int i = 0; i < 64; i++) {
-        if (!table[i].name[0]) {
-            snprintf(table[i].name, sizeof table[i].name, "%s", name ? name : "?");
+        if (!table[i].name) {
+            table[i].name = name;
             out = &table[i];
             break;
         }
-        if (!strcmp(table[i].name, name ? name : "?")) {
+        if (!strcmp(table[i].name, name)) {
             out = &table[i];
             break;
         }
@@ -86,19 +86,7 @@ static inline void *vs_real(void *obj) { return vs_meta(obj)->real; }
  * all objects of that class. */
 __attribute__((used)) static void vs_xobj_log_first(void *obj, uint32_t slot, void *ret) {
     vs_xmeta *m = vs_meta(obj);
-    static struct { char name[48]; uint64_t seen[(VS_XSLOTS + 63) / 64]; } cls[32];
-    static SRWLOCK lk = SRWLOCK_INIT;
-    int first = 1;
-    AcquireSRWLockExclusive(&lk);
-    for (int i = 0; i < 32; i++) {
-        if (!cls[i].name[0]) snprintf(cls[i].name, sizeof cls[i].name, "%s", m->name);
-        if (strcmp(cls[i].name, m->name)) continue;
-        first = !(cls[i].seen[slot / 64] & (1ull << (slot % 64)));
-        cls[i].seen[slot / 64] |= 1ull << (slot % 64);
-        break;
-    }
-    ReleaseSRWLockExclusive(&lk);
-    if (first) VS_INFO("FWD %s!{%s}[%u] (+%#x) first call, caller=%p", m->dll, m->name, slot, slot * 8, ret);
+    VS_INFO("FWD %s!{%s}[%u] (+%#x) first call, caller=%p", m->dll, m->name, slot, slot * 8, ret);
 }
 
 #define VS_STR_(x) #x
@@ -188,15 +176,14 @@ static inline void *vs_xobj_new_shared(const char *dll, const char *name, void *
     if (!block) return NULL;
     char *base = (char *)(((uintptr_t)block + VS_XOBJ_ALIGN - 1) & ~(uintptr_t)(VS_XOBJ_ALIGN - 1));
     vs_xmeta *m = (vs_xmeta *)base;
-    vs_xclass *cls = vs_xobj_class(name);
+    m->name = name ? name : "?";
     m->block = block;
     m->real = real;
     m->dll = dll;
     m->def_ret = VS_E_NOTIMPL;
     m->refs = 1;
     m->body_size = body_size;
-    m->cls = cls;
-    m->name = cls->name;
+    m->cls = vs_xobj_class(m->name);
     m->slots = shared_slots;
     m->own_slots = 0;
     void *obj = base + VS_XMETA_SIZE;
