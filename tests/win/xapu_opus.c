@@ -13,6 +13,7 @@
  * output must have exactly the source length (nothing dropped or repeated),
  * match the reference decode sample for sample, keep L and R apart, and line
  * up with the source signal at lag 0. It then checks Reset (fresh decoder),
+ * Disconnect refusing while a result is pending,
  * planar DecodeOpus output, ConvertPCM planar input/output midpoints and that
  * totalExecutionTime is in microseconds (GDKX XApuResult).
  *
@@ -170,7 +171,9 @@ static int stereo_stream(void) {
     for (int i = 0; i < 960 * 2; i++)
         if (fabsf(output[i] - want[i]) > 1e-6f) FAIL("reset did not reset the decoder (sample %d)", i);
     command_id d = {2, stream, 0, 0, NULL};
-    if (FAILED(enqueue(h, &d, NULL)) || FAILED(dequeue(h, &r)) || FAILED(disconnect(h))) FAIL("stereo teardown");
+    if (FAILED(enqueue(h, &d, NULL))) FAIL("stereo deactivate");
+    if (disconnect(h) != (HRESULT)0x8AC81001) FAIL("disconnect with a result pending must fail");
+    if (FAILED(dequeue(h, &r)) || FAILED(disconnect(h))) FAIL("stereo teardown");
 
     /* DeinterleavedOutput (4) for DecodeOpus: R starts at outputFrameCount. */
     in.options = 4;

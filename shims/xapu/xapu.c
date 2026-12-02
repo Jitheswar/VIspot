@@ -161,6 +161,14 @@ static void stream_reset(stream *s) {
 __declspec(dllexport) HRESULT WINAPI XApuDisconnect(uint64_t handle) {
     xapu *x = from_handle(handle);
     if (!x) return E_INVALIDARG;
+    /* GDKX XAPU overview: Disconnect refuses while results wait to be picked up. */
+    EnterCriticalSection(&x->lock);
+    uint32_t pending = x->count;
+    LeaveCriticalSection(&x->lock);
+    if (pending) {
+        vs_log("xapu: XApuDisconnect with %u results not dequeued -> XAPU_E_PENDING_RESULTS", pending);
+        return XAPU_E_PENDING_RESULTS;
+    }
     for (uint32_t i = 0; i < x->in.max_streams; i++) stream_reset(&x->streams[i]);
     x->magic = 0;
     DeleteCriticalSection(&x->lock);
