@@ -1495,19 +1495,23 @@ Run slow1: master 9c345c7, `VISPOT_GPU_CRUMBS=1 VISPOT_GPU_CRUMBS_SLOW_MS=40`, l
 
 ### Fault provenance
 
-REA/Ghidra confirms that the call at `game+0x4efc9f4` is a title-side table
-lookup. The caller at `game+0x4f8850b` passes a global table manager and an ID
-loaded from its input at +4. The lookup uses the upper 16 bits to select an
-entry in one of two pointer arrays, with IDs from 1000 onward using the second
-array. For the ac2 ID `0x062002d6`, this selects entry 568 of the second array.
+REA/Ghidra confirms that the call at `game+0x4efc9f4` invokes the
+title-side lookup at `game+0x4efca30`. The caller at `game+0x4f8850b` passes
+the global table manager and an ID loaded from its input at +4. The lookup
+selects between arrays at manager offsets +0x10 and +0x20, then indexes the
+selected array with the upper 16 bits of the ID, minus 1000 for the second
+array. For ac2 ID `0x062002d6`, this selects entry 568 of the second array.
+The two writes to the global manager pointer found by REA initialize it
+from a title allocator at startup and clear it at teardown.
 
 The lookup returned the nonzero pointer `0x21b10760` in RAX. The next
 instruction loaded RCX from the first qword of that object, then faulted on
 the virtual method fetch at `[RCX+0x78]`. RCX was zero. The object address is
-inside the Onion allocation range recorded in §11. The lookup at the crash
-site calls no shim or allocator. A failed host import therefore cannot
-directly explain this register state. The chain that left the object's first
-qword zero remains to be established. NVIDIA import failures in this run
+inside the 1,162 MiB private Onion allocation recorded in §11. This
+allocation uses ordinary committed memory, so an xmem physical page
+remap cannot directly replace its backing. The lookup calls no shim or
+allocator. The operation that left the object's first qword zero remains
+unknown. NVIDIA import failures in this run
 included addresses inside PE images, which are evidence of bad candidate
 addresses as well as memory pressure.
 
@@ -1572,3 +1576,17 @@ remain mixed at that layer.
 `cargo test --workspace` passed 98 tests (15 ignored).
 `tests/win/run.sh` passed all 29 tests, including import placement, stale
 placement, texture residency and presentation.
+
+The continued branch counts resident shmem backing once per xmem chunk with
+`mincore`, even when pages are resident only through an alias. This measures
+populated backing, including any resident pages in the chunk's free pool.
+Allocated pages and deferred frees remain separate counters. The Windows
+physical-page test checks that adding an alias leaves the resident-byte
+count unchanged.
+
+Compute cache reads now map their input file, and Vulkan writes the save
+blob directly to a temporary file mapping before atomic replacement. This
+removes the heap buffer for each cached pipeline. Both giant compute and mesh
+compiles acquire their compile slot before checking available RAM, so jobs
+queued for a slot cannot enter the compiler on an earlier RAM measurement.
+These changes preserve the pipeline and shader inputs.
