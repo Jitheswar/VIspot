@@ -734,16 +734,6 @@ static void mesh_job_queue(mesh_job *j) {
  * parallel pushed the 15 GB host into NVRM out-of-memory during story
  * loading, so at most VISPOT_MESH_GIANT_COMPILES (default 2) run at once;
  * ordinary pipelines are not limited. */
-static HANDLE giant_slots;
-static BOOL CALLBACK giant_init(INIT_ONCE *o, void *p, void **c) {
-    char e[8];
-    DWORD n = GetEnvironmentVariableA("VISPOT_MESH_GIANT_COMPILES", e, sizeof e);
-    LONG k = n && n < sizeof e ? atol(e) : 2;
-    if (k < 1) k = 1;
-    giant_slots = CreateSemaphoreA(NULL, k, k, NULL);
-    return TRUE;
-}
-static INIT_ONCE giant_once = INIT_ONCE_STATIC_INIT;
 /* Moves a still-queued job to the front of the queue: the title has bound
  * its pending pipeline, so draws wait on it. ctx is compared, never read. */
 void pso_stream_prioritize(void *ctx) {
@@ -779,55 +769,70 @@ static HRESULT translate_stages(ID3D12Device *device, D3D12_GRAPHICS_PIPELINE_ST
  * only while host available memory stays above a reserve, unless no compile
  * runs at all (so compiling never stops). Reserve: VISPOT_COMPILE_RESERVE_PCT
  * (default 20) % of host memory; 0 disables. */
-static volatile LONG compiles_running;
+static INIT_ONCE compile_once = INIT_ONCE_STATIC_INIT;
+static SRWLOCK compile_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE compile_changed = CONDITION_VARIABLE_INIT;
+static LONG compiles_running, giants_running, giant_limit, priority_waiters;
+static uint64_t compile_reserve;
 static volatile LONG64 compile_waits;
-void compile_admit(void) {
-    static int pct = -1;
-    static uint64_t reserve;
-    if (pct < 0) {
-        char e[8];
-        DWORD n = GetEnvironmentVariableA("VISPOT_COMPILE_RESERVE_PCT", e, sizeof e);
-        int v = n && n < sizeof e ? atoi(e) : 20;
-        MEMORYSTATUSEX m = {.dwLength = sizeof m};
-        if (GlobalMemoryStatusEx(&m)) reserve = m.ullTotalPhys / 100 * (uint64_t)(v > 0 ? v : 0);
-        pct = v;
-    }
-    BOOL waited = FALSE;
+
+static BOOL CALLBACK compile_init(INIT_ONCE *once, void *arg, void **ctx) {
+    (void)once; (void)arg; (void)ctx;
+    char e[8];
+    DWORD n = GetEnvironmentVariableA("VISPOT_MESH_GIANT_COMPILES", e, sizeof e);
+    giant_limit = n && n < sizeof e ? atol(e) : 2;
+    if (giant_limit < 1) giant_limit = 1;
+    n = GetEnvironmentVariableA("VISPOT_COMPILE_RESERVE_PCT", e, sizeof e);
+    int pct = n && n < sizeof e ? atoi(e) : 20;
+    MEMORYSTATUSEX m = {.dwLength = sizeof m};
+    if (pct > 0 && GlobalMemoryStatusEx(&m))
+        compile_reserve = m.ullTotalPhys / 100 * (uint64_t)pct;
+    return TRUE;
+}
+
+void compile_admit(BOOL giant, volatile LONG *priority) {
+    InitOnceExecuteOnce(&compile_once, compile_init, NULL, NULL);
+    AcquireSRWLockExclusive(&compile_lock);
+    BOOL urgent = FALSE, waited = FALSE;
     for (;;) {
-        LONG c = compiles_running;
-        MEMORYSTATUSEX m = {.dwLength = sizeof m};
-        BOOL room = !pct || !reserve || c == 0 || (GlobalMemoryStatusEx(&m) && m.ullAvailPhys > reserve);
-        if (room) {
-            if (InterlockedCompareExchange(&compiles_running, c + 1, c) == c) break;
-            continue;
+        if (!urgent && priority && InterlockedCompareExchange(priority, 0, 0)) {
+            urgent = TRUE;
+            ++priority_waiters;
         }
-        if (!waited) {
+        MEMORYSTATUSEX m = {.dwLength = sizeof m};
+        BOOL room = !compile_reserve || !compiles_running ||
+                    (GlobalMemoryStatusEx(&m) && m.ullAvailPhys > compile_reserve);
+        if (room && (!giant || giants_running < giant_limit) && (urgent || !priority_waiters))
+            break;
+        if (!room && !waited) {
             waited = TRUE;
             LONG64 k = InterlockedIncrement64(&compile_waits);
             if (vs_should_log((LONG)k))
                 vs_log("d3d12_xs: compile #%lld waits for host memory (%.0f MiB available, reserve %.0f MiB, %ld "
-                       "compiling)", (long long)k, m.ullAvailPhys / 1048576.0, reserve / 1048576.0, (long)c);
+                       "compiling)", (long long)k, m.ullAvailPhys / 1048576.0, compile_reserve / 1048576.0,
+                       (long)compiles_running);
         }
-        Sleep(20);
+        /* Recheck memory and promotions even when no compile finishes. */
+        SleepConditionVariableSRW(&compile_changed, &compile_lock, 20, 0);
     }
+    ++compiles_running;
+    if (giant) ++giants_running;
+    if (urgent) --priority_waiters;
+    ReleaseSRWLockExclusive(&compile_lock);
 }
-void compile_done(void) { InterlockedDecrement(&compiles_running); }
-/* Giant-compile slots shared with the RDNA2 compute executor (vkexec.c),
- * whose 0.8-1.5 M-word compute modules hold as much compiler heap as giant
- * mesh pipelines (run cov3: ~12 at once took the host to 86 MiB free). */
-void giant_compile_begin(void) {
-    InitOnceExecuteOnce(&giant_once, giant_init, NULL, NULL);
-    if (giant_slots) WaitForSingleObject(giant_slots, INFINITE);
-}
-void giant_compile_end(void) {
-    if (giant_slots) ReleaseSemaphore(giant_slots, 1, NULL);
+
+void compile_done(BOOL giant) {
+    AcquireSRWLockExclusive(&compile_lock);
+    --compiles_running;
+    if (giant) --giants_running;
+    ReleaseSRWLockExclusive(&compile_lock);
+    WakeAllConditionVariable(&compile_changed);
 }
 
 static void mesh_job_finish(mesh_job *j, ID3D12PipelineState *pso);
 static void mesh_job_run(mesh_job *j) {
     const ULONGLONG t_start = GetTickCount64();
     ID3D12PipelineState *pso = NULL;
-    InitOnceExecuteOnce(&giant_once, giant_init, NULL, NULL);
     if (j->native) {
         /* Translated stages are several times larger than the native
          * programs and thousands of jobs queue during story loading, so
@@ -861,9 +866,8 @@ static void mesh_job_run(mesh_job *j) {
         warm = pstore_exists(key);
     }
     const BOOL heavy = bytes >= pstore_min_bytes() && !warm;
-    BOOL giant = heavy && bytes > (1u << 20) && giant_slots;
-    if (heavy) compile_admit();
-    if (giant) WaitForSingleObject(giant_slots, INFINITE);
+    BOOL giant = heavy && bytes > (1u << 20);
+    if (heavy) compile_admit(giant, NULL);
     const ULONGLONG t_create = GetTickCount64();
     int slot = mesh_begin(&j->g.VS, &j->g.PS);
     HRESULT hr = create_cached(j->device, &j->g, TRUE, &pso);
@@ -873,7 +877,6 @@ static void mesh_job_run(mesh_job *j) {
         vs_log("d3d12_xs: mesh PSO slow create %lld ms at %.0f s (MS %zu B, PS %zu B, waited %llu ms in queue)",
                (long long)create_ms, vs_uptime_s(), j->size[0], j->size[1],
                (unsigned long long)(t_start - j->queued_at));
-    if (giant) ReleaseSemaphore(giant_slots, 1, NULL);
     if (SUCCEEDED(hr) && j->hybrid.root) {
         hr = ID3D12PipelineState_SetPrivateDataInterface(pso, &hybrid_root_key, (IUnknown *)j->hybrid.root);
         if (SUCCEEDED(hr)) hr = ID3D12PipelineState_SetPrivateData(pso, &hybrid_data_key, sizeof j->hybrid, &j->hybrid);
@@ -889,7 +892,7 @@ static void mesh_job_run(mesh_job *j) {
     free_vspv(j->bytecode[0], j->size[0]);
     free_vspv(j->bytecode[1], j->size[1]);
     ID3D12Device_Release(j->device);
-    if (heavy) compile_done();
+    if (heavy) compile_done(giant);
     mesh_jobs_note((LONG64)(t_start - j->queued_at), (LONG64)(t_translated - t_start), create_ms, giant, pso != NULL);
     mesh_job_finish(j, pso);
 }
@@ -1314,13 +1317,15 @@ static int precompile_one(precompile_ctx *c, const char *path) {
             InterlockedIncrement(&c->present);
             rc = 0;
         } else {
-            const BOOL heavy = sz[0] + sz[1] >= pstore_min_bytes();
-            if (heavy) compile_admit();
+            const size_t bytes = sz[0] + sz[1];
+            const BOOL heavy = bytes >= pstore_min_bytes();
+            const BOOL giant = bytes > (1u << 20);
+            if (heavy) compile_admit(giant, NULL);
             ULONGLONG t = GetTickCount64();
             ID3D12PipelineState *pso = NULL;
             hr = create_cached(c->device, &g, TRUE, &pso);
             InterlockedAdd64(&c->compile_ms, (LONG64)(GetTickCount64() - t));
-            if (heavy) compile_done();
+            if (heavy) compile_done(giant);
             if (pso) ID3D12PipelineState_Release(pso);
             InterlockedIncrement(SUCCEEDED(hr) ? &c->compiled : &c->failed);
             rc = SUCCEEDED(hr) ? 0 : -1;

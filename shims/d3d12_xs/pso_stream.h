@@ -90,9 +90,8 @@ extern const GUID pso_root_blob_key;
 int pso_stream_precompile(ID3D12Device *device, int threads);
 /* Backend-compile host-memory admission (VISPOT_COMPILE_RESERVE_PCT) and the
  * giant-compile limit (VISPOT_MESH_GIANT_COMPILES), shared by mesh PSO jobs
- * and RDNA2 compute pipelines. Calls pair up: admit/done, begin/end. */
-void compile_admit(void);
-void compile_done(void);
-void giant_compile_begin(void);
-void giant_compile_end(void);
+ * and RDNA2 compute pipelines. Pass the same giant flag to admit and done. A
+ * nonzero priority promotes a waiter without bypassing either resource limit. */
+void compile_admit(BOOL giant, volatile LONG *priority);
+void compile_done(BOOL giant);
 #endif

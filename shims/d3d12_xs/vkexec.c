@@ -1965,8 +1965,8 @@ static int dxbc_has_accc(const void *code, size_t len) {
  * the pipeline is already stored on disk, skips compilation and sets *skipped=1.
  * Returns 1 on success, 0 on failure (reason in err_buf). */
 static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_t code_id, int hold_title,
-                          int precompile_only, vpso *p, char err_buf[160], LONG64 *create_ms_out, BOOL *giant_out,
-                          int *skipped_out) {
+                          volatile LONG *priority, int precompile_only, vpso *p, char err_buf[160],
+                          LONG64 *create_ms_out, BOOL *giant_out, int *skipped_out) {
     if (create_ms_out) *create_ms_out = 0;
     if (giant_out) *giant_out = FALSE;
     if (skipped_out) *skipped_out = 0;
@@ -2100,8 +2100,7 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
     const BOOL giant = spv_bytes > (1u << 20);
     if (giant_out) *giant_out = giant;
     if (hold_title) title_hold_begin();
-    if (heavy) compile_admit();
-    if (giant) giant_compile_begin();
+    if (heavy) compile_admit(giant, priority);
     ULONGLONG t0 = GetTickCount64();
     uint64_t pcache_h = 0;
     int hit = 0;
@@ -2117,8 +2116,7 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
             ms = GetTickCount64() - t0;
         }
     }
-    if (giant) giant_compile_end();
-    if (heavy) compile_done();
+    if (heavy) compile_done(giant);
     if (hold_title) title_hold_end();
     if (create_ms_out) *create_ms_out = (LONG64)ms;
     if (!precompile_only && ms >= 1000) {
@@ -2174,6 +2172,7 @@ struct cs_job {
     struct cs_job *next;  /* FIFO queue link while queued == 1 */
     struct cs_job *hnext; /* active hash bucket link */
     int queued;           /* 1 while in queue, 0 once claimed by worker or waiter */
+    volatile LONG priority; /* promoted by a bind or first use */
     int is_parts;
     uint8_t *buf; /* owned copy: [code] or [hw|id|code|bind] */
     size_t hw_len, id_len, code_len, bind_len;
@@ -2243,6 +2242,7 @@ static void cs_job_key(uint64_t key[2], int is_parts, const void *buf, size_t to
 }
 
 static void cs_job_record(const cs_job *j) {
+    if (!corpus_dir()[0]) return;
     const size_t payload = j->is_parts ? (j->hw_len + j->id_len + j->code_len + j->bind_len) : j->code_len;
     const size_t total = sizeof(cjob_record) + payload;
     cjob_record *r = HeapAlloc(GetProcessHeap(), 0, total);
@@ -2308,7 +2308,7 @@ static void cs_job_run(cs_job *j, int on_waiter) {
                  vr2.last_error());
         reject(err, j->code_len, NULL, rc == VR2_NOT_ACCC);
     } else {
-        ok = compile_module(m, j->code_len, origin, j->code_id, on_waiter, 0, &res, err, &create_ms, &giant, NULL);
+        ok = compile_module(m, j->code_len, origin, j->code_id, on_waiter, &j->priority, 0, &res, err, &create_ms, &giant, NULL);
         if (!ok) reject(err, j->code_len, &res.info, 0);
     }
 
@@ -2330,7 +2330,6 @@ static void cs_job_run(cs_job *j, int on_waiter) {
         f = n;
     }
     pso_release(j->owner_obj);
-    if (ok) cs_job_record(j);
     HeapFree(GetProcessHeap(), 0, j->buf);
     cs_jobs_note((LONG64)(t_start - j->queued_at), (LONG64)(t_translated - t_start), create_ms, giant, ok);
     HeapFree(GetProcessHeap(), 0, j);
@@ -2391,6 +2390,7 @@ static void cs_prioritize(vpso *p) {
     BOOL moved = FALSE;
     EnterCriticalSection(&cs_q_lock);
     cs_job *target = p->job;
+    if (target) InterlockedExchange(&target->priority, 1);
     if (target && target->queued && target != cs_q_head) {
         for (cs_job *prev = NULL, *j = cs_q_head; j; prev = j, j = j->next) {
             if (j != target) continue;
@@ -2427,6 +2427,7 @@ static int cs_wait_ready(vpso *p) {
     st = InterlockedCompareExchange(&p->state, 0, 0);
     if (st == CS_STATE_PENDING) {
         cs_job *target = p->job;
+        if (target) InterlockedExchange(&target->priority, 1);
         if (target && target->queued) {
             for (cs_job *prev = NULL, *j = cs_q_head; j; prev = j, j = j->next) {
                 if (j != target) continue;
@@ -2510,7 +2511,8 @@ static void *submit_compute_pso(int is_parts, uint8_t *buf, size_t hw_len, size_
         p->serial = (uint32_t)InterlockedIncrement(&n_cs_serial);
         p->code_id = code_id;
         char err[160] = "";
-        if (!compile_module(m, code_len, origin, code_id, 1, 0, p, err, NULL, NULL, NULL)) {
+        volatile LONG priority = 1;
+        if (!compile_module(m, code_len, origin, code_id, 1, &priority, 0, p, err, NULL, NULL, NULL)) {
             vr2_info info = p->info;
             HeapFree(GetProcessHeap(), 0, p);
             return reject(err, code_len, &info, 0);
@@ -2552,6 +2554,7 @@ static void *submit_compute_pso(int is_parts, uint8_t *buf, size_t hw_len, size_
     j->code_id = code_id;
     j->dkey[0] = dkey[0];
     j->dkey[1] = dkey[1];
+    cs_job_record(j);
     j->queued_at = GetTickCount64();
     j->owner = p;
     j->owner_obj = o;
@@ -2720,7 +2723,7 @@ static void cs_precompile_one_cjob(cs_precompile_ctx *c, const char *path) {
     char err[160] = "";
     LONG64 cms = 0;
     int skipped = 0;
-    int cok = compile_module(m, clen, is_parts ? "cjob-native" : "cjob-accc", cid, 0, 1, &tmp, err, &cms, NULL, &skipped);
+    int cok = compile_module(m, clen, is_parts ? "cjob-native" : "cjob-accc", cid, 0, NULL, 1, &tmp, err, &cms, NULL, &skipped);
     if (skipped) InterlockedIncrement(&c->present);
     else if (cok) { InterlockedIncrement(&c->compiled); InterlockedAdd64(&c->compile_ms, cms); }
     else {
