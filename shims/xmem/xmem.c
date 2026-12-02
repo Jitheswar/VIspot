@@ -359,6 +359,10 @@ __declspec(dllexport) void WINAPI VispotXMemStats(uint64_t *used_pages, uint64_t
     phys_stats(used_pages, total_pages, pending_free_pages);
 }
 
+__declspec(dllexport) BOOL WINAPI VispotXMemResidentBytes(uint64_t *bytes) {
+    return bytes && phys_resident_bytes(bytes);
+}
+
 /* VIspot-internal export for d3d12_xs: every page of the range mapped, no
  * physical page twice. */
 __declspec(dllexport) BOOL VispotXMemPagesUnaliased(const void *va, uint64_t size) {

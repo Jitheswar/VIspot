@@ -87,6 +87,7 @@ static PFN_PagesOf pages_of;
 static PFN_GpuRef gpu_ref;
 static PFN_PageState page_state;
 static PFN_XMemStats xmem_stats;
+static BOOL (WINAPI *xmem_resident_bytes)(uint64_t *);
 
 void mem_init(void *real_device) {
     mem_device = real_device;
@@ -103,6 +104,7 @@ void mem_init(void *real_device) {
     gpu_ref = x ? (PFN_GpuRef)(void *)GetProcAddress(x, "VispotXMemGpuRef") : NULL;
     page_state = x ? (PFN_PageState)(void *)GetProcAddress(x, "VispotXMemPageState") : NULL;
     xmem_stats = x ? (PFN_XMemStats)(void *)GetProcAddress(x, "VispotXMemStats") : NULL;
+    xmem_resident_bytes = x ? (void *)GetProcAddress(x, "VispotXMemResidentBytes") : NULL;
     if (!map_generation || !map_changes || !pages_of)
         vs_log("d3d12_xs: xmem lacks map-change tracking: placements over remapped title memory are not refreshed");
     ranges = VirtualAlloc(NULL, MAX_RANGES * sizeof(range_ent), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -2066,6 +2068,9 @@ void mem_log_budget(void) {
                used / 16.0, total / 16.0, (unsigned long long)used, (unsigned long long)total,
                (unsigned long long)pending);
     }
+    uint64_t resident;
+    if (xmem_resident_bytes && xmem_resident_bytes(&resident))
+        vs_log("d3d12_xs: xmem backing resident: %.1f MiB", resident / 1048576.0);
     log_ledger(local.CurrentUsage, nonlocal.CurrentUsage, pinned);
 }
 

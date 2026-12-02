@@ -12,6 +12,7 @@ int phys_free_pages(uint64_t *count, const uint64_t *pfns);
 int phys_map(void *va, uint64_t count, const uint64_t *pfns);  /* pfns NULL => unmap */
 int phys_map_scatter(void *const *vas, uint64_t count, const uint64_t *pfns);
 uint64_t phys_pages_in_use(void);
+BOOL phys_resident_bytes(uint64_t *bytes);
 void phys_stats(uint64_t *used_pages, uint64_t *total_pages, uint64_t *pending_free_pages);
 int phys_mapped_run(const void *va, void **base, uint64_t *size);
 int phys_pages_unaliased(const void *va, uint64_t size);
