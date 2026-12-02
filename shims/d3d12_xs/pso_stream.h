@@ -88,4 +88,11 @@ HRESULT pso_get_hybrid(ID3D12PipelineState *pso, gfx_hybrid *data);
 extern const GUID pso_root_blob_key;
 /* Offline precompile of the mesh PSO corpus (d3d12_xs VispotPrecompileMesh). */
 int pso_stream_precompile(ID3D12Device *device, int threads);
+/* Backend-compile host-memory admission (VISPOT_COMPILE_RESERVE_PCT) and the
+ * giant-compile limit (VISPOT_MESH_GIANT_COMPILES), shared by mesh PSO jobs
+ * and RDNA2 compute pipelines. Calls pair up: admit/done, begin/end. */
+void compile_admit(void);
+void compile_done(void);
+void giant_compile_begin(void);
+void giant_compile_end(void);
 #endif

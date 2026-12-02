@@ -274,36 +274,58 @@ static void *pcache_file_load(size_t *len) {
     CloseHandle(f);
     return data;
 }
-/* Background saver: a few seconds after a slow pipeline creation, the whole
- * cache is written to a temporary file and renamed over the old one. */
+/* Background saver: once slow pipeline creations have been quiet for
+ * PCACHE_QUIET_MS (or at most every PCACHE_MAX_MS while compiles keep coming),
+ * the whole cache is written to a temporary file and renamed over the old
+ * one. The cache grows past 1 GiB with title compute shaders, so it is
+ * written through a mapping of the temporary file (page cache, reclaimable)
+ * rather than an anonymous heap copy: saving every 5 s with a heap copy
+ * (run cov3) held 1.2 GiB of anonymous memory over and over. */
+enum { PCACHE_POLL_MS = 1000, PCACHE_QUIET_MS = 15000, PCACHE_MAX_MS = 120000 };
+static volatile LONG64 pcache_last_slow;
+static BOOL pcache_write(void) {
+    size_t n = 0;
+    if (g.vkGetPipelineCacheData(g.vk, g.pcache, &n, NULL) != VK_SUCCESS || !n || n >= (1ull << 32)) return FALSE;
+    char tmp[1100];
+    snprintf(tmp, sizeof tmp, "%s.tmp", pcache_path);
+    HANDLE f = CreateFileA(tmp, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return FALSE;
+    BOOL ok = FALSE;
+    size_t got = n;
+    HANDLE m = CreateFileMappingA(f, NULL, PAGE_READWRITE, 0, (DWORD)n, NULL);
+    void *view = m ? MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, n) : NULL;
+    /* VK_INCOMPLETE: the cache grew between the two calls; retry later. */
+    if (view) ok = g.vkGetPipelineCacheData(g.vk, g.pcache, &got, view) == VK_SUCCESS && got == n;
+    if (view) UnmapViewOfFile(view);
+    if (m) CloseHandle(m);
+    CloseHandle(f);
+    if (ok && MoveFileExA(tmp, pcache_path, MOVEFILE_REPLACE_EXISTING)) {
+        vs_log("d3d12_xs: RDNA2 executor: pipeline cache saved (%.1f MiB)", n / 1048576.0);
+        return TRUE;
+    }
+    DeleteFileA(tmp);
+    return FALSE;
+}
 static DWORD WINAPI pcache_saver(void *arg) {
     (void)arg;
+    ULONGLONG dirty_since = 0;
     for (;;) {
-        Sleep(5000);
-        if (!InterlockedExchange(&pcache_dirty, 0) || !pcache_path[0]) continue;
-        size_t n = 0;
-        if (g.vkGetPipelineCacheData(g.vk, g.pcache, &n, NULL) != VK_SUCCESS || !n) continue;
-        void *data = HeapAlloc(GetProcessHeap(), 0, n);
-        if (!data) continue;
-        if (g.vkGetPipelineCacheData(g.vk, g.pcache, &n, data) == VK_SUCCESS) {
-            char tmp[1100];
-            snprintf(tmp, sizeof tmp, "%s.tmp", pcache_path);
-            HANDLE f = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-            DWORD put = 0;
-            BOOL ok = f != INVALID_HANDLE_VALUE && WriteFile(f, data, (DWORD)n, &put, NULL) && put == n;
-            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
-            if (ok && MoveFileExA(tmp, pcache_path, MOVEFILE_REPLACE_EXISTING))
-                vs_log("d3d12_xs: RDNA2 executor: pipeline cache saved (%.1f MiB)", n / 1048576.0);
-            else
-                DeleteFileA(tmp);
-        }
-        HeapFree(GetProcessHeap(), 0, data);
+        Sleep(PCACHE_POLL_MS);
+        if (!pcache_path[0]) continue;
+        const ULONGLONG now = GetTickCount64();
+        if (InterlockedExchange(&pcache_dirty, 0) && !dirty_since) dirty_since = now;
+        if (!dirty_since) continue;
+        const ULONGLONG quiet = now - (ULONGLONG)pcache_last_slow;
+        if (quiet < PCACHE_QUIET_MS && now - dirty_since < PCACHE_MAX_MS) continue;
+        if (pcache_write()) dirty_since = 0;
+        else dirty_since = now; /* failed or raced: try again after the next interval */
     }
     return 0;
 }
 static void pcache_note_slow(double ms) {
     static volatile LONG started;
     if (!pcache_path[0] || ms < 250) return;
+    InterlockedExchange64(&pcache_last_slow, (LONG64)GetTickCount64());
     InterlockedExchange(&pcache_dirty, 1);
     if (!started && !InterlockedExchange(&started, 1)) {
         HANDLE t = CreateThread(NULL, 0, pcache_saver, NULL, 0, NULL);
@@ -2035,7 +2057,20 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
     }
     QueryPerformanceCounter(&c0);
     title_hold_begin(); /* the title waits for this (FidelityFX at world entry) */
+    /* Giant modules (> 1 MiB of SPIR-V) pass the same host-memory admission
+     * and giant-compile limit as giant mesh pipelines: ~12 title threads
+     * compiling 0.8-1.5 M-word modules at once (run cov3) took the game's
+     * anonymous RSS to 8.7 GiB and the host to 86 MiB available. */
+    const BOOL giant = nw * 4 > (1u << 20);
+    if (giant) {
+        compile_admit();
+        giant_compile_begin();
+    }
     if (r == VK_SUCCESS) r = g.vkCreateComputePipelines(g.vk, g.pcache, 1, &ci, NULL, &p->pipe);
+    if (giant) {
+        giant_compile_end();
+        compile_done();
+    }
     title_hold_end();
     QueryPerformanceCounter(&c1);
     QueryPerformanceFrequency(&cf);

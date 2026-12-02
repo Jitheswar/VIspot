@@ -743,6 +743,7 @@ static BOOL CALLBACK giant_init(INIT_ONCE *o, void *p, void **c) {
     giant_slots = CreateSemaphoreA(NULL, k, k, NULL);
     return TRUE;
 }
+static INIT_ONCE giant_once = INIT_ONCE_STATIC_INIT;
 /* Moves a still-queued job to the front of the queue: the title has bound
  * its pending pipeline, so draws wait on it. ctx is compared, never read. */
 void pso_stream_prioritize(void *ctx) {
@@ -780,7 +781,7 @@ static HRESULT translate_stages(ID3D12Device *device, D3D12_GRAPHICS_PIPELINE_ST
  * (default 20) % of host memory; 0 disables. */
 static volatile LONG compiles_running;
 static volatile LONG64 compile_waits;
-static void compile_admit(void) {
+void compile_admit(void) {
     static int pct = -1;
     static uint64_t reserve;
     if (pct < 0) {
@@ -810,14 +811,23 @@ static void compile_admit(void) {
         Sleep(20);
     }
 }
-static void compile_done(void) { InterlockedDecrement(&compiles_running); }
+void compile_done(void) { InterlockedDecrement(&compiles_running); }
+/* Giant-compile slots shared with the RDNA2 compute executor (vkexec.c),
+ * whose 0.8-1.5 M-word compute modules hold as much compiler heap as giant
+ * mesh pipelines (run cov3: ~12 at once took the host to 86 MiB free). */
+void giant_compile_begin(void) {
+    InitOnceExecuteOnce(&giant_once, giant_init, NULL, NULL);
+    if (giant_slots) WaitForSingleObject(giant_slots, INFINITE);
+}
+void giant_compile_end(void) {
+    if (giant_slots) ReleaseSemaphore(giant_slots, 1, NULL);
+}
 
 static void mesh_job_finish(mesh_job *j, ID3D12PipelineState *pso);
 static void mesh_job_run(mesh_job *j) {
     const ULONGLONG t_start = GetTickCount64();
     ID3D12PipelineState *pso = NULL;
-    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
-    InitOnceExecuteOnce(&once, giant_init, NULL, NULL);
+    InitOnceExecuteOnce(&giant_once, giant_init, NULL, NULL);
     if (j->native) {
         /* Translated stages are several times larger than the native
          * programs and thousands of jobs queue during story loading, so
