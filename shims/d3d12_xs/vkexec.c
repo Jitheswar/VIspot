@@ -313,14 +313,13 @@ static VkPipelineCache pcache_begin(const uint64_t key[2], int *hit) {
                            FILE_ATTRIBUTE_NORMAL, NULL);
     if (f != INVALID_HANDLE_VALUE) {
         LARGE_INTEGER size;
-        DWORD got = 0;
-        if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < (1ll << 29) &&
-            (data = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)size.QuadPart)) &&
-            ReadFile(f, data, (DWORD)size.QuadPart, &got, NULL) && got == (DWORD)size.QuadPart) {
-            len = got;
-        } else if (data) {
-            HeapFree(GetProcessHeap(), 0, data);
-            data = NULL;
+        if (GetFileSizeEx(f, &size) && size.QuadPart >= (LONGLONG)sizeof pcache_header && size.QuadPart < (1ll << 29)) {
+            HANDLE mapping = CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL);
+            if (mapping) {
+                data = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+                CloseHandle(mapping);
+                if (data) len = (size_t)size.QuadPart;
+            }
         }
         CloseHandle(f);
     }
@@ -336,8 +335,39 @@ static VkPipelineCache pcache_begin(const uint64_t key[2], int *hit) {
         ci.pInitialData = NULL;
         g.vkCreatePipelineCache(g.vk, &ci, NULL, &cache);
     }
-    if (data) HeapFree(GetProcessHeap(), 0, data);
+    if (data) UnmapViewOfFile(data);
     return cache;
+}
+
+/* Serialize directly into the temporary file's pages. Publish the file only
+ * after the driver has produced a complete cache blob and the view is gone. */
+static size_t pcache_write(VkPipelineCache cache, const uint64_t key[2], size_t size) {
+    char path[1100], tmp[1140];
+    pcache_file_for(key, path, sizeof path);
+    snprintf(tmp, sizeof tmp, "%s.%lx.%lx.tmp", path, (unsigned long)GetCurrentProcessId(),
+             (unsigned long)GetCurrentThreadId());
+    HANDLE file = CreateFileA(tmp, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+
+    size_t got = size;
+    BOOL ok = FALSE;
+    HANDLE mapping = CreateFileMappingA(file, NULL, PAGE_READWRITE, 0, (DWORD)size, NULL);
+    if (mapping) {
+        void *data = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, size);
+        if (data) {
+            ok = g.vkGetPipelineCacheData(g.vk, cache, &got, data) == VK_SUCCESS && got > 0 && got <= size;
+            UnmapViewOfFile(data);
+        }
+        CloseHandle(mapping);
+    }
+    if (ok && got != size) {
+        LARGE_INTEGER end = {.QuadPart = (LONGLONG)got};
+        ok = SetFilePointerEx(file, end, NULL, FILE_BEGIN) && SetEndOfFile(file);
+    }
+    CloseHandle(file);
+    if (ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) return got;
+    DeleteFileA(tmp);
+    return 0;
 }
 
 static void pcache_end(const uint64_t key[2], VkPipelineCache cache, int hit, VkResult r, double ms, size_t nw) {
@@ -352,28 +382,15 @@ static void pcache_end(const uint64_t key[2], VkPipelineCache cache, int hit, Vk
             if (should_store && pcache_dir[0]) {
                 size_t n = 0;
                 if (g.vkGetPipelineCacheData(g.vk, cache, &n, NULL) == VK_SUCCESS && n && n < (1ull << 29)) {
-                    void *buf = HeapAlloc(GetProcessHeap(), 0, n);
-                    size_t got = n;
-                    if (buf && g.vkGetPipelineCacheData(g.vk, cache, &got, buf) == VK_SUCCESS && got) {
-                        char path[1100], tmp[1140];
-                        pcache_file_for(key, path, sizeof path);
-                        snprintf(tmp, sizeof tmp, "%s.%lx.tmp", path, (unsigned long)GetCurrentThreadId());
-                        HANDLE f = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-                        DWORD w = 0;
-                        BOOL ok = f != INVALID_HANDLE_VALUE && WriteFile(f, buf, (DWORD)got, &w, NULL) && w == (DWORD)got;
-                        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
-                        if (ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
-                            LONG k = InterlockedIncrement(&pcache_stored);
-                            InterlockedAdd64(&pcache_stored_bytes, (LONG64)got);
-                            if (vs_should_log(k) || ms >= 1000.0)
-                                vs_log("d3d12_xs: RDNA2 compute pcache: stored #%ld (%zu KiB, %.0f ms%s; %ld hits, %ld misses, %lld MiB)",
-                                       (long)k, got >> 10, ms, hit ? ", stale" : "", (long)pcache_hits,
-                                       (long)pcache_misses, (long long)(pcache_stored_bytes >> 20));
-                        } else {
-                            DeleteFileA(tmp);
-                        }
+                    size_t got = pcache_write(cache, key, n);
+                    if (got) {
+                        LONG k = InterlockedIncrement(&pcache_stored);
+                        InterlockedAdd64(&pcache_stored_bytes, (LONG64)got);
+                        if (vs_should_log(k) || ms >= 1000.0)
+                            vs_log("d3d12_xs: RDNA2 compute pcache: stored #%ld (%zu KiB, %.0f ms%s; %ld hits, %ld misses, %lld MiB)",
+                                   (long)k, got >> 10, ms, hit ? ", stale" : "", (long)pcache_hits,
+                                   (long)pcache_misses, (long long)(pcache_stored_bytes >> 20));
                     }
-                    if (buf) HeapFree(GetProcessHeap(), 0, buf);
                 }
             }
         }
