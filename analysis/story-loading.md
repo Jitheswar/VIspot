@@ -1516,7 +1516,8 @@ stride, resource-relative offsets, placement shifts, and device addresses. Set
 change scheduling. Confirm a fix with an uninstrumented run.
 
 The synthetic Windows backend-VA test also executes a GPU-written dispatch and count
-at separate nonzero offsets in one unaligned title placement and checks the shader output.
+at separate nonzero offsets in two title placements with different alignment shifts.
+It checks both producer writes through the CPU mappings and checks the shader output.
 
 The archived `q-ih1.log` in the original checkout predates this readback. It
 reached 12,960 presents, but its last work summary at 535 s reported zero

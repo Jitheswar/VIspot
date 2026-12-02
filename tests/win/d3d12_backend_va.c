@@ -180,14 +180,16 @@ int main(void) {
      * placement's shift to the count. Verify both producer writes below. */
     uint8_t *ind_pages = valloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, 0,
                                 PAGE_READWRITE | 0x2000 /* PAGE_GRAPHICS_READWRITE */);
-    REQUIRE(ind_pages && !((uintptr_t)ind_pages & 0xffff));
+    uint8_t *count_pages = valloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, 0,
+                                  PAGE_READWRITE | 0x2000 /* PAGE_GRAPHICS_READWRITE */);
+    REQUIRE(ind_pages && count_pages && !(((uintptr_t)ind_pages | (uintptr_t)count_pages) & 0xffff));
     const D3D12_RESOURCE_DESC ind_desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 0x1000,
                                           .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
                                           .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     ID3D12Resource *ind, *count;
     place_fn place = (place_fn)(*(void ***)dev)[133];
     CHECK(place(dev, (UINT64)(uintptr_t)(ind_pages + 0x1000), &ind_desc, 0, NULL, &IID_ID3D12Resource, (void **)&ind));
-    CHECK(place(dev, (UINT64)(uintptr_t)(ind_pages + 0x4000), &ind_desc, 0, NULL, &IID_ID3D12Resource, (void **)&count));
+    CHECK(place(dev, (UINT64)(uintptr_t)(count_pages + 0x4000), &ind_desc, 0, NULL, &IID_ID3D12Resource, (void **)&count));
     const D3D12_INDIRECT_ARGUMENT_DESC argument = {.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
     const D3D12_COMMAND_SIGNATURE_DESC signature = {.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS),
                                                     .NumArgumentDescs = 1, .pArgumentDescs = &argument};
@@ -242,7 +244,7 @@ int main(void) {
      * shared offset mistake in the copy and dispatch cannot pass the test. */
     REQUIRE(!memcmp(ind_pages + 0x1040, dispatch, sizeof dispatch));
     uint32_t actual_count;
-    memcpy(&actual_count, ind_pages + 0x4080, sizeof actual_count);
+    memcpy(&actual_count, count_pages + 0x4080, sizeof actual_count);
     REQUIRE(actual_count == 1);
     uint32_t *got = NULL;
     const D3D12_RANGE all = {0, 64};
