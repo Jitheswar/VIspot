@@ -3,8 +3,8 @@
  * xapu.dll the way the title does: XApuConnect (DecodeOpus) -> Activate ->
  * Process per packet (input copied into the connection's baseData) ->
  * XApuDequeueResult. Checks the 4-byte-packed command/result layout, the
- * result FIFO (XAPU_E_PENDING_RESULTS when empty), the stream's priming skip
- * and that the decoded audio is the sine. */
+ * result FIFO (XAPU_E_PENDING_RESULTS when empty) and packet output windows
+ * against the complete PCM from an independent libopus decoder. */
 #include <windows.h>
 #include <math.h>
 #include <stdint.h>
@@ -66,35 +66,39 @@ int main(void) {
     if (FAILED(enqueue(h, &a.id, NULL)) || FAILED(dequeue(h, &r)) || r.id.type != 1 || FAILED(r.error))
         FAIL("activate");
 
+    OpusDecoder *reference = opus_decoder_create(48000, 1, &err);
+    if (!reference) FAIL("opus_decoder_create %d", err);
+    const uint32_t first[] = {0, 960, 64};
+    const uint32_t requested[] = {UINT32_MAX, UINT32_MAX, 384};
+    const uint32_t expected[] = {960, 0, 384};
     uint32_t frames = 0;
-    double dot = 0, ref = 0, energy = 0;
     for (int p = 0; p < 3; p++) {
+        if (opus_decode_float(reference, packets[p], lengths[p], pcm, 960, 0) != 960)
+            FAIL("reference decode %d", p);
         memcpy(input, packets[p], (size_t)lengths[p]);
-        process_cmd c = {{3 /* Process */, 0, (uint32_t)p, 0, NULL}, 0, 1.0f, 0, 0xffffffffu, (uint32_t)lengths[p],
-                         input, 3840, output};
+        memset(output, 0, 3840);
+        process_cmd c = {{3 /* Process */, 0, (uint32_t)p, 0, NULL}, 0, 1.0f, first[p], requested[p],
+                         (uint32_t)lengths[p], input, 3840, output};
         uint32_t total = 0;
         if (FAILED(enqueue(h, &c.id, &total)) || total != (uint32_t)p + 2) FAIL("process %d enqueue", p);
         if (count(h, NULL) != 1) FAIL("result count after process %d", p);
         if (FAILED(dequeue(h, &r)) || FAILED(r.error) || r.id.sequence != (uint32_t)p || r.out != output ||
-            r.in != input || r.in_length != (uint32_t)lengths[p])
-            FAIL("process %d result (error %#lx)", p, (unsigned long)r.error);
-        if (r.out_length != r.out_frames * sizeof(float)) FAIL("output length %u for %u frames", r.out_length, r.out_frames);
-        /* Compare with the sine, shifted by the codec's priming delay. */
-        for (uint32_t i = 0; i < r.out_frames; i++) {
-            float s = 0.5f * sinf(2.0f * 3.14159265f * 440.0f * (float)(frames + i) / 48000.0f);
-            dot += output[i] * s;
-            ref += s * s;
-            energy += output[i] * output[i];
-        }
+            r.in != input || r.in_length != (uint32_t)lengths[p] || r.state != 0)
+            FAIL("process %d result (error %#lx, state %#x)", p, (unsigned long)r.error, r.state);
+        if (r.out_frames != expected[p] || r.out_length != expected[p] * sizeof(float))
+            FAIL("process %d returned %u frames and %u bytes, expected %u frames", p, r.out_frames,
+                 r.out_length, expected[p]);
+        for (uint32_t i = 0; i < r.out_frames; i++)
+            if (fabsf(output[i] - pcm[first[p] + i]) > 1e-6f)
+                FAIL("process %d frame %u differs from full packet decode", p, i);
+        if (!expected[p] && output[0] != 0.0f) FAIL("preroll wrote output");
         frames += r.out_frames;
     }
-    if (frames != 3 * 960 - 312) FAIL("decoded %u frames, expected %u (priming skipped)", frames, 3 * 960 - 312);
-    double corr = dot / sqrt(ref * energy + 1e-12);
-    if (energy < 0.1 * ref || corr < 0.9) FAIL("decoded audio is not the sine (energy %.3f of %.3f, correlation %.3f)", energy, ref, corr);
+    opus_decoder_destroy(reference);
 
     command_id d = {2 /* Deactivate */, 0, 0, 0, NULL};
     if (FAILED(enqueue(h, &d, NULL)) || FAILED(dequeue(h, &r)) || r.id.type != 2) FAIL("deactivate");
     if (FAILED(disconnect(h))) FAIL("disconnect");
-    printf("PASS xapu opus: %u frames, correlation %.3f\n", frames, corr);
+    printf("PASS xapu opus: %u frames match reference packet windows\n", frames);
     return 0;
 }

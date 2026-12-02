@@ -86,7 +86,7 @@ _Static_assert(sizeof(xapu_result) == 80, "XApuResult");
 #define MAX_STREAMS 256
 #define PCM_MAX (48000 * 2) /* buffered decoded frames per stream (1 s stereo) */
 typedef struct {
-    int active, channels, skip;
+    int active, channels;
     OpusDecoder *dec;
     float pcm[PCM_MAX]; /* interleaved, pcm_frames frames */
     uint32_t pcm_frames;
@@ -193,7 +193,6 @@ static HRESULT run(xapu *x, const command_id *id, xapu_result *r) {
             return XAPU_E_PROCESSING_ERROR;
         s->active = 1;
         s->channels = (int)a->channels;
-        s->skip = 312; /* the encoder's priming samples ahead of a raw packet stream */
         r->pitch = a->start_pitch;
         return S_OK;
     }
@@ -224,18 +223,19 @@ static HRESULT run(xapu *x, const command_id *id, xapu_result *r) {
             } else {
                 got = opus_decode_float(s->dec, p->input, (opus_int32)p->input_length, dst, (int)room, 0);
                 if (got < 0) return XAPU_E_BAD_OPUS_PACKET;
-            }
-            if (s->skip && got) { /* drop the priming samples of the stream's first packets */
-                int k = got < s->skip ? got : s->skip;
-                memmove(dst, dst + (size_t)k * ch, (size_t)(got - k) * ch * sizeof(float));
-                got -= k;
-                s->skip -= k;
+                /* The caller supplies the packet's output window, including
+                 * any preroll skip. Always decode to advance the codec state. */
+                uint32_t first = p->first_frame < (uint32_t)got ? p->first_frame : (uint32_t)got;
+                got -= (int)first;
+                if (p->frame_count < (uint32_t)got) got = (int)p->frame_count;
+                if (first && got)
+                    memmove(dst, dst + (size_t)first * ch, (size_t)got * ch * sizeof(float));
             }
             s->pcm_frames += (uint32_t)got;
         }
         uint32_t want = p->frame_count;
         if (x->in.process_type == PT_DECODE_OPUS) {
-            /* Plain decode returns everything decoded from the packet. */
+            /* Plain decode returns the selected packet window. */
             if ((uint64_t)s->pcm_frames * ch * sizeof(float) > p->max_output_length) {
                 s->pcm_frames = 0;
                 return XAPU_E_BUFFER_TOO_SMALL;
@@ -254,7 +254,8 @@ static HRESULT run(xapu *x, const command_id *id, xapu_result *r) {
         r->output = p->output;
         r->output_frames = n;
         r->output_length = n * ch * sizeof(float);
-        r->state = (n ? ST_OUTPUT_READY : 0) | (s->pcm_frames ? ST_MORE_OUTPUT : ST_NEED_MORE_INPUT);
+        if (x->in.process_type != PT_DECODE_OPUS)
+            r->state = (n ? ST_OUTPUT_READY : 0) | (s->pcm_frames ? ST_MORE_OUTPUT : ST_NEED_MORE_INPUT);
         return S_OK;
     }
     default:
