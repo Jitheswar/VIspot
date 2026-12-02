@@ -1430,17 +1430,40 @@ static int is_placeholder_sig(void *o) {
 }
 static const GUID draw_only_signature_key = {0x40956b09, 0xce2f, 0x4abd, {0xb9, 0x75, 0xd1, 0x92, 0xc4, 0x54, 0x89, 0xa2}};
 
+/* Single-argument signatures: {argument type, byte stride, DispatchL2 flags}
+ * (backend signatures: private data; placeholders: sig_info). */
 static const GUID indirect_signature_key = {0x53c6f5ce, 0x7cc0, 0x4ff9, {0xbc, 0x21, 0x95, 0x63, 0x5c, 0xd3, 0x1c, 0xce}};
+typedef struct { UINT type, stride, flags; } sig_info;
+#define XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH_L2 105 /* d3d12_xs.h: DISPATCH + direct D3D12XBOX_DISPATCH_FLAGS */
+#define XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS 0x20u
+static int signature_info(void *sig, sig_info *out) {
+    if (!sig) return 0;
+    if (is_placeholder_sig(sig)) {
+        const sig_info *i = vs_meta(sig)->aux;
+        if (!i) return 0;
+        *out = *i;
+        return 1;
+    }
+    UINT size = sizeof *out;
+    return SUCCEEDED(ID3D12CommandSignature_GetPrivateData((ID3D12CommandSignature *)sig, &indirect_signature_key,
+                                                           &size, out)) && size == sizeof *out;
+}
 
 static HRESULT WINAPI dev_create_command_signature(void *obj, const D3D12_COMMAND_SIGNATURE_DESC *d, void *rs,
                                                    const GUID *iid, void **out) {
     HRESULT hr = ID3D12Device_CreateCommandSignature((ID3D12Device *)vs_real(obj), d, rs, iid, out);
+    sig_info info = {0};
+    if (d && d->NumArgumentDescs == 1 && d->pArgumentDescs) {
+        info.type = d->pArgumentDescs[0].Type;
+        info.stride = d->ByteStride;
+        /* DispatchL2.Flags: the union after Type (d3d12_xs.h D3D12_INDIRECT_ARGUMENT_DESC). */
+        if (info.type == XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH_L2)
+            info.flags = ((const UINT *)&d->pArgumentDescs[0])[1];
+    }
     if (SUCCEEDED(hr)) {
-        if (vkx_indirect_peek_on() && out && *out && d && d->NumArgumentDescs == 1) {
-            UINT info[2] = {d->pArgumentDescs[0].Type, d->ByteStride};
+        if (out && *out && info.stride)
             ID3D12CommandSignature_SetPrivateData((ID3D12CommandSignature *)*out, &indirect_signature_key,
-                                                  sizeof info, info);
-        }
+                                                  sizeof info, &info);
         if (out && *out && d && d->NumArgumentDescs == 1 &&
             (d->pArgumentDescs[0].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ||
              d->pArgumentDescs[0].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ||
@@ -1464,6 +1487,13 @@ static HRESULT WINAPI dev_create_command_signature(void *obj, const D3D12_COMMAN
     void *p = vs_xobj_new("d3d12_xs.dll", "ID3D12CommandSignatureX(placeholder)", NULL, 0, 0x100);
     if (!p) return E_OUTOFMEMORY;
     vs_meta(p)->user = (void *)placeholder_sig_tag;
+    if (info.stride) { /* e.g. DISPATCH_L2: executable for translated RDNA2 compute PSOs */
+        sig_info *keep = HeapAlloc(GetProcessHeap(), 0, sizeof *keep);
+        if (keep) *keep = info;
+        vs_meta(p)->aux = keep;
+        vs_log("d3d12_xs: placeholder signature %p: type %u stride %u flags %#x", p, info.type, info.stride,
+               info.flags);
+    }
     vs_meta(p)->slots[0] = (void *)ph_qi;
     vs_meta(p)->slots[1] = (void *)ph_addref;
     vs_meta(p)->slots[2] = (void *)ph_release;
@@ -2263,9 +2293,36 @@ void d3d12_xs_stats(void) {
            v[ST_DISP_PH67], v[ST_DISP_PH_OTHER], v[ST_IND], v[ST_IND_SKIP], v[ST_IND_MESH],
            v[ST_PENDING_DRAW], v[ST_PENDING_IND], v[ST_PENDING_BIND], vs_uptime_s());
 }
+/* ExecuteIndirect of a dispatch signature on a translated RDNA2 compute PSO
+ * (vkexec.c runs it as vkCmdDispatchIndirect). Returns 0 if `sig` is not a
+ * dispatch signature (the caller's generic path then counts the skip). */
+static int execute_indirect_rdna2(void *obj, void *sig, UINT n, void *args, UINT64 off, void *cnt, UINT64 coff) {
+    sig_info si;
+    if (!signature_info(sig, &si)) return 0;
+    if (si.type != D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH && si.type != XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH_L2) return 0;
+    static volatile LONG thread_dims;
+    if (si.flags & XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS) {
+        /* Arguments are thread counts, not groups: not supported yet. */
+        LONG k = InterlockedIncrement(&thread_dims);
+        if (vs_should_log(k))
+            vs_log("d3d12_xs: UNIMPL ExecuteIndirect DISPATCH_L2 flags %#x (thread dimensions) #%ld: skipped", si.flags, k);
+        InterlockedIncrement(&st[ST_IND_SKIP]);
+        return 1;
+    }
+    uint64_t ad = 0, cd = 0;
+    vkx_indirect ind = {.stride = si.stride, .max_commands = n};
+    ind.args = mem_buffer_backing(args, &ad, NULL);
+    ind.count = cnt ? mem_buffer_backing(cnt, &cd, NULL) : NULL;
+    ind.offset = off + ad;
+    ind.count_offset = cnt ? coff + cd : 0;
+    InterlockedIncrement(&st[vkx_dispatch_indirect(obj, vs_real(obj), &ind) ? ST_IND : ST_IND_SKIP]);
+    return 1;
+}
+
 static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *args, UINT64 off, void *cnt, UINT64 coff) {
     static volatile LONG submitted, skipped;
     const BOOL trace = GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0) != 0;
+    if ((vs_meta(obj)->flags & LIST_FLAG_RDNA2_PSO) && execute_indirect_rdna2(obj, sig, n, args, off, cnt, coff)) return;
     BOOL unsupported = !sig || is_placeholder_sig(sig);
     if (!unsupported && vkx_graphics_has_hybrid(obj)) {
         UINT draw_only = 0, size = sizeof draw_only;
@@ -2283,8 +2340,13 @@ static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *arg
         InterlockedIncrement(&st[ST_IND_SKIP]);
         if (untranslated && (vs_meta(obj)->flags & LIST_FLAG_PENDING_PSO)) InterlockedIncrement(&st[ST_PENDING_IND]);
         LONG k = InterlockedIncrement(&skipped);
-        if (vs_should_log(k) || trace)
-            vs_log("d3d12_xs: indirect skips #%ld (%s)", k, unsupported ? "unsupported signature" : untranslated ? "untranslated PSO" : "hybrid root arguments");
+        if (vs_should_log(k) || trace) {
+            sig_info si = {0};
+            signature_info(sig, &si);
+            vs_log("d3d12_xs: indirect skips #%ld (%s; list flags %#llx, argument type %u, max %u)", k,
+                   unsupported ? "unsupported signature" : untranslated ? "untranslated PSO" : "hybrid root arguments",
+                   (unsigned long long)vs_meta(obj)->flags, si.type, n);
+        }
         return;
     }
     UINT kind = 0, ksize = sizeof kind;
@@ -2319,10 +2381,9 @@ static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *arg
     args = mem_buffer_backing(args, &ad, &aw);
     cnt = mem_buffer_backing(cnt, &cd, &cw);
     if (crumb && n && vkx_indirect_peek_on()) {
-        UINT info[2], size = sizeof info;
-        if (SUCCEEDED(ID3D12CommandSignature_GetPrivateData((ID3D12CommandSignature *)sig, &indirect_signature_key,
-                                                           &size, info)))
-            vkx_crumb_indirect(vs_real(obj), crumb, info[0], info[1], args, off, ad, aw, cnt, coff, cd, cw);
+        sig_info si;
+        if (signature_info(sig, &si))
+            vkx_crumb_indirect(vs_real(obj), crumb, si.type, si.stride, args, off, ad, aw, cnt, coff, cd, cw);
     }
     ID3D12GraphicsCommandList_ExecuteIndirect((ID3D12GraphicsCommandList *)vs_real(obj), sig, n, args, off + ad, cnt,
                                               cnt ? coff + cd : coff);

@@ -57,6 +57,15 @@ void vkx_list_set_pso(void *list, void *pso);
 /* Dispatch with a translated PSO bound: records into the backend list.
  * Returns 1 if executed, 0 if it was skipped (reason logged, counted). */
 int vkx_dispatch(void *list, void *real_list, unsigned x, unsigned y, unsigned z);
+/* ExecuteIndirect with a single-argument dispatch signature on a translated
+ * RDNA2 compute PSO. `args`/`count` are backend resources; the offsets are
+ * already relative to them (placement shifts applied). */
+typedef struct {
+    ID3D12Resource *args, *count;
+    uint64_t offset, count_offset;
+    unsigned stride, max_commands;
+} vkx_indirect;
+int vkx_dispatch_indirect(void *list, void *real_list, const vkx_indirect *ind);
 /* Installs root-argument recorders (compute slots 31 SetComputeRootDescriptorTable,
  * 37 SetComputeRootConstantBufferView) into a wrapped list's vtable; they
  * record and forward to the backend. */

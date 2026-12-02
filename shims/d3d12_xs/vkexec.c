@@ -91,7 +91,7 @@ typedef HRESULT(WINAPI *PFN_IopEnd)(void *, ID3D12CommandList *);
     X(vkCreateComputePipelines) X(vkCreatePipelineCache) X(vkCreateDescriptorPool) X(vkAllocateDescriptorSets) \
     X(vkUpdateDescriptorSets) X(vkCreateImageView) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets)            \
     X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkGetBufferDeviceAddress)              \
-    X(vkCreateSampler) X(vkGetPipelineCacheData) X(vkDestroyPipelineCache)
+    X(vkCreateSampler) X(vkGetPipelineCacheData) X(vkDestroyPipelineCache) X(vkCmdDispatchIndirect)
 #define DECL_FN(f) PFN_##f f;
 static struct {
     int ok;
@@ -102,6 +102,10 @@ static struct {
     VkDevice vk;
     PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2;
     VK_DEVICE_FNS(DECL_FN)
+    /* VK_EXT_conditional_rendering (optional; enabled by vkd3d-proton when
+     * supported): ExecuteIndirect count buffers of single-command dispatches. */
+    PFN_vkCmdBeginConditionalRenderingEXT vkCmdBeginConditionalRenderingEXT;
+    PFN_vkCmdEndConditionalRenderingEXT vkCmdEndConditionalRenderingEXT;
     int ftz32, subgroup_ctl, full_subgroups;
     uint32_t vspv_flags;
     uint32_t subgroup_size, max_images;
@@ -491,6 +495,11 @@ void vkx_init(void *real_device) {
 #define LOAD_FN(f) if (!(g.f = (PFN_##f)(void *)gdpa(g.vk, #f))) { vs_log("d3d12_xs: RDNA2 executor: no " #f); return; }
     VK_DEVICE_FNS(LOAD_FN)
 #undef LOAD_FN
+    g.vkCmdBeginConditionalRenderingEXT =
+        (PFN_vkCmdBeginConditionalRenderingEXT)(void *)gdpa(g.vk, "vkCmdBeginConditionalRenderingEXT");
+    g.vkCmdEndConditionalRenderingEXT =
+        (PFN_vkCmdEndConditionalRenderingEXT)(void *)gdpa(g.vk, "vkCmdEndConditionalRenderingEXT");
+    if (!g.vkCmdEndConditionalRenderingEXT) g.vkCmdBeginConditionalRenderingEXT = NULL;
     if (!g.vkGetPhysicalDeviceProperties2) return;
     VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
     VkPhysicalDeviceVulkan12Properties p12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES, .pNext = &p13};
@@ -2716,7 +2725,9 @@ static void cs_probe(const vpso *p, lstate *s, vkx_heap *heap, const uint64_t *r
 }
 
 static void crumb_diag_pc(uint32_t crumb, uint32_t *pc);
-int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
+/* Direct Dispatch (ind == NULL) or ExecuteIndirect of a dispatch signature
+ * (ind: the backend argument/count buffers; x = command count, y = z = 0). */
+static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsigned z, const vkx_indirect *ind) {
     lstate *s = list_state(list, 0);
     if (!s || !vkx_is_pso(s->pso)) return skip("no translated PSO state", NULL, 0);
     const vpso *p = (const vpso *)(uintptr_t)vs_meta(s->pso)->flags;
@@ -2895,7 +2906,24 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     }
     cs_probe(p, s, heap, raw_off, x, y, z);
     addr_check_refresh();
-    uint32_t crumb = vkx_crumb_begin(list, real, 0, p->code_id, p->serial, x, y, z);
+    /* Indirect: the Vulkan buffers behind the argument (and count) resources. */
+    UINT64 arg_buf = 0, arg_off = 0, cnt_buf = 0, cnt_off = 0;
+    if (ind) {
+        VkFormat f;
+        if (FAILED(IOP(PFN_IopResInfo1, IOP_GET_RESOURCE_INFO1)(g.interop, ind->args, &arg_buf, &arg_off, &f)) ||
+            !arg_buf)
+            return skip("indirect argument buffer has no Vulkan buffer", p, 0);
+        if (ind->count &&
+            (FAILED(IOP(PFN_IopResInfo1, IOP_GET_RESOURCE_INFO1)(g.interop, ind->count, &cnt_buf, &cnt_off, &f)) ||
+             !cnt_buf))
+            return skip("indirect count buffer has no Vulkan buffer", p, 0);
+        if (ind->count && !g.vkCmdBeginConditionalRenderingEXT)
+            return skip("indirect count buffer needs VK_EXT_conditional_rendering", p, 0);
+    }
+    uint32_t crumb = vkx_crumb_begin(list, real, ind ? 4 : 0, p->code_id, p->serial, x, y, z);
+    if (ind && crumb)
+        vkx_crumb_indirect(real, crumb, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ind->stride, ind->args, ind->offset, 0,
+                           0, ind->count, ind->count_offset, 0, 0);
     crumb_diag_pc(crumb, pc);
     VkCommandBuffer cb = VK_NULL_HANDLE;
     if (FAILED(IOP(PFN_IopBegin, IOP_BEGIN_CB)(g.interop, (ID3D12CommandList *)real, &cb)) || !cb) {
@@ -2908,15 +2936,37 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                           .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
                           .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
-    g.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
-                           NULL, 0, NULL);
+    VkPipelineStageFlags dst_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    if (ind) { /* the arguments (and count) are read by the command processor */
+        dst_stage |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+        mb.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        if (ind->count) {
+            dst_stage |= VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT;
+            mb.dstAccessMask |= VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT;
+        }
+    }
+    g.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dst_stage, 0, 1, &mb, 0, NULL, 0, NULL);
     g.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
     g.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &heap->set, 0, NULL);
     if (p->sampler_set)
         g.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 1, 1, &p->sampler_set, 0, NULL);
     if (sheap) g.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 2, 1, &sheap->set, 0, NULL);
     g.vkCmdPushConstants(cb, p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
-    g.vkCmdDispatch(cb, x, y, z);
+    if (!ind) {
+        g.vkCmdDispatch(cb, x, y, z);
+    } else {
+        /* D3D12 ExecuteIndirect: command i reads its D3D12_DISPATCH_ARGUMENTS
+         * at offset + i * stride of the argument resource; with a count
+         * buffer, min(count, MaxCommandCount) commands run (the caller
+         * restricts that case to one command: run iff count != 0). */
+        VkConditionalRenderingBeginInfoEXT cr_info = {
+            .sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
+            .buffer = (VkBuffer)(uintptr_t)cnt_buf, .offset = cnt_off + ind->count_offset};
+        if (ind->count) g.vkCmdBeginConditionalRenderingEXT(cb, &cr_info);
+        for (unsigned i = 0; i < ind->max_commands; i++)
+            g.vkCmdDispatchIndirect(cb, (VkBuffer)(uintptr_t)arg_buf, arg_off + ind->offset + (uint64_t)i * ind->stride);
+        if (ind->count) g.vkCmdEndConditionalRenderingEXT(cb);
+    }
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     g.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
                            NULL, 0, NULL);
@@ -2926,7 +2976,28 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     if (vs_should_log(k))
         vs_log("d3d12_xs: RDNA2 dispatch #%ld executed (PSO #%u, %ux%ux%u groups) [skipped %ld]", k, p->serial, x, y, z,
                (long)n_skipped);
+    if (ind) {
+        static volatile LONG n_ind;
+        LONG m = InterlockedIncrement(&n_ind);
+        if (vs_should_log(m))
+            vs_log("d3d12_xs: RDNA2 ExecuteIndirect #%ld executed (PSO %016llx, %u command(s), stride %u, count "
+                   "buffer %s)", m, (unsigned long long)p->code_id, ind->max_commands, ind->stride,
+                   ind->count ? "yes" : "no");
+    }
     return 1;
+}
+
+int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
+    return dispatch_common(list, real, x, y, z, NULL);
+}
+
+int vkx_dispatch_indirect(void *list, void *real, const vkx_indirect *ind) {
+    if (!ind || !ind->args || !ind->max_commands) return skip("empty ExecuteIndirect", NULL, 0);
+    if (ind->stride < 12 || (ind->offset & 3) || (ind->count && (ind->count_offset & 3)))
+        return skip("malformed ExecuteIndirect dispatch signature or offsets", NULL, 0);
+    if (ind->count && ind->max_commands > 1)
+        return skip("ExecuteIndirect count buffer with MaxCommandCount > 1", NULL, 0);
+    return dispatch_common(list, real, ind->max_commands, 0, 0, ind);
 }
 
 /* ExecuteCommandLists of wrapped list `list` (d3d12_xs.c queue_execute,
