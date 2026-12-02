@@ -1596,3 +1596,20 @@ exercise the indirect calls seen in slow1.
     Dispatch: its flags are launch and L1 hints, except `USE_THREAD_DIMENSIONS`, which is
     logged and skipped.
   - `tests/win/d3d12_indirect_dispatch` adds `dispatch-x` and `allocate-x` cases.
+- **ih5 (slots 80/148 implemented).**
+  - Device lost and the watchdog AV hit at frame 6,454, on the same `694fe11e` free-list record.
+    `56d744a4394aeb41` (2,1,1) was in flight on a second list.
+  - Every XboxBvhBuilder `DispatchX` passes `USE_THREAD_DIMENSIONS` (`0x20`, or `0x8020` with
+    W32), and its 53 DXIL compute PSOs stay placeholders on purpose. `dev_create_compute_pso_x`
+    does not compile them, because dxil-spirv rejects some of their instructions (roadmap #9).
+    The BVH passes therefore still do not run. Slot 148 no longer hands out a garbage pointer.
+- **Open lead for the `694fe11e` producer.** The compute work still skipped is:
+  - 1,173 `native: unsupported` translator gaps, mostly non-immediate samplers, some partial
+    waves, and image-store dmask;
+  - 275 sampler-heap compute programs, off by default since bisect bis2/bis3, and enabled by
+    `VISPOT_CS_SAMPLER_HEAP=1`;
+  - the BVH builder.
+
+  The record writer is most likely among these. A static scan of the producer chain found no
+  writer of the args: `9da3e6a3` stores only allocator entries. The next steps are the
+  translator coverage work (coverage-3 branch) and a run with `VISPOT_CS_SAMPLER_HEAP=1`.
