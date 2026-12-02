@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+#version 460
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Heap {
+    volatile uint words[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Sink {
+    uint words[];
+};
+layout(push_constant) uniform Parameters {
+    Heap heap;
+    Sink sink;
+    uint op;
+    uint mask;
+    uint unused;
+    uint reps;
+} pc;
+
+void main() {
+    uint lane = gl_GlobalInvocationID.x;
+    if (pc.op == 0) {
+        // Keep each read dependent on its predecessor. Every word starts at
+        // zero, so odd strides walk the selected power-of-two footprint.
+        uint index = ((gl_WorkGroupID.x * 1049u * 64u) + gl_LocalInvocationID.x) & pc.mask;
+        for (uint i = 0; i < pc.reps; ++i)
+            index = (index + 257u + pc.heap.words[index]) & pc.mask;
+        pc.sink.words[lane] = index;
+    } else if (pc.op == 1) {
+        for (uint i = 0; i < pc.reps; ++i)
+            atomicAdd(pc.heap.words[(lane + i * 257u) & pc.mask], 1);
+    } else {
+        // Each lane owns a column. Volatile keeps repeated stores to the
+        // same address present when measuring a small write footprint.
+        for (uint i = 0; i < pc.reps; ++i)
+            pc.heap.words[(i * gl_NumWorkGroups.x * 64u + lane) & pc.mask] = i;
+    }
+}
