@@ -60,8 +60,23 @@ def main():
                     rms = math.sqrt(sum(sample * sample for sample in signal) / rate)
                     peak = max(map(abs, signal))
                     values.append(f"ch{channel + 1}_rms={rms:.6f} ch{channel + 1}_peak={peak:.6f}")
+                # Dropouts: runs of >= 32 all-zero frames between non-silent
+                # audio (an underrun filled with silence). The largest
+                # frame-to-frame step flags clicks from dropped or repeated PCM.
+                gaps, run, seen, step, prev = 0, 0, False, 0.0, None
+                for i in range(0, len(pcm) - channels + 1, channels):
+                    frame = pcm[i:i + channels]
+                    if prev is not None:
+                        step = max(step, max(abs(a - b) for a, b in zip(frame, prev)))
+                    prev = frame
+                    if any(frame):
+                        if seen and run >= 32:
+                            gaps += 1
+                        seen, run = True, 0
+                    else:
+                        run += 1
                 print(f"t={time.monotonic() - started:.3f}s block={block + 1} "
-                      + " ".join(values), flush=True)
+                      + " ".join(values) + f" zero_gaps={gaps} max_step={step:.4f}", flush=True)
         except (TimeoutError, EOFError) as error:
             print(error, file=sys.stderr)
             return 1
