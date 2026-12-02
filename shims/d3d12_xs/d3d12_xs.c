@@ -2234,7 +2234,10 @@ static void WINAPI list_dispatch_mesh(void *obj, UINT x, UINT y, UINT z) {
 }
 static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
     if (vs_meta(obj)->flags & LIST_FLAG_RDNA2_PSO) {
-        InterlockedIncrement(&st[vkx_dispatch(obj, vs_real(obj), x, y, z) ? ST_DISP_RDNA2 : ST_DISP_RDNA2_SKIP]);
+        int rc = vkx_dispatch(obj, vs_real(obj), x, y, z);
+        if (rc > 0) InterlockedIncrement(&st[ST_DISP_RDNA2]);
+        else if (rc == 0) InterlockedIncrement(&st[ST_DISP_RDNA2_SKIP]);
+        else InterlockedIncrement(&st[vkx_list_pso_is_native(obj) ? ST_DISP_PH67 : ST_DISP_PH_OTHER]);
         return;
     }
     if (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) xnative_count(obj, 0);
@@ -2259,6 +2262,11 @@ void d3d12_xs_stats(void) {
 static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *args, UINT64 off, void *cnt, UINT64 coff) {
     static volatile LONG submitted, skipped;
     const BOOL trace = GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0) != 0;
+    if (vs_meta(obj)->flags & LIST_FLAG_RDNA2_PSO) {
+        /* Never skip a pending RDNA2 compute PSO on ExecuteIndirect: wait for
+         * deferred compilation to settle before evaluating the call. */
+        vkx_list_wait_pso(obj);
+    }
     BOOL unsupported = !sig || is_placeholder_sig(sig);
     if (!unsupported && vkx_graphics_has_hybrid(obj)) {
         UINT draw_only = 0, size = sizeof draw_only;
@@ -2692,6 +2700,43 @@ __declspec(dllexport) int WINAPI VispotPrecompileMesh(int threads) {
     int rc = pso_stream_precompile(real, threads);
     ID3D12Device_Release((ID3D12Device *)real);
     return rc;
+}
+
+/* `vispot precompile`: warms RDNA2 compute pipelines (.cjob corpus + game
+ * shaders.rpf / FidelityFX) and mesh PSOs (.mjob corpus) on one device. */
+__declspec(dllexport) int WINAPI VispotPrecompileCompute(int threads) {
+    if (!load_backend()) return -1;
+    void *real = NULL;
+    HRESULT hr = p_create_device(NULL, 0xc100 /* D3D_FEATURE_LEVEL_12_1 */, &IID_ID3D12Device, &real);
+    if (FAILED(hr) || !real) {
+        vs_log("vispot precompile (compute): backend D3D12CreateDevice failed %#lx", (unsigned long)hr);
+        return -1;
+    }
+    patch_backend_abi(real);
+    desc_init(real);
+    int rc = vkx_precompile(threads);
+    ID3D12Device_Release((ID3D12Device *)real);
+    return rc;
+}
+
+__declspec(dllexport) int WINAPI VispotPrecompileAll(int threads) {
+    if (!load_backend()) return -1;
+    void *real = NULL;
+    HRESULT hr = p_create_device(NULL, 0xc100 /* D3D_FEATURE_LEVEL_12_1 */, &IID_ID3D12Device, &real);
+    if (FAILED(hr) || !real) {
+        vs_log("vispot precompile: backend D3D12CreateDevice failed %#lx", (unsigned long)hr);
+        return -1;
+    }
+    patch_backend_abi(real);
+    desc_init(real);
+    char only[32] = "";
+    GetEnvironmentVariableA("VISPOT_PRECOMPILE_ONLY", only, sizeof only);
+    int rc_cs = 0, rc_mesh = 0;
+    if (!only[0] || !strcmp(only, "all") || !strcmp(only, "compute")) rc_cs = vkx_precompile(threads);
+    if (!only[0] || !strcmp(only, "all") || !strcmp(only, "mesh")) rc_mesh = pso_stream_precompile(real, threads);
+    ID3D12Device_Release((ID3D12Device *)real);
+    if (rc_cs < 0 || rc_mesh < 0) return -1;
+    return rc_cs + rc_mesh;
 }
 
 __declspec(dllexport) HRESULT D3D12ConfigureVirtualMemoryX(const uint32_t *cfg) {

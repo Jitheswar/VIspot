@@ -351,6 +351,11 @@ pub extern "C" fn vr2_abi_version() -> u32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn vr2_emitter_revision() -> u32 {
+    vispot_rdna2::cache::EMITTER_REVISION
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn vr2_last_error() -> *const c_char {
     LAST_ERROR.with(|e| e.borrow().as_ptr())
 }
@@ -1108,6 +1113,218 @@ pub unsafe extern "C" fn vr2_title_dxbc(digest: *const u8, len: *mut usize) -> *
             set_error("shaders.rpf record unreadable".into());
             std::ptr::null_mut()
         }
+    }
+}
+
+/// Owned RDNA2 compute shader entry scanned read-only from game files for
+/// offline precompilation (`vispot precompile`).
+enum GameComputeEntry {
+    /// FidelityFX ACCC DXBC container from `amd_fidelityfx_upscaler_xbox.dll`.
+    AcccDxbc { bytes: Vec<u8>, code_id: u64 },
+    /// Title FSSM compute shader from `shaders.rpf`.
+    TitleFssm {
+        code: Vec<u8>,
+        wave32: bool,
+        rsrc2: u32,
+        threads: [u32; 3],
+        bindings: Vec<vispot_rdna2::accc::HwBinding>,
+        hash: Option<[u8; 16]>,
+        code_id: u64,
+    },
+}
+
+pub struct Vr2GameCorpus {
+    entries: Vec<GameComputeEntry>,
+}
+
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+        (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+/// Scans `game_dir` read-only in memory for all RDNA2 compute shaders in
+/// `amd_fidelityfx_upscaler_xbox.dll` and `shaders.rpf`. Nothing is modified
+/// or extracted to disk. Returns NULL if `game_dir` is unreadable.
+///
+/// # Safety
+/// `game_dir` must be a NUL-terminated UTF-8 path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_game_compute_open(game_dir: *const c_char) -> *mut Vr2GameCorpus {
+    if game_dir.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(dir) = unsafe { CStr::from_ptr(game_dir) }.to_str() else {
+        return std::ptr::null_mut();
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let r = std::panic::catch_unwind(|| {
+        let mut entries = Vec::new();
+        let ffx = dir.join(vispot_rdna2::corpus::FIDELITYFX_DLL);
+        if let Ok(pe) = std::fs::read(&ffx)
+            && let Ok(shaders) = vispot_rdna2::corpus::accc_shaders(&pe)
+        {
+            for s in shaders {
+                let bytes = s.located.container.bytes.to_vec();
+                let code_id = fnv1a_bytes(&bytes);
+                entries.push(GameComputeEntry::AcccDxbc { bytes, code_id });
+            }
+        }
+        let rpf = dir.join(vispot_rdna2::title::SHADERS_RPF);
+        if let Ok(file) = std::fs::read(&rpf) {
+            let recs = vispot_rdna2::title::scan(&file);
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+            let mut found: Vec<GameComputeEntry> = std::thread::scope(|sc| {
+                let hs: Vec<_> = recs
+                    .chunks(recs.len().div_ceil(threads).max(1))
+                    .map(|chunk| {
+                        sc.spawn(move || {
+                            let mut v = Vec::new();
+                            for rec in chunk {
+                                let Some(dxbc) = rec.inflate() else { continue };
+                                let Ok(c) = Container::parse(&dxbc) else {
+                                    continue;
+                                };
+                                if vispot_rdna2::title::shader_kind(&c) != Some(5) {
+                                    continue;
+                                }
+                                let Ok(raw) = vispot_rdna2::title::fssm_bytes(&c) else {
+                                    continue;
+                                };
+                                let Ok(f) = vispot_rdna2::fssm::Fssm::parse(&raw) else {
+                                    continue;
+                                };
+                                let Some(cs) = f.compute else { continue };
+                                let hash = c
+                                    .chunk(FourCC::HASH)
+                                    .and_then(|h| h.data.get(4..20))
+                                    .map(|d| d.try_into().unwrap());
+                                let code = cs.code.to_vec();
+                                let code_id = fnv1a_bytes(&code);
+                                v.push(GameComputeEntry::TitleFssm {
+                                    code,
+                                    wave32: cs.wave32,
+                                    rsrc2: cs.rsrc2,
+                                    threads: cs.threads,
+                                    bindings: cs.bindings,
+                                    hash,
+                                    code_id,
+                                });
+                            }
+                            v
+                        })
+                    })
+                    .collect();
+                hs.into_iter()
+                    .flat_map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            // Deduplicate identical code + launch state before compiling.
+            let mut seen = std::collections::HashSet::new();
+            found.retain(|e| match e {
+                GameComputeEntry::TitleFssm {
+                    code_id,
+                    wave32,
+                    rsrc2,
+                    threads,
+                    ..
+                } => seen.insert((*code_id, *wave32, *rsrc2, *threads)),
+                GameComputeEntry::AcccDxbc { code_id, .. } => {
+                    seen.insert((*code_id, false, 0, [0; 3]))
+                }
+            });
+            entries.extend(found);
+        }
+        Box::new(Vr2GameCorpus { entries })
+    });
+    match r {
+        Ok(c) => Box::into_raw(c),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// # Safety
+/// `c` must come from `vr2_game_compute_open` (or be NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_game_compute_count(c: *const Vr2GameCorpus) -> usize {
+    if c.is_null() {
+        return 0;
+    }
+    unsafe { &*c }.entries.len()
+}
+
+/// Translates entry `idx` of `c` (thread-safe across distinct workers).
+///
+/// # Safety
+/// `c` must come from `vr2_game_compute_open`; `cache_dir` is NULL or a
+/// NUL-terminated UTF-8 path; `code_id` may be NULL; `out` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_game_compute_translate(
+    c: *const Vr2GameCorpus,
+    idx: usize,
+    ftz32: i32,
+    cache_dir: *const c_char,
+    code_id: *mut u64,
+    out: *mut *mut Vr2Module,
+) -> i32 {
+    if c.is_null() || out.is_null() {
+        set_error("null argument".into());
+        return VR2_PARSE_ERROR;
+    }
+    let corpus = unsafe { &*c };
+    let Some(entry) = corpus.entries.get(idx) else {
+        set_error("corpus index out of range".into());
+        unsafe { *out = std::ptr::null_mut() };
+        return VR2_PARSE_ERROR;
+    };
+    let dir = if cache_dir.is_null() {
+        None
+    } else {
+        unsafe { CStr::from_ptr(cache_dir) }.to_str().ok()
+    };
+    let r = std::panic::catch_unwind(|| match entry {
+        GameComputeEntry::AcccDxbc { bytes, code_id: id } => {
+            if !code_id.is_null() {
+                unsafe { *code_id = *id };
+            }
+            translate(bytes, ftz32 != 0, dir)
+        }
+        GameComputeEntry::TitleFssm {
+            code,
+            wave32,
+            rsrc2,
+            threads,
+            bindings,
+            hash,
+            code_id: id,
+        } => {
+            if !code_id.is_null() {
+                unsafe { *code_id = *id };
+            }
+            let prog = vispot_rdna2::fssm::ComputeProgram {
+                record: 0,
+                code,
+                wave32: *wave32,
+                user_sgprs: ((*rsrc2 >> 1) & 0x1f) as u8,
+                rsrc2: *rsrc2,
+                threads: *threads,
+                bindings: bindings.clone(),
+            };
+            let fe = vispot_rdna2::translator::title_compute_frontend(&prog)
+                .map_err(|e| (VR2_UNSUPPORTED, e.to_string()))?;
+            let fourcc = [u32::from_le_bytes(*b"FSSM"), 0, 0, 0, 0, 0, 0, 0];
+            finish(fe, *hash, ftz32 != 0, dir, fourcc)
+        }
+    });
+    unsafe { finish_out(r, out) }
+}
+
+/// # Safety
+/// `c` must come from `vr2_game_compute_open` (or be NULL) and not be used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_game_compute_close(c: *mut Vr2GameCorpus) {
+    if !c.is_null() {
+        drop(unsafe { Box::from_raw(c) });
     }
 }
 

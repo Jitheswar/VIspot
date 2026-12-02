@@ -327,6 +327,153 @@ void corpus_put(uint64_t dkey, const void *rec, size_t len) {
     if (write_atomic(path, rec, len)) VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: mesh PSO corpus: recorded #%ld", k);
 }
 
+void corpus_put_cs(uint64_t dkey, const void *rec, size_t len) {
+    if (!corpus_dir()[0]) return;
+    char path[MAX_PATH + 64];
+    snprintf(path, sizeof path, "%s/%016llx.cjob", cdir, (unsigned long long)dkey);
+    if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) return;
+    static volatile LONG k;
+    if (write_atomic(path, rec, len)) VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: compute PSO corpus: recorded #%ld", k);
+}
+
+/* ---- per-pipeline compute store (vkexec.c) ----------------------------- */
+static char cs_sdir[MAX_PATH + 32];
+static volatile LONG cs_hits, cs_misses, cs_stored, cs_stale, cs_rejected, cs_failed;
+static volatile LONG64 cs_hit_ms, cs_miss_ms, cs_bytes;
+static INIT_ONCE pstore_cs_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK pstore_cs_init(INIT_ONCE *o, void *p, void **c) {
+    (void)o; (void)p; (void)c;
+    char v[MAX_PATH];
+    DWORD n = GetEnvironmentVariableA("VISPOT_PSTORE", v, sizeof v);
+    if (n == 1 && v[0] == '0') return TRUE;
+    n = GetEnvironmentVariableA("VISPOT_CS_PSTORE", v, sizeof v);
+    if (n == 1 && v[0] == '0') return TRUE;
+    uint64_t probe = 0;
+    if (!vkx_pipeline_cache_create(NULL, 0, &probe)) {
+        vs_log("d3d12_xs: compute pipeline store off (no backend VkDevice)");
+        return TRUE;
+    }
+    vkx_pipeline_cache_destroy(probe);
+    n = GetEnvironmentVariableA("VKD3D_SHADER_CACHE_PATH", v, sizeof v);
+    if (!n || n >= sizeof v - 32 || v[0] != '/') {
+        vs_log("d3d12_xs: compute pipeline store off (VKD3D_SHADER_CACHE_PATH is not a host path)");
+        return TRUE;
+    }
+    char e[16];
+    if ((n = GetEnvironmentVariableA("VISPOT_PSTORE_STALE_MS", e, sizeof e)) && n < sizeof e) stale_ms = atol(e);
+    char d[MAX_PATH + 32];
+    snprintf(d, sizeof d, "Z:%s/compute-store", v);
+    CreateDirectoryA(d, NULL);
+    memcpy(cs_sdir, d, sizeof cs_sdir);
+    vs_log("d3d12_xs: compute pipeline store %s (per-pipeline VkPipelineCache for RDNA2 compute)", cs_sdir);
+    return TRUE;
+}
+
+int pstore_cs_enabled(void) {
+    InitOnceExecuteOnce(&pstore_cs_once, pstore_cs_init, NULL, NULL);
+    return cs_sdir[0] != 0;
+}
+
+static void cs_spath(const uint64_t key[2], char *out, size_t n) {
+    snprintf(out, n, "%s/%016llx%016llx.vkpc", cs_sdir, (unsigned long long)key[0], (unsigned long long)key[1]);
+}
+
+static void mix_bytes(uint64_t *a, uint64_t *b, const void *ptr, size_t len) {
+    const uint8_t *p = (const uint8_t *)ptr;
+    uint64_t x = *a, y = *b;
+    for (size_t i = 0; i < len; i++) {
+        x = (x ^ p[i]) * 1099511628211ull;
+        y = (y ^ p[i]) * 0x100000001b3ull + (y >> 29);
+    }
+    x = (x ^ len) * 1099511628211ull;
+    *a = x;
+    *b = y;
+}
+
+void pstore_cs_key(uint64_t key[2], const pstore_cs_state *state, const uint32_t *sampler_words,
+                   const uint32_t *spirv_words, size_t spirv_word_count) {
+    uint64_t a = 1469598103934665603ull, b = 0x9e3779b97f4a7c15ull;
+    static const char tag[] = "VSPC-CS-v1";
+    mix_bytes(&a, &b, tag, sizeof tag - 1);
+    /* Hash each field explicitly (no struct padding). */
+    const uint32_t hdr[10] = {
+        state->translator_abi, state->emitter_rev, state->driver.vendor_id, state->driver.device_id,
+        state->driver.driver_version, state->subgroup_size, state->subgroup_ctl, state->stage_flags,
+        state->sampler_heap, state->nsamplers,
+    };
+    mix_bytes(&a, &b, hdr, sizeof hdr);
+    mix_bytes(&a, &b, state->driver.cache_uuid, sizeof state->driver.cache_uuid);
+    if (state->nsamplers && sampler_words)
+        mix_bytes(&a, &b, sampler_words, (size_t)state->nsamplers * 4 * sizeof(uint32_t));
+    if (spirv_words && spirv_word_count)
+        mix_bytes(&a, &b, spirv_words, spirv_word_count * sizeof(uint32_t));
+    key[0] = a;
+    key[1] = b;
+}
+
+int pstore_cs_exists(const uint64_t key[2]) {
+    if (!pstore_cs_enabled()) return 0;
+    char path[MAX_PATH + 96];
+    cs_spath(key, path, sizeof path);
+    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+int pstore_cs_begin(const uint64_t key[2], uint64_t *cache, int *hit) {
+    *cache = 0;
+    *hit = 0;
+    if (!pstore_cs_enabled()) return 0;
+    char path[MAX_PATH + 96];
+    cs_spath(key, path, sizeof path);
+    size_t len = 0;
+    void *data = read_file(path, &len);
+    uint64_t c = 0;
+    if (data && vkx_pipeline_cache_create(data, len, &c)) {
+        *hit = 1;
+    } else if (data) {
+        InterlockedIncrement(&cs_rejected);
+    }
+    if (data) HeapFree(GetProcessHeap(), 0, data);
+    if (!c && !vkx_pipeline_cache_create(NULL, 0, &c)) return 0;
+    *cache = c;
+    return 1;
+}
+
+void pstore_cs_end(const uint64_t key[2], uint64_t cache, int hit, int ok, ULONGLONG ms) {
+    if (!cache) return;
+    if (!ok) {
+        InterlockedIncrement(&cs_failed);
+    } else if (hit && (LONG64)ms < stale_ms) {
+        InterlockedIncrement(&cs_hits);
+        InterlockedAdd64(&cs_hit_ms, (LONG64)ms);
+    } else {
+        if (hit) InterlockedIncrement(&cs_stale);
+        else InterlockedIncrement(&cs_misses);
+        InterlockedAdd64(&cs_miss_ms, (LONG64)ms);
+        size_t len = 0;
+        void *data = vkx_pipeline_cache_data(cache, &len);
+        char path[MAX_PATH + 96];
+        cs_spath(key, path, sizeof path);
+        if (data && write_atomic(path, data, len)) {
+            LONG k = InterlockedIncrement(&cs_stored);
+            InterlockedAdd64(&cs_bytes, (LONG64)len);
+            if (vs_should_log(k) || ms >= 10000)
+                vs_log("d3d12_xs: compute store: stored #%ld (%zu KiB, compiled in %llu ms%s) at %.0f s", (long)k,
+                       len >> 10, (unsigned long long)ms, hit ? ", stale" : "", vs_uptime_s());
+        }
+        if (data) HeapFree(GetProcessHeap(), 0, data);
+    }
+    vkx_pipeline_cache_destroy(cache);
+}
+
+void pstore_cs_stats(char *buf, size_t n) {
+    LONG h = cs_hits, m = cs_misses;
+    snprintf(buf, n, "cs-store hits %ld (%.1f ms mean), misses %ld (%.0f ms mean), stale %ld, rejected %ld, failed %ld, "
+             "stored %ld (%lld MiB)", (long)h, h ? (double)cs_hit_ms / h : 0.0, (long)m,
+             m + cs_stale ? (double)cs_miss_ms / (m + cs_stale) : 0.0, (long)cs_stale, (long)cs_rejected, (long)cs_failed,
+             (long)cs_stored, (long long)(cs_bytes >> 20));
+}
+
 double vs_uptime_s(void) {
     static ULONGLONG start;
     if (!start) {

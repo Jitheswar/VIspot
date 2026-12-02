@@ -39,6 +39,40 @@ void pstore_stats(char *buf, size_t n);
  * <VKD3D_SHADER_CACHE_PATH>/corpus/<dkey>.mjob for `vispot precompile`. */
 const char *corpus_dir(void); /* "" when unavailable */
 void corpus_put(uint64_t dkey, const void *rec, size_t len);
+/* Compute PSO corpus: <VKD3D_SHADER_CACHE_PATH>/corpus/<dkey>.cjob. */
+void corpus_put_cs(uint64_t dkey, const void *rec, size_t len);
+
+/* Per-pipeline compute store (vkexec.c, default on, VISPOT_CS_PSTORE=0 off):
+ * one VkPipelineCache per translated RDNA2 compute pipeline under
+ * <VKD3D_SHADER_CACHE_PATH>/compute-store/<key>.vkpc, keyed by translator ABI,
+ * emitter revision, Vulkan driver identity (vendor/device/driver/UUID),
+ * pipeline state (subgroup, flags, static samplers) and the full SPIR-V
+ * bytecode. Reuses pipeline_cache.c atomic write and stale self-healing. */
+typedef struct {
+    uint32_t vendor_id;
+    uint32_t device_id;
+    uint32_t driver_version;
+    uint8_t cache_uuid[16];
+} pstore_driver_id;
+
+typedef struct {
+    uint32_t translator_abi;
+    uint32_t emitter_rev;
+    pstore_driver_id driver;
+    uint32_t subgroup_size;
+    uint32_t subgroup_ctl;
+    uint32_t stage_flags;
+    uint32_t sampler_heap;
+    uint32_t nsamplers;
+} pstore_cs_state;
+
+int pstore_cs_enabled(void);
+void pstore_cs_key(uint64_t key[2], const pstore_cs_state *state, const uint32_t *sampler_words,
+                   const uint32_t *spirv_words, size_t spirv_word_count);
+int pstore_cs_exists(const uint64_t key[2]);
+int pstore_cs_begin(const uint64_t key[2], uint64_t *cache, int *hit);
+void pstore_cs_end(const uint64_t key[2], uint64_t cache, int hit, int ok, ULONGLONG ms);
+void pstore_cs_stats(char *buf, size_t n);
 /* Seconds since process creation (log timestamps). */
 double vs_uptime_s(void);
 #endif
