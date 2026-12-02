@@ -57,7 +57,9 @@ use std::path::{Path, PathBuf};
 /// materialization, intra-block OpBitcast cancellation + exact integer
 /// constant folding, and outlined guarded PSB load/store + `vs_in_range`
 /// helper functions (cuts giant compute SPIR-V modules and CFG block counts).
-pub const EMITTER_REVISION: u32 = 15;
+/// 16: dispatch-loop cases cover planned regions (`spirv_plan`: block chains
+/// and single-entry/single-exit selections) instead of one case per block.
+pub const EMITTER_REVISION: u32 = 16;
 
 pub struct ShaderCache {
     dir: PathBuf,

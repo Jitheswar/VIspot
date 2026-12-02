@@ -30,6 +30,8 @@ use std::fmt;
 mod gfx;
 #[path = "spirv_img.rs"]
 mod img;
+#[path = "spirv_plan.rs"]
+mod plan;
 #[path = "spirv_vkd3d.rs"]
 mod vkd3d;
 pub use gfx::{Interp, IoKind, IoType, IoVar};
@@ -519,6 +521,9 @@ fn phase_blocks(cfg: &crate::cfg::Cfg, start: usize, end: Option<usize>) -> Vec<
     }
     (0..cfg.blocks.len()).filter(|&b| seen[b]).collect()
 }
+
+/// Keep the register cache live across the blocks of a planned chain.
+const CHAIN_REGS: bool = true;
 
 fn unsup<T>(i: &Instruction, what: &str) -> R<T> {
     Err(EmitError::Unsupported {
@@ -2771,6 +2776,90 @@ impl<'a> E<'a> {
         self.invalidate_regs();
         self.reg_cache_on = false;
         self.st(self.pc, pcv)
+    }
+
+    /// One block of a planned case (`spirv_plan`): the body as in
+    /// `emit_block`, then the branch condition (when the block branches
+    /// conditionally) and the register flush, but no pc store.
+    /// `fresh`: the block starts a SPIR-V block (else it continues the
+    /// previous block of a chain with the register cache still live);
+    /// `keep`: the next block of the chain follows, so registers are not
+    /// flushed to their variables in between.
+    fn emit_body(&mut self, b: usize, fresh: bool, keep: bool) -> R<Option<Word>> {
+        if fresh {
+            self.invalidate_regs();
+            self.reg_cache_on = true;
+        }
+        let blk = self.fe.cfg.blocks[b].clone();
+        for k in blk.first..=blk.last {
+            let i = &self.fe.insts[k];
+            self.cur = i.offset;
+            self.inst(i, k)?;
+        }
+        let c = match blk.cond {
+            Some(cond) => {
+                let li = &self.fe.insts[blk.last];
+                Some(self.branch_cond(cond, li)?)
+            }
+            None => None,
+        };
+        if !keep {
+            self.flush_regs()?;
+            self.invalidate_regs();
+            self.reg_cache_on = false;
+        }
+        Ok(c)
+    }
+
+    /// Emits a planned sequence; `stop` is the enclosing selection's merge.
+    fn emit_seq(&mut self, seq: &plan::Seq, stop: Option<Word>) -> R<()> {
+        let mut last_c = None;
+        let mut fresh = true;
+        for (i, st) in seq.steps.iter().enumerate() {
+            let chained = CHAIN_REGS && st.then == plan::Then::Next && i + 1 < seq.steps.len();
+            let c = self.emit_body(st.block, fresh, chained)?;
+            fresh = !chained;
+            last_c = c;
+            if let plan::Then::If { taken, fall } = &st.then {
+                let c = c.ok_or_else(|| EmitError::Builder("planned if without condition".into()))?;
+                let m = self.label();
+                let tl = if taken.is_some() { self.label() } else { m };
+                let fl = if fall.is_some() { self.label() } else { m };
+                self.b
+                    .selection_merge(m, SelectionControl::NONE)
+                    .map_err(berr)?;
+                self.b.branch_conditional(c, tl, fl, vec![]).map_err(berr)?;
+                for (side, l) in [(taken, tl), (fall, fl)] {
+                    if let Some(q) = side {
+                        self.block(l)?;
+                        self.emit_seq(q, Some(m))?;
+                    }
+                }
+                self.block(m)?;
+                last_c = None;
+            }
+        }
+        let next_of = |s: Option<usize>| s.map_or(EXIT, |x| x as u32);
+        match seq.tail {
+            plan::Tail::Stop => {
+                let m = stop.ok_or_else(|| EmitError::Builder("planned stop outside a selection".into()))?;
+                self.b.branch(m).map_err(berr)
+            }
+            plan::Tail::Exit => {
+                let v = self.u(EXIT);
+                self.st(self.pc, v)
+            }
+            plan::Tail::Goto(t) => {
+                let v = self.u(t as u32);
+                self.st(self.pc, v)
+            }
+            plan::Tail::PcSel { taken, fall } => {
+                let c = last_c.ok_or_else(|| EmitError::Builder("planned pc select without condition".into()))?;
+                let (t, f) = (self.u(next_of(taken)), self.u(next_of(fall)));
+                let v = self.sel(self.t.u32, c, t, f)?;
+                self.st(self.pc, v)
+            }
+        }
     }
 
     fn branch_cond(&mut self, c: crate::cfg::BranchCond, i: &Instruction) -> R<Word> {
@@ -8158,7 +8247,17 @@ fn emit_impl<'a>(
             })?;
         }
         let pcv_now = e.ld(e.pc)?;
-        let labels: Vec<(usize, Word)> = reach.iter().map(|&k| (k, e.label())).collect();
+        // Cases cover planned regions (spirv_plan) unless the program has
+        // mesh barrier phases (then, or if planning fails: one case per block).
+        let planned = if phases.is_empty() {
+            plan::Planner::new(&e.fe.cfg, 0, &reach).cases()
+        } else {
+            None
+        };
+        let labels: Vec<(usize, Word)> = match &planned {
+            Some(cases) => cases.iter().map(|(k, _)| (*k, e.label())).collect(),
+            None => reach.iter().map(|&k| (k, e.label())).collect(),
+        };
         e.b.selection_merge(sw_merge, SelectionControl::NONE)
             .map_err(berr)?;
         e.b.switch(
@@ -8169,10 +8268,13 @@ fn emit_impl<'a>(
                 .map(|&(k, l)| (SOp::LiteralBit32(k as u32), l)),
         )
         .map_err(berr)?;
-        for &(k, l) in &labels {
+        for (i, &(k, l)) in labels.iter().enumerate() {
             e.block(l)?;
             e.pc_block = l;
-            e.emit_block(k)?;
+            match &planned {
+                Some(cases) => e.emit_seq(&cases[i].1, None)?,
+                None => e.emit_block(k)?,
+            }
             e.b.branch(sw_merge).map_err(berr)?;
         }
         e.block(sw_merge)?;
