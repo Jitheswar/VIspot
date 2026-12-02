@@ -2102,3 +2102,25 @@ __declspec(dllexport) uint64_t WINAPI VispotD3D12DeviceAddress(void *res) {
 /* Diagnostics/tests: the address the GPU gets for title VA `va` right now
  * (as for a root argument). */
 __declspec(dllexport) uint64_t WINAPI VispotD3D12TranslateVA(uint64_t va) { return mem_translate_va(va); }
+
+/* Test shutdown after the caller drains its queues and releases its objects.
+ * Release the host imports while Wine and the Vulkan device are still live. */
+__declspec(dllexport) BOOL WINAPI VispotD3D12ReleaseTestImports(void) {
+    AcquireSRWLockExclusive(&lock);
+    BOOL idle = nranges == 0 && plive == 0;
+    for (unsigned i = 0; idle && i < nheaps; ++i)
+        idle = heaps[i].implicit == NULL;
+    if (idle) {
+        for (unsigned i = 0; i < nheaps; ++i) {
+            ID3D12Heap_Release(heaps[i].heap);
+            if (heaps[i].pfns) HeapFree(GetProcessHeap(), 0, heaps[i].pfns);
+        }
+        if (heaps) HeapFree(GetProcessHeap(), 0, heaps);
+        heaps = NULL;
+        nheaps = 0;
+        heap_capacity = 0;
+        InterlockedExchange64(&imported_bytes, 0);
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return idle;
+}

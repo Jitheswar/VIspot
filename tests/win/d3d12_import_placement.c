@@ -135,8 +135,11 @@ int main(int argc, char **argv) {
                                                NULL, &IID_ID3D12Resource, (void **)&readback));
 
     if (stress) {
+        BOOL (WINAPI *release_imports)(void) = (void *)GetProcAddress(d3d, "VispotD3D12ReleaseTestImports");
+        REQUIRE(release_imports);
         if (many_imports(valloc)) return 1;
         release_device_objects();
+        REQUIRE(release_imports());
         printf("PASS d3d12 import ledger grew beyond 4096 entries\n");
         return 0;
     }

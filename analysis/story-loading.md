@@ -1649,3 +1649,38 @@ suite at that revision passed 29/29, including xmem residency across
 aliases. The run itself wrote its metrics and exited on the fault. The
 shell's Python lacked NumPy, so the quality report was regenerated with
 the system Python.
+
+### Run hm5-ledger
+
+`VISPOT_GPU_CRUMBS=1 scripts/quality-run.sh hm5-ledger 1500 60` used
+the same backend DLLs as hm4 and a local snapshot of its warm caches.
+It reached both cutscene DSP activations and produced a dark capture at
+360 s. At about 392 s the title faulted at `game+0x75970e`. The log
+contains zero `CreatePlacedResourceX` failures and no NVIDIA Xid. The
+last periodic ledger recorded 4,050 imports (2,221 MiB), so this run
+did not independently verify crossing 4,096 in game. Hm4 recorded 4,124
+imports and no placement failures before its Xid.
+
+At cutscene entry, xmem reported 4,712 MiB of allocated physical pages
+and 3,603 MiB resident. The D3D12 ledger reported 2,412 MiB of CPU-source
+texture images and zero live staging. The images are device allocations.
+A nearby `smaps` snapshot reported about 5,070 MiB RSS / 2,924 MiB PSS for
+shared section mappings, 2,877 MiB of unnamed mappings, and 596 MiB in
+the Linux brk heap. Shared section mappings include xmem aliases.
+The unnamed mappings mix title, Wine and driver allocations.
+Peak sampled `smaps_rollup` RSS was 9,066 MiB with 5,097 MiB of swap at the
+same sample. The fault at `game+0x4efca01` did not recur.
+
+### Import-growth regression teardown
+
+The 4,097 physical-import regression read back both endpoints correctly,
+then exited with status 137. The failure reproduced in 2.9 s with a 90 s
+launcher timeout. Releasing the command list, allocator, queue, fence,
+readback buffer and device reference still reproduced status 137, under
+both executable names tested. The shim's cache still owned all the
+imported heaps when Wine exited.
+
+The regression now drains the queue, releases its objects, and releases
+the cached heaps before reporting success. The same-name diagnostic
+exited with status zero in 2.3 s with explicit heap release. The exact
+source of the exit signal inside process teardown remains unconfirmed.
