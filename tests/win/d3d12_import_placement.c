@@ -78,7 +78,8 @@ static int many_imports(valloc_fn valloc) {
     ID3D12Resource *first = NULL, *last = NULL;
     for (UINT i = 0; i < COUNT; i++) {
         BYTE *cpu = arena + (uint64_t)i * PAGE_BYTES;
-        memset(cpu, (BYTE)i ^ 0x5a, 8);
+        const uint64_t pattern = UINT64_C(0xd15ea5e000000000) | i;
+        memcpy(cpu, &pattern, sizeof pattern);
         ID3D12Resource *buf = NULL;
         CHECK(place((UINT64)(uintptr_t)cpu, 8, &buf));
         if (!i) first = buf;
@@ -90,8 +91,17 @@ static int many_imports(valloc_fn valloc) {
         return 1;
     ID3D12Resource_Release(first);
     ID3D12Resource_Release(last);
-    printf("PASS d3d12 import ledger grew beyond 4096 entries\n");
     return 0;
+}
+
+/* gpu_matches waits for its final fence before returning success. */
+static void release_device_objects(void) {
+    ID3D12GraphicsCommandList_Release(list);
+    ID3D12CommandAllocator_Release(alloc);
+    ID3D12Resource_Release(readback);
+    ID3D12Fence_Release(fence);
+    ID3D12CommandQueue_Release(q);
+    ID3D12Device_Release(dev);
 }
 
 int main(int argc, char **argv) {
@@ -124,7 +134,12 @@ int main(int argc, char **argv) {
     CHECK(ID3D12Device_CreateCommittedResource(dev, &rb, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
                                                NULL, &IID_ID3D12Resource, (void **)&readback));
 
-    if (stress) return many_imports(valloc);
+    if (stress) {
+        if (many_imports(valloc)) return 1;
+        release_device_objects();
+        printf("PASS d3d12 import ledger grew beyond 4096 entries\n");
+        return 0;
+    }
 
     /* 1. Physical pages in a MEM_PHYSICAL reservation (PAGE_READWRITE). */
     const uint32_t MEM_PHYSICAL_ = 0x400000;
@@ -162,6 +177,7 @@ int main(int argc, char **argv) {
 
     ID3D12Resource_Release(pb);
     ID3D12Resource_Release(gb);
+    release_device_objects();
     printf("PASS d3d12 import placement: physical chunk and graphics buffers GPU-exact, CPU-only/image memory refused\n");
     return 0;
 }
