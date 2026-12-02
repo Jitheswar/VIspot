@@ -237,3 +237,66 @@ revision 15 reduction. The 102,976 B shader fell from 984,542 to 530,319
 SPIR-V words (46.1% smaller). The 83,072 B shader fell from 1,479,558 to
 759,311 words (48.7% smaller). cd1 records a 97.1 s create for the first
 shader and no completed create with the second shader's ID.
+
+### defer-compute-pipeline-3: what held boot and the 840 s black
+
+**Boot before the first frames (runs dc3a, dc3b).** New `graphics PSO sync
+creates` lines time the title's synchronous graphics PSO creations. The title
+creates about 32,768 of them on five loader threads before its first real
+frames. In dc3a they took 291.6 s of thread time, so 64 s passed before the
+presents continued, at about 9 ms of compile plus vkd3d-proton work each. In
+ac2 (master, legal screen at 120 s) the same 32,768 streams went by within a
+few log lines. They were driver-cache hits. The NVIDIA disk cache
+(`.cache/driver/GLCache`, shared through the worktree symlinks) is wiped once
+it outgrows its size limit. It was 1.2 GB before dc3a and 65 MB during it.
+Giant RDNA2 compute binaries fill it, so after a cleanup the next boot
+cold-compiles every graphics PSO. cd1 lost its first ~80 s the same way.
+That was the "first 120 presents in 83.6 s".
+
+Fixes:
+- `run.sh` sets `__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1` (the cache lives in
+  `.cache/driver`; `VISPOT_DRIVER_CACHE_CLEANUP=1` restores the cleanup).
+- Every non-mesh graphics PSO now uses the per-pipeline store
+  (`VISPOT_PSTORE_GFX_MIN_KIB`, default 0; it was 256 KiB). Warm boots no
+  longer depend on the driver cache.
+- Store writes from title threads go to one writer thread
+  (`pipeline_cache.c` "Store writer", 64 MiB pending at most). In dc3b the
+  synchronous create-and-rename on the five loader threads put them in
+  file-system waits (D state, 73 % of the CPU idle). The cold store filled at
+  8,192 pipelines per 60 s.
+- The store needs the `VSPC` marker in vkd3d-proton. The shared
+  `target/vkd3d-build` (2026-11-28) predates the patch (66ff04e). Every
+  worktree that symlinks it logged `pipeline store off (backend has no
+  pipeline-cache marker support)`, cd1 included, so the mesh store was off
+  as well. Rebuild it with `scripts/build-vkd3d.sh`. This branch's runs use a
+  worktree-local build.
+
+**Host memory during boot.** In dc3a, available host memory fell from 6.3 GB
+to 1.3 GB between 92 and 154 s, while about 1,800 compute jobs were queued
+for eight background workers plus the title's own load. The game's anonymous
+RSS rose to 7.9 GB, compared with 5.2 GB in ac2 at the same point. cd1 shows
+the same step at 125 s. Background compute compiles now use ncpu/8
+workers. Each worker lowers its Linux nice value to 10
+(`VISPOT_COMPILE_NICE`, through a new `vispot_unix` call, because Wine leaves
+nice values alone without RLIMIT_NICE, which is 0 here). Every background
+compile, not only heavy ones, passes host-memory admission. A bind of a
+queued job moves it to an urgent queue. ncpu/8 workers at normal priority
+serve that queue (`VISPOT_CS_URGENT_THREADS`). A dispatch still compiles its
+own queued job inline.
+
+**Black from 840 s in cd1.** The cd1 stall dumps from 815 to 1,033 s,
+symbolized against a rebuild of 0f13f31, show the cause. Three of the title's
+command-list threads (01e8, 01ec, 01f8) wait in `cs_wait_ready`. Two (01f0,
+01f4) compile their PSO inline but wait in `compile_admit`, together with all
+eight mesh workers and the compute workers. Host memory was under the 3.1 GB
+reserve (0.8-1.2 GB available from 430 s), so the gate admitted one compile
+at a time. Giant compiles took 60-100 s each. Presents went from 12,000 to
+12,120 in about 300 s, and the title presented black while it waited:
+dispatch waits of 166 s (ending at 752 s), 161 s (975 s) and 219 s (1,033 s).
+This was a scheduling problem, not a shader output bug. Now the title always
+has a path to compile:
+- `compile_admit` always has room for one urgent compile (a compile the
+  title waits for), whatever the host memory.
+- Urgent compiles get one giant slot beyond `VISPOT_MESH_GIANT_COMPILES`.
+- Background workers are niced and fewer, so urgent compiles get the CPU.
+A warm compute store removes these compiles entirely.

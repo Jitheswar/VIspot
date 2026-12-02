@@ -167,8 +167,8 @@ void pcache_key(uint64_t key[2], const D3D12_SHADER_BYTECODE *stages, unsigned n
 static char sdir[MAX_PATH + 16];
 static LONG stale_ms = 250;
 static LONG cs_stale_ms = 250;
-static volatile LONG s_hits, s_misses, s_stored, s_stale, s_rejected, s_failed;
-static volatile LONG64 s_hit_ms, s_miss_ms, s_bytes;
+static volatile LONG s_hits, s_misses, s_stale, s_rejected, s_failed;
+static volatile LONG64 s_hit_ms, s_miss_ms;
 static INIT_ONCE pstore_once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK pstore_init(INIT_ONCE *o, void *p, void **c) {
     (void)o; (void)p; (void)c;
@@ -241,6 +241,84 @@ static int write_atomic(const char *path, const void *data, size_t len) {
     DeleteFileA(tmp);
     return 0;
 }
+/* Store writer: a title thread that compiled a pipeline hands the entry to
+ * one background thread instead of creating and renaming the file itself
+ * (cold boots create ~32k graphics entries on the title's PSO threads, which
+ * then sat in file-system waits). Bounded: past 64 MiB of pending data the
+ * caller writes synchronously. */
+typedef struct store_write {
+    struct store_write *next;
+    void *data;
+    size_t len;
+    ULONGLONG ms;
+    int stale;
+    char path[MAX_PATH + 80];
+} store_write;
+static CRITICAL_SECTION sw_lock;
+static CONDITION_VARIABLE sw_cv = CONDITION_VARIABLE_INIT;
+static store_write *sw_head, *sw_tail;
+static LONG64 sw_bytes;
+static BOOL sw_ok;
+static INIT_ONCE sw_once = INIT_ONCE_STATIC_INIT;
+static volatile LONG s_stored;
+static volatile LONG64 s_bytes;
+static void store_written(size_t len, ULONGLONG ms, int stale) {
+    LONG k = InterlockedIncrement(&s_stored);
+    InterlockedAdd64(&s_bytes, (LONG64)len);
+    if (vs_should_log(k) || ms >= 10000)
+        vs_log("d3d12_xs: pipeline store: stored #%ld (%zu KiB, compiled in %llu ms%s) at %.0f s", (long)k, len >> 10,
+               (unsigned long long)ms, stale ? ", stale" : "", vs_uptime_s());
+}
+static DWORD WINAPI sw_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        EnterCriticalSection(&sw_lock);
+        while (!sw_head) SleepConditionVariableCS(&sw_cv, &sw_lock, INFINITE);
+        store_write *w = sw_head;
+        sw_head = w->next;
+        if (!sw_head) sw_tail = NULL;
+        LeaveCriticalSection(&sw_lock);
+        if (write_atomic(w->path, w->data, w->len)) store_written(w->len, w->ms, w->stale);
+        EnterCriticalSection(&sw_lock);
+        sw_bytes -= (LONG64)w->len;
+        LeaveCriticalSection(&sw_lock);
+        HeapFree(GetProcessHeap(), 0, w->data);
+        HeapFree(GetProcessHeap(), 0, w);
+    }
+    return 0;
+}
+static BOOL CALLBACK sw_init(INIT_ONCE *o, void *p, void **c) {
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&sw_lock);
+    HANDLE t = CreateThread(NULL, 0, sw_thread, NULL, 0, NULL);
+    if (t) {
+        sw_ok = TRUE;
+        CloseHandle(t);
+    }
+    return TRUE;
+}
+/* Takes ownership of data. Returns 0 if the caller must write it itself. */
+static int store_write_async(const char *path, void *data, size_t len, ULONGLONG ms, int stale) {
+    InitOnceExecuteOnce(&sw_once, sw_init, NULL, NULL);
+    if (!sw_ok) return 0;
+    store_write *w = HeapAlloc(GetProcessHeap(), 0, sizeof *w);
+    if (!w) return 0;
+    *w = (store_write){NULL, data, len, ms, stale, {0}};
+    snprintf(w->path, sizeof w->path, "%s", path);
+    EnterCriticalSection(&sw_lock);
+    if (sw_bytes + (LONG64)len > (64ll << 20)) {
+        LeaveCriticalSection(&sw_lock);
+        HeapFree(GetProcessHeap(), 0, w);
+        return 0;
+    }
+    sw_bytes += (LONG64)len;
+    if (sw_tail) sw_tail->next = w;
+    else sw_head = w;
+    sw_tail = w;
+    LeaveCriticalSection(&sw_lock);
+    WakeConditionVariable(&sw_cv);
+    return 1;
+}
 int pstore_exists(const uint64_t key[2]) {
     if (!pstore_enabled()) return 0;
     char path[MAX_PATH + 80];
@@ -266,7 +344,7 @@ int pstore_begin(const uint64_t key[2], pstore_ticket *t) {
     t->marker = (pstore_marker){0x43505356u /* "VSPC" */, 1, cache};
     return 1;
 }
-void pstore_end(const uint64_t key[2], pstore_ticket *t, HRESULT hr, ULONGLONG ms) {
+void pstore_end(const uint64_t key[2], pstore_ticket *t, HRESULT hr, ULONGLONG ms, int async) {
     if (!t->marker.cache) return;
     if (FAILED(hr)) {
         InterlockedIncrement(&s_failed);
@@ -281,13 +359,8 @@ void pstore_end(const uint64_t key[2], pstore_ticket *t, HRESULT hr, ULONGLONG m
         void *data = vkx_pipeline_cache_data(t->marker.cache, &len);
         char path[MAX_PATH + 80];
         spath(key, path, sizeof path);
-        if (data && write_atomic(path, data, len)) {
-            LONG k = InterlockedIncrement(&s_stored);
-            InterlockedAdd64(&s_bytes, (LONG64)len);
-            if (vs_should_log(k) || ms >= 10000)
-                vs_log("d3d12_xs: pipeline store: stored #%ld (%zu KiB, compiled in %llu ms%s) at %.0f s", (long)k,
-                       len >> 10, (unsigned long long)ms, t->hit ? ", stale" : "", vs_uptime_s());
-        }
+        if (data && async && store_write_async(path, data, len, ms, t->hit)) data = NULL;
+        else if (data && write_atomic(path, data, len)) store_written(len, ms, t->hit);
         if (data) HeapFree(GetProcessHeap(), 0, data);
     }
     vkx_pipeline_cache_destroy(t->marker.cache);

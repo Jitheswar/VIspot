@@ -33,7 +33,9 @@ int pstore_exists(const uint64_t key[2]); /* a stored blob is on disk */
 /* Returns 1 and fills t when this creation should use the store. */
 int pstore_begin(const uint64_t key[2], pstore_ticket *t);
 /* After the creation: stores new (or stale) blobs, frees the cache, counts. */
-void pstore_end(const uint64_t key[2], pstore_ticket *t, HRESULT hr, ULONGLONG ms);
+/* async: write the entry on the store's writer thread (title threads; the
+ * file may appear later, so callers that check pstore_exists pass 0). */
+void pstore_end(const uint64_t key[2], pstore_ticket *t, HRESULT hr, ULONGLONG ms, int async);
 void pstore_stats(char *buf, size_t n);
 /* Mesh PSO corpus: one record per distinct deferred mesh request, kept as
  * <VKD3D_SHADER_CACHE_PATH>/corpus/<dkey>.mjob for `vispot precompile`. */

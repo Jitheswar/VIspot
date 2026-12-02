@@ -629,7 +629,7 @@ static HRESULT create_cached_inner(ID3D12Device *device, const D3D12_GRAPHICS_PI
               : ID3D12Device_CreateGraphicsPipelineState(device, &g, &IID_ID3D12PipelineState, (void **)out);
     g.CachedPSO = (D3D12_CACHED_PIPELINE_STATE){0};
     if (stored) {
-        pstore_end(key, &tk, hr, GetTickCount64() - t0);
+        pstore_end(key, &tk, hr, GetTickCount64() - t0, !in_mesh_worker);
         if (FAILED(hr)) /* never lose a pipeline to the store: once more without it */
             hr = mesh ? create_mesh_pipeline(device, &g, out)
                       : ID3D12Device_CreateGraphicsPipelineState(device, &g, &IID_ID3D12PipelineState, (void **)out);
@@ -817,8 +817,9 @@ static HRESULT translate_stages(ID3D12Device *device, D3D12_GRAPHICS_PIPELINE_ST
 static INIT_ONCE compile_once = INIT_ONCE_STATIC_INIT;
 static SRWLOCK compile_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE compile_changed = CONDITION_VARIABLE_INIT;
-static LONG compiles_running, giants_running, giant_limit, priority_waiters;
+static LONG compiles_running, giants_running, giant_limit, priority_waiters, urgent_running;
 static uint64_t compile_reserve;
+static _Thread_local int compile_urgent; /* this thread's admitted compile was urgent */
 static volatile LONG64 compile_waits;
 
 static BOOL CALLBACK compile_init(INIT_ONCE *once, void *arg, void **ctx) {
@@ -845,7 +846,11 @@ void compile_admit(BOOL giant, volatile LONG *priority) {
             ++priority_waiters;
         }
         MEMORYSTATUSEX m = {.dwLength = sizeof m};
-        BOOL room = !compile_reserve || !compiles_running ||
+        /* One compile the title waits for always has room: under memory
+         * pressure the gate admitted one compile at a time, and the title's
+         * first-use compiles queued behind 60-100 s background giants until
+         * presents stopped (run cd1, black from 840 s). */
+        BOOL room = !compile_reserve || !compiles_running || (urgent && !urgent_running) ||
                     (GlobalMemoryStatusEx(&m) && m.ullAvailPhys > compile_reserve);
         /* One giant slot beyond the limit is kept for a pipeline the title
          * waits for, so a first use never queues behind background giants. */
@@ -864,7 +869,11 @@ void compile_admit(BOOL giant, volatile LONG *priority) {
     }
     ++compiles_running;
     if (giant) ++giants_running;
-    if (urgent) --priority_waiters;
+    if (urgent) {
+        --priority_waiters;
+        ++urgent_running;
+    }
+    compile_urgent = urgent;
     ReleaseSRWLockExclusive(&compile_lock);
 }
 
@@ -872,6 +881,8 @@ void compile_done(BOOL giant) {
     AcquireSRWLockExclusive(&compile_lock);
     --compiles_running;
     if (giant) --giants_running;
+    if (compile_urgent) --urgent_running;
+    compile_urgent = 0;
     ReleaseSRWLockExclusive(&compile_lock);
     WakeAllConditionVariable(&compile_changed);
 }
