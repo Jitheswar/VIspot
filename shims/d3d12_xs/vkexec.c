@@ -60,6 +60,7 @@ typedef struct {
 } vr2_binding;
 static struct {
     uint32_t (*abi_version)(void);
+    uint32_t (*emitter_revision)(void); /* optional: separates vkexec.pcache per emitter revision */
     const char *(*last_error)(void);
     int (*translate)(const void *, size_t, int, const char *, vr2_module **);
     int (*translate_parts)(const void *, size_t, const void *, size_t, const void *, size_t, const void *, size_t,
@@ -248,7 +249,7 @@ static lstate *list_state(void *list, int create) {
 }
 
 
-/* ---- persistent VkPipelineCache (<VKD3D_SHADER_CACHE_PATH>/vkexec.pcache) ---- */
+/* ---- persistent VkPipelineCache (<VKD3D_SHADER_CACHE_PATH>/vkexec-a<abi>-e<rev>.pcache) ---- */
 static char pcache_path[1024];
 static volatile LONG pcache_dirty;
 static void *pcache_file_load(size_t *len) {
@@ -258,7 +259,10 @@ static void *pcache_file_load(size_t *len) {
     char off[4];
     DWORD m = GetEnvironmentVariableA("VISPOT_VKEXEC_PCACHE", off, sizeof off);
     if (!n || n >= sizeof v || v[0] != '/' || (m == 1 && off[0] == '0')) return NULL; /* =0: off */
-    snprintf(pcache_path, sizeof pcache_path, "Z:%s/vkexec.pcache", v);
+    if (vr2.emitter_revision)
+        snprintf(pcache_path, sizeof pcache_path, "Z:%s/vkexec-a%u-e%u.pcache", v, VR2_ABI, vr2.emitter_revision());
+    else
+        snprintf(pcache_path, sizeof pcache_path, "Z:%s/vkexec.pcache", v);
     for (char *p = pcache_path; *p; p++) if (*p == '/') *p = '\\';
     HANDLE f = CreateFileA(pcache_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) return NULL;
@@ -273,15 +277,21 @@ static void *pcache_file_load(size_t *len) {
     CloseHandle(f);
     return data;
 }
-/* Background saver: a few seconds after a slow pipeline creation, the whole
- * cache is written to a temporary file and renamed over the old one. */
+/* Background saver: periodically writes the revision-scoped pipeline cache to
+ * a temporary file and renames it in place. Skips a tick if host memory is too
+ * tight to hold a copy of the cache buffer. */
 static DWORD WINAPI pcache_saver(void *arg) {
     (void)arg;
     for (;;) {
-        Sleep(5000);
+        Sleep(15000);
         if (!InterlockedExchange(&pcache_dirty, 0) || !pcache_path[0]) continue;
         size_t n = 0;
         if (g.vkGetPipelineCacheData(g.vk, g.pcache, &n, NULL) != VK_SUCCESS || !n) continue;
+        MEMORYSTATUSEX ms = {.dwLength = sizeof ms};
+        if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys < (uint64_t)n + (512ull << 20)) {
+            InterlockedExchange(&pcache_dirty, 1);
+            continue;
+        }
         void *data = HeapAlloc(GetProcessHeap(), 0, n);
         if (!data) continue;
         if (g.vkGetPipelineCacheData(g.vk, g.pcache, &n, data) == VK_SUCCESS) {
