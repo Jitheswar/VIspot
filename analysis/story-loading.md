@@ -1590,3 +1590,62 @@ removes the heap buffer for each cached pipeline. Both giant compute and mesh
 compiles acquire their compile slot before checking available RAM, so jobs
 queued for a slot cannot enter the compiler on an earlier RAM measurement.
 These changes preserve the pipeline and shader inputs.
+
+### Run hm3 and the host import ledger limit
+
+`VISPOT_GPU_CRUMBS=1 scripts/quality-run.sh hm3 1200 60` ran at
+`6319a87`. It reused the local shader and driver caches and populated the new
+per-compute cache on demand. It passed Legal Notices and reached cutscene
+entry by the same two DSP activations as ac2. The captures during story
+loading and cutscene entry remained dark. Its last periodic present count
+was 20,880, including the extra cold-cache loading presents. The process
+exited at about 1,094 s with an AV at `game+0xfe544e`, reading 0x10, in the
+title's BVH batch preparation. The original `game+0x4efca01` fault did not
+appear in this run.
+
+The faulting thread logged five rejected `CreatePlacedResourceX` attempts
+for the same 8-byte buffer immediately before the fault. The ledger had
+reached its fixed 4,096-entry capacity at 2,180 MiB of imports, and placement
+returned `E_OUTOFMEMORY` without asking the driver. This is a shim failure
+independent of the host-memory budget. Smaller physical import spans made
+the old entry limit reachable with fewer pinned bytes. The ledger now
+grows on demand while holding its existing lock, and budget checks use an
+atomic imported-byte total. The Windows regression places 4,097 buffers
+on distinct physical pages and checks GPU readback from both ends.
+
+| Owner or metric (MiB) | ac2 | hm3 |
+|---|---:|---:|
+| Title process peak sampled RSS | 10,395 | 10,923 |
+| System minimum MemAvailable while title present | 638 | 1,039 |
+| Title ordinary xmem arena PSS near peak, sampled mappings | unavailable | 502 |
+| Title xmem physical backing resident, final ledger | unavailable | 3,181 |
+| Title xmem physical allocated, final ledger | unavailable | 4,712 |
+| NVIDIA host import spans, final ledger | 3,332 | 2,180 |
+| CPU-source texture device copies, final ledger | 2,415 | 2,420 |
+| Tile pools, final ledger | 512 | 960 |
+| Device-local spill estimate, final ledger | 383 | 256 |
+| Staging allocations, final ledger | 1 | 20 |
+| Shader compilation | mixed anonymous RSS | mixed anonymous RSS |
+| Wine image mappings PSS near peak, as seen in the title | unavailable | 2.2 |
+
+The title arena PSS covers VMAs contained in logged ordinary xmem allocations.
+Wine image PSS counts mapped Wine modules. Other title allocations, Wine heap
+and stack pages, and anonymous compiler/driver allocations are mixed and
+cannot be attributed separately from these samples. Imports, device
+allocations, PSS and RSS overlap or describe different kinds of memory. At
+the hm3 RSS peak near 1,062 s, `smaps_rollup` reported 10,545 MiB RSS,
+8,439 MiB PSS, and 8,392 MiB of per-process swap accounting. The cold run
+also reached 8,216 MiB anonymous RSS at 290 s during compilation while
+system-wide GPU memory was 656 MiB. It saved 112 MiB of compute cache blobs.
+
+The old sampler emitted a 15,228 MiB RSS outlier during Wine's crash
+handoff while reporting only 9,837 MiB across its three RSS components.
+The table uses the highest consistent sample. Future samples take RSS
+and its components from one status read for the oldest title PID.
+The kernel logged zero NVIDIA out-of-memory events in hm3.
+
+Workspace tests at `6319a87` passed 98 tests with 15 ignored. The Windows
+suite at that revision passed 29/29, including xmem residency across
+aliases. The run itself wrote its metrics and exited on the fault. The
+shell's Python lacked NumPy, so the quality report was regenerated with
+the system Python.
