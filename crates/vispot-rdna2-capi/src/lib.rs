@@ -166,6 +166,7 @@ fn binding_of(b: &vispot_rdna2::accc::HwBinding) -> Vr2Binding {
             (_, 0x302) => VR2_BIND_CBV_TABLE,
             (_, 0x301) => VR2_BIND_SAMPLER_TABLE,
             (_, 0x2 | 0x100) if b.dwords == 4 => VR2_BIND_ROOT_VSHARP,
+            (_, 0x100 | 0x103) if b.dwords == 2 => VR2_BIND_ROOT_CBV,
             _ => VR2_BIND_OTHER,
         },
         user_sgpr: b.user_sgpr as u32,
@@ -174,6 +175,11 @@ fn binding_of(b: &vispot_rdna2::accc::HwBinding) -> Vr2Binding {
         table_byte_offset: b.table_byte_offset(),
         dimension: b.dimension,
     }
+}
+
+fn addr_check_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VISPOT_ADDR_CHECK").as_deref() == Ok("1"))
 }
 
 /// Safe core of [`vr2_translate_graphics`].
@@ -189,6 +195,7 @@ pub fn translate_graphics(
         ftz32,
         rt_uint,
         rt_sint,
+        addr_check: addr_check_enabled(),
     };
     let t = vispot_rdna2::translator::translate_graphics_stage(
         blob,
@@ -379,6 +386,7 @@ fn finish(
 ) -> Result<Box<Vr2Module>, (i32, String)> {
     let opts = EmitOptions {
         ftz32,
+        addr_check: addr_check_enabled(),
         ..Default::default()
     };
     let cache = cache_dir.and_then(|d| ShaderCache::open(d).ok());
@@ -800,6 +808,7 @@ pub unsafe extern "C" fn vr2_translate_vspv(
             ftz32: flags & 1 != 0,
             rt_uint: rt_uint_mask as u8,
             rt_sint: rt_sint_mask as u8,
+            addr_check: false,
         };
         let layout = Vkd3dLayout {
             raw_cbv: flags & 2 != 0,
@@ -869,7 +878,8 @@ pub unsafe extern "C" fn vr2_translate_vspv_hybrid(
     let link = (!vs.is_null()).then(|| unsafe { std::slice::from_raw_parts(vs, vs_len) });
     use std::hash::{Hash, Hasher};
     let mut fingerprint = std::hash::DefaultHasher::new();
-    (blob, link, flags, rt_uint, rt_sint).hash(&mut fingerprint);
+    let ac = addr_check_enabled();
+    (blob, link, flags, rt_uint, rt_sint, ac).hash(&mut fingerprint);
     let key = fingerprint.finish();
     let cached = HYBRID_CACHE.lock().unwrap().entries.get(&key).cloned();
     let result = match cached {
@@ -880,6 +890,7 @@ pub unsafe extern "C" fn vr2_translate_vspv_hybrid(
                     ftz32: flags & 1 != 0,
                     rt_uint: rt_uint as u8,
                     rt_sint: rt_sint as u8,
+                    addr_check: ac,
                 };
                 let (mut t, reloc) =
                     vispot_rdna2::translator::translate_graphics_hybrid(blob, link, opts)
@@ -1261,5 +1272,21 @@ mod tests {
             .to_string();
         assert!(msg.contains("no ACCC"));
         assert_eq!(vr2_abi_version(), vispot_rdna2::abi::TRANSLATOR_ABI);
+    }
+
+    #[test]
+    fn two_dword_root_srv_uav_maps_to_root_cbv_not_other() {
+        for kind in [0x100u32, 0x102, 0x103] {
+            let b = vispot_rdna2::accc::HwBinding {
+                kind,
+                table_dword_offset: 0,
+                register: 1,
+                dimension: 1,
+                dwords: 2,
+                user_sgpr: 7,
+                root_param: 3,
+            };
+            assert_eq!(binding_of(&b).kind, VR2_BIND_ROOT_CBV, "kind {kind:#x}");
+        }
     }
 }

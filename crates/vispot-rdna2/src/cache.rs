@@ -43,7 +43,10 @@ use std::path::{Path, PathBuf};
 /// 12: buffer accesses through a V# the shader builds from a 4-SGPR root
 /// descriptor's address words are bounded by the root size in user SGPR
 /// `u + 2` (ABI 8; aa2a2ee0d26579bf, story-loading.md §12.14).
-pub const EMITTER_REVISION: u32 = 12;
+/// 13: buffer accesses through a V# built from a 2-SGPR root CBV/SRV/UAV
+/// (`0x102`/`0x100`/`0x103`, `dwords == 2`) are bounded by `PC_ROOT_SIZES[u / 2]`
+/// (ABI 9; 99abb051a1854245 / FidelityFX / 57a131cef0ee524b).
+pub const EMITTER_REVISION: u32 = 13;
 
 pub struct ShaderCache {
     dir: PathBuf,
@@ -89,8 +92,9 @@ impl ShaderCache {
         } else {
             String::new()
         };
+        let ac = if opts.addr_check { "-ac1" } else { "" };
         format!(
-            "{h}-abi{TRANSLATOR_ABI}-v{}-e{EMITTER_REVISION}-ftz{}{rt}",
+            "{h}-abi{TRANSLATOR_ABI}-v{}-e{EMITTER_REVISION}-ftz{}{rt}{ac}",
             env!("CARGO_PKG_VERSION"),
             opts.ftz32 as u8
         )
@@ -258,7 +262,17 @@ mod tests {
                 ..Default::default()
             },
         );
+        let k3 = ShaderCache::key(
+            &[7; 16],
+            EmitOptions {
+                ftz32: true,
+                addr_check: true,
+                ..Default::default()
+            },
+        );
         assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+        assert!(k3.ends_with("-ac1"));
         assert!(c.get(&k1).is_none());
         c.put(&k1, &sample()).unwrap();
         assert_eq!(c.get(&k1), Some(sample()));

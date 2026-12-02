@@ -50,10 +50,11 @@ typedef void (*pso_ready_fn)(void *ctx, ID3D12PipelineState *pso);
 void pso_stream_prioritize(void *ctx);
 HRESULT pso_stream_create_graphics_async(ID3D12Device *device, const xbox_gfx_pso *p, ID3D12PipelineState **out,
                                         const char **why, pso_ready_fn ready, void *ctx);
-/* ABI v1 graphics data plus two mirror lengths: resource BDA, sampler BDA,
- * VS user[24], PS user[24], resource bytes, sampler bytes. Slots in the
+/* ABI v1 graphics data plus two mirror lengths and optional VISPOT_ADDR_CHECK
+ * control-block BDA: resource BDA, sampler BDA, VS user[24], PS user[24],
+ * resource bytes, sampler bytes, addr_check BDA (u64). Slots in the
  * synthetic root are constants, the resource heap, and the sampler heap. */
-enum { GFX_USER_WORDS = 24, GFX_PUSH_WORDS = 54 };
+enum { GFX_USER_WORDS = 24, GFX_PUSH_WORDS = 56 };
 /* vr2_binding kinds (crates/vispot-rdna2-capi). GFX_SAMPLER_HEAP (abi.rs
  * ABI 5): the title's bindless sampler heap, read with no binding record;
  * the host writes the graphics sampler-window base (0x80000000). */

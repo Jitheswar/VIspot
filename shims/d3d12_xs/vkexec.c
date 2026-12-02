@@ -34,13 +34,14 @@
 #define MAX_HEAP_BINDINGS 8u /* abi.rs ABI 6: VR2_BIND_RESOURCE_HEAP records on top */
 
 /* ---- vispot_rdna2.dll C ABI (crates/vispot-rdna2-capi) ------------------ */
-#define VR2_ABI 8u
+#define VR2_ABI 9u
 /* abi.rs ABI 6: compute table-window size at PC_TABLE_BYTES (pc[23]) and the
  * bindless resource-heap SGPR reported as VR2_BIND_RESOURCE_HEAP.
  * abi.rs ABI 4: push constants, compute sampler heap (set 2), sampler window.
  * ABI 5: graphics sampler window in 16-byte slots, graphics sampler-heap
- * records, vr2_table_bytes (raw descriptor-table copy sizes). */
-#define PC_BYTES 96u
+ * records, vr2_table_bytes (raw descriptor-table copy sizes).
+ * ABI 9: 2-dword root descriptor backing sizes at PC_ROOT_SIZES (pc[24..32]). */
+#define PC_BYTES 128u
 #define PC_WORDS (PC_BYTES / 4)
 #define SAMPLER_SLOT 16u
 #define SAMPLER_HEAP_SLOTS 2048u
@@ -172,6 +173,7 @@ struct vkx_heap {
 };
 static vkx_heap *heaps[1024];
 static volatile LONG nheaps;
+static volatile LONG64 heap_va_gen;
 
 static vkx_heap *heap_for(uint64_t gpu) {
     LONG n = nheaps;
@@ -438,6 +440,10 @@ uint32_t vkx_vspv_flags(void) {
 static uint32_t umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
 
 static void crumbs_init(void);
+static void addr_check_init(void);
+static void addr_check_refresh(void);
+static void addr_check_poll(void);
+static uint64_t addr_check_va(void);
 void vkx_init(void *real_device) {
     char v[8];
     if (GetEnvironmentVariableA("VISPOT_RDNA2", v, sizeof v) == 1 && v[0] == '0') {
@@ -582,6 +588,7 @@ void vkx_init(void *real_device) {
     g.ok = 1;
     g.null_heap = vkx_heap_create(0, 1, 0);
     crumbs_init();
+    addr_check_init();
     vs_log("d3d12_xs: RDNA2 executor ready (translator ABI %u, SPIR-V cache %s)", VR2_ABI,
            g.cache_dir[0] ? g.cache_dir : "(none)");
 }
@@ -925,6 +932,15 @@ void vkx_view_set_title_va(uint32_t id, uint64_t va) {
 
 uint32_t vkx_buffer_format_bytes(DXGI_FORMAT f) { return fmt_bytes(f); }
 
+static uint64_t res_buffer_width(ID3D12Resource *res) {
+    if (!res) return 0;
+    D3D12_RESOURCE_DESC rd = {0};
+    void **vt = *(void ***)res;
+    void *fn = abi_original(vt, 10);
+    ((D3D12_RESOURCE_DESC *(WINAPI *)(void *, D3D12_RESOURCE_DESC *))(fn ? fn : vt[10]))(res, &rd);
+    return rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? rd.Width : UINT64_MAX;
+}
+
 void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const void *c, uint64_t extra) {
     if (!g.ok) return;
     vview *v = view_get(id, 1);
@@ -946,12 +962,16 @@ void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const
         } else if (d->ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
             UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride
                           : (d->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4 : fmt_bytes(d->Format);
-            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + d->Buffer.FirstElement * stride + extra,
-                          (uint64_t)d->Buffer.NumElements * stride);
+            uint64_t off = d->Buffer.FirstElement * stride + extra;
+            uint64_t width = res_buffer_width(res);
+            uint64_t avail = off < width ? width - off : 0;
+            uint64_t req = (uint64_t)d->Buffer.NumElements * stride;
+            uint64_t size = req < avail ? req : avail;
+            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + off, size);
             v->structured_stride = d->Buffer.StructureByteStride;
-            v->cpu = probe_view_cpu(res, d->Buffer.FirstElement * stride + extra);
+            v->cpu = probe_view_cpu(res, off);
             if (!d->Buffer.StructureByteStride && !(d->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW))
-                encode_typed(v, d->Format, stride, d->Buffer.NumElements);
+                encode_typed(v, d->Format, stride, stride ? (uint32_t)(size / stride) : 0);
         } else {
             classify_gfx_image(v, d->Format);
             UINT swz = d->Shader4ComponentMapping;
@@ -988,12 +1008,16 @@ void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const
         } else if (d->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
             UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride
                           : (d->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) ? 4 : fmt_bytes(d->Format);
-            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + d->Buffer.FirstElement * stride + extra,
-                          (uint64_t)d->Buffer.NumElements * stride);
+            uint64_t off = d->Buffer.FirstElement * stride + extra;
+            uint64_t width = res_buffer_width(res);
+            uint64_t avail = off < width ? width - off : 0;
+            uint64_t req = (uint64_t)d->Buffer.NumElements * stride;
+            uint64_t size = req < avail ? req : avail;
+            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + off, size);
             v->structured_stride = d->Buffer.StructureByteStride;
-            v->cpu = probe_view_cpu(res, d->Buffer.FirstElement * stride + extra);
+            v->cpu = probe_view_cpu(res, off);
             if (!d->Buffer.StructureByteStride && !(d->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW))
-                encode_typed(v, d->Format, stride, d->Buffer.NumElements);
+                encode_typed(v, d->Format, stride, stride ? (uint32_t)(size / stride) : 0);
         } else {
             classify_gfx_image(v, d->Format);
             switch (d->ViewDimension) {
@@ -1253,7 +1277,11 @@ static void raw_vsharp(uint32_t *w) {
      * an unmapped device address, which stalls NVIDIA for good (Xid 109;
      * compute 4e7588021fe867a8 at the first story cutscene). Exact for any
      * view that stays inside its buffer. */
-    uint64_t avail = mem_backing_bytes(raw_cpu_of(base, 1) ? raw_cpu_of(base, 1) : base);
+    uint64_t avail = mem_backing_bytes(base);
+    if (!avail) {
+        uint64_t cpu = raw_cpu_of(base, 1);
+        if (cpu) avail = mem_backing_bytes(cpu);
+    }
     uint32_t stride = (w[1] >> 16) & 0x3fff;
     uint64_t cap = stride ? avail / stride : avail;
     if (avail && cap < w[2]) w[2] = (uint32_t)cap; /* 0: range unknown (backend VA), left as is */
@@ -1482,6 +1510,7 @@ static uint64_t materialize_gfx(vkx_heap *h) {
                 h->gfx_mirror = resource;
                 h->gfx_map = map;
                 h->gfx_va = va;
+                InterlockedIncrement64(&heap_va_gen);
                 for (uint32_t i = 0; i < h->n; ++i) write_gfx_slot(h, i, h->slot_id[i]);
             }
         }
@@ -1639,6 +1668,7 @@ static void materialize_samplers(vkx_heap *h) {
     if (SUCCEEDED(hr)) hr = ID3D12Resource_Map(h->mirror, 0, NULL, (void **)&h->map);
     if (SUCCEEDED(hr)) {
         h->mirror_va = ID3D12Resource_GetGPUVirtualAddress(h->mirror);
+        InterlockedIncrement64(&heap_va_gen);
         if (!g.va_checked) g.va_checked = check_va_is_bda(h->mirror, h->mirror_va) ? 1 : -1;
         if (g.va_checked < 0) hr = E_FAIL;
     }
@@ -1694,6 +1724,7 @@ static int materialize(vkx_heap *h) {
         if (SUCCEEDED(hr)) hr = ID3D12Resource_Map(h->mirror, 0, NULL, (void **)&h->map);
         if (SUCCEEDED(hr)) {
             h->mirror_va = ID3D12Resource_GetGPUVirtualAddress(h->mirror);
+            InterlockedIncrement64(&heap_va_gen);
             if (!g.va_checked) {
                 g.va_checked = check_va_is_bda(h->mirror, h->mirror_va) ? 1 : -1;
             }
@@ -2436,6 +2467,12 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
         pc[2 * i + 1] = (uint32_t)(va >> 32);
         pc[4 + 2 * GFX_USER_WORDS + i] = i ? s->gfx_heaps[i]->n * SAMPLER_SLOT : (s->gfx_heaps[i]->n + RAW_RING_SLOTS) * SLOT;
     }
+    addr_check_refresh();
+    uint64_t ac_va = addr_check_va();
+    if (ac_va) {
+        pc[4 + 2 * GFX_USER_WORDS + 2] = (uint32_t)ac_va;
+        pc[4 + 2 * GFX_USER_WORDS + 3] = (uint32_t)(ac_va >> 32);
+    }
     ID3D12GraphicsCommandList_SetGraphicsRootSignature(real, s->gfx.root);
     ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(real, 0, GFX_PUSH_WORDS, pc, 0);
     for (UINT i = 0; i < 2; ++i) {
@@ -2726,6 +2763,11 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
             if (!va) return skip("root CBV not set", p, b->root_param);
             pc[b->user_sgpr] = (uint32_t)va;
             pc[b->user_sgpr + 1] = (uint32_t)(va >> 32);
+            /* abi.rs ABI 9: backing byte size of 2-dword root CBV/SRV/UAV in
+             * PC_ROOT_SIZES[u / 2] (0 = unknown/unbounded). */
+            uint64_t avail = mem_backing_bytes(s->cbv_title[b->root_param]);
+            if (b->user_sgpr < 16)
+                pc[24 + b->user_sgpr / 2] = avail && avail < 0xffffffffu ? (uint32_t)avail : 0;
         } else {
             uint64_t t = s->table[b->root_param];
             vkx_heap *h = t ? heap_for(t) : NULL;
@@ -2817,6 +2859,7 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
             }
     }
     cs_probe(p, s, heap, raw_off, x, y, z);
+    addr_check_refresh();
     uint32_t crumb = vkx_crumb_begin(list, real, 0, p->code_id, p->serial, x, y, z);
     crumb_diag_pc(crumb, pc);
     VkCommandBuffer cb = VK_NULL_HANDLE;
@@ -2864,7 +2907,10 @@ static struct {
 } rs = {.lk = SRWLOCK_INIT};
 void vkx_list_submit(void *list) {
     lstate *s = list_state(list, 0);
-    if (!s || (!s->npend && !s->nprobes)) return;
+    if (!s || (!s->npend && !s->nprobes)) {
+        addr_check_refresh();
+        return;
+    }
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     uint64_t slots = 0, changed = 0, gfx_tables = 0, gfx_changed = 0, unreadable = 0;
@@ -2899,6 +2945,7 @@ void vkx_list_submit(void *list) {
         HeapFree(GetProcessHeap(), 0, s->probes[i]);
     }
     s->nprobes = 0;
+    addr_check_refresh();
     QueryPerformanceCounter(&t1);
     uint64_t dt = (uint64_t)(t1.QuadPart - t0.QuadPart);
     AcquireSRWLockExclusive(&rs.lk);
@@ -3011,6 +3058,7 @@ static DWORD WINAPI crumb_watch(void *arg) {
     for (;;) {
         Sleep(500);
         diag_scan();
+        addr_check_poll();
         uint32_t head = (uint32_t)cr.next;
         uint32_t lo = head > CRUMB_N - 1024 ? head - (CRUMB_N - 1024) : 1;
         uint32_t oldest = 0;
@@ -3030,6 +3078,7 @@ static DWORD WINAPI crumb_watch(void *arg) {
         }
         vs_log("gpu crumbs: work started and not completed for %.1f s (%u in flight, %u recorded, frame %lld)",
                (now - since) / 1000.0, inflight, head - 1, (long long)d3d12_present_count);
+        addr_check_poll();
         /* Per command list: the first in-flight work (its MARKER_OUT orders
          * everything after it) and the completed work just before it. */
         void *lists[16];
@@ -3156,15 +3205,27 @@ static void crumbs_init(void) {
 int vkx_crumbs_on(void) { return cr.on; }
 
 /* abi.rs PC_DIAG (push constant words 18..19): the dispatch's loop
- * diagnostic record, cleared and tagged with its crumb. */
+ * diagnostic record, cleared and tagged with its crumb. Also carries the
+ * optional VISPOT_ADDR_CHECK=1 control-block BDA at dwords 6..7. */
+static uint64_t addr_check_diag_stub_va(void);
 static void crumb_diag_pc(uint32_t crumb, uint32_t *pc) {
-    if (!crumb || !cr.diag) return;
-    volatile uint32_t *d = cr.diag + (crumb & (DIAG_N - 1)) * DIAG_DW;
-    d[0] = d[2] = 0;
-    d[1] = crumb;
-    uint64_t va = cr.diag_va + (uint64_t)(crumb & (DIAG_N - 1)) * DIAG_DW * 4;
-    pc[18] = (uint32_t)va;
-    pc[19] = (uint32_t)(va >> 32);
+    uint64_t ac_va = addr_check_va();
+    if (crumb && cr.diag) {
+        volatile uint32_t *d = cr.diag + (crumb & (DIAG_N - 1)) * DIAG_DW;
+        d[0] = d[2] = 0;
+        d[1] = crumb;
+        d[6] = (uint32_t)ac_va;
+        d[7] = (uint32_t)(ac_va >> 32);
+        uint64_t va = cr.diag_va + (uint64_t)(crumb & (DIAG_N - 1)) * DIAG_DW * 4;
+        pc[18] = (uint32_t)va;
+        pc[19] = (uint32_t)(va >> 32);
+        return;
+    }
+    uint64_t stub = addr_check_diag_stub_va();
+    if (stub) {
+        pc[18] = (uint32_t)stub;
+        pc[19] = (uint32_t)(stub >> 32);
+    }
 }
 
 uint32_t vkx_crumb_begin(void *list, void *real, uint32_t kind, uint64_t id, uint32_t serial, uint32_t x, uint32_t y,
@@ -3193,4 +3254,191 @@ void vkx_crumb_end(void *real, uint32_t s) {
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p = {cr.va + 16ull * k + 4, s};
     D3D12_WRITEBUFFERIMMEDIATE_MODE m = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
     ID3D12GraphicsCommandList2_WriteBufferImmediate((ID3D12GraphicsCommandList2 *)real, 1, &p, &m);
+}
+
+/* ---- Out-of-range device-address detector (VISPOT_ADDR_CHECK=1; off by default) ----
+ * Mirrors all live mapped GPU buffer ranges into a 4-slot immutable ring in a
+ * readback buffer (abi.rs ADDR_CHECK_*). Instrumented shaders binary-search
+ * the active table before every PhysicalStorageBuffer load/store/atomic and
+ * record any unmapped address without masking the memory operation. */
+#define AC_MAX_HITS 64u
+#define AC_HITS_OFF 16u
+#define AC_HIT_BYTES 24u
+#define AC_RANGES_OFF (AC_HITS_OFF + AC_MAX_HITS * AC_HIT_BYTES) /* 1552 */
+#define AC_TABLE_HDR 16u
+#define AC_MAX_RANGES 8192u
+#define AC_SLOT_BYTES (AC_TABLE_HDR + AC_MAX_RANGES * 16u) /* 131088 */
+#define AC_SLOTS 4u
+#define AC_BUF_BYTES (AC_RANGES_OFF + AC_SLOTS * AC_SLOT_BYTES)
+
+static struct {
+    int on;
+    ID3D12Resource *res;
+    uint64_t va;
+    volatile uint32_t *map;
+    ID3D12Resource *diag_stub_res;
+    uint64_t diag_stub_va;
+    SRWLOCK lock;
+    uint64_t last_gen, last_heap_gen;
+    uint32_t ring_slot;
+    uint8_t hit_logged[AC_MAX_HITS];
+    uint32_t overflow_logged;
+    mem_gpu_range scratch[AC_MAX_RANGES];
+} ac;
+
+static uint64_t addr_check_va(void) { return ac.on ? ac.va : 0; }
+static uint64_t addr_check_diag_stub_va(void) { return ac.on ? ac.diag_stub_va : 0; }
+
+static int cmp_gpu_range(const void *a, const void *b) {
+    const mem_gpu_range *x = a, *y = b;
+    if (x->lo != y->lo) return x->lo < y->lo ? -1 : 1;
+    if (x->hi != y->hi) return x->hi < y->hi ? -1 : 1;
+    return 0;
+}
+
+static void ac_push_range(mem_gpu_range *out, size_t *n, size_t cap, uint64_t lo, uint64_t sz) {
+    if (!lo || !sz || *n >= cap) return;
+    uint64_t hi = lo + sz;
+    if (hi < lo) return;
+    if (hi <= UINT64_MAX - 3) hi = (hi + 3ull) & ~3ull;
+    out[(*n)++] = (mem_gpu_range){lo, hi};
+}
+
+static void addr_check_refresh(void) {
+    if (!ac.on) return;
+    uint64_t g0 = mem_ranges_generation();
+    uint64_t hg0 = (uint64_t)InterlockedAdd64(&heap_va_gen, 0);
+    if (g0 == ac.last_gen && hg0 == ac.last_heap_gen && ac.map[2] != 0) return;
+    AcquireSRWLockExclusive(&ac.lock);
+    g0 = mem_ranges_generation();
+    hg0 = (uint64_t)InterlockedAdd64(&heap_va_gen, 0);
+    if (g0 == ac.last_gen && hg0 == ac.last_heap_gen && ac.map[2] != 0) {
+        ReleaseSRWLockExclusive(&ac.lock);
+        return;
+    }
+    size_t n = mem_snapshot_gpu_ranges(ac.scratch, AC_MAX_RANGES - 256, &g0);
+    for (size_t i = 0; i < n; i++) {
+        uint64_t hi = ac.scratch[i].hi;
+        if (hi <= UINT64_MAX - 3) ac.scratch[i].hi = (hi + 3ull) & ~3ull;
+    }
+    LONG nh = nheaps;
+    for (LONG i = 0; i < nh; i++) {
+        vkx_heap *h = heaps[i];
+        if (!h) continue;
+        if (h->mirror_va) {
+            uint64_t sz = h->sampler ? (uint64_t)umin(h->n, SAMPLER_HEAP_SLOTS) * SAMPLER_SLOT
+                                     : ((uint64_t)h->n + RAW_RING_SLOTS) * SLOT;
+            ac_push_range(ac.scratch, &n, AC_MAX_RANGES, h->mirror_va, sz);
+        }
+        if (h->gfx_va) {
+            uint64_t sz = h->sampler ? (uint64_t)h->n * SAMPLER_SLOT : ((uint64_t)h->n + RAW_RING_SLOTS) * SLOT;
+            ac_push_range(ac.scratch, &n, AC_MAX_RANGES, h->gfx_va, sz);
+        }
+    }
+    if (cr.va) ac_push_range(ac.scratch, &n, AC_MAX_RANGES, cr.va, CRUMB_N * 16ull);
+    if (cr.diag_va) ac_push_range(ac.scratch, &n, AC_MAX_RANGES, cr.diag_va, (uint64_t)DIAG_N * DIAG_DW * 4);
+    if (ac.va) ac_push_range(ac.scratch, &n, AC_MAX_RANGES, ac.va, AC_BUF_BYTES);
+    if (ac.diag_stub_va) ac_push_range(ac.scratch, &n, AC_MAX_RANGES, ac.diag_stub_va, (uint64_t)DIAG_DW * 4);
+
+    if (n > 1) qsort(ac.scratch, n, sizeof(mem_gpu_range), cmp_gpu_range);
+    size_t m = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (m && ac.scratch[i].lo <= ac.scratch[m - 1].hi) {
+            if (ac.scratch[i].hi > ac.scratch[m - 1].hi) ac.scratch[m - 1].hi = ac.scratch[i].hi;
+        } else {
+            ac.scratch[m++] = ac.scratch[i];
+        }
+    }
+    uint32_t slot = (ac.ring_slot + 1) & (AC_SLOTS - 1);
+    uint32_t slot_off = AC_RANGES_OFF + slot * AC_SLOT_BYTES;
+    volatile uint32_t *hdr = ac.map + slot_off / 4;
+    hdr[0] = (uint32_t)m;
+    hdr[1] = hdr[2] = hdr[3] = 0;
+    if (m) memcpy((uint8_t *)(uintptr_t)ac.map + slot_off + AC_TABLE_HDR, ac.scratch, m * sizeof(mem_gpu_range));
+    MemoryBarrier();
+    ac.map[2] = slot_off;
+    ac.ring_slot = slot;
+    ac.last_gen = g0;
+    ac.last_heap_gen = hg0;
+    ReleaseSRWLockExclusive(&ac.lock);
+}
+
+static void addr_check_poll(void) {
+    if (!ac.on) return;
+    uint32_t flag = ac.map[0];
+    uint32_t total = ac.map[1];
+    if (!flag && !total) return;
+    MemoryBarrier();
+    uint32_t lim = total < AC_MAX_HITS ? total : AC_MAX_HITS;
+    for (uint32_t i = 0; i < lim; i++) {
+        if (ac.hit_logged[i]) continue;
+        const volatile uint32_t *h = ac.map + (AC_HITS_OFF + i * AC_HIT_BYTES) / 4;
+        uint32_t kp1 = h[3];
+        if (!kp1) continue; /* GPU still writing this record */
+        MemoryBarrier();
+        uint64_t sid = (uint64_t)h[0] | ((uint64_t)h[1] << 32);
+        uint32_t off = h[2];
+        uint64_t addr = (uint64_t)h[4] | ((uint64_t)h[5] << 32);
+        const char *kname = kp1 == 1 ? "load" : kp1 == 2 ? "store" : kp1 == 3 ? "atomic" : "op";
+        ac.hit_logged[i] = 1;
+        vs_log("VISPOT_ADDR_CHECK HIT #%u/%u: shader %016llx +0x%x %s addr %#llx (frame %lld)", i + 1, total,
+               (unsigned long long)sid, off, kname, (unsigned long long)addr, (long long)d3d12_present_count);
+    }
+    if (total > AC_MAX_HITS && total >= ac.overflow_logged * 2u + AC_MAX_HITS) {
+        ac.overflow_logged = total;
+        vs_log("VISPOT_ADDR_CHECK: %u total out-of-range hits (ring holds first %u, frame %lld)", total, AC_MAX_HITS,
+               (long long)d3d12_present_count);
+    }
+}
+
+static DWORD WINAPI addr_check_watch(void *arg) {
+    (void)arg;
+    for (;;) {
+        Sleep(500);
+        addr_check_poll();
+    }
+    return 0;
+}
+
+static void addr_check_init(void) {
+    char v[4];
+    if (GetEnvironmentVariableA("VISPOT_ADDR_CHECK", v, sizeof v) != 1 || v[0] != '1') return;
+    D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = AC_BUF_BYTES, .Height = 1,
+                              .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
+                              .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    void *map = NULL;
+    HRESULT hr = ID3D12Device_CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                      D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
+                                                      (void **)&ac.res);
+    if (SUCCEEDED(hr)) hr = ID3D12Resource_Map(ac.res, 0, NULL, &map);
+    if (FAILED(hr)) {
+        vs_log("d3d12_xs: VISPOT_ADDR_CHECK unavailable (hr %#lx)", (unsigned long)hr);
+        return;
+    }
+    memset(map, 0, AC_BUF_BYTES);
+    ac.map = map;
+    ac.va = ID3D12Resource_GetGPUVirtualAddress(ac.res);
+    InitializeSRWLock(&ac.lock);
+    /* Always allocate the 512-byte fallback PC_DIAG stub so compute dispatches
+     * still receive ac.va even if VISPOT_GPU_CRUMBS is off. */
+    rd.Width = (UINT64)DIAG_DW * 4;
+    void *smap = NULL;
+    if (SUCCEEDED(ID3D12Device_CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                       D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
+                                                       (void **)&ac.diag_stub_res)) &&
+        SUCCEEDED(ID3D12Resource_Map(ac.diag_stub_res, 0, NULL, &smap))) {
+        memset(smap, 0, (size_t)rd.Width);
+        uint32_t *sd = (uint32_t *)smap;
+        sd[6] = (uint32_t)ac.va;
+        sd[7] = (uint32_t)(ac.va >> 32);
+        ac.diag_stub_va = ID3D12Resource_GetGPUVirtualAddress(ac.diag_stub_res);
+    }
+    ac.on = 1;
+    if (!cr.on) {
+        HANDLE t = CreateThread(NULL, 0, addr_check_watch, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+    }
+    vs_log("d3d12_xs: VISPOT_ADDR_CHECK on (control block %#llx, %u range slots x %u)",
+           (unsigned long long)ac.va, AC_SLOTS, AC_MAX_RANGES);
 }

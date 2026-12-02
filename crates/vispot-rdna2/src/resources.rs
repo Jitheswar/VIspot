@@ -18,6 +18,7 @@
 //! * static samplers: S# built from literals (`s_mov_b32` x4).
 
 use crate::accc::{Accc, BindingClass, HwBinding, ResourceDecl};
+pub use crate::access::unbounded_accesses;
 use crate::cfg::Cfg;
 use crate::isa::{Encoding, Instruction, Operand};
 use std::collections::{BTreeMap, BTreeSet};
@@ -184,18 +185,30 @@ pub struct Report {
     pub root_bounds: BTreeMap<usize, RootBound>,
 }
 
+/// Where the host supplies the backing byte size of a [`RootBound`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootSizeSource {
+    /// 4-SGPR root V# binding (`0x2` / `0x100`, `dwords == 4`): size in
+    /// `user[user_sgpr + 2]` (`u32::MAX` = unknown; `abi.rs` ABI 8).
+    UserWord,
+    /// 2-SGPR root VA binding (`0x100` / `0x102` / `0x103`, `dwords == 2`):
+    /// size in `PC_ROOT_SIZES[user_sgpr / 2]` (`0` or `u32::MAX` = unknown;
+    /// `abi.rs` ABI 9).
+    RootSizeSlot,
+}
+
 /// A buffer access (`buffer_*`, `tbuffer_*`, `s_buffer_load*`) through a V#
 /// whose base words are `{User(u) [+ byte_offset], User(u + 1)}` (the high
-/// word possibly with stride bits) of a 4-SGPR root descriptor binding (kind
-/// `0x2` / `0x100`). The host writes the byte size of the memory behind that
-/// root VA into user SGPR `u + 2` (`abi.rs` ABI 8), and the access reads 0 /
-/// is dropped past `size - byte_offset`, whatever num_records and OOB_SELECT
-/// the shader itself wrote (aa2a2ee0d26579bf sets `s2 = -1`, OOB_SELECT 1,
-/// and reads at data-computed `offen` offsets: story-loading.md §12.13).
+/// word possibly with stride bits) of a 4-SGPR or 2-SGPR root descriptor
+/// binding (`abi.rs` ABI 8 / ABI 9). The access reads 0 / is dropped past
+/// `size - byte_offset`, whatever `num_records` and `OOB_SELECT` the shader
+/// itself wrote (aa2a2ee0d26579bf sets `s2 = -1`, OOB_SELECT 1; 99abb051 /
+/// FidelityFX 2-dword root descriptors set `s2 = -1`, OOB_SELECT 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RootBound {
     pub user_sgpr: u8,
     pub byte_offset: u32,
+    pub source: RootSizeSource,
 }
 
 impl Report {
@@ -939,7 +952,9 @@ fn resolve_binding(accc: &Accc, origin: &Origin, role: Role) -> Option<HwBinding
             .copied(),
         Origin::RootVa { user_sgpr, .. } => hw
             .iter()
-            .find(|b| b.user_sgpr == user_sgpr && b.class() == BindingClass::RootCbv)
+            .find(|b| {
+                b.user_sgpr == user_sgpr && (b.class() == BindingClass::RootCbv || b.is_root_va2())
+            })
             .copied()
             .copied(),
         Origin::Immediate(_) if role == Role::Sampler => hw
@@ -1039,18 +1054,32 @@ pub fn analyze(accc: &Accc, insts: &[Instruction], cfg: &Cfg) -> Report {
                             byte_offset,
                         } = origin
                         && byte_offset >= 0
-                        && accc
+                    {
+                        let source = if accc
                             .bindings
                             .hw()
                             .any(|b| b.user_sgpr == user_sgpr && b.is_root_vsharp())
-                    {
-                        report.root_bounds.insert(
-                            k,
-                            RootBound {
-                                user_sgpr,
-                                byte_offset: byte_offset as u32,
-                            },
-                        );
+                        {
+                            Some(RootSizeSource::UserWord)
+                        } else if accc
+                            .bindings
+                            .hw()
+                            .any(|b| b.user_sgpr == user_sgpr && b.is_root_va2())
+                        {
+                            Some(RootSizeSource::RootSizeSlot)
+                        } else {
+                            None
+                        };
+                        if let Some(source) = source {
+                            report.root_bounds.insert(
+                                k,
+                                RootBound {
+                                    user_sgpr,
+                                    byte_offset: byte_offset as u32,
+                                    source,
+                                },
+                            );
+                        }
                     }
                     report.uses.push(ResourceUse {
                         inst: k,
@@ -1406,6 +1435,7 @@ mod tests {
             Some(RootBound {
                 user_sgpr: 4,
                 byte_offset,
+                source: RootSizeSource::UserWord,
             })
         };
         // aa2a2ee0d26579bf form: stride bit set in the high word.
@@ -1440,13 +1470,34 @@ mod tests {
         );
         // An address bit changed: not the root VA any more.
         assert_eq!(bounded(&root_bound_case(&[0xbe89_1d83], Some(ROOT))), None); // s_bitset1_b32 s9, 3
-        // No 4-SGPR root binding at s4 (none, or a 2-dword root CBV).
+        // No root binding at s4 -> unbounded.
         assert_eq!(bounded(&root_bound_case(&[0xbe89_1d90], None)), None);
+        // 2-dword root CBV (0x102) and 2-dword root SRV (0x100) use RootSizeSlot (ABI 9).
         let cbv = HwBinding {
             kind: 0x102,
             dwords: 2,
             ..ROOT
         };
-        assert_eq!(bounded(&root_bound_case(&[0xbe89_1d90], Some(cbv))), None);
+        assert_eq!(
+            bounded(&root_bound_case(&[0xbe89_1d90], Some(cbv))),
+            Some(RootBound {
+                user_sgpr: 4,
+                byte_offset: 0,
+                source: RootSizeSource::RootSizeSlot,
+            })
+        );
+        let srv2 = HwBinding {
+            kind: 0x100,
+            dwords: 2,
+            ..ROOT
+        };
+        assert_eq!(
+            bounded(&root_bound_case(&[0xbe89_1d90], Some(srv2))),
+            Some(RootBound {
+                user_sgpr: 4,
+                byte_offset: 0,
+                source: RootSizeSource::RootSizeSlot,
+            })
+        );
     }
 }

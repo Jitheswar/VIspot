@@ -520,6 +520,7 @@ fn flat_load_from_table_plus_vgpr_is_a_bounded_window_fetch() {
         &mut imgs,
         &Dispatch {
             user_sgprs,
+            root_sizes: [0; abi::ROOT_SIZE_SLOTS],
             table_window: win_base,
             groups: [1, 1, 1],
             budget: 1000,

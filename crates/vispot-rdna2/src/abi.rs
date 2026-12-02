@@ -92,13 +92,23 @@
 //!   9,282 title mesh shaders, 1,026 VS and 46 CS build such V#s
 //!   (`examples/smem_pointer_report.rs`). Before ABI 8 graphics hosts wrote
 //!   65536 (CBV) / `u32::MAX` there.
+//! * **2-dword root descriptor bounds** (ABI 9): compute push constants add
+//!   `root_sizes[8]` (`u32` at [`PC_ROOT_SIZES`], bytes `96..128`, total
+//!   [`PC_SIZE`] = 128). For any 2-SGPR root VA binding (`kind` `0x102` root
+//!   CBV, or `0x100`/`0x103` 2-dword root SRV/UAV; `HwBinding::is_root_va2`),
+//!   the host writes the backing byte size behind that VA into slot
+//!   `user_sgpr / 2` (`0` or `u32::MAX` = unknown/unbounded). Non-overlapping
+//!   2-register spans in `s0..s15` map injectively under `u / 2` for both even
+//!   and odd `user_sgpr`. Buffer accesses through inline V#s built from those
+//!   address words (`s_mov w2, -1`) are bounded to that size, closing both the
+//!   `vsharp.root_cbv2` and `vsharp.root_srv_uav2` unbounded access classes.
 //! * **Address translation hook**: addresses read from title memory (not from
 //!   user SGPRs or V# words) would still be title VAs. None occur in the
 //!   FidelityFX corpus; the emitter rejects nothing on that basis, but the
 //!   contract reserves push-constant bytes 72..80 for a future
 //!   translation-table BDA (`va_map`, sorted `{title_va, size, device_addr}`).
 
-pub const TRANSLATOR_ABI: u32 = 8;
+pub const TRANSLATOR_ABI: u32 = 9;
 
 /// Device address `s_getpc_b64` reports for byte 0 of a program's code image
 /// (within the 48-bit V# base range, far from any real allocation). Loads
@@ -118,15 +128,55 @@ pub const PC_VA_MAP: u32 = 72;
 /// never change; a loop that ends by itself is only recorded.
 pub const PC_DIAG: u32 = PC_VA_MAP;
 pub const DIAG_MAGIC: u32 = 0x4744_4956; // "VIDG"
+/// Dwords `6..8` (byte offset 24, 8-byte aligned) of the compute `PC_DIAG`
+/// record hold an optional `u64` BDA of the `VISPOT_ADDR_CHECK=1` control
+/// block (`0` = off).
+pub const DIAG_ADDR_CHECK_DWORD: u32 = 6;
 pub const DIAG_SGPR_DWORD: u32 = 8;
 pub const DIAG_RECORD_BYTES: u32 = 512;
+
+/// GPU out-of-range device-address detector (`VISPOT_ADDR_CHECK=1`, diagnostic
+/// runs only, off by default). Control block layout at `addr_check_va`:
+/// - `+0`  `flag: u32` (0 = clean, set to 1 by GPU on any hit)
+/// - `+4`  `hit_count: u32` (atomic total out-of-range accesses)
+/// - `+8`  `active_off: u32` (byte offset from `addr_check_va` to active range
+///   table; 0 = disabled). The active table starts with a 16-byte header
+///   `{ range_count: u32, _pad: [u32; 3] }` followed by `range_count` sorted
+///   non-overlapping `[lo: u64, hi: u64)` entries. Publishing a new snapshot is
+///   a single 32-bit write to `+8`, so GPU shaders never see a torn `(count, off)`.
+/// - `+12` reserved (`0`)
+/// - `+16` (`ADDR_CHECK_HITS_OFF`): `ADDR_CHECK_MAX_HITS` × `ADDR_CHECK_HIT_BYTES`
+///   records `{ shader_lo, shader_hi, inst_offset, kind_plus_one, addr_lo, addr_hi }`
+///   (`kind_plus_one`: 0 = in progress, 1 = load, 2 = store, 3 = atomic; published last).
+pub const ADDR_CHECK_MAX_HITS: u32 = 64;
+pub const ADDR_CHECK_HITS_OFF: u32 = 16;
+pub const ADDR_CHECK_HIT_BYTES: u32 = 24;
+pub const ADDR_CHECK_RANGES_OFF: u32 =
+    ADDR_CHECK_HITS_OFF + ADDR_CHECK_MAX_HITS * ADDR_CHECK_HIT_BYTES;
+pub const ADDR_CHECK_TABLE_HDR_BYTES: u32 = 16;
+pub const ADDR_CHECK_MAX_RANGES: u32 = 8192;
+
+/// FNV-1a 64-bit id of a program's native ISA bytes (matches `vkexec.c` `code_fnv`).
+pub fn code_id(code: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in code {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
 /// Compute sampler window (ABI 4): u64 device address, then its byte size.
 pub const PC_SAMPLER_WINDOW: u32 = 80;
 pub const PC_SAMPLER_BYTES: u32 = 88;
 /// Compute table window size in bytes (ABI 6, u32): table-window fetches
 /// that would end past it read 0; 0 = unbounded (hosts before ABI 6).
 pub const PC_TABLE_BYTES: u32 = 92;
-pub const PC_SIZE: u32 = 96;
+/// Compute 2-dword root descriptor backing sizes in bytes (ABI 9, `u32[8]`):
+/// slot `user_sgpr / 2` holds the backing byte size of a 2-SGPR root CBV/SRV/UAV
+/// (`0` or `u32::MAX` = unknown/unbounded).
+pub const PC_ROOT_SIZES: u32 = 96;
+pub const ROOT_SIZE_SLOTS: usize = MAX_USER_SGPRS / 2;
+pub const PC_SIZE: u32 = 128;
 /// Sampler-window slot size: the console S# stride the title's ISA uses.
 pub const SAMPLER_SLOT_BYTES: u32 = 16;
 /// Compute sampler heap: set 2 binding 0 `sampler[SAMPLER_HEAP_SLOTS]`
@@ -153,6 +203,9 @@ pub const GFX_MAX_USER_SGPRS: usize = 24;
 /// Index of the first PS user SGPR in `user[]`.
 pub const GFX_PS_USER_BASE: usize = GFX_MAX_USER_SGPRS;
 pub const GFX_PC_SIZE: u32 = GFX_PC_USER + 8 * GFX_MAX_USER_SGPRS as u32;
+/// Hybrid graphics push constant offset of the optional `VISPOT_ADDR_CHECK=1`
+/// control block BDA (`u64`, bytes `216..224`, after the two mirror sizes).
+pub const GFX_PC_ADDR_CHECK: u32 = GFX_PC_SIZE + 8;
 /// Static samplers live in a per-pipeline set (compute and graphics).
 pub const SAMPLER_SET: u32 = 1;
 pub const GFX_SAMPLER_SET: u32 = SAMPLER_SET;

@@ -226,6 +226,7 @@ fn prepare(dll: &[u8], dir: &Path, index: usize) -> Result<(), String> {
     mem.regions.push((heap_addr, heap));
     let d = Dispatch {
         user_sgprs: user,
+        root_sizes: [0; vispot_rdna2::abi::ROOT_SIZE_SLOTS],
         table_window: heap_addr,
         groups: GROUPS,
         budget: 40_000_000,
