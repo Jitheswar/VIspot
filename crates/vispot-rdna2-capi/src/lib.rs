@@ -351,6 +351,11 @@ pub extern "C" fn vr2_abi_version() -> u32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn vr2_emitter_revision() -> u32 {
+    vispot_rdna2::cache::EMITTER_REVISION
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn vr2_last_error() -> *const c_char {
     LAST_ERROR.with(|e| e.borrow().as_ptr())
 }

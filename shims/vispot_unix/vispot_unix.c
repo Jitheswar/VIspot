@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* vispot_unix.dll: Wine builtin PE half of VIspot's Unixlib (the "memfd/mmap
- * Unixlib fallback" of AGENTS.md). Two host memory operations that no Win32
+ * Unixlib fallback" of AGENTS.md). Host operations that no Win32
  * call provides under Wine 11.20 (tests/win/d3d12_reclaim and the probe notes
  * in analysis/texture-residency.md):
  *  - VispotUnixDiscardShared: madvise(MADV_REMOVE) on a view of a pagefile
@@ -9,6 +9,9 @@
  *  - VispotUnixWriteForce: writes bytes into this process through
  *    /proc/self/mem, which reaches PAGE_NOACCESS private pages without making
  *    them accessible to other threads first.
+ *  - VispotUnixSetThreadNice: setpriority() on the calling Linux thread.
+ *    Wine leaves nice values alone without RLIMIT_NICE, so a Win32 thread
+ *    priority does not lower the CPU weight of a background compile worker.
  * Raw `syscall` from PE code does not reach Linux under Wine 11 (it is taken
  * as an NT system call), hence the Unixlib. The .so half is
  * unix/vispot_unix_so.c. Loaded by Wine as a builtin (scripts/run.sh:
@@ -26,9 +29,10 @@ static uint64_t unix_handle;
 static dispatch_fn dispatch;
 static BOOL ready;
 
-enum { UNIX_DISCARD_SHARED, UNIX_WRITE_FORCE };
+enum { UNIX_DISCARD_SHARED, UNIX_WRITE_FORCE, UNIX_SET_THREAD_NICE };
 struct discard_args { uint64_t addr, len; int32_t result, pad; };
 struct write_args { uint64_t dst, src, len; int32_t result, pad; };
+struct nice_args { int32_t nice, result; };
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
@@ -58,4 +62,12 @@ __declspec(dllexport) int WINAPI VispotUnixWriteForce(void *dst, const void *src
     if (!ready) return -38;
     struct write_args a = {(uint64_t)(uintptr_t)dst, (uint64_t)(uintptr_t)src, len, 0, 0};
     return dispatch(unix_handle, UNIX_WRITE_FORCE, &a) ? -38 : a.result;
+}
+
+/* 0 or -errno: sets the calling thread's Linux nice value (only upwards
+ * without RLIMIT_NICE). */
+__declspec(dllexport) int WINAPI VispotUnixSetThreadNice(int nice) {
+    if (!ready) return -38;
+    struct nice_args a = {nice, 0};
+    return dispatch(unix_handle, UNIX_SET_THREAD_NICE, &a) ? -38 : a.result;
 }

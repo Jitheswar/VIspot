@@ -53,7 +53,11 @@ use std::path::{Path, PathBuf};
 /// `image_store` dmasks, non-2D compute image atomics + `image_atomic_cmpswap`,
 /// multi-wave partial groups, `ds_bpermute_b32`, `s_brev_b64`, `v_xnor_b32`,
 /// and `v_add_nc_u16`/`v_sub_nc_u16`/`v_mul_lo_u16`.
-pub const EMITTER_REVISION: u32 = 14;
+/// 15: per-basic-block register value forwarding + deferred EXEC-mask OpSelect
+/// materialization, intra-block OpBitcast cancellation + exact integer
+/// constant folding, and outlined guarded PSB load/store + `vs_in_range`
+/// helper functions (cuts giant compute SPIR-V modules and CFG block counts).
+pub const EMITTER_REVISION: u32 = 15;
 
 pub struct ShaderCache {
     dir: PathBuf,
@@ -182,7 +186,10 @@ impl ShaderCache {
     }
 
     fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp{}-{seq}", std::process::id()));
         {
             let mut f = fs::File::create(&tmp)?;
             f.write_all(data)?;

@@ -27,6 +27,7 @@
 #include "vkexec.h"
 #include "pso_stream.h"
 #include "native_gfx.h"
+#include "pipeline_cache.h"
 
 #define SLOT 32u
 #define MAX_ROOT 64u
@@ -61,6 +62,7 @@ typedef struct {
 } vr2_binding;
 static struct {
     uint32_t (*abi_version)(void);
+    uint32_t (*emitter_revision)(void);
     const char *(*last_error)(void);
     int (*translate)(const void *, size_t, int, const char *, vr2_module **);
     int (*translate_parts)(const void *, size_t, const void *, size_t, const void *, size_t, const void *, size_t,
@@ -88,10 +90,11 @@ typedef HRESULT(WINAPI *PFN_IopEnd)(void *, ID3D12CommandList *);
 
 /* ---- global state ------------------------------------------------------- */
 #define VK_DEVICE_FNS(X)                                                                                        \
-    X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkCreatePipelineLayout) \
-    X(vkCreateComputePipelines) X(vkCreatePipelineCache) X(vkCreateDescriptorPool) X(vkAllocateDescriptorSets) \
-    X(vkUpdateDescriptorSets) X(vkCreateImageView) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets)            \
-    X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkGetBufferDeviceAddress)              \
+    X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) \
+    X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateComputePipelines) X(vkDestroyPipeline)       \
+    X(vkCreatePipelineCache) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets)   \
+    X(vkUpdateDescriptorSets) X(vkCreateImageView) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets)              \
+    X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkGetBufferDeviceAddress)                  \
     X(vkCreateSampler) X(vkGetPipelineCacheData) X(vkDestroyPipelineCache) X(vkCmdDispatchIndirect)
 #define DECL_FN(f) PFN_##f f;
 static struct {
@@ -107,7 +110,7 @@ static struct {
      * supported): ExecuteIndirect count buffers of single-command dispatches. */
     PFN_vkCmdBeginConditionalRenderingEXT vkCmdBeginConditionalRenderingEXT;
     PFN_vkCmdEndConditionalRenderingEXT vkCmdEndConditionalRenderingEXT;
-    int ftz32, subgroup_ctl, full_subgroups;
+    int ftz32, subgroup_ctl, full_subgroups, pipeline_cache_control;
     uint32_t vspv_flags;
     uint32_t subgroup_size, max_images, max_bindings, max_static_samplers, max_sampler_heap;
     UINT inc;
@@ -118,7 +121,8 @@ static struct {
     VkDescriptorSetLayout sdsl, empty_dsl;
     VkPipelineLayout layout_sh;
     VkSampler default_sampler;
-    VkPipelineCache pcache;
+    pstore_driver_id drv_id;
+    uint32_t emitter_rev;
     char cache_dir[1024];
     vkx_heap *null_heap;
     int va_checked;
@@ -254,95 +258,25 @@ static lstate *list_state(void *list, int create) {
 }
 
 
-/* ---- persistent VkPipelineCache (<VKD3D_SHADER_CACHE_PATH>/vkexec.pcache) ---- */
-static char pcache_path[1024];
-static volatile LONG pcache_dirty;
-static void *pcache_file_load(size_t *len) {
-    char v[900];
-    *len = 0;
-    DWORD n = GetEnvironmentVariableA("VKD3D_SHADER_CACHE_PATH", v, sizeof v);
-    char off[4];
-    DWORD m = GetEnvironmentVariableA("VISPOT_VKEXEC_PCACHE", off, sizeof off);
-    if (!n || n >= sizeof v || v[0] != '/' || (m == 1 && off[0] == '0')) return NULL; /* =0: off */
-    snprintf(pcache_path, sizeof pcache_path, "Z:%s/vkexec.pcache", v);
-    for (char *p = pcache_path; *p; p++) if (*p == '/') *p = '\\';
-    HANDLE f = CreateFileA(pcache_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) return NULL;
-    LARGE_INTEGER size;
-    void *data = NULL;
-    DWORD got = 0;
-    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < (1ll << 31) &&
-        (data = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)size.QuadPart)) &&
-        ReadFile(f, data, (DWORD)size.QuadPart, &got, NULL) && got == (DWORD)size.QuadPart)
-        *len = got;
-    else if (data) { HeapFree(GetProcessHeap(), 0, data); data = NULL; }
-    CloseHandle(f);
-    return data;
-}
-/* Background saver: once slow pipeline creations have been quiet for
- * PCACHE_QUIET_MS (or at most every PCACHE_MAX_MS while compiles keep coming),
- * the whole cache is written to a temporary file and renamed over the old
- * one. The cache grows past 1 GiB with title compute shaders, so it is
- * written through a mapping of the temporary file (page cache, reclaimable)
- * rather than an anonymous heap copy: saving every 5 s with a heap copy
- * (run cov3) held 1.2 GiB of anonymous memory over and over. */
-enum { PCACHE_POLL_MS = 1000, PCACHE_QUIET_MS = 15000, PCACHE_MAX_MS = 120000 };
-static volatile LONG64 pcache_last_slow;
-static BOOL pcache_write(void) {
-    size_t n = 0;
-    if (g.vkGetPipelineCacheData(g.vk, g.pcache, &n, NULL) != VK_SUCCESS || !n || n >= (1ull << 32)) return FALSE;
-    char tmp[1100];
-    snprintf(tmp, sizeof tmp, "%s.tmp", pcache_path);
-    HANDLE f = CreateFileA(tmp, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) return FALSE;
-    BOOL ok = FALSE;
-    size_t got = n;
-    HANDLE m = CreateFileMappingA(f, NULL, PAGE_READWRITE, 0, (DWORD)n, NULL);
-    void *view = m ? MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, n) : NULL;
-    /* VK_INCOMPLETE: the cache grew between the two calls; retry later. */
-    if (view) ok = g.vkGetPipelineCacheData(g.vk, g.pcache, &got, view) == VK_SUCCESS && got == n;
-    if (view) UnmapViewOfFile(view);
-    if (m) CloseHandle(m);
-    CloseHandle(f);
-    if (ok && MoveFileExA(tmp, pcache_path, MOVEFILE_REPLACE_EXISTING)) {
-        vs_log("d3d12_xs: RDNA2 executor: pipeline cache saved (%.1f MiB)", n / 1048576.0);
-        return TRUE;
-    }
-    DeleteFileA(tmp);
-    return FALSE;
-}
-static DWORD WINAPI pcache_saver(void *arg) {
-    (void)arg;
-    ULONGLONG dirty_since = 0;
-    for (;;) {
-        Sleep(PCACHE_POLL_MS);
-        if (!pcache_path[0]) continue;
-        const ULONGLONG now = GetTickCount64();
-        if (InterlockedExchange(&pcache_dirty, 0) && !dirty_since) dirty_since = now;
-        if (!dirty_since) continue;
-        const ULONGLONG quiet = now - (ULONGLONG)pcache_last_slow;
-        if (quiet < PCACHE_QUIET_MS && now - dirty_since < PCACHE_MAX_MS) continue;
-        if (pcache_write()) dirty_since = 0;
-        else dirty_since = now; /* failed or raced: try again after the next interval */
-    }
-    return 0;
-}
-static void pcache_note_slow(double ms) {
-    static volatile LONG started;
-    if (!pcache_path[0] || ms < 250) return;
-    InterlockedExchange64(&pcache_last_slow, (LONG64)GetTickCount64());
-    InterlockedExchange(&pcache_dirty, 1);
-    if (!started && !InterlockedExchange(&started, 1)) {
-        HANDLE t = CreateThread(NULL, 0, pcache_saver, NULL, 0, NULL);
-        if (t) CloseHandle(t);
-    }
+/* Pipeline caches on the backend's VkDevice for pipeline_cache.c (per-pipeline
+ * store of backend mesh PSOs and RDNA2 compute PSOs). Handles travel as
+ * uint64_t. The legacy monolithic vkexec.pcache (which grew past 1.4 GiB and
+ * still missed giant modules on NVIDIA) is retired in favor of the per-pipeline
+ * compute store (<VKD3D_SHADER_CACHE_PATH>/compute-store/<key>.vkpc). */
+int vkx_pipeline_cache_header_valid(const void *data, size_t len) {
+    VkPipelineCacheHeaderVersionOne header;
+    if (len < sizeof header) return 0;
+    memcpy(&header, data, sizeof header);
+    return header.headerSize == sizeof header &&
+           header.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+           header.vendorID == g.drv_id.vendor_id && header.deviceID == g.drv_id.device_id &&
+           !memcmp(header.pipelineCacheUUID, g.drv_id.cache_uuid, sizeof header.pipelineCacheUUID);
 }
 
-/* Pipeline caches on the backend's VkDevice for pipeline_cache.c (per-pipeline
- * store of backend PSOs). Handles travel as uint64_t. */
 int vkx_pipeline_cache_create(const void *data, size_t len, uint64_t *cache) {
     *cache = 0;
     if (!g.vk || !g.vkCreatePipelineCache || !g.vkDestroyPipelineCache || !g.vkGetPipelineCacheData) return 0;
+    if (data && !vkx_pipeline_cache_header_valid(data, len)) return 0;
     VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
                                     .initialDataSize = data ? len : 0, .pInitialData = data};
     VkPipelineCache c = VK_NULL_HANDLE;
@@ -390,10 +324,12 @@ static int load_vr2(void) {
     LOAD(translate_parts, "vr2_translate_parts") LOAD(sampler, "vr2_sampler")
     LOAD(native_compute_desc, "vr2_native_compute_desc") LOAD(table_bytes, "vr2_table_bytes")
 #undef LOAD
+    *(void **)&vr2.emitter_revision = (void *)GetProcAddress(m, "vr2_emitter_revision");
     if (vr2.abi_version() != VR2_ABI) {
         vs_log("d3d12_xs: RDNA2 executor: vispot_rdna2.dll translator ABI %u, expected %u", vr2.abi_version(), VR2_ABI);
         return 0;
     }
+    g.emitter_rev = vr2.emitter_revision ? vr2.emitter_revision() : 0;
     return 1;
 }
 
@@ -406,6 +342,12 @@ static void scan_features(const VkPhysicalDeviceFeatures2 *f, int *uab, int *bda
             const VkPhysicalDeviceVulkan13Features *v = (const void *)s;
             g.subgroup_ctl |= !!v->subgroupSizeControl;
             g.full_subgroups |= !!v->computeFullSubgroups;
+            g.pipeline_cache_control |= !!v->pipelineCreationCacheControl;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES: {
+            const VkPhysicalDevicePipelineCreationCacheControlFeatures *v = (const void *)s;
+            g.pipeline_cache_control |= !!v->pipelineCreationCacheControl;
             break;
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: {
@@ -507,6 +449,10 @@ void vkx_init(void *real_device) {
     VkPhysicalDeviceVulkan11Properties p11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, .pNext = &p12};
     VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p11};
     g.vkGetPhysicalDeviceProperties2(g.phys, &p);
+    g.drv_id.vendor_id = p.properties.vendorID;
+    g.drv_id.device_id = p.properties.deviceID;
+    g.drv_id.driver_version = p.properties.driverVersion;
+    memcpy(g.drv_id.cache_uuid, p.properties.pipelineCacheUUID, sizeof g.drv_id.cache_uuid);
     const VkPhysicalDeviceFeatures2 *feat = NULL;
     IOP(PFN_IopFeatures, IOP_GET_DEVICE_FEATURES)(g.interop, &feat);
     g.vspv_flags = p11.subgroupSize == 32 ? vspv_layout(&p12, feat) : 0;
@@ -544,9 +490,9 @@ void vkx_init(void *real_device) {
     }
     vs_log("d3d12_xs: RDNA2 executor: VkDevice %p (%s), subgroup %u (control %d, full %d), ftz32 %d, "
            "update-after-bind %d, BDA %d, bindless images %u, max bindings %u, static samplers %u, sampler heap %u, "
-           "CBV/SRV/UAV increment %u",
+           "CBV/SRV/UAV increment %u, pipeline cache control %d",
            (void *)g.vk, p.properties.deviceName, g.subgroup_size, g.subgroup_ctl, g.full_subgroups, g.ftz32, uab,
-           bda, g.max_images, g.max_bindings, g.max_static_samplers, g.max_sampler_heap, g.inc);
+           bda, g.max_images, g.max_bindings, g.max_static_samplers, g.max_sampler_heap, g.inc, g.pipeline_cache_control);
     if (!uab || !bda || !g.max_images) { vs_log("d3d12_xs: RDNA2 executor: required device features not enabled"); return; }
     if (!load_vr2()) { vs_log("d3d12_xs: RDNA2 executor: vispot_rdna2.dll unusable"); return; }
     cache_dir_init();
@@ -608,34 +554,14 @@ void vkx_init(void *real_device) {
             g.sdsl = VK_NULL_HANDLE;
         }
     }
-    VkPipelineCacheCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    /* Persistent pipeline cache: the title creates FidelityFX's translated
-     * compute pipelines synchronously at world entry (1.7 M SPIR-V words
-     * each); the NVIDIA compiler takes tens of seconds per module and its own
-     * disk cache does not keep them, so the title's 30 s stall watchdog fired
-     * every boot (run s1, thread stacks). The driver validates the header
-     * (vendor, device, pipelineCacheUUID) and ignores data that does not
-     * match. */
-    size_t init_len = 0;
-    void *init = pcache_file_load(&init_len);
-    pci.initialDataSize = init_len;
-    pci.pInitialData = init;
-    if (r == VK_SUCCESS) r = g.vkCreatePipelineCache(g.vk, &pci, NULL, &g.pcache);
-    if (r != VK_SUCCESS && init) { /* rejected data: start empty */
-        pci.initialDataSize = 0;
-        pci.pInitialData = NULL;
-        r = g.vkCreatePipelineCache(g.vk, &pci, NULL, &g.pcache);
-    }
-    if (init) {
-        vs_log("d3d12_xs: RDNA2 executor: pipeline cache %s loaded (%.1f MiB)", pcache_path, init_len / 1048576.0);
-        HeapFree(GetProcessHeap(), 0, init);
-    }
     if (r != VK_SUCCESS) { vs_log("d3d12_xs: RDNA2 executor: layout creation failed (%d)", r); return; }
     g.ok = 1;
     g.null_heap = vkx_heap_create(0, 1, 0);
     crumbs_init();
     addr_check_init();
-    vs_log("d3d12_xs: RDNA2 executor ready (translator ABI %u, SPIR-V cache %s)", VR2_ABI,
+    pstore_cs_enabled();
+    vs_log("d3d12_xs: RDNA2 executor ready (translator ABI %u, emitter rev %u, driver %04x:%04x v%#x, SPIR-V cache %s)",
+           VR2_ABI, g.emitter_rev, g.drv_id.vendor_id, g.drv_id.device_id, g.drv_id.driver_version,
            g.cache_dir[0] ? g.cache_dir : "(none)");
 }
 
@@ -1860,7 +1786,12 @@ static int materialize(vkx_heap *h) {
 }
 
 /* ---- pipelines ------------------------------------------------------------ */
+enum { CS_STATE_PENDING = 0, CS_STATE_READY = 1, CS_STATE_FAILED = 2 };
+
+typedef struct cs_job cs_job;
 typedef struct {
+    volatile LONG state; /* CS_STATE_PENDING / READY / FAILED */
+    int is_native;       /* 1: slot 67 native parts, 0: +0x1f0 ACCC DXBC */
     VkPipeline pipe;
     VkPipelineLayout layout; /* g.layout, or g.dsl + a static-sampler set 1 (+ sampler heap set 2) */
     VkDescriptorSet sampler_set;
@@ -1869,9 +1800,13 @@ typedef struct {
     uint32_t nb, serial;
     uint64_t code_id; /* FNV-1a 64 of the native ISA bytes (run-stable) */
     uint16_t table_slots[MAX_ROOT]; /* raw-table copy slots per root parameter (pso_stream.h) */
-    vr2_binding b[]; /* flexible array: info.nbindings records (bounded by g.max_bindings) */
+    vr2_binding *b; /* heap-allocated info.nbindings records (bounded by g.max_bindings) */
+    char reject_reason[160];
+    volatile LONG fail_logged;
+    cs_job *volatile job; /* active deferred job while CS_STATE_PENDING; NULL once finished */
 } vpso;
 
+static volatile LONG n_cs_serial;
 static const char pso_tag[] = "rdna2-pso";
 static HRESULT WINAPI pso_qi(void *o, const GUID *iid, void **out) { *out = o; InterlockedIncrement(&vs_meta(o)->refs); return S_OK; }
 static ULONG WINAPI pso_addref(void *o) { return (ULONG)InterlockedIncrement(&vs_meta(o)->refs); }
@@ -1958,44 +1893,68 @@ static VkSampler static_sampler(const uint32_t w[4]) {
 
 /* Set 1 (abi.rs SAMPLER_SET) with the module's static samplers as immutable
  * samplers, and the pipeline layout {g.dsl, that set} (+ the sampler heap
- * set 2 when the module reads one). */
-static const char *make_sampler_set(vr2_module *m, uint32_t count, vpso *p) {
+ * set 2 when the module reads one). If precompile_dsl is non-NULL (offline
+ * precompile), returns them for cleanup. */
+static const char *make_sampler_set(vr2_module *m, uint32_t count, vpso *p, uint32_t **out_words,
+                                    VkDescriptorSetLayout *precompile_dsl) {
+    if (out_words) *out_words = NULL;
+    if (precompile_dsl) *precompile_dsl = VK_NULL_HANDLE;
     if (count > g.max_static_samplers) return "static samplers exceed device limit";
     VkSampler *smp = HeapAlloc(GetProcessHeap(), 0, (size_t)count * sizeof *smp);
-    if (!smp) return "out of memory";
+    uint32_t *words = HeapAlloc(GetProcessHeap(), 0, (size_t)count * 4 * sizeof *words);
+    if (!smp || !words) {
+        if (smp) HeapFree(GetProcessHeap(), 0, smp);
+        if (words) HeapFree(GetProcessHeap(), 0, words);
+        return "out of memory";
+    }
     const char *err = NULL;
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t w[4];
+        uint32_t *w = words + (size_t)i * 4;
         if (!vr2.sampler(m, i, w) || !(smp[i] = static_sampler(w))) { err = "static sampler creation failed"; break; }
     }
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
     if (!err) {
         VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_SAMPLER, count, VK_SHADER_STAGE_COMPUTE_BIT, smp};
         VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                                .bindingCount = 1, .pBindings = &b};
         VkDescriptorSetLayout sets[3] = {g.dsl, VK_NULL_HANDLE, g.sdsl};
-        if (g.vkCreateDescriptorSetLayout(g.vk, &dci, NULL, &sets[1]) != VK_SUCCESS) err = "sampler set layout";
+        if (g.vkCreateDescriptorSetLayout(g.vk, &dci, NULL, &dsl) != VK_SUCCESS) err = "sampler set layout";
         else {
+            sets[1] = dsl;
             VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, PC_BYTES /* abi.rs PC_SIZE */};
             VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
                                               .setLayoutCount = p->sampler_heap ? 3 : 2,
                                               .pSetLayouts = sets, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
             if (g.vkCreatePipelineLayout(g.vk, &pli, NULL, &p->layout) != VK_SUCCESS) err = "sampler pipeline layout";
-            else {
+            else if (!precompile_dsl) { /* runtime needs a descriptor set; precompile only needs layout */
                 VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_SAMPLER, count};
                 VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1,
                                                  .poolSizeCount = 1, .pPoolSizes = &ps};
-                VkDescriptorPool pool;
                 if (g.vkCreateDescriptorPool(g.vk, &pi, NULL, &pool) != VK_SUCCESS) err = "sampler descriptor pool";
                 else {
                     VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                                                      .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &sets[1]};
+                                                      .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &dsl};
                     if (g.vkAllocateDescriptorSets(g.vk, &ai, &p->sampler_set) != VK_SUCCESS) err = "sampler descriptor set";
                 }
             }
         }
     }
     HeapFree(GetProcessHeap(), 0, smp);
-    return err;
+    if (err) {
+        if (pool) g.vkDestroyDescriptorPool(g.vk, pool, NULL);
+        if (p->layout && p->layout != g.layout && p->layout != g.layout_sh) {
+            g.vkDestroyPipelineLayout(g.vk, p->layout, NULL);
+            p->layout = VK_NULL_HANDLE;
+        }
+        if (dsl) g.vkDestroyDescriptorSetLayout(g.vk, dsl, NULL);
+        HeapFree(GetProcessHeap(), 0, words);
+        return err;
+    }
+    if (out_words) *out_words = words;
+    else HeapFree(GetProcessHeap(), 0, words);
+    if (precompile_dsl) *precompile_dsl = dsl;
+    return NULL;
 }
 
 static uint64_t code_fnv(const void *code, size_t len) {
@@ -2031,40 +1990,66 @@ static void pso_dump_cs(uint64_t id, const char *part, const void *data, size_t 
     vs_log("d3d12_xs: dumped native compute part %s of PSO id %016llx (%zu B)", part, (unsigned long long)id, len);
 }
 
-/* Vulkan pipeline + PSO object for a translated module (consumes `m`). */
-static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t code_id) {
+/* Fast check: does a DXBC container carry an ACCC chunk? Non-ACCC containers
+ * (e.g. XboxBvhBuilder's SM 6.5 DXIL) are rejected synchronously without
+ * spawning a background compute job. */
+static int dxbc_has_accc(const void *code, size_t len) {
+    const uint8_t *c = code;
+    if (!c || len < 32 || memcmp(c, "DXBC", 4)) return 0;
+    uint32_t count;
+    memcpy(&count, c + 28, 4);
+    if (count > 64) count = 64;
+    for (uint32_t i = 0; i < count && 32 + 4 * (size_t)i + 4 <= len; i++) {
+        uint32_t off;
+        memcpy(&off, c + 32 + 4 * i, 4);
+        if ((size_t)off + 8 <= len && !memcmp(c + off, "ACCC", 4)) return 1;
+    }
+    return 0;
+}
+
+/* Compiles a translated vr2_module into `p` through the per-pipeline compute
+ * store (pipeline_cache.c). Consumes `m`. If `precompile_skip` is non-zero and
+ * the pipeline is already stored on disk, skips compilation and sets *skipped=1.
+ * Returns 1 on success, 0 on failure (reason in err_buf). */
+static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_t code_id, int hold_title,
+                          volatile LONG *priority, int precompile_only, vpso *p, char err_buf[160],
+                          LONG64 *create_ms_out, BOOL *giant_out, int *skipped_out) {
+    if (create_ms_out) *create_ms_out = 0;
+    if (giant_out) *giant_out = FALSE;
+    if (skipped_out) *skipped_out = 0;
     vr2_info info;
     vr2.info(m, &info);
     const char *why = NULL;
-    char buf[128];
+    char buf[160];
     if (info.nbindings > g.max_bindings) why = "binding records exceed device limit";
     else if (info.user_sgprs > 16) why = "more than 16 user SGPRs";
     else if (info.subgroup_size != g.subgroup_size && !g.subgroup_ctl) {
         snprintf(buf, sizeof buf, "needs subgroup size %u (device %u, no size control)", info.subgroup_size, g.subgroup_size);
         why = buf;
     }
-    vpso *p = !why ? HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *p + (size_t)info.nbindings * sizeof p->b[0]) : NULL;
-    if (!why && !p) why = "out of memory";
+    vr2_binding *bindings = NULL;
+    if (!why && info.nbindings) {
+        bindings = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (size_t)info.nbindings * sizeof *bindings);
+        if (!bindings) why = "out of memory";
+    }
+    memset(p->table_slots, 0, sizeof p->table_slots);
+    p->sampler_heap = 0;
+    p->layout = VK_NULL_HANDLE;
+    p->sampler_set = VK_NULL_HANDLE;
     for (uint32_t i = 0; !why && i < info.nbindings; i++) {
-        vr2.binding(m, i, &p->b[i]);
-        uint32_t k = p->b[i].kind;
+        vr2.binding(m, i, &bindings[i]);
+        uint32_t k = bindings[i].kind;
         if (k == VR2_BIND_STATIC_SAMPLER) continue;
         if (k == VR2_BIND_RESOURCE_HEAP) { /* abi.rs ABI 6: unrecorded bindless resource heap SGPR */
-            if (p->b[i].user_sgpr >= 16) why = "user SGPR out of range";
+            if (bindings[i].user_sgpr >= 16) why = "user SGPR out of range";
             continue;
         }
         if (k == VR2_BIND_SAMPLER_HEAP || k == VR2_BIND_SAMPLER_TABLE) {
             p->sampler_heap = 1;
-            if (p->b[i].user_sgpr >= 16) why = "user SGPR out of range";
-            else if (k == VR2_BIND_SAMPLER_TABLE && p->b[i].root_param >= MAX_ROOT)
+            if (bindings[i].user_sgpr >= 16) why = "user SGPR out of range";
+            else if (k == VR2_BIND_SAMPLER_TABLE && bindings[i].root_param >= MAX_ROOT)
                 why = "root parameter index out of range";
             else if (!g.layout_sh) why = "no sampler heap layout";
-            /* Sampler-heap compute is enabled by default; VISPOT_CS_SAMPLER_HEAP=0
-             * disables it for bisect/A-B. The earlier bis2/bis3 CPU corruption
-             * predated xmem keeping mapped pages (2c53a55), stale-placement
-             * remapping, ABI 6 bounded table windows, and ABI 7 typed buffers;
-             * post-fix title runs (q-sheap, q-sampler-sh1) passed story loading
-             * with zero CPU corruption crashes and zero sampler-heap Xids. */
             else {
                 char off[4];
                 DWORD n = GetEnvironmentVariableA("VISPOT_CS_SAMPLER_HEAP", off, sizeof off);
@@ -2075,26 +2060,68 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
         }
         if (k != VR2_BIND_SRV_TABLE && k != VR2_BIND_UAV_TABLE && k != VR2_BIND_CBV_TABLE && k != VR2_BIND_ROOT_CBV &&
             k != VR2_BIND_ROOT_VSHARP) {
-            snprintf(buf, sizeof buf, "binding kind %u (user SGPR %u) not supported for compute", k, p->b[i].user_sgpr);
+            snprintf(buf, sizeof buf, "binding kind %u (user SGPR %u) not supported for compute", k, bindings[i].user_sgpr);
             why = buf;
         }
-        else if (p->b[i].root_param >= MAX_ROOT) why = "root parameter index out of range";
-        else if (p->b[i].user_sgpr + (k == VR2_BIND_ROOT_CBV) + 3 * (k == VR2_BIND_ROOT_VSHARP) >= 16)
+        else if (bindings[i].root_param >= MAX_ROOT) why = "root parameter index out of range";
+        else if (bindings[i].user_sgpr + (k == VR2_BIND_ROOT_CBV) + 3 * (k == VR2_BIND_ROOT_VSHARP) >= 16)
             why = "user SGPR out of range";
         else if (k == VR2_BIND_SRV_TABLE || k == VR2_BIND_UAV_TABLE || k == VR2_BIND_CBV_TABLE) {
-            uint16_t slots = raw_table_slots(vr2.table_bytes(m, p->b[i].user_sgpr));
-            if (slots > p->table_slots[p->b[i].root_param]) p->table_slots[p->b[i].root_param] = slots;
+            uint16_t slots = raw_table_slots(vr2.table_bytes(m, bindings[i].user_sgpr));
+            if (slots > p->table_slots[bindings[i].root_param]) p->table_slots[bindings[i].root_param] = slots;
         }
     }
+    uint32_t *smp_words = NULL;
+    VkDescriptorSetLayout tmp_dsl = VK_NULL_HANDLE;
     if (!why) {
         p->layout = p->sampler_heap ? g.layout_sh : g.layout;
-        if (info.nsamplers) why = make_sampler_set(m, info.nsamplers, p);
+        if (info.nsamplers) {
+            why = make_sampler_set(m, info.nsamplers, p, &smp_words,
+                                   precompile_only ? &tmp_dsl : NULL);
+        }
     }
-    if (why) { vr2.free(m); if (p) HeapFree(GetProcessHeap(), 0, p); return reject(why, len, &info, 0); }
+    if (why) {
+        snprintf(err_buf, 160, "%s", why);
+        if (bindings) HeapFree(GetProcessHeap(), 0, bindings);
+        if (smp_words) HeapFree(GetProcessHeap(), 0, smp_words);
+        vr2.free(m);
+        return 0;
+    }
     p->nb = info.nbindings;
     p->info = info;
+    p->b = bindings;
     size_t nw = 0;
     const uint32_t *words = vr2.words(m, &nw);
+    const VkPipelineShaderStageCreateFlags stage_flags =
+        g.full_subgroups && info.local_size[0] % info.subgroup_size == 0
+            ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0;
+    const pstore_cs_state cs_st = {
+        .translator_abi = VR2_ABI,
+        .emitter_rev = g.emitter_rev,
+        .driver = g.drv_id,
+        .subgroup_size = info.subgroup_size,
+        .subgroup_ctl = (uint32_t)g.subgroup_ctl,
+        .stage_flags = (uint32_t)stage_flags,
+        .sampler_heap = (uint32_t)p->sampler_heap,
+        .nsamplers = info.nsamplers,
+    };
+    uint64_t key[2] = {0, 0};
+    const int use_store = pstore_cs_enabled();
+    if (use_store) pstore_cs_key(key, &cs_st, smp_words, words, nw);
+    if (smp_words) HeapFree(GetProcessHeap(), 0, smp_words);
+
+    const int warm = use_store && pstore_cs_exists(key);
+    if (precompile_only && warm) {
+        if (skipped_out) *skipped_out = 1;
+        if (p->layout && p->layout != g.layout && p->layout != g.layout_sh)
+            g.vkDestroyPipelineLayout(g.vk, p->layout, NULL);
+        if (tmp_dsl) g.vkDestroyDescriptorSetLayout(g.vk, tmp_dsl, NULL);
+        if (bindings) HeapFree(GetProcessHeap(), 0, bindings);
+        p->b = NULL;
+        vr2.free(m);
+        return 1;
+    }
+
     VkShaderModuleCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = words};
     VkShaderModule sm = VK_NULL_HANDLE;
     VkResult r = g.vkCreateShaderModule(g.vk, &si, NULL, &sm);
@@ -2105,72 +2132,451 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                   .pNext = g.subgroup_ctl ? &rss : NULL,
-                  .flags = g.full_subgroups && info.local_size[0] % info.subgroup_size == 0
-                               ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0,
+                  .flags = stage_flags,
                   .stage = VK_SHADER_STAGE_COMPUTE_BIT,
                   .module = sm,
                   .pName = "main"},
         .layout = p->layout};
-    LARGE_INTEGER c0, c1, cf;
-    uint64_t spv_hash = 0xcbf29ce484222325ull;
-    if (nw >= 200000) { /* large module: say so before the driver compile (stall diagnosis) */
-        for (size_t i = 0; i < nw; i += 7) spv_hash = (spv_hash ^ words[i]) * 0x100000001b3ull;
-        spv_hash ^= nw;
-        vs_log("d3d12_xs: RDNA2 compute pipeline %016llx: compiling %zu SPIR-V words (%s %zu B)",
-               (unsigned long long)spv_hash, nw, origin, len);
-        char dump[1100], v[900];
-        DWORD dn = GetEnvironmentVariableA("VKD3D_SHADER_CACHE_PATH", v, sizeof v);
-        if (nw >= 1000000 && dn && dn < sizeof v && v[0] == '/') {
-            char *slash = strrchr(v, '/');
-            if (slash) *slash = 0;
-            snprintf(dump, sizeof dump, "Z:%s/pso-dump", v);
-            CreateDirectoryA(dump, NULL);
-            snprintf(dump, sizeof dump, "Z:%s/pso-dump/vkexec-%016llx.spv", v, (unsigned long long)spv_hash);
-            HANDLE f = CreateFileA(dump, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
-            if (f != INVALID_HANDLE_VALUE) {
-                DWORD put;
-                WriteFile(f, words, (DWORD)(nw * 4), &put, NULL);
-                CloseHandle(f);
+    if (!precompile_only && nw >= 200000 && !warm) {
+        vs_log("d3d12_xs: RDNA2 compute pipeline %016llx: compiling %zu SPIR-V words (%s %zu B, cold)",
+               (unsigned long long)code_id, nw, origin, len);
+    }
+    /* The driver can recompile even when a cache blob is present. */
+    const size_t spv_bytes = nw * 4;
+    const BOOL heavy = spv_bytes >= (256u << 10);
+    const BOOL giant = spv_bytes > (1u << 20);
+    if (giant_out) *giant_out = giant;
+    if (hold_title) title_hold_begin();
+    uint64_t pcache_h = 0;
+    int hit = 0;
+    const int cached = use_store && r == VK_SUCCESS && pstore_cs_begin(key, &pcache_h, &hit);
+    const VkPipelineCache cache = (VkPipelineCache)pcache_h;
+    BOOL refresh = FALSE;
+    ULONGLONG ms = 0, admission_ms = 0;
+    if (r == VK_SUCCESS) {
+        /* Prove that a heavy cache hit can load without compilation before
+         * bypassing the memory and giant limits. The driver may reject a
+         * valid cache blob or decide that it still needs to compile. */
+        BOOL loaded = FALSE;
+        if (heavy && hit && g.pipeline_cache_control) {
+            ci.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+            ULONGLONG t0 = GetTickCount64();
+            loaded = g.vkCreateComputePipelines(g.vk, cache, 1, &ci, NULL, &p->pipe) == VK_SUCCESS;
+            ms = GetTickCount64() - t0;
+            ci.flags = 0;
+            refresh = !loaded;
+        }
+        if (!loaded) {
+            /* Background compiles of any size also wait for host memory: the
+             * driver compiler holds hundreds of MiB per large module, and ten
+             * at once left ~1.3 GB of 15 GB free during boot (run dc3a). */
+            const BOOL admit = heavy || (!precompile_only && !InterlockedCompareExchange(priority, 0, 0));
+            const ULONGLONG admission_start = GetTickCount64();
+            if (admit) compile_admit(giant, priority);
+            const ULONGLONG t0 = GetTickCount64();
+            admission_ms = t0 - admission_start;
+            r = g.vkCreateComputePipelines(g.vk, cache, 1, &ci, NULL, &p->pipe);
+            ms += GetTickCount64() - t0;
+            if (cached && r != VK_SUCCESS) {
+                pstore_cs_end(key, pcache_h, hit, 0, refresh, ms);
+                const ULONGLONG retry_start = GetTickCount64();
+                r = g.vkCreateComputePipelines(g.vk, VK_NULL_HANDLE, 1, &ci, NULL, &p->pipe);
+                ms += GetTickCount64() - retry_start;
+            } else if (cached) {
+                pstore_cs_end(key, pcache_h, hit, 1, refresh, ms);
             }
+            if (admit) compile_done(giant);
+        } else {
+            pstore_cs_end(key, pcache_h, hit, 1, 0, ms);
         }
     }
-    QueryPerformanceCounter(&c0);
-    title_hold_begin(); /* the title waits for this (FidelityFX at world entry) */
-    /* Giant modules (> 1 MiB of SPIR-V) pass the same host-memory admission
-     * and giant-compile limit as giant mesh pipelines: ~12 title threads
-     * compiling 0.8-1.5 M-word modules at once (run cov3) took the game's
-     * anonymous RSS to 8.7 GiB and the host to 86 MiB available. */
-    const BOOL giant = nw * 4 > (1u << 20);
-    if (giant) {
-        compile_admit();
-        giant_compile_begin();
-    }
-    if (r == VK_SUCCESS) r = g.vkCreateComputePipelines(g.vk, g.pcache, 1, &ci, NULL, &p->pipe);
-    if (giant) {
-        giant_compile_end();
-        compile_done();
-    }
-    title_hold_end();
-    QueryPerformanceCounter(&c1);
-    QueryPerformanceFrequency(&cf);
-    {
-        double ms = 1000.0 * (c1.QuadPart - c0.QuadPart) / cf.QuadPart;
-        pcache_note_slow(ms);
-        if (ms >= 1000) {
-            static volatile LONG slow;
-            LONG k = InterlockedIncrement(&slow);
-            if (k <= 64 || vs_should_log(k))
-                vs_log("d3d12_xs: RDNA2 compute pipeline #%ld took %.1f s (%zu SPIR-V words)", (long)k, ms / 1000.0,
-                       nw);
-        }
+    if (hold_title) title_hold_end();
+    if (create_ms_out) *create_ms_out = (LONG64)ms;
+    if (!precompile_only && (ms >= 1000 || admission_ms >= 1000)) {
+        static volatile LONG slow;
+        LONG k = InterlockedIncrement(&slow);
+        if (k <= 64 || vs_should_log(k))
+            vs_log("d3d12_xs: RDNA2 compute pipeline #%ld (%016llx) took %.1f s after %.1f s admission (%zu SPIR-V words, %s)",
+                   (long)k, (unsigned long long)code_id, ms / 1000.0, admission_ms / 1000.0, nw,
+                   refresh ? "store needed compile" : hit ? "store hit" : "cold");
     }
     if (sm) g.vkDestroyShaderModule(g.vk, sm, NULL);
     vr2.free(m);
-    if (r != VK_SUCCESS) {
-        snprintf(buf, sizeof buf, "Vulkan pipeline creation failed (%d)", r);
-        HeapFree(GetProcessHeap(), 0, p);
-        return reject(buf, len, &info, 0);
+    if (precompile_only) {
+        if (p->pipe) { g.vkDestroyPipeline(g.vk, p->pipe, NULL); p->pipe = VK_NULL_HANDLE; }
+        if (p->layout && p->layout != g.layout && p->layout != g.layout_sh) {
+            g.vkDestroyPipelineLayout(g.vk, p->layout, NULL);
+            p->layout = VK_NULL_HANDLE;
+        }
+        if (tmp_dsl) g.vkDestroyDescriptorSetLayout(g.vk, tmp_dsl, NULL);
+        if (bindings) { HeapFree(GetProcessHeap(), 0, bindings); p->b = NULL; }
     }
+    if (precompile_only && r == VK_SUCCESS && !pstore_cs_exists(key)) {
+        snprintf(err_buf, 160, "no usable compute pipeline cache was persisted");
+        return 0;
+    }
+    if (r != VK_SUCCESS) {
+        snprintf(err_buf, 160, "Vulkan pipeline creation failed (%d)", r);
+        if (!precompile_only && bindings) { HeapFree(GetProcessHeap(), 0, bindings); p->b = NULL; }
+        return 0;
+    }
+    if (!precompile_only) {
+        LONG nt = InterlockedIncrement(&n_translated);
+        if (nt <= 16 || vs_should_log(nt) || nw >= 200000 || ms >= 1000)
+            vs_log("d3d12_xs: RDNA2 compute PSO #%u id %016llx translated (%s %zu B, %s, %s, %llu ms, local %ux%ux%u, "
+                   "wave%u, %u bindings, %u static samplers, %zu SPIR-V words) [placeholders %ld]",
+                   p->serial, (unsigned long long)code_id, origin, len, info.from_cache ? "spv hit" : "translated",
+                   hit ? "store hit" : "store miss", (unsigned long long)ms, info.local_size[0], info.local_size[1],
+                   info.local_size[2], info.wave_size, info.nbindings, info.nsamplers, nw, (long)n_placeholder);
+    }
+    return 1;
+}
+
+/* ---- deferred compute PSO worker pool + corpus (.cjob) ------------------ */
+#define CJOB_MAGIC 0x4a435356u /* "VSCJ" */
+typedef struct {
+    uint32_t magic, version; /* CJOB_MAGIC, 1 */
+    uint32_t is_parts;       /* 0: ACCC DXBC, 1: native 4-part */
+    uint32_t hw_len, id_len, code_len, bind_len;
+} cjob_record;
+
+typedef struct cs_follower {
+    struct cs_follower *next;
+    vpso *pso;
+    void *obj;
+} cs_follower;
+
+struct cs_job {
+    struct cs_job *next;  /* FIFO queue link while queued */
+    struct cs_job *hnext; /* active hash bucket link */
+    int queued;           /* CS_Q_BACKGROUND / CS_Q_URGENT while queued, 0 once claimed */
+    volatile LONG priority; /* promoted by a bind or first use */
+    int is_parts;
+    uint8_t *buf; /* owned copy: [code] or [hw|id|code|bind] */
+    size_t hw_len, id_len, code_len, bind_len;
+    uint64_t code_id;
+    uint64_t dkey[2];
+    ULONGLONG queued_at;
+    vpso *owner;
+    void *owner_obj;
+    cs_follower *followers;
+};
+
+#define CS_ACTIVE_BUCKETS 1024
+/* Two FIFOs under cs_q_lock. Every new job enters the background queue, served
+ * by niced workers (title_background_worker). A bind or first use of a still
+ * queued job moves it to the urgent queue, served by a few workers at the
+ * title's priority; a dispatch that finds its job still queued compiles it
+ * inline instead. */
+enum { CS_Q_BACKGROUND = 1, CS_Q_URGENT = 2 };
+typedef struct { cs_job *head, *tail; } cs_fifo;
+static CRITICAL_SECTION cs_q_lock;
+static CONDITION_VARIABLE cs_q_cv = CONDITION_VARIABLE_INIT;  /* background queue */
+static CONDITION_VARIABLE cs_uq_cv = CONDITION_VARIABLE_INIT; /* urgent queue */
+static CONDITION_VARIABLE cs_done_cv = CONDITION_VARIABLE_INIT;
+static cs_fifo cs_fifos[3]; /* [CS_Q_BACKGROUND], [CS_Q_URGENT] */
+static volatile LONG cs_urgent_moves;
+
+static void cs_fifo_push(cs_job *j, int q) {
+    cs_fifo *f = &cs_fifos[q];
+    j->next = NULL;
+    j->queued = q;
+    if (f->tail) f->tail->next = j;
+    else f->head = j;
+    f->tail = j;
+}
+static cs_job *cs_fifo_pop(int q) {
+    cs_fifo *f = &cs_fifos[q];
+    cs_job *j = f->head;
+    if (!j) return NULL;
+    f->head = j->next;
+    if (!f->head) f->tail = NULL;
+    j->next = NULL;
+    j->queued = 0;
+    return j;
+}
+/* Unlinks queued job j from its FIFO. Returns 1 if it was there. */
+static int cs_fifo_unlink(cs_job *j) {
+    if (!j->queued) return 0;
+    cs_fifo *f = &cs_fifos[j->queued];
+    for (cs_job *prev = NULL, *it = f->head; it; prev = it, it = it->next) {
+        if (it != j) continue;
+        if (prev) prev->next = j->next;
+        else f->head = j->next;
+        if (f->tail == j) f->tail = prev;
+        j->next = NULL;
+        j->queued = 0;
+        return 1;
+    }
+    return 0;
+}
+static cs_job *cs_active[CS_ACTIVE_BUCKETS];
+static volatile LONG cs_q_len;
+static volatile LONG cs_done_cnt, cs_fail_cnt, cs_giant_cnt, cs_joined_cnt, cs_last_logged;
+static volatile LONG cs_disp_waits, cs_disp_steals;
+static volatile LONG cs_hist[6]; /* <10ms, <100ms, <1s, <10s, <30s, >=30s */
+static volatile LONG64 cs_qwait_ms, cs_qwait_max, cs_tr_ms, cs_tr_max, cs_cr_ms, cs_cr_max, cs_dwait_ms, cs_dwait_max;
+
+static void cs_max64(volatile LONG64 *m, LONG64 v) {
+    for (LONG64 o = *m; v > o; o = *m)
+        if (InterlockedCompareExchange64(m, v, o) == o) break;
+}
+
+static void cs_jobs_log(const char *why) {
+    LONG d = cs_done_cnt;
+    char st[256];
+    pstore_cs_stats(st, sizeof st);
+    vs_log("d3d12_xs: compute jobs (%s) at %.0f s: %ld done, %ld failed, %ld queued, %ld giant | qwait mean %.0f max %lld ms"
+           " | translate mean %.1f max %lld ms | create mean %.1f max %lld ms, <10ms %ld <100ms %ld <1s %ld <10s %ld"
+           " <30s %ld >=30s %ld | joined %ld | urgent %ld | dispatch-waits %ld (stole %ld, total %lld ms, max %lld ms) | %s",
+           why, vs_uptime_s(), (long)d, (long)cs_fail_cnt, (long)cs_q_len, (long)cs_giant_cnt,
+           d ? (double)cs_qwait_ms / d : 0.0, (long long)cs_qwait_max, d ? (double)cs_tr_ms / d : 0.0,
+           (long long)cs_tr_max, d ? (double)cs_cr_ms / d : 0.0, (long long)cs_cr_max, (long)cs_hist[0],
+           (long)cs_hist[1], (long)cs_hist[2], (long)cs_hist[3], (long)cs_hist[4], (long)cs_hist[5],
+           (long)cs_joined_cnt, (long)cs_urgent_moves, (long)cs_disp_waits, (long)cs_disp_steals, (long long)cs_dwait_ms,
+           (long long)cs_dwait_max, st);
+}
+
+static void cs_jobs_note(LONG64 wait, LONG64 tr, LONG64 cr, BOOL giant, BOOL ok) {
+    if (!ok) InterlockedIncrement(&cs_fail_cnt);
+    if (giant) InterlockedIncrement(&cs_giant_cnt);
+    InterlockedAdd64(&cs_qwait_ms, wait);
+    cs_max64(&cs_qwait_max, wait);
+    InterlockedAdd64(&cs_tr_ms, tr);
+    cs_max64(&cs_tr_max, tr);
+    InterlockedAdd64(&cs_cr_ms, cr);
+    cs_max64(&cs_cr_max, cr);
+    InterlockedIncrement(&cs_hist[cr < 10 ? 0 : cr < 100 ? 1 : cr < 1000 ? 2 : cr < 10000 ? 3 : cr < 30000 ? 4 : 5]);
+    LONG d = InterlockedIncrement(&cs_done_cnt);
+    if (d % 128 == 0) cs_jobs_log("every 128");
+    else if (cs_q_len == 0 && d - cs_last_logged >= 16) {
+        InterlockedExchange(&cs_last_logged, d);
+        cs_jobs_log("queue empty");
+    }
+}
+
+static void cs_job_key(uint64_t key[2], int is_parts, const void *buf, size_t total, size_t hw_len, size_t id_len,
+                       size_t code_len, size_t bind_len) {
+    const uint64_t hdr[5] = {(uint64_t)is_parts, hw_len, id_len, code_len, bind_len};
+    const D3D12_SHADER_BYTECODE s = {buf, total};
+    pcache_key(key, &s, 1, hdr, sizeof hdr);
+}
+
+static void cs_job_record(const cs_job *j) {
+    if (!corpus_dir()[0]) return;
+    const size_t payload = j->is_parts ? (j->hw_len + j->id_len + j->code_len + j->bind_len) : j->code_len;
+    const size_t total = sizeof(cjob_record) + payload;
+    cjob_record *r = HeapAlloc(GetProcessHeap(), 0, total);
+    if (!r) return;
+    r->magic = CJOB_MAGIC;
+    r->version = 1;
+    r->is_parts = (uint32_t)j->is_parts;
+    r->hw_len = (uint32_t)j->hw_len;
+    r->id_len = (uint32_t)j->id_len;
+    r->code_len = (uint32_t)j->code_len;
+    r->bind_len = (uint32_t)j->bind_len;
+    memcpy(r + 1, j->buf, payload);
+    const uint64_t dkey64 = j->dkey[0] ^ (j->dkey[1] * 0x9e3779b97f4a7c15ull);
+    corpus_put_cs(dkey64, r, total);
+    HeapFree(GetProcessHeap(), 0, r);
+}
+
+static void cs_publish_result(vpso *dst, const vpso *src, int ok, const char *err) {
+    if (ok) {
+        dst->pipe = src->pipe;
+        dst->layout = src->layout;
+        dst->sampler_set = src->sampler_set;
+        dst->sampler_heap = src->sampler_heap;
+        dst->info = src->info;
+        dst->nb = src->nb;
+        dst->b = src->b;
+        memcpy(dst->table_slots, src->table_slots, sizeof dst->table_slots);
+        InterlockedExchange(&dst->state, CS_STATE_READY);
+    } else {
+        snprintf(dst->reject_reason, sizeof dst->reject_reason, "%s", err ? err : "failed");
+        InterlockedExchange(&dst->state, CS_STATE_FAILED);
+    }
+    dst->job = NULL;
+}
+
+static void cs_job_run(cs_job *j, int on_waiter) {
+    const ULONGLONG t_start = GetTickCount64();
+    const char *origin = j->is_parts ? "native cs" : "cs";
+    vr2_module *m = NULL;
+    int rc;
+    if (j->is_parts) {
+        const uint8_t *hw = j->buf;
+        const uint8_t *id = hw + j->hw_len;
+        const uint8_t *code = id + j->id_len;
+        const uint8_t *bind = code + j->code_len;
+        rc = vr2.translate_parts(hw, j->hw_len, id, j->id_len, code, j->code_len, bind, j->bind_len, g.ftz32,
+                                 g.cache_dir[0] ? g.cache_dir : NULL, &m);
+    } else {
+        rc = vr2.translate(j->buf, j->code_len, g.ftz32, g.cache_dir[0] ? g.cache_dir : NULL, &m);
+    }
+    const ULONGLONG t_translated = GetTickCount64();
+
+    vpso res = {0};
+    res.serial = j->owner->serial;
+    res.code_id = j->code_id;
+    char err[160] = "";
+    LONG64 create_ms = 0;
+    BOOL giant = FALSE;
+    int ok = 0;
+    if (rc != VR2_OK) {
+        snprintf(err, sizeof err, "%s%s: %s", j->is_parts ? "native: " : "",
+                 rc == VR2_NOT_ACCC ? "not ACCC" : rc == VR2_PARSE_ERROR ? "parse error" : "unsupported",
+                 vr2.last_error());
+        reject(err, j->code_len, NULL, rc == VR2_NOT_ACCC);
+    } else {
+        ok = compile_module(m, j->code_len, origin, j->code_id, on_waiter, &j->priority, 0, &res, err, &create_ms, &giant, NULL);
+        if (!ok) reject(err, j->code_len, &res.info, 0);
+    }
+
+    EnterCriticalSection(&cs_q_lock);
+    for (cs_job **pp = &cs_active[j->dkey[0] % CS_ACTIVE_BUCKETS]; *pp; pp = &(*pp)->hnext) {
+        if (*pp == j) { *pp = j->hnext; break; }
+    }
+    cs_follower *f = j->followers;
+    j->followers = NULL;
+    cs_publish_result(j->owner, &res, ok, err);
+    for (cs_follower *it = f; it; it = it->next) cs_publish_result(it->pso, &res, ok, err);
+    WakeAllConditionVariable(&cs_done_cv);
+    LeaveCriticalSection(&cs_q_lock);
+
+    while (f) {
+        cs_follower *n = f->next;
+        pso_release(f->obj);
+        HeapFree(GetProcessHeap(), 0, f);
+        f = n;
+    }
+    pso_release(j->owner_obj);
+    HeapFree(GetProcessHeap(), 0, j->buf);
+    cs_jobs_note((LONG64)(t_start - j->queued_at), (LONG64)(t_translated - t_start), create_ms, giant, ok);
+    HeapFree(GetProcessHeap(), 0, j);
+}
+
+static DWORD WINAPI cs_worker(void *arg) {
+    const int q = (int)(intptr_t)arg;
+    if (q == CS_Q_BACKGROUND) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        title_background_worker();
+    } else {
+        title_hold_worker();
+    }
+    CONDITION_VARIABLE *cv = q == CS_Q_URGENT ? &cs_uq_cv : &cs_q_cv;
+    for (;;) {
+        EnterCriticalSection(&cs_q_lock);
+        cs_job *j;
+        while (!(j = cs_fifo_pop(q))) SleepConditionVariableCS(cv, &cs_q_lock, INFINITE);
+        LeaveCriticalSection(&cs_q_lock);
+        InterlockedDecrement(&cs_q_len);
+        cs_job_run(j, 0);
+    }
+    return 0;
+}
+
+static INIT_ONCE cs_pool_once = INIT_ONCE_STATIC_INIT;
+static int cs_workers, cs_urgent_workers;
+static BOOL CALLBACK cs_pool_init(INIT_ONCE *o, void *p, void **c) {
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&cs_q_lock);
+    char e[8];
+    DWORD n = GetEnvironmentVariableA("VISPOT_CS_ASYNC_THREADS", e, sizeof e);
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    /* Background compiles only warm the store ahead of first use (the corpus
+     * and `vispot precompile` warm the rest), so few workers suffice; many
+     * competed with the title for host memory and CPU during boot. */
+    int threads = n && n < sizeof e ? atoi(e) : (int)si.dwNumberOfProcessors / 8;
+    if (threads < 1) threads = 1;
+    n = GetEnvironmentVariableA("VISPOT_CS_URGENT_THREADS", e, sizeof e);
+    int urgent = n && n < sizeof e ? atoi(e) : (int)si.dwNumberOfProcessors / 8;
+    if (urgent < 1) urgent = 1;
+    for (int i = 0; i < threads + urgent; i++) {
+        const int q = i < threads ? CS_Q_BACKGROUND : CS_Q_URGENT;
+        HANDLE t = CreateThread(NULL, 0, cs_worker, (void *)(intptr_t)q, 0, NULL);
+        if (t) {
+            if (q == CS_Q_BACKGROUND) cs_workers++;
+            else cs_urgent_workers++;
+            CloseHandle(t);
+        }
+    }
+    if (!cs_urgent_workers) cs_workers = 0; /* nothing would serve promoted jobs: compile synchronously */
+    vs_log("d3d12_xs: %d background + %d urgent RDNA2 compute PSO compile workers", cs_workers, cs_urgent_workers);
+    return TRUE;
+}
+
+static int cs_async_enabled(void) {
+    char e[8];
+    DWORD n = GetEnvironmentVariableA("VISPOT_CS_ASYNC", e, sizeof e);
+    if (n == 1 && e[0] == '0') return 0;
+    InitOnceExecuteOnce(&cs_pool_once, cs_pool_init, NULL, NULL);
+    return cs_workers != 0;
+}
+
+static void cs_prioritize(vpso *p) {
+    if (!p || InterlockedCompareExchange(&p->state, 0, 0) != CS_STATE_PENDING) return;
+    InitOnceExecuteOnce(&cs_pool_once, cs_pool_init, NULL, NULL);
+    BOOL moved = FALSE;
+    EnterCriticalSection(&cs_q_lock);
+    cs_job *target = p->job;
+    if (target) InterlockedExchange(&target->priority, 1);
+    if (target && target->queued == CS_Q_BACKGROUND && cs_fifo_unlink(target)) {
+        cs_fifo_push(target, CS_Q_URGENT);
+        moved = TRUE;
+    }
+    LeaveCriticalSection(&cs_q_lock);
+    if (moved) {
+        WakeConditionVariable(&cs_uq_cv);
+        LONG n = InterlockedIncrement(&cs_urgent_moves);
+        if (vs_should_log(n))
+            vs_log("d3d12_xs: bound pending compute PSO #%u moved to the urgent queue #%ld", p->serial, (long)n);
+    }
+}
+
+/* Waits until deferred compute PSO `p` finishes compiling. If its job is still
+ * queued (no worker started it yet), steals and compiles it inline so a live
+ * dispatch never waits behind unrelated queued shaders. Returns 1 if READY,
+ * 0 if FAILED. */
+static int cs_wait_ready(vpso *p) {
+    LONG st = InterlockedCompareExchange(&p->state, 0, 0);
+    if (st != CS_STATE_PENDING) return st == CS_STATE_READY;
+    InitOnceExecuteOnce(&cs_pool_once, cs_pool_init, NULL, NULL);
+    const ULONGLONG t0 = GetTickCount64();
+    title_hold_begin();
+    cs_job *stolen = NULL;
+    EnterCriticalSection(&cs_q_lock);
+    st = InterlockedCompareExchange(&p->state, 0, 0);
+    if (st == CS_STATE_PENDING) {
+        cs_job *target = p->job;
+        if (target) InterlockedExchange(&target->priority, 1);
+        if (target && cs_fifo_unlink(target)) stolen = target;
+        if (!stolen) {
+            while ((st = InterlockedCompareExchange(&p->state, 0, 0)) == CS_STATE_PENDING)
+                SleepConditionVariableCS(&cs_done_cv, &cs_q_lock, INFINITE);
+        }
+    }
+    LeaveCriticalSection(&cs_q_lock);
+    if (stolen) {
+        InterlockedDecrement(&cs_q_len);
+        InterlockedIncrement(&cs_disp_steals);
+        cs_job_run(stolen, 1);
+        st = InterlockedCompareExchange(&p->state, 0, 0);
+    }
+    title_hold_end();
+    const LONG64 ms = (LONG64)(GetTickCount64() - t0);
+    LONG w = InterlockedIncrement(&cs_disp_waits);
+    InterlockedAdd64(&cs_dwait_ms, ms);
+    cs_max64(&cs_dwait_max, ms);
+    if (ms >= 100 || vs_should_log(w))
+        vs_log("d3d12_xs: dispatch waited %lld ms for compute PSO #%u (%016llx, %s) at %.0f s [waits %ld]",
+               (long long)ms, p->serial, (unsigned long long)p->code_id, stolen ? "compiled inline" : "worker",
+               vs_uptime_s(), (long)w);
+    return st == CS_STATE_READY;
+}
+
+static void *wrap_vpso(vpso *p) {
     void *o = vs_xobj_new("d3d12_xs.dll", "ID3D12PipelineStateX(rdna2)", NULL, 0, 0x100);
     if (!o) return NULL;
     vs_xmeta *xm = vs_meta(o);
@@ -2181,50 +2587,161 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
     xm->slots[2] = (void *)pso_release;
     xm->def_ret = S_OK;
     xm->refs = 1;
-    p->serial = (uint32_t)InterlockedIncrement(&n_translated);
+    return o;
+}
+
+/* Takes ownership of `buf` on success or failure (frees `buf` if rejected/joined). */
+static void *submit_compute_pso(int is_parts, uint8_t *buf, size_t hw_len, size_t id_len, size_t code_len,
+                                size_t bind_len, uint64_t code_id) {
+    const size_t total = is_parts ? (hw_len + id_len + code_len + bind_len) : code_len;
+    const char *origin = is_parts ? "native cs" : "cs";
+    if (!cs_async_enabled()) {
+        /* Synchronous fallback (VISPOT_CS_ASYNC=0). */
+        vr2_module *m = NULL;
+        int rc = is_parts ? vr2.translate_parts(buf, hw_len, buf + hw_len, id_len, buf + hw_len + id_len, code_len,
+                                                buf + hw_len + id_len + code_len, bind_len, g.ftz32,
+                                                g.cache_dir[0] ? g.cache_dir : NULL, &m)
+                          : vr2.translate(buf, code_len, g.ftz32, g.cache_dir[0] ? g.cache_dir : NULL, &m);
+        if (rc == VR2_OK) {
+            uint64_t dkey[2];
+            cs_job_key(dkey, is_parts, buf, total, hw_len, id_len, code_len, bind_len);
+            cs_job tmp = {.is_parts = is_parts, .buf = buf, .hw_len = hw_len, .id_len = id_len,
+                          .code_len = code_len, .bind_len = bind_len, .dkey = {dkey[0], dkey[1]}};
+            cs_job_record(&tmp);
+        }
+        HeapFree(GetProcessHeap(), 0, buf);
+        if (rc != VR2_OK) {
+            char why[256];
+            snprintf(why, sizeof why, "%s%s: %s", is_parts ? "native: " : "",
+                     rc == VR2_NOT_ACCC ? "not ACCC" : rc == VR2_PARSE_ERROR ? "parse error" : "unsupported",
+                     vr2.last_error());
+            return reject(why, code_len, NULL, rc == VR2_NOT_ACCC);
+        }
+        vpso *p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *p);
+        if (!p) { vr2.free(m); return reject("out of memory", code_len, NULL, 0); }
+        p->is_native = is_parts;
+        p->serial = (uint32_t)InterlockedIncrement(&n_cs_serial);
+        p->code_id = code_id;
+        char err[160] = "";
+        volatile LONG priority = 1;
+        if (!compile_module(m, code_len, origin, code_id, 1, &priority, 0, p, err, NULL, NULL, NULL)) {
+            vr2_info info = p->info;
+            HeapFree(GetProcessHeap(), 0, p);
+            return reject(err, code_len, &info, 0);
+        }
+        p->state = CS_STATE_READY;
+        void *o = wrap_vpso(p);
+        if (!o) { HeapFree(GetProcessHeap(), 0, p->b); HeapFree(GetProcessHeap(), 0, p); return NULL; }
+        return o;
+    }
+
+    vpso *p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *p);
+    void *o = p ? wrap_vpso(p) : NULL;
+    if (!p || !o) {
+        if (p) HeapFree(GetProcessHeap(), 0, p);
+        HeapFree(GetProcessHeap(), 0, buf);
+        return reject("out of memory", code_len, NULL, 0);
+    }
+    p->state = CS_STATE_PENDING;
+    p->is_native = is_parts;
+    p->serial = (uint32_t)InterlockedIncrement(&n_cs_serial);
     p->code_id = code_id;
-    vs_log("d3d12_xs: RDNA2 compute PSO #%u id %016llx translated (%s %zu B, %s, local %ux%ux%u, wave%u, %u bindings, "
-           "%u static samplers, %zu SPIR-V words) [placeholders %ld]",
-           p->serial, (unsigned long long)code_id, origin, len, info.from_cache ? "cache hit" : "translated", info.local_size[0], info.local_size[1],
-           info.local_size[2], info.wave_size, info.nbindings, info.nsamplers, nw, (long)n_placeholder);
+
+    uint64_t dkey[2];
+    cs_job_key(dkey, is_parts, buf, total, hw_len, id_len, code_len, bind_len);
+
+    cs_job *j = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *j);
+    if (!j) {
+        HeapFree(GetProcessHeap(), 0, buf);
+        p->state = CS_STATE_FAILED;
+        snprintf(p->reject_reason, sizeof p->reject_reason, "deferred compute job allocation failed");
+        return o;
+    }
+    j->is_parts = is_parts;
+    j->buf = buf;
+    j->hw_len = hw_len;
+    j->id_len = id_len;
+    j->code_len = code_len;
+    j->bind_len = bind_len;
+    j->code_id = code_id;
+    j->dkey[0] = dkey[0];
+    j->dkey[1] = dkey[1];
+    cs_job_record(j);
+    j->queued_at = GetTickCount64();
+    j->owner = p;
+    j->owner_obj = o;
+    p->job = j;
+    pso_addref(o); /* the job's reference */
+    cs_follower *follower = HeapAlloc(GetProcessHeap(), 0, sizeof *follower);
+
+    EnterCriticalSection(&cs_q_lock);
+    if (follower) {
+        for (cs_job *active = cs_active[dkey[0] % CS_ACTIVE_BUCKETS]; active; active = active->hnext) {
+            if (active->dkey[0] != dkey[0] || active->dkey[1] != dkey[1]) continue;
+            p->job = active;
+            *follower = (cs_follower){active->followers, p, o};
+            active->followers = follower;
+            LeaveCriticalSection(&cs_q_lock);
+            HeapFree(GetProcessHeap(), 0, buf);
+            HeapFree(GetProcessHeap(), 0, j);
+            InterlockedIncrement(&cs_joined_cnt);
+            return o;
+        }
+    }
+    j->hnext = cs_active[dkey[0] % CS_ACTIVE_BUCKETS];
+    cs_active[dkey[0] % CS_ACTIVE_BUCKETS] = j;
+    cs_fifo_push(j, CS_Q_BACKGROUND);
+    LONG qn = InterlockedIncrement(&cs_q_len);
+    LeaveCriticalSection(&cs_q_lock);
+    WakeConditionVariable(&cs_q_cv);
+    if (follower) HeapFree(GetProcessHeap(), 0, follower);
+
+    static volatile LONG queued;
+    LONG k = InterlockedIncrement(&queued);
+    if (vs_should_log(k))
+        vs_log("d3d12_xs: RDNA2 compute PSO #%u (%016llx, %s %zu B) deferred to compile workers (#%ld, %ld queued)",
+               p->serial, (unsigned long long)code_id, origin, code_len, (long)k, (long)qn);
     return o;
 }
 
 void *vkx_create_compute_pso(const void *code, size_t len) {
     if (!g.ok) return NULL; /* executor unavailable: logged once at init */
     if (!code || len < 32) return reject("no shader bytecode", len, NULL, 0);
-    vr2_module *m = NULL;
-    int rc = vr2.translate(code, len, g.ftz32, g.cache_dir[0] ? g.cache_dir : NULL, &m);
-    if (rc != VR2_OK) {
+    if (!dxbc_has_accc(code, len)) {
+        /* Reject non-ACCC (e.g. XboxBvhBuilder DXIL) synchronously as before. */
+        vr2_module *m = NULL;
+        int rc = vr2.translate(code, len, g.ftz32, g.cache_dir[0] ? g.cache_dir : NULL, &m);
+        if (rc == VR2_OK) { vr2.free(m); }
         char why[256];
         snprintf(why, sizeof why, "%s: %s",
                  rc == VR2_NOT_ACCC ? "not ACCC" : rc == VR2_PARSE_ERROR ? "parse error" : "unsupported",
                  vr2.last_error());
         return reject(why, len, NULL, rc == VR2_NOT_ACCC);
     }
-    uint64_t id = code_fnv(code, len);
-    pso_dump_cs(id, "cs", code, len);
-    return make_pso(m, len, "cs", id);
+    uint8_t *copy = HeapAlloc(GetProcessHeap(), 0, len);
+    if (!copy) return reject("out of memory", len, NULL, 0);
+    memcpy(copy, code, len);
+    uint64_t id = code_fnv(copy, len);
+    pso_dump_cs(id, "cs", copy, len);
+    return submit_compute_pso(0, copy, 0, 0, len, 0, id);
 }
 
 void *vkx_create_compute_pso_parts(const void *hw, size_t hw_len, const void *id, size_t id_len, const void *code,
                                    size_t code_len, const void *bind, size_t bind_len) {
     if (!g.ok) return NULL;
-    vr2_module *m = NULL;
-    int rc = vr2.translate_parts(hw, hw_len, id, id_len, code, code_len, bind, bind_len, g.ftz32,
-                                 g.cache_dir[0] ? g.cache_dir : NULL, &m);
-    if (rc != VR2_OK) {
-        char why[256];
-        snprintf(why, sizeof why, "native: %s: %s", rc == VR2_PARSE_ERROR ? "parse error" : "unsupported",
-                 vr2.last_error());
-        return reject(why, code_len, NULL, 0);
-    }
-    uint64_t cid = code_fnv(code, code_len);
-    pso_dump_cs(cid, "hw", hw, hw_len);
-    pso_dump_cs(cid, "id", id, id_len);
-    pso_dump_cs(cid, "code", code, code_len);
-    pso_dump_cs(cid, "bind", bind, bind_len);
-    return make_pso(m, code_len, "native cs", cid);
+    size_t total = hw_len + id_len + code_len + bind_len;
+    uint8_t *copy = HeapAlloc(GetProcessHeap(), 0, total ? total : 1);
+    if (!copy) return reject("out of memory", total, NULL, 0);
+    if (hw_len) memcpy(copy, hw, hw_len);
+    if (id_len) memcpy(copy + hw_len, id, id_len);
+    if (code_len) memcpy(copy + hw_len + id_len, code, code_len);
+    if (bind_len) memcpy(copy + hw_len + id_len + code_len, bind, bind_len);
+    uint64_t cid = code_fnv(copy + hw_len + id_len, code_len);
+    pso_dump_cs(cid, "hw", copy, hw_len);
+    pso_dump_cs(cid, "id", copy + hw_len, id_len);
+    pso_dump_cs(cid, "code", copy + hw_len + id_len, code_len);
+    pso_dump_cs(cid, "bind", copy + hw_len + id_len + code_len, bind_len);
+    return submit_compute_pso(1, copy, hw_len, id_len, code_len, bind_len, cid);
 }
 
 /* Readable committed memory of n bytes at p (title CPU/GPU-shared memory). */
@@ -2250,20 +2767,152 @@ void *vkx_create_compute_pso_native(const void *desc) {
         total += (size_t)parts[2 * i + 1];
     }
     /* Private copy: the title may reuse or rewrite its memory afterwards. */
-    uint8_t *copy = HeapAlloc(GetProcessHeap(), 0, total), *part[4];
+    uint8_t *copy = HeapAlloc(GetProcessHeap(), 0, total ? total : 1);
     if (!copy) return reject("out of memory", total, NULL, 0);
     for (size_t i = 0, o = 0; i < 4; o += (size_t)parts[2 * i + 1], i++)
-        memcpy(part[i] = copy + o, (const void *)(uintptr_t)parts[2 * i], (size_t)parts[2 * i + 1]);
-    void *pso = vkx_create_compute_pso_parts(part[0], (size_t)parts[1], part[1], (size_t)parts[3], part[2],
-                                             (size_t)parts[5], part[3], (size_t)parts[7]);
-    HeapFree(GetProcessHeap(), 0, copy);
-    return pso;
+        memcpy(copy + o, (const void *)(uintptr_t)parts[2 * i], (size_t)parts[2 * i + 1]);
+    uint64_t cid = code_fnv(copy + (size_t)parts[1] + (size_t)parts[3], (size_t)parts[5]);
+    pso_dump_cs(cid, "hw", copy, (size_t)parts[1]);
+    pso_dump_cs(cid, "id", copy + (size_t)parts[1], (size_t)parts[3]);
+    pso_dump_cs(cid, "code", copy + (size_t)parts[1] + (size_t)parts[3], (size_t)parts[5]);
+    pso_dump_cs(cid, "bind", copy + (size_t)parts[1] + (size_t)parts[3] + (size_t)parts[5], (size_t)parts[7]);
+    return submit_compute_pso(1, copy, (size_t)parts[1], (size_t)parts[3], (size_t)parts[5], (size_t)parts[7], cid);
+}
+
+/* ---- offline compute precompile (`vispot precompile`, vkx_precompile) --- */
+typedef struct {
+    char (*paths)[MAX_PATH + 64];
+    LONG n_cjob;
+    volatile LONG next, done, present, compiled, failed, untranslated;
+    volatile LONG64 compile_ms;
+    ULONGLONG t0;
+} cs_precompile_ctx;
+
+static void cs_precompile_progress(cs_precompile_ctx *c, const char *what) {
+    char st[256];
+    pstore_cs_stats(st, sizeof st);
+    const LONG total = c->n_cjob;
+    vs_log("vispot precompile (compute): %s %ld/%ld in %.0f s: %ld already stored, "
+           "%ld compiled (%.0f ms mean), %ld failed, %ld untranslated | %s",
+           what, (long)c->done, (long)total,
+           (GetTickCount64() - c->t0) / 1000.0, (long)c->present, (long)c->compiled,
+           c->compiled ? (double)c->compile_ms / c->compiled : 0.0, (long)c->failed, (long)c->untranslated, st);
+}
+
+static void cs_precompile_one_cjob(cs_precompile_ctx *c, const char *path) {
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) { InterlockedIncrement(&c->failed); return; }
+    LARGE_INTEGER size;
+    BYTE *buf = NULL;
+    DWORD got = 0;
+    if (GetFileSizeEx(f, &size) && size.QuadPart >= (LONGLONG)sizeof(cjob_record) && size.QuadPart < (1 << 26))
+        buf = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)size.QuadPart);
+    BOOL ok = buf && ReadFile(f, buf, (DWORD)size.QuadPart, &got, NULL) && got == (DWORD)size.QuadPart;
+    CloseHandle(f);
+    const cjob_record *r = ok ? (const cjob_record *)buf : NULL;
+    const uint64_t pay = r ? (r->is_parts ? (uint64_t)r->hw_len + r->id_len + r->code_len + r->bind_len : r->code_len) : 0;
+    if (!ok || r->magic != CJOB_MAGIC || r->version != 1 || r->is_parts > 1 || sizeof *r + pay != (uint64_t)got) {
+        if (buf) HeapFree(GetProcessHeap(), 0, buf);
+        InterlockedIncrement(&c->failed);
+        return;
+    }
+    const BYTE *p = buf + sizeof *r;
+    vr2_module *m = NULL;
+    int rc = r->is_parts
+        ? vr2.translate_parts(p, r->hw_len, p + r->hw_len, r->id_len, p + r->hw_len + r->id_len, r->code_len,
+                              p + r->hw_len + r->id_len + r->code_len, r->bind_len, g.ftz32,
+                              g.cache_dir[0] ? g.cache_dir : NULL, &m)
+        : vr2.translate(p, r->code_len, g.ftz32, g.cache_dir[0] ? g.cache_dir : NULL, &m);
+    const uint64_t cid = r->is_parts ? code_fnv(p + r->hw_len + r->id_len, r->code_len) : code_fnv(p, r->code_len);
+    const size_t clen = r->code_len;
+    const int is_parts = (int)r->is_parts;
+    HeapFree(GetProcessHeap(), 0, buf);
+    if (rc != VR2_OK) {
+        InterlockedIncrement(&c->untranslated);
+        vs_log("vispot precompile (compute): cjob %016llx untranslated: %s", (unsigned long long)cid, vr2.last_error());
+        return;
+    }
+    vpso tmp = {0};
+    char err[160] = "";
+    LONG64 cms = 0;
+    int skipped = 0;
+    int cok = compile_module(m, clen, is_parts ? "cjob-native" : "cjob-accc", cid, 0, NULL, 1, &tmp, err, &cms, NULL, &skipped);
+    if (skipped) InterlockedIncrement(&c->present);
+    else if (cok) { InterlockedIncrement(&c->compiled); InterlockedAdd64(&c->compile_ms, cms); }
+    else {
+        InterlockedIncrement(&c->failed);
+        vs_log("vispot precompile (compute): cjob %016llx failed: %s", (unsigned long long)cid, err);
+    }
+}
+
+static DWORD WINAPI cs_precompile_worker(void *arg) {
+    cs_precompile_ctx *c = arg;
+    title_hold_worker();
+    const LONG total = c->n_cjob;
+    for (LONG i; (i = InterlockedIncrement(&c->next) - 1) < total;) {
+        cs_precompile_one_cjob(c, c->paths[i]);
+        if (InterlockedIncrement(&c->done) % 128 == 0) cs_precompile_progress(c, "progress");
+    }
+    return 0;
+}
+
+int vkx_precompile(int threads) {
+    if (!g.ok || !pstore_cs_enabled()) {
+        vs_log("vispot precompile (compute): RDNA2 executor or compute pipeline store unavailable");
+        return -1;
+    }
+    cs_precompile_ctx c = {.t0 = GetTickCount64()};
+    const char *dir = corpus_dir();
+    if (!dir[0]) return -1;
+    const DWORD enum_error = corpus_collect(".cjob", &c.paths, &c.n_cjob);
+    if (enum_error != ERROR_SUCCESS) {
+        vs_log("vispot precompile (compute): cannot enumerate corpus (Win32 error %lu)", (unsigned long)enum_error);
+        if (c.paths) HeapFree(GetProcessHeap(), 0, c.paths);
+        return -1;
+    }
+    if (threads < 1) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        threads = (int)si.dwNumberOfProcessors;
+    }
+    if (threads > c.n_cjob) threads = c.n_cjob;
+    vs_log("vispot precompile (compute): %ld cjob records, %d workers", (long)c.n_cjob, threads);
+    HANDLE *workers = threads ? HeapAlloc(GetProcessHeap(), 0, (SIZE_T)threads * sizeof *workers) : NULL;
+    int nt = 0;
+    if (workers) {
+        for (int i = 0; i < threads; i++) {
+            HANDLE worker = CreateThread(NULL, 0, cs_precompile_worker, &c, 0, NULL);
+            if (worker) workers[nt++] = worker;
+        }
+    }
+    if (!nt && threads) cs_precompile_worker(&c);
+    for (int i = 0; i < nt; i++) {
+        WaitForSingleObject(workers[i], INFINITE);
+        CloseHandle(workers[i]);
+    }
+    if (workers) HeapFree(GetProcessHeap(), 0, workers);
+    cs_precompile_progress(&c, "done");
+    if (c.paths) HeapFree(GetProcessHeap(), 0, c.paths);
+    return (int)c.failed;
 }
 
 /* ---- command lists --------------------------------------------------------- */
 void vkx_list_set_pso(void *list, void *pso) {
     lstate *s = list_state(list, pso != NULL);
     if (s) s->pso = pso;
+    if (pso && vkx_is_pso(pso)) cs_prioritize((vpso *)(uintptr_t)vs_meta(pso)->flags);
+}
+
+int vkx_list_wait_pso(void *list) {
+    lstate *s = list_state(list, 0);
+    if (!s || !vkx_is_pso(s->pso)) return 0;
+    return cs_wait_ready((vpso *)(uintptr_t)vs_meta(s->pso)->flags);
+}
+
+int vkx_list_pso_is_native(void *list) {
+    lstate *s = list_state(list, 0);
+    if (!s || !vkx_is_pso(s->pso)) return 0;
+    return ((const vpso *)(uintptr_t)vs_meta(s->pso)->flags)->is_native;
 }
 
 static void WINAPI rs_table(void *obj, UINT p, D3D12_GPU_DESCRIPTOR_HANDLE h) {
@@ -2800,7 +3449,14 @@ static void crumb_diag_pc(uint32_t crumb, uint32_t *pc);
 static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsigned z, const vkx_indirect *ind) {
     lstate *s = list_state(list, 0);
     if (!s || !vkx_is_pso(s->pso)) return skip("no translated PSO state", NULL, 0);
-    const vpso *p = (const vpso *)(uintptr_t)vs_meta(s->pso)->flags;
+    vpso *pm = (vpso *)(uintptr_t)vs_meta(s->pso)->flags;
+    if (!cs_wait_ready(pm)) {
+        if (!InterlockedExchange(&pm->fail_logged, 1))
+            vs_log("d3d12_xs: RDNA2 compute PSO #%u (%016llx) failed deferred compile: %s",
+                   pm->serial, (unsigned long long)pm->code_id, pm->reject_reason);
+        return -1;
+    }
+    const vpso *p = pm;
     uint32_t pc[PC_WORDS] = {0};
     vkx_heap *heap = NULL;
     /* abi.rs ABI 4: the bound sampler heap behind sampler tables / the bindless sampler heap. */

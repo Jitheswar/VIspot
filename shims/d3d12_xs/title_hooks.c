@@ -166,6 +166,42 @@ void title_hold_worker(void) { /* called once by each background compile worker 
     InitOnceExecuteOnce(&worker_once, worker_tls_init, NULL, NULL);
     if (worker_tls != TLS_OUT_OF_INDEXES) TlsSetValue(worker_tls, (void *)1);
 }
+/* Background compile workers (compute PSOs nobody waits for yet, deferred mesh
+ * PSOs) give the CPU to the title. Wine does not lower Linux nice values for
+ * Win32 thread priorities without RLIMIT_NICE (0 on the owner's host), so the
+ * worker sets its own nice value through vispot_unix (VISPOT_COMPILE_NICE,
+ * default 10; 0 disables). A nice-10 thread still runs at full speed on an
+ * idle core. It cannot be raised again, so only threads that never serve a
+ * waiting title thread call this. Returns the nice value applied (0: none). */
+typedef int (WINAPI *set_nice_fn)(int);
+static set_nice_fn set_nice;
+static int compile_nice;
+static BOOL CALLBACK nice_init(INIT_ONCE *o, void *p, void **c) {
+    (void)o; (void)p; (void)c;
+    char e[8];
+    DWORD n = GetEnvironmentVariableA("VISPOT_COMPILE_NICE", e, sizeof e);
+    compile_nice = n && n < sizeof e ? atoi(e) : 10;
+    if (compile_nice < 0) compile_nice = 0;
+    if (compile_nice > 19) compile_nice = 19;
+    HMODULE ux = compile_nice ? LoadLibraryA("vispot_unix.dll") : NULL;
+    BOOL (WINAPI *ready)(void) = ux ? (void *)GetProcAddress(ux, "VispotUnixReady") : NULL;
+    if (ready && ready()) set_nice = (set_nice_fn)(void *)GetProcAddress(ux, "VispotUnixSetThreadNice");
+    if (compile_nice && !set_nice)
+        vs_log("d3d12_xs: background compile workers keep the title's CPU priority (vispot_unix unavailable)");
+    return TRUE;
+}
+static INIT_ONCE nice_once = INIT_ONCE_STATIC_INIT;
+int title_background_worker(void) {
+    title_hold_worker();
+    InitOnceExecuteOnce(&nice_once, nice_init, NULL, NULL);
+    if (!set_nice) return 0;
+    int r = set_nice(compile_nice);
+    static volatile LONG logged;
+    if (r) vs_log("d3d12_xs: background compile worker nice %d failed (%d)", compile_nice, r);
+    else if (InterlockedIncrement(&logged) == 1)
+        vs_log("d3d12_xs: background compile workers run at nice %d (VISPOT_COMPILE_NICE)", compile_nice);
+    return r ? 0 : compile_nice;
+}
 static BOOL on_worker(void) {
     InitOnceExecuteOnce(&worker_once, worker_tls_init, NULL, NULL);
     return worker_tls != TLS_OUT_OF_INDEXES && TlsGetValue(worker_tls);

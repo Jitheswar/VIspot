@@ -457,9 +457,8 @@ static int format_int_class(DXGI_FORMAT f) {
  * passed as CachedPSO (dropped and recompiled if the backend rejects it);
  * slow compiles are stored for the next boot. */
 static _Thread_local int in_mesh_worker; /* background compile worker (not the title) */
-/* Non-mesh graphics pipelines use the per-pipeline store from this many bytes
- * of translated stages (VISPOT_PSTORE_MIN_KIB, default 256): smaller ones stay
- * with the driver's own disk cache, which keeps them. */
+/* Compiles from this many bytes of translated stages (VISPOT_PSTORE_MIN_KIB,
+ * default 256) are heavy: they pass host-memory admission (compile_admit). */
 static size_t pstore_min_bytes(void) {
     static LONG64 v = -1;
     if (v < 0) {
@@ -524,12 +523,58 @@ static void gfx_key(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, BOOL mesh, u
         pcache_key(key, stages, 5, &st, sizeof st);
     }
 }
+/* Non-mesh graphics pipelines use the per-pipeline store from this many bytes
+ * of stages (VISPOT_PSTORE_GFX_MIN_KIB, default 0: all of them). The title
+ * creates ~32k of them synchronously before its first frames; left to the
+ * driver's disk cache, they cold-compiled whenever that cache was cleaned up
+ * (~60 s of boot in run dc3a). */
+static size_t pstore_gfx_min_bytes(void) {
+    static LONG64 v = -1;
+    if (v < 0) {
+        char e[16];
+        DWORD n = GetEnvironmentVariableA("VISPOT_PSTORE_GFX_MIN_KIB", e, sizeof e);
+        v = (n && n < sizeof e ? _atoi64(e) : 0) << 10;
+    }
+    return (size_t)v;
+}
 static BOOL wants_store(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *g, BOOL mesh) {
-    return !pcache_enabled() && (mesh || g->VS.BytecodeLength + g->PS.BytecodeLength >= pstore_min_bytes()) &&
+    return !pcache_enabled() && (mesh || g->VS.BytecodeLength + g->PS.BytecodeLength >= pstore_gfx_min_bytes()) &&
            pstore_enabled();
 }
+static HRESULT create_cached_inner(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, BOOL mesh,
+                                   ID3D12PipelineState **out);
+/* Synchronous creations run on the title's PSO threads, which boot waits for:
+ * "graphics PSO sync creates" lines (count, total, max, with uptime) and each
+ * creation of 1 s or more. */
+static volatile LONG gs_n, gs_slow;
+static volatile LONG64 gs_ms, gs_max;
 static HRESULT create_cached(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, BOOL mesh,
                              ID3D12PipelineState **out) {
+    if (in_mesh_worker) return create_cached_inner(device, desc, mesh, out);
+    const ULONGLONG t0 = GetTickCount64();
+    HRESULT hr = create_cached_inner(device, desc, mesh, out);
+    const LONG64 ms = (LONG64)(GetTickCount64() - t0);
+    LONG n = InterlockedIncrement(&gs_n);
+    InterlockedAdd64(&gs_ms, ms);
+    for (LONG64 o = gs_max; ms > o; o = gs_max)
+        if (InterlockedCompareExchange64(&gs_max, ms, o) == o) break;
+    if (ms >= 1000) {
+        LONG k = InterlockedIncrement(&gs_slow);
+        if (k <= 32 || vs_should_log(k))
+            vs_log("d3d12_xs: graphics PSO sync create #%ld took %lld ms at %.0f s (%s, VS %zu B, PS %zu B)", (long)k,
+                   (long long)ms, vs_uptime_s(), mesh ? "mesh" : "graphics", (size_t)desc->VS.BytecodeLength,
+                   (size_t)desc->PS.BytecodeLength);
+    }
+    if (vs_should_log(n) && n >= 256) {
+        char st[256];
+        pstore_stats(st, sizeof st);
+        vs_log("d3d12_xs: graphics PSO sync creates at %.0f s: %ld, %.1f s total, %lld ms max, %ld slow | %s",
+               vs_uptime_s(), (long)n, gs_ms / 1000.0, (long long)gs_max, (long)gs_slow, st);
+    }
+    return hr;
+}
+static HRESULT create_cached_inner(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, BOOL mesh,
+                                   ID3D12PipelineState **out) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC g = *desc;
     uint64_t key[2] = {0, 0};
     void *blob = NULL;
@@ -584,7 +629,7 @@ static HRESULT create_cached(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE
               : ID3D12Device_CreateGraphicsPipelineState(device, &g, &IID_ID3D12PipelineState, (void **)out);
     g.CachedPSO = (D3D12_CACHED_PIPELINE_STATE){0};
     if (stored) {
-        pstore_end(key, &tk, hr, GetTickCount64() - t0);
+        pstore_end(key, &tk, hr, GetTickCount64() - t0, !in_mesh_worker);
         if (FAILED(hr)) /* never lose a pipeline to the store: once more without it */
             hr = mesh ? create_mesh_pipeline(device, &g, out)
                       : ID3D12Device_CreateGraphicsPipelineState(device, &g, &IID_ID3D12PipelineState, (void **)out);
@@ -734,16 +779,6 @@ static void mesh_job_queue(mesh_job *j) {
  * parallel pushed the 15 GB host into NVRM out-of-memory during story
  * loading, so at most VISPOT_MESH_GIANT_COMPILES (default 2) run at once;
  * ordinary pipelines are not limited. */
-static HANDLE giant_slots;
-static BOOL CALLBACK giant_init(INIT_ONCE *o, void *p, void **c) {
-    char e[8];
-    DWORD n = GetEnvironmentVariableA("VISPOT_MESH_GIANT_COMPILES", e, sizeof e);
-    LONG k = n && n < sizeof e ? atol(e) : 2;
-    if (k < 1) k = 1;
-    giant_slots = CreateSemaphoreA(NULL, k, k, NULL);
-    return TRUE;
-}
-static INIT_ONCE giant_once = INIT_ONCE_STATIC_INIT;
 /* Moves a still-queued job to the front of the queue: the title has bound
  * its pending pipeline, so draws wait on it. ctx is compared, never read. */
 void pso_stream_prioritize(void *ctx) {
@@ -779,55 +814,86 @@ static HRESULT translate_stages(ID3D12Device *device, D3D12_GRAPHICS_PIPELINE_ST
  * only while host available memory stays above a reserve, unless no compile
  * runs at all (so compiling never stops). Reserve: VISPOT_COMPILE_RESERVE_PCT
  * (default 20) % of host memory; 0 disables. */
-static volatile LONG compiles_running;
+static INIT_ONCE compile_once = INIT_ONCE_STATIC_INIT;
+static SRWLOCK compile_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE compile_changed = CONDITION_VARIABLE_INIT;
+static LONG compiles_running, giants_running, giant_limit, priority_waiters, urgent_running;
+static uint64_t compile_reserve;
+static _Thread_local int compile_urgent; /* this thread's admitted compile was urgent */
 static volatile LONG64 compile_waits;
-void compile_admit(void) {
-    static int pct = -1;
-    static uint64_t reserve;
-    if (pct < 0) {
-        char e[8];
-        DWORD n = GetEnvironmentVariableA("VISPOT_COMPILE_RESERVE_PCT", e, sizeof e);
-        int v = n && n < sizeof e ? atoi(e) : 20;
-        MEMORYSTATUSEX m = {.dwLength = sizeof m};
-        if (GlobalMemoryStatusEx(&m)) reserve = m.ullTotalPhys / 100 * (uint64_t)(v > 0 ? v : 0);
-        pct = v;
-    }
-    BOOL waited = FALSE;
+
+static BOOL CALLBACK compile_init(INIT_ONCE *once, void *arg, void **ctx) {
+    (void)once; (void)arg; (void)ctx;
+    char e[8];
+    DWORD n = GetEnvironmentVariableA("VISPOT_MESH_GIANT_COMPILES", e, sizeof e);
+    giant_limit = n && n < sizeof e ? atol(e) : 2;
+    if (giant_limit < 1) giant_limit = 1;
+    n = GetEnvironmentVariableA("VISPOT_COMPILE_RESERVE_PCT", e, sizeof e);
+    int pct = n && n < sizeof e ? atoi(e) : 20;
+    MEMORYSTATUSEX m = {.dwLength = sizeof m};
+    if (pct > 0 && GlobalMemoryStatusEx(&m))
+        compile_reserve = m.ullTotalPhys / 100 * (uint64_t)pct;
+    return TRUE;
+}
+
+void compile_admit(BOOL giant, volatile LONG *priority) {
+    InitOnceExecuteOnce(&compile_once, compile_init, NULL, NULL);
+    AcquireSRWLockExclusive(&compile_lock);
+    BOOL urgent = FALSE, waited = FALSE;
     for (;;) {
-        LONG c = compiles_running;
-        MEMORYSTATUSEX m = {.dwLength = sizeof m};
-        BOOL room = !pct || !reserve || c == 0 || (GlobalMemoryStatusEx(&m) && m.ullAvailPhys > reserve);
-        if (room) {
-            if (InterlockedCompareExchange(&compiles_running, c + 1, c) == c) break;
-            continue;
+        if (!urgent && priority && InterlockedCompareExchange(priority, 0, 0)) {
+            urgent = TRUE;
+            ++priority_waiters;
         }
-        if (!waited) {
+        MEMORYSTATUSEX m = {.dwLength = sizeof m};
+        const uint64_t avail = compile_reserve && GlobalMemoryStatusEx(&m) ? m.ullAvailPhys : 0;
+        /* One compile the title waits for always has room: under memory
+         * pressure the gate admitted one compile at a time, and the title's
+         * first-use compiles queued behind 60-100 s background giants until
+         * presents stopped (run cd1, black from 840 s). Further title-waited
+         * compiles may use half the reserve: in dc3cold five command-list
+         * threads each waited on a different cold pipeline, one at a time. */
+        BOOL room = !compile_reserve || !compiles_running || (urgent && !urgent_running) ||
+                    (urgent && avail > compile_reserve / 2) || avail > compile_reserve;
+        /* One giant slot beyond the limit is kept for a pipeline the title
+         * waits for, so a first use never queues behind background giants. */
+        if (room && (!giant || giants_running < giant_limit + (urgent ? 1 : 0)) && (urgent || !priority_waiters))
+            break;
+        if (!room && !waited) {
             waited = TRUE;
             LONG64 k = InterlockedIncrement64(&compile_waits);
             if (vs_should_log((LONG)k))
                 vs_log("d3d12_xs: compile #%lld waits for host memory (%.0f MiB available, reserve %.0f MiB, %ld "
-                       "compiling)", (long long)k, m.ullAvailPhys / 1048576.0, reserve / 1048576.0, (long)c);
+                       "compiling)", (long long)k, m.ullAvailPhys / 1048576.0, compile_reserve / 1048576.0,
+                       (long)compiles_running);
         }
-        Sleep(20);
+        /* Recheck memory and promotions even when no compile finishes. */
+        SleepConditionVariableSRW(&compile_changed, &compile_lock, 20, 0);
     }
+    ++compiles_running;
+    if (giant) ++giants_running;
+    if (urgent) {
+        --priority_waiters;
+        ++urgent_running;
+    }
+    compile_urgent = urgent;
+    ReleaseSRWLockExclusive(&compile_lock);
 }
-void compile_done(void) { InterlockedDecrement(&compiles_running); }
-/* Giant-compile slots shared with the RDNA2 compute executor (vkexec.c),
- * whose 0.8-1.5 M-word compute modules hold as much compiler heap as giant
- * mesh pipelines (run cov3: ~12 at once took the host to 86 MiB free). */
-void giant_compile_begin(void) {
-    InitOnceExecuteOnce(&giant_once, giant_init, NULL, NULL);
-    if (giant_slots) WaitForSingleObject(giant_slots, INFINITE);
-}
-void giant_compile_end(void) {
-    if (giant_slots) ReleaseSemaphore(giant_slots, 1, NULL);
+
+void compile_done(BOOL giant) {
+    AcquireSRWLockExclusive(&compile_lock);
+    --compiles_running;
+    if (giant) --giants_running;
+    if (compile_urgent) --urgent_running;
+    compile_urgent = 0;
+    ReleaseSRWLockExclusive(&compile_lock);
+    WakeAllConditionVariable(&compile_changed);
 }
 
 static void mesh_job_finish(mesh_job *j, ID3D12PipelineState *pso);
 static void mesh_job_run(mesh_job *j) {
     const ULONGLONG t_start = GetTickCount64();
     ID3D12PipelineState *pso = NULL;
-    InitOnceExecuteOnce(&giant_once, giant_init, NULL, NULL);
     if (j->native) {
         /* Translated stages are several times larger than the native
          * programs and thousands of jobs queue during story loading, so
@@ -861,9 +927,8 @@ static void mesh_job_run(mesh_job *j) {
         warm = pstore_exists(key);
     }
     const BOOL heavy = bytes >= pstore_min_bytes() && !warm;
-    BOOL giant = heavy && bytes > (1u << 20) && giant_slots;
-    if (heavy) compile_admit();
-    if (giant) WaitForSingleObject(giant_slots, INFINITE);
+    BOOL giant = heavy && bytes > (1u << 20);
+    if (heavy) compile_admit(giant, NULL);
     const ULONGLONG t_create = GetTickCount64();
     int slot = mesh_begin(&j->g.VS, &j->g.PS);
     HRESULT hr = create_cached(j->device, &j->g, TRUE, &pso);
@@ -873,7 +938,6 @@ static void mesh_job_run(mesh_job *j) {
         vs_log("d3d12_xs: mesh PSO slow create %lld ms at %.0f s (MS %zu B, PS %zu B, waited %llu ms in queue)",
                (long long)create_ms, vs_uptime_s(), j->size[0], j->size[1],
                (unsigned long long)(t_start - j->queued_at));
-    if (giant) ReleaseSemaphore(giant_slots, 1, NULL);
     if (SUCCEEDED(hr) && j->hybrid.root) {
         hr = ID3D12PipelineState_SetPrivateDataInterface(pso, &hybrid_root_key, (IUnknown *)j->hybrid.root);
         if (SUCCEEDED(hr)) hr = ID3D12PipelineState_SetPrivateData(pso, &hybrid_data_key, sizeof j->hybrid, &j->hybrid);
@@ -889,7 +953,7 @@ static void mesh_job_run(mesh_job *j) {
     free_vspv(j->bytecode[0], j->size[0]);
     free_vspv(j->bytecode[1], j->size[1]);
     ID3D12Device_Release(j->device);
-    if (heavy) compile_done();
+    if (heavy) compile_done(giant);
     mesh_jobs_note((LONG64)(t_start - j->queued_at), (LONG64)(t_translated - t_start), create_ms, giant, pso != NULL);
     mesh_job_finish(j, pso);
 }
@@ -1314,13 +1378,15 @@ static int precompile_one(precompile_ctx *c, const char *path) {
             InterlockedIncrement(&c->present);
             rc = 0;
         } else {
-            const BOOL heavy = sz[0] + sz[1] >= pstore_min_bytes();
-            if (heavy) compile_admit();
+            const size_t bytes = sz[0] + sz[1];
+            const BOOL heavy = bytes >= pstore_min_bytes();
+            const BOOL giant = bytes > (1u << 20);
+            if (heavy) compile_admit(giant, NULL);
             ULONGLONG t = GetTickCount64();
             ID3D12PipelineState *pso = NULL;
             hr = create_cached(c->device, &g, TRUE, &pso);
             InterlockedAdd64(&c->compile_ms, (LONG64)(GetTickCount64() - t));
-            if (heavy) compile_done();
+            if (heavy) compile_done(giant);
             if (pso) ID3D12PipelineState_Release(pso);
             InterlockedIncrement(SUCCEEDED(hr) ? &c->compiled : &c->failed);
             rc = SUCCEEDED(hr) ? 0 : -1;
@@ -1357,23 +1423,10 @@ int pso_stream_precompile(ID3D12Device *device, int threads) {
     }
     InitOnceExecuteOnce(&vspv_once, load_vspv, NULL, NULL);
     precompile_ctx c = {.device = device, .t0 = GetTickCount64()};
-    char pat[MAX_PATH + 16];
-    snprintf(pat, sizeof pat, "%s/*.mjob", dir);
-    LONG cap = 0;
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pat, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (c.n == cap) {
-                cap = cap ? cap * 2 : 4096;
-                void *np = c.paths ? HeapReAlloc(GetProcessHeap(), 0, c.paths, (SIZE_T)cap * sizeof *c.paths)
-                                   : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)cap * sizeof *c.paths);
-                if (!np) break;
-                c.paths = np;
-            }
-            snprintf(c.paths[c.n++], sizeof *c.paths, "%s/%s", dir, fd.cFileName);
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
+    const DWORD enum_error = corpus_collect(".mjob", &c.paths, &c.n);
+    if (enum_error != ERROR_SUCCESS) {
+        vs_log("vispot precompile: cannot enumerate corpus (Win32 error %lu)", (unsigned long)enum_error);
+        return -1;
     }
     if (threads < 1) {
         SYSTEM_INFO si;

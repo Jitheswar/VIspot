@@ -127,3 +127,191 @@ Disk: the store holds 8,006 files, 2.1 GB (`.cache/pipelines/store`).
 - (d) Cutting compile cost (graphics pipeline library, pipeline binaries,
   splitting giant modules) is not done. With a warm store, no compile cost
   stays on the critical path.
+
+## Deferred RDNA2 compute PSOs
+
+Coverage-3 exposed a boot-time compilation bottleneck. In int3b, the title
+presented black at 30 FPS through the 1,200 s run. It never issued a dispatch.
+The NVIDIA driver repeatedly compiled large compute modules even with the
+existing monolithic `vkexec.pcache`. The master comparison reported a legal
+screen around 120 s.
+
+The two title compute creation paths (ACCC and native slot 67) copy the
+shader input and queue the translation and Vulkan creation. Requests for
+the same active job share its result. Binding promotes a pending job.
+A dispatch waits for publication of the pipeline, layout, samplers, and
+binding metadata, or compiles its own job if it is still queued. Heavy
+Vulkan compiles share host-memory admission and the giant-pipeline limit. Existing D3D12 root state remains on the
+command list and is read at dispatch.
+
+The `ExecuteIndirect` hook also waits for a bound RDNA2 PSO, but vkexec
+still lacks execution of RDNA2 compute indirect signatures. This is an
+open functional gap. Mesh indirect signatures use the backend path.
+
+Compute uses an individual Vulkan cache per pipeline under
+`.cache/pipelines/compute-store/`. Its key includes the translated SPIR-V,
+translator ABI and emitter revision, GPU and driver identity, subgroup
+configuration, and immutable sampler state. It reuses the mesh store's
+atomic writer and Vulkan cache helpers. Compute calls Vulkan directly.
+The mesh path passes its cache to the backend in the existing `VSPC`
+CachedPSO marker. The compute path no longer loads or rewrites
+`vkexec.pcache`. Invalid headers and header-only blobs do not count as
+usable entries. Slow loads refresh the entry and a failed cached creation
+is retried without the rejected blob.
+
+Compute requests record their inputs in the ignored `*.cjob` corpus.
+`VISPOT_PRECOMPILE_ONLY=compute scripts/precompile.sh` replays these records
+on the runtime's Vulkan device. The default replays compute and mesh.
+`VISPOT_CORPUS=0` disables recording. `VISPOT_CS_ASYNC=0` selects
+synchronous creation for comparison, `VISPOT_CS_ASYNC_THREADS` controls
+the worker count, and `VISPOT_CS_PSTORE=0` disables the compute store.
+
+Emitter revision 15 reduces repeated scalar and vector register traffic
+within a native basic block, materializes EXEC-masked vector writes before
+observations, and reuses guarded buffer access helpers. It retains the
+existing range checks and discards only unused pure SPIR-V operations.
+The synthetic 17-add test requires at most four selects and four bitcasts
+across an EXEC update. Before forwarding and delayed materialization, the
+same sequence required at least 17 selects and 34 bitcasts.
+
+Two large revision-14 compute modules from int3b illustrate where the
+words go. The counts below include instruction headers. The native byte
+sizes include literals and multiword instructions.
+
+| Native code | SPIR-V words | Load, store, bitcast, select words | Label and branch words, including merge instructions |
+|---:|---:|---:|---:|
+| 102,976 B | 984,542 | 481,407 (48.9%) | 53,391 (5.4%) |
+| 83,072 B | 1,479,558 | 677,279 (45.8%) | 97,224 (6.6%) |
+
+These instructions include repeated register loads and stores, integer/float
+reinterpretations, per-lane EXEC selects, and branches for guarded memory
+access. The int3b driver log records 64 slow creates totaling 8,073.7 s
+across title threads. That sum is cumulative compile time.
+
+### cd1 diagnosis and compiler admission
+
+The 120 s capture is black. The first sampled change from black was at 219 s,
+and the 240 s capture shows the startup video. The 360 s capture shows a
+loading spinner, which is still visible in the 720 s capture. At 840 s the
+capture is black again, during the transition out of loading.
+
+Direct compute was already executing and the present count increased by 600
+per 20 seconds between the 107 and 187 s telemetry samples. The only logged
+first-use wait before the first changed capture was 1.7 s. The first
+120 presents took about 83.6 s in cd1 and 7.1 s in ac2, accounting for
+about 76.5 s of the difference in early progress. The first stall dumps
+precede the large compute queue. Symbolizing cd1's shim shows a title
+worker inside synchronous graphics pipeline creation
+(`dev_create_pso_stream_x` → `create_graphics` → `create_cached`)
+at the 20 s stall snapshot. That identifies a separate stall during
+early boot. The CPU and memory
+cost of background compilation was concurrent with startup. By 118 s there
+were 2,545 jobs queued and the shared memory gate logged below-reserve
+conditions. The timing alone cannot isolate the initial delay to compilation.
+
+Story loading did stall on compute first use. A 166.5 s wait finished at
+752 s. A 161.4 s wait and several waits on a shared PSO (up to 219.5 s)
+finished between 975 and 1033 s. The last 15.2 presents/s measurement is
+cumulative and includes these gaps. Before the long black interval it was
+22.8 presents/s at frame 11,880. The run ended at its 1,200 s launcher
+deadline (exit 124), with work still being recorded near 1,181 s and no Xid
+reported. The quality report itself failed to generate because the Python
+used by the script lacked NumPy.
+
+Queue promotion by itself could not help jobs already waiting behind the
+memory gate or giant semaphore. The shared compiler admission now grants
+the two resources together and gives promoted compute jobs priority
+without bypassing either limit. Live dispatch can still claim a queued job
+or wait for its published pipeline. Slow-create logs report admission time
+separately from Vulkan create time. If the backend enabled
+`pipelineCreationCacheControl`, vkexec can probe a heavy cache entry with
+`FAIL_ON_PIPELINE_COMPILE_REQUIRED` before admission. Successful loads
+bypass admission. A result that requires compilation takes the normal
+admission path and refreshes the blob. The corpus records jobs before enqueue
+so offline replay can warm pipelines that never reached a compiler during
+the capture. A replay reports a failure if Vulkan creates a pipeline but
+leaves no usable cache entry on disk.
+
+Matching shader IDs across the int3b and cd1 logs gives two examples of the
+revision 15 reduction. The 102,976 B shader fell from 984,542 to 530,319
+SPIR-V words (46.1% smaller). The 83,072 B shader fell from 1,479,558 to
+759,311 words (48.7% smaller). cd1 records a 97.1 s create for the first
+shader and no completed create with the second shader's ID.
+
+### defer-compute-pipeline-3: what held boot and the 840 s black
+
+**Boot before the first frames (runs dc3a, dc3b).** New `graphics PSO sync
+creates` lines time the title's synchronous graphics PSO creations. The title
+creates about 32,768 of them on five loader threads before its first real
+frames. In dc3a they took 291.6 s of thread time, so 64 s passed before the
+presents continued, at about 9 ms of compile plus vkd3d-proton work each. In
+ac2 (master, legal screen at 120 s) the same 32,768 streams went by within a
+few log lines. They were driver-cache hits. The NVIDIA disk cache
+(`.cache/driver/GLCache`, shared through the worktree symlinks) is wiped once
+it outgrows its size limit. It was 1.2 GB before dc3a and 65 MB during it.
+Giant RDNA2 compute binaries fill it, so after a cleanup the next boot
+cold-compiles every graphics PSO. cd1 lost its first ~80 s the same way.
+That was the "first 120 presents in 83.6 s".
+
+Fixes:
+- `run.sh` sets `__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1` (the cache lives in
+  `.cache/driver`; `VISPOT_DRIVER_CACHE_CLEANUP=1` restores the cleanup).
+- Every non-mesh graphics PSO now uses the per-pipeline store
+  (`VISPOT_PSTORE_GFX_MIN_KIB`, default 0; it was 256 KiB). Warm boots no
+  longer depend on the driver cache.
+- Store writes from title threads go to one writer thread
+  (`pipeline_cache.c` "Store writer", 64 MiB pending at most). In dc3b the
+  synchronous create-and-rename on the five loader threads put them in
+  file-system waits (D state, 73 % of the CPU idle). The cold store filled at
+  8,192 pipelines per 60 s.
+- The store needs the `VSPC` marker in vkd3d-proton. The shared
+  `target/vkd3d-build` (2026-11-28) predates the patch (66ff04e). Every
+  worktree that symlinks it logged `pipeline store off (backend has no
+  pipeline-cache marker support)`, cd1 included, so the mesh store was off
+  as well. Rebuild it with `scripts/build-vkd3d.sh`. This branch's runs use a
+  worktree-local build.
+
+**Host memory during boot.** In dc3a, available host memory fell from 6.3 GB
+to 1.3 GB between 92 and 154 s, while about 1,800 compute jobs were queued
+for eight background workers plus the title's own load. The game's anonymous
+RSS rose to 7.9 GB, compared with 5.2 GB in ac2 at the same point. cd1 shows
+the same step at 125 s. Background compute compiles now use ncpu/8
+workers. Each worker lowers its Linux nice value to 10
+(`VISPOT_COMPILE_NICE`, through a new `vispot_unix` call, because Wine leaves
+nice values alone without RLIMIT_NICE, which is 0 here). Every background
+compile, not only heavy ones, passes host-memory admission. A bind of a
+queued job moves it to an urgent queue. ncpu/8 workers at normal priority
+serve that queue (`VISPOT_CS_URGENT_THREADS`). A dispatch still compiles its
+own queued job inline.
+
+**Black from 840 s in cd1.** The cd1 stall dumps from 815 to 1,033 s,
+symbolized against a rebuild of 0f13f31, show the cause. Three of the title's
+command-list threads (01e8, 01ec, 01f8) wait in `cs_wait_ready`. Two (01f0,
+01f4) compile their PSO inline but wait in `compile_admit`, together with all
+eight mesh workers and the compute workers. Host memory was under the 3.1 GB
+reserve (0.8-1.2 GB available from 430 s), so the gate admitted one compile
+at a time. Giant compiles took 60-100 s each. Presents went from 12,000 to
+12,120 in about 300 s, and the title presented black while it waited:
+dispatch waits of 166 s (ending at 752 s), 161 s (975 s) and 219 s (1,033 s).
+This was a scheduling problem, not a shader output bug. Now the title always
+has a path to compile:
+- `compile_admit` always has room for one urgent compile (a compile the
+  title waits for), whatever the host memory.
+- Urgent compiles get one giant slot beyond `VISPOT_MESH_GIANT_COMPILES`.
+- Background workers are niced and fewer, so urgent compiles get the CPU.
+A warm compute store removes these compiles entirely.
+
+**Store lookups scanned a 41k-entry directory (first dc3cold attempt).** With
+the compute store and driver cache empty, the graphics store hits took 5-14
+ms each, and the 1,371 misses before 95 s took 165 ms each. All screenshots
+up to 240 s were black. `/proc/<pid>/task/*/wchan` put the title's PSO threads
+in `getdents64` and `btrfs_inode_lock`. Wine resolves a path whose last
+component does not exist by reading the whole directory for a
+case-insensitive match. That covers every store miss, `pstore_exists` probe,
+new entry and temporary file. With 41,205 flat files in `.cache/pipelines/store`,
+each such lookup cost O(directory). The store, compute store and corpus are
+now sharded into `<dir>/<xx>/` (xx is the key's top byte, so about 200 entries
+per directory). `pstore_init` moves flat entries from older builds in once, and
+`corpus_collect` walks the shards for `vispot precompile`. A one-time
+migration of 41k files through Wine is slow. `find <dir> -maxdepth 1 -type f`
+with `mv` into `${name:0:2}/` does it from Linux in seconds.

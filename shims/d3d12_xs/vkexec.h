@@ -14,6 +14,7 @@
 void vkx_init(void *real_device);
 uint32_t vkx_vspv_flags(void);
 /* Backend-device VkPipelineCache helpers (pipeline_cache.c); 0 = unavailable. */
+int vkx_pipeline_cache_header_valid(const void *data, size_t len);
 int vkx_pipeline_cache_create(const void *data, size_t len, uint64_t *cache);
 void *vkx_pipeline_cache_data(uint64_t cache, size_t *len); /* HeapFree */
 void vkx_pipeline_cache_destroy(uint64_t cache);
@@ -52,10 +53,17 @@ int vkx_is_pso(void *pso);
 uint32_t vkx_pso_serial(void *pso);
 /* Reason of this thread's last vkx_create_compute_pso* rejection. */
 const char *vkx_last_reject(void);
-/* SetPipelineState on wrapped list `list` (pso: translated PSO or NULL). */
+/* SetPipelineState on wrapped list `list` (pso: translated PSO or NULL).
+ * Prioritizes a still-queued deferred compute PSO. */
 void vkx_list_set_pso(void *list, void *pso);
-/* Dispatch with a translated PSO bound: records into the backend list.
- * Returns 1 if executed, 0 if it was skipped (reason logged, counted). */
+/* Waits until the list's bound RDNA2 compute PSO finishes deferred compilation
+ * (returns 1 if ready, 0 if failed/unbound). */
+int vkx_list_wait_pso(void *list);
+/* 1 if the list's bound RDNA2 compute PSO originated from native slot 67. */
+int vkx_list_pso_is_native(void *list);
+/* Dispatch with a translated PSO bound: waits if deferred compilation is still
+ * pending, then records into the backend list. Returns 1 if executed, 0 if
+ * skipped (missing binding/heap), -1 if deferred translation/compile failed. */
 int vkx_dispatch(void *list, void *real_list, unsigned x, unsigned y, unsigned z);
 /* ExecuteIndirect with a single-argument dispatch signature on a translated
  * RDNA2 compute PSO. `args`/`count` are backend resources; the offsets are
@@ -66,6 +74,9 @@ typedef struct {
     unsigned stride, max_commands;
 } vkx_indirect;
 int vkx_dispatch_indirect(void *list, void *real_list, const vkx_indirect *ind);
+/* Offline precompile of recorded compute corpus (.cjob) + game compute shaders
+ * into the per-pipeline compute store. Returns number of failures, or -1. */
+int vkx_precompile(int threads);
 /* Installs root-argument recorders (compute slots 31 SetComputeRootDescriptorTable,
  * 37 SetComputeRootConstantBufferView) into a wrapped list's vtable; they
  * record and forward to the backend. */

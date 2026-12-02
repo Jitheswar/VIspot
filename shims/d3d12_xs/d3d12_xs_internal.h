@@ -15,6 +15,7 @@ void *abi_original(void **vtbl, unsigned slot);
 void title_hold_begin(void);
 void title_hold_end(void);
 void title_hold_worker(void);
+int title_background_worker(void); /* title_hold_worker + VISPOT_COMPILE_NICE */
 void title_install_sleep_hook(void);
 
 /* d3d12_xs.c: backend object behind an Xbox wrapper. */

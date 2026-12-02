@@ -18,7 +18,7 @@ void pcache_store(const uint64_t key[2], ID3D12PipelineState *pso, ULONGLONG com
  * pipelines with large translated stages, compile into their own
  * VkPipelineCache, which is lent to vkd3d-proton for that one creation
  * (CachedPSO marker, third_party/vkd3d-proton patch) and kept as
- * <VKD3D_SHADER_CACHE_PATH>/store/<key>.vkpc. */
+ * <VKD3D_SHADER_CACHE_PATH>/store/<xx>/<key>.vkpc. */
 typedef struct {
     uint32_t magic, version; /* vkd3d-proton state.c vispot_cache_marker */
     uint64_t cache;
@@ -33,12 +33,53 @@ int pstore_exists(const uint64_t key[2]); /* a stored blob is on disk */
 /* Returns 1 and fills t when this creation should use the store. */
 int pstore_begin(const uint64_t key[2], pstore_ticket *t);
 /* After the creation: stores new (or stale) blobs, frees the cache, counts. */
-void pstore_end(const uint64_t key[2], pstore_ticket *t, HRESULT hr, ULONGLONG ms);
+/* async: write the entry on the store's writer thread (title threads; the
+ * file may appear later, so callers that check pstore_exists pass 0). */
+void pstore_end(const uint64_t key[2], pstore_ticket *t, HRESULT hr, ULONGLONG ms, int async);
 void pstore_stats(char *buf, size_t n);
 /* Mesh PSO corpus: one record per distinct deferred mesh request, kept as
- * <VKD3D_SHADER_CACHE_PATH>/corpus/<dkey>.mjob for `vispot precompile`. */
+ * <VKD3D_SHADER_CACHE_PATH>/corpus/<xx>/<dkey>.mjob for `vispot precompile`
+ * (xx: top byte of the key; the store and corpus directories are sharded). */
 const char *corpus_dir(void); /* "" when unavailable */
 void corpus_put(uint64_t dkey, const void *rec, size_t len);
+/* Compute PSO corpus: <VKD3D_SHADER_CACHE_PATH>/corpus/<xx>/<dkey>.cjob. */
+void corpus_put_cs(uint64_t dkey, const void *rec, size_t len);
+/* Lists every corpus record with extension ext (".mjob"/".cjob") across the
+ * shard directories into a HeapAlloc'd array (*paths, *n; NULL/0 on error).
+ * Returns ERROR_SUCCESS or the Win32 enumeration error. */
+DWORD corpus_collect(const char *ext, char (**paths)[MAX_PATH + 64], LONG *n);
+
+/* Per-pipeline compute store (vkexec.c, default on, VISPOT_CS_PSTORE=0 off):
+ * one VkPipelineCache per translated RDNA2 compute pipeline under
+ * <VKD3D_SHADER_CACHE_PATH>/compute-store/<xx>/<key>.vkpc, keyed by translator ABI,
+ * emitter revision, Vulkan driver identity (vendor/device/driver/UUID),
+ * pipeline state (subgroup, flags, static samplers) and the full SPIR-V
+ * bytecode. Reuses pipeline_cache.c atomic write and stale self-healing. */
+typedef struct {
+    uint32_t vendor_id;
+    uint32_t device_id;
+    uint32_t driver_version;
+    uint8_t cache_uuid[16];
+} pstore_driver_id;
+
+typedef struct {
+    uint32_t translator_abi;
+    uint32_t emitter_rev;
+    pstore_driver_id driver;
+    uint32_t subgroup_size;
+    uint32_t subgroup_ctl;
+    uint32_t stage_flags;
+    uint32_t sampler_heap;
+    uint32_t nsamplers;
+} pstore_cs_state;
+
+int pstore_cs_enabled(void);
+void pstore_cs_key(uint64_t key[2], const pstore_cs_state *state, const uint32_t *sampler_words,
+                   const uint32_t *spirv_words, size_t spirv_word_count);
+int pstore_cs_exists(const uint64_t key[2]);
+int pstore_cs_begin(const uint64_t key[2], uint64_t *cache, int *hit);
+void pstore_cs_end(const uint64_t key[2], uint64_t cache, int hit, int ok, int refresh, ULONGLONG ms);
+void pstore_cs_stats(char *buf, size_t n);
 /* Seconds since process creation (log timestamps). */
 double vs_uptime_s(void);
 #endif
