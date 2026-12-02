@@ -14,9 +14,9 @@
  *     title VA keeps its meaning; imported on the miss, as since 8b7de9d);
  *  3. a DEFAULT-heap committed buffer (GPU-only scratch) bound as a root CBV
  *     reads its own data, and its title VA is not title memory.
- * It also dispatches from a GPU-written record and count in an unaligned
- * title placement. Both nonzero resource-relative offsets must include the
- * alignment shift exactly once. Output is a root UAV on a DEFAULT buffer. */
+ * It also dispatches from a GPU-written record and count in two unaligned
+ * title placements. Each resource-relative offset needs its own alignment
+ * shift exactly once. Output is a root UAV on a DEFAULT buffer. */
 #define COBJMACROS
 #include <windows.h>
 #include <d3d12.h>
@@ -176,17 +176,18 @@ int main(void) {
     printf("scratch title GPU VA %#llx, output %#llx\n", (unsigned long long)scratch_va, (unsigned long long)out_va);
     REQUIRE(device_address == NULL || !committed_memory(scratch_va));
 
-    /* Put the record and count in one placed buffer, surrounded by zero
-     * commands. A missing or double placement shift lands in zeroed pages. */
+    /* Use different shifts to detect accidentally applying the argument
+     * placement's shift to the count. Verify both producer writes below. */
     uint8_t *ind_pages = valloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, 0,
                                 PAGE_READWRITE | 0x2000 /* PAGE_GRAPHICS_READWRITE */);
     REQUIRE(ind_pages && !((uintptr_t)ind_pages & 0xffff));
     const D3D12_RESOURCE_DESC ind_desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 0x1000,
                                           .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
                                           .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-    ID3D12Resource *ind;
+    ID3D12Resource *ind, *count;
     place_fn place = (place_fn)(*(void ***)dev)[133];
     CHECK(place(dev, (UINT64)(uintptr_t)(ind_pages + 0x1000), &ind_desc, 0, NULL, &IID_ID3D12Resource, (void **)&ind));
+    CHECK(place(dev, (UINT64)(uintptr_t)(ind_pages + 0x4000), &ind_desc, 0, NULL, &IID_ID3D12Resource, (void **)&count));
     const D3D12_INDIRECT_ARGUMENT_DESC argument = {.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
     const D3D12_COMMAND_SIGNATURE_DESC signature = {.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS),
                                                     .NumArgumentDescs = 1, .pArgumentDescs = &argument};
@@ -214,14 +215,16 @@ int main(void) {
         ID3D12GraphicsCommandList_Dispatch(list, 1, 1, 1);
     }
     ID3D12GraphicsCommandList_CopyBufferRegion(list, ind, 0x40, src, 16, sizeof dispatch);
-    ID3D12GraphicsCommandList_CopyBufferRegion(list, ind, 0x80, src, 32, sizeof(uint32_t));
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, count, 0x80, src, 32, sizeof(uint32_t));
     b.Transition.pResource = ind;
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
     vs_xl_barrier(list, 1, &b);
+    b.Transition.pResource = count;
+    vs_xl_barrier(list, 1, &b);
     xl_cs_cbv(list, 0, ring_va + 0x800);
     xl_cs_uav(list, 1, out_va + 48);
-    ((indirect_fn)(*(void ***)list)[61])(list, sig, 1, ind, 0x40, ind, 0x80);
+    ((indirect_fn)(*(void ***)list)[61])(list, sig, 1, ind, 0x40, count, 0x80);
 
     b.Transition.pResource = out;
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -239,7 +242,7 @@ int main(void) {
      * shared offset mistake in the copy and dispatch cannot pass the test. */
     REQUIRE(!memcmp(ind_pages + 0x1040, dispatch, sizeof dispatch));
     uint32_t actual_count;
-    memcpy(&actual_count, ind_pages + 0x1080, sizeof actual_count);
+    memcpy(&actual_count, ind_pages + 0x4080, sizeof actual_count);
     REQUIRE(actual_count == 1);
     uint32_t *got = NULL;
     const D3D12_RANGE all = {0, 64};
