@@ -175,3 +175,17 @@ existing range checks and discards only unused pure SPIR-V operations.
 The synthetic 17-add test requires at most four selects and four bitcasts
 across an EXEC update. Before forwarding and delayed materialization, the
 same sequence required at least 17 selects and 34 bitcasts.
+
+Two large revision-14 compute modules from int3b illustrate where the
+words go. The counts below include instruction headers. The native byte
+sizes include literals and multiword instructions.
+
+| Native code | SPIR-V words | Load, store, bitcast, select words | Label and branch words, including merge instructions |
+|---:|---:|---:|---:|
+| 102,976 B | 984,542 | 481,407 (48.9%) | 53,391 (5.4%) |
+| 83,072 B | 1,479,558 | 677,279 (45.8%) | 97,224 (6.6%) |
+
+These instructions include repeated register loads and stores, integer/float
+reinterpretations, per-lane EXEC selects, and branches for guarded memory
+access. The int3b driver log records 64 slow creates totaling 8,073.7 s
+across title threads. That sum is cumulative compile time.
