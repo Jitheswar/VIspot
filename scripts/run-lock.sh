@@ -24,6 +24,11 @@ vispot_lock_held_by_ancestor() {
 	return 1
 }
 
+# Waiters are served by priority, then arrival: VISPOT_RUN_PRIO 0 = short
+# tests and builds, 1 = title runs (default), 2 = long background work such
+# as precompiles. Each waiter leaves a ticket <prio>-<ns>-<pid> next to the
+# lock; only the best live ticket may take the lock. Waiters from an older
+# copy of this script still block on plain flock and can jump the queue.
 vispot_run_lock() {
 	local fd=$1 lock=$2 wait=$3
 	if vispot_lock_held_by_ancestor "$lock"; then
@@ -31,5 +36,28 @@ vispot_run_lock() {
 		return 0
 	fi
 	eval "exec $fd>\"\$lock\""
-	flock -w "$wait" "$fd" || return 75
+	local q me best t deadline
+	q="$(dirname "$(readlink -f "$lock")")/queue"
+	mkdir -p "$q"
+	me="$q/${VISPOT_RUN_PRIO:-1}-$(date +%s%N)-$$"
+	: > "$me"
+	deadline=$(( $(date +%s) + wait ))
+	while :; do
+		best=""
+		for t in "$q"/*; do
+			[ -e "$t" ] || continue
+			kill -0 "${t##*-}" 2>/dev/null || { rm -f "$t"; continue; }
+			best=$t
+			break
+		done
+		if [ "$best" = "$me" ] && flock -n "$fd"; then
+			rm -f "$me"
+			return 0
+		fi
+		if [ "$(date +%s)" -ge "$deadline" ]; then
+			rm -f "$me"
+			return 75
+		fi
+		sleep 2
+	done
 }

@@ -30,4 +30,6 @@ fi
 # Offline, nothing else competes for host memory: one more giant compile than
 # in the title (compile admission still keeps the memory reserve).
 export VISPOT_MESH_GIANT_COMPILES="${VISPOT_MESH_GIANT_COMPILES:-3}"
+# Long background work: queue behind tests and title runs.
+export VISPOT_RUN_PRIO=${VISPOT_RUN_PRIO:-2}
 exec "$root/scripts/run.sh" --headless --timeout "${2:-14400}" -- "$exe" "${1:-0}"
