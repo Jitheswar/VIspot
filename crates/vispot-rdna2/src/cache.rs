@@ -46,7 +46,14 @@ use std::path::{Path, PathBuf};
 /// 13: buffer accesses through a V# built from a 2-SGPR root CBV/SRV/UAV
 /// (`0x102`/`0x100`/`0x103`, `dwords == 2`) are bounded by `PC_ROOT_SIZES[u / 2]`
 /// (ABI 9; 99abb051a1854245 / FidelityFX / 57a131cef0ee524b).
-pub const EMITTER_REVISION: u32 = 13;
+/// 14: 64-bit constant folding (`s_bfm_b64`, bitwise/shifts), algebraic
+/// XOR-swap tracking (`s_xor_b32`/`s_xor_b64`), VGPR spill-lane joins,
+/// 64-bit sampler-window bounds, cube `image_sample_d*` 2D face gradients
+/// (`deriv_count = 2`, `cube_grad`), `g16`/`a16` separation, non-prefix
+/// `image_store` dmasks, non-2D compute image atomics + `image_atomic_cmpswap`,
+/// multi-wave partial groups, `ds_bpermute_b32`, `s_brev_b64`, `v_xnor_b32`,
+/// and `v_add_nc_u16`/`v_sub_nc_u16`/`v_mul_lo_u16`.
+pub const EMITTER_REVISION: u32 = 14;
 
 pub struct ShaderCache {
     dir: PathBuf,

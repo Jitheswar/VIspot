@@ -770,8 +770,14 @@ waves, the rest are single ops (`ds_bpermute_b32`, `v_add_f64`, `v_xnor_b32`, `v
 non-2D image atomics) and one S# from an untracked source.
 
 **Open.** The Wine e2e (`shims/d3d12_xs/tests/run.sh`) was not rerun for ABI 4 (the GPU was in use
-by a title run). The CPU interpreter reads sampler-window fetches from the table window (its
-differential tests use immediate samplers only). Graphics sampler tables use 32-byte slot offsets in
+by a title run). The CPU interpreter now models the compute descriptor-fetch ABI: sampler-window
+fetches and the `PC_TABLE_BYTES` bound, covered CPU-only by `tests/gpu_sampler_heap.rs`
+`sampler_heap_selects_samplers_on_the_cpu` and `tests/gpu_table_window.rs`
+`table_window_fetches_past_the_window_read_zero_on_the_cpu`. Sampling follows `spirv.rs`
+`compute_sampler`: only a compute S# with a `Table`/`DynamicTable` origin while the sampler window is
+in use indexes the host's sampler heap (`host_default_sampler` for an empty slot); every other
+non-immediate origin, including graphics ones, is `Unsupported` (`unresolved_sampler_is_unsupported_on_the_cpu`).
+Graphics stages keep reading the table window (the tagged hybrid base is not modelled yet). Graphics sampler tables use 32-byte slot offsets in
 the hybrid mirror while title ISA steps S# by 16 bytes; check whether graphics `0x301` tables need the
 same 16-byte window (yes: section 13).
 
@@ -1410,3 +1416,68 @@ real unbounded class is now **0**; only rejected `image_bvh_intersect_ray` shade
     submit`: 11 changed) with **0 GPU hangs and 0 Xid 109**; ended at ~368 s (frame ~6,800) on the
     pre-existing §11 CPU-side fault (`AV read 0x78 at game+0x4efca01`, `rcx=0`) under host memory
     pressure (`sys_avail_mib=638`, `NV_ERR_NO_MEMORY` in `vkd3d_import_host_memory`).
+## 18. Handoff: sampler coverage (emitter revision 9, 2026-12-01)
+
+**Branch:** `t3/sampler-coverage-2` (based on `origin/x109-title-va` `834ab6d`, with GitHub PR #1 `nevasaris/rdna2-compute-descriptors` merged preserving attribution in `0254007`; PR #1 was NOT merged on GitHub).
+
+### Verified changes & PR #1 review
+1. **PR #1 (`0254007`) review findings:**
+   - **Confirmed bug (fixed in separate commit `c0cc616`):** `interp.rs::sample_bilinear` always clamped coordinates and ignored `SamplerDesc::address`. Implemented per-axis `SQ_TEX_CLAMP` modes (`0` WRAP, `1` MIRROR, `2` CLAMP_LAST_TEXEL, `3` MIRROR_ONCE_LAST_TEXEL; border modes `4..=7` return `Unsupported`), verified by `sampler_address_modes_on_the_cpu` (including 2×1 point sample at `u=1.25` under WRAP → texel 0).
+   - **Wrap-around fix (in `9760bad`):** compute `sampler_fetch` in `spirv.rs` and `interp.rs` now computes `lo as u64 + off as u64` (64-bit, matching `PC_TABLE_BYTES`) so 32-bit overflow (`0xffff_fff0 + 0x20`) cannot wrap back inside `PC_SAMPLER_BYTES`.
+   - **Minor open discrepancy:** `interp.rs::sampler_fetch_sites` uses `sampler_tables().unwrap_or_default()`, whereas `spirv.rs` rejects shared sampler/resource tables (`Err(sgpr)`).
+2. **Dynamic/untracked compute sampler fixes (`9760bad`, `EMITTER_REVISION = 9`):**
+   - Folded 64-bit scalar bitwise/shift/bitfield-mask ops in `resources.rs` (`s_bfm_b64`, `s_and/or/andn2/orn2/nand/nor/xnor/lshl/lshr/not/brev_b64`, 64-bit `s_mov_b64` constant widening) + extra 32-bit folds, resolving ~798 immediate static samplers built with `s_bfm_b64` + `s_mov_b64`.
+   - Added sound intra-block XOR-swap tracking (`s_xor_b32`/`s_xor_b64`, cleared at every CFG edge) so LLVM's 3-op temp-free SGPR swap preserves sampler-heap pointer (`s11`) and S# provenance even across `Unknown` operands (~284 shaders).
+   - Joined VGPR spill lanes in `State::join` via `join()` instead of exact equality, and added `s_cselect_b32`/`b64` joins.
+   - Added unit tests and CPU-vs-GPU headless Vulkan tests (`gpu_sampler_heap.rs`: `bfm_b64_immediate_sampler_matches_cpu_and_gpu`, `xor_swapped_sampler_heap_matches_cpu_and_gpu`).
+3. **Sampler-heap compute default (`vkexec.c`, rebuilt, confirming default-config title run pending):**
+   - Flipped `VISPOT_CS_SAMPLER_HEAP` in `shims/d3d12_xs/vkexec.c` to enabled by default (`=0` disables, fixing the presence-only trap) based on zero CPU corruption crashes and zero sampler-heap Xids in both `q-sheap` and `q-sampler-sh1`.
+
+### Verified test & title-run results
+- `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (all unit + GPU tests including `gpu_sampler_heap` 7/7, `gpu_table_window` 3/3, `title_corpus` 6/6): **PASS**.
+- `shims/build.sh` + `tests/win/run.sh` (all 27 Windows shim tests on `9760bad`): **PASS**.
+- Full title run `q-sampler-sh1` (`VISPOT_GPU_CRUMBS=1 VISPOT_CS_SAMPLER_HEAP=1`, `.cache/logs/q-sampler-sh1.log`, 660 s, 0 NVRM OOM):
+
+| Metric (2,728 total compute PSOs) | `q-e8b` (baseline) | `q-sheap` (master + SH) | `q-sampler-sh1` (ours + SH) |
+|---|---|---|---|
+| Translated compute PSOs | 1,220 | 1,303 | **1,466 (+246)** |
+| Untranslated compute PSOs | 1,508 | 1,425 | **1,262 (-246)** |
+| `non-immediate sampler Unknown` | 1,082 | 1,082 | **8 (-1,074 / -99.3%)** |
+| `sampler-heap compute disabled` | 262 | 0 | **0 (-262)** |
+| Exposed: `non-prefix image store dmask` | 10 | 10 | **699 (+689)** |
+| Exposed: `too many binding records` | 31 | 210 | **413 (+382)** |
+| `native PSO slot 67 dispatch skipped` | >512 | ~32 | **~32** |
+| Furthest frame (crumbs) | 7,967 (44,389 crumbs) | 9,354 (133,008 crumbs) | **14,197 (146,736 crumbs)** |
+| CPU corruption crashes | 0 | 0 | **0** |
+
+- **Xid 109:** `q-sampler-sh1` hit Xid 109 at frame 14,195 on pre-existing non-sampler-heap compute `79dd6fcaf1200e1f (803, 1, 1)` (the exact same shader as `q-e8b` at frame 7,966; `71a0ed0b8583b7fa` and `b79a15dc3e31a051` queued behind it were also already translated in `q-e8b`), followed by the title hang watchdog (`game+0x23cf683`). Newly translated compute shader `45219dfb48541b86` ran and completed (`start 1 done 1`).
+- **Remaining 8 `non-immediate sampler Unknown`:** only 2 distinct shaders (6 variants of ~91 KB shader at `+0x5ad8`, 2 variants of ~128 KB 1D-image shader at `+0x9c7c`).
+
+### Next 3 steps (on resume)
+1. Finish/re-verify `tests/win/run.sh` with the `vkexec.c` default-on change and update `analysis/env-switches.md` row for `CS_SAMPLER_HEAP`.
+2. Run a confirming default-config title run (`VISPOT_GPU_CRUMBS=1 scripts/quality-run.sh sampler-def 1200 120`, without `VISPOT_CS_SAMPLER_HEAP=1`) to verify default-on sampler-heap compute end-to-end and check `journalctl -k | grep Xid`.
+3. Optionally inspect the 2 remaining `non-immediate sampler Unknown` shaders (`+0x5ad8`, `+0x9c7c`), then coordinate with `t3/binding-coverage` (413 `too many binding records`) and next blocker `non-prefix image store dmask` (699 PSOs) before final push to `t3/sampler-coverage`.
+## 19. Handoff: binding coverage (`t3/binding-coverage-2`)
+
+**State (commit `d403ea7`, EMITTER_REVISION bumped `8 -> 9`, ABI stays `7`)**:
+All in-scope code changes and Rust unit + headless GPU tests are implemented on `t3/binding-coverage-2` (diverged from `origin/x109-title-va` at `834ab6d`):
+- **Unknown user-SGPR binding kind (32 in `q-e8b.log`)**: All 32 are 2-dword Root SRV (`kind=0x100`, `s[7:8]`/`s[6:7]`, same 64-bit GPU VA ABI as Root CBV `0x102`). Mapped `0x100`/`0x103` (2 dw -> `VR2_BIND_ROOT_CBV`, 4 dw -> `VR2_BIND_ROOT_VSHARP`) in `crates/vispot-rdna2-capi/src/lib.rs` and `crates/vispot-rdna2/src/resources.rs`, with VA upper-bit bounds checks in `shims/d3d12_xs/vkexec.c`.
+- **Too many binding records (31 in `q-e8b.log`, max 109 in `shaders.rpf` CS)**: Removed fixed `MAX_BINDINGS` (32) / `MAX_HEAP_BINDINGS` (8) in `shims/d3d12_xs/vkexec.c`; dynamically sized `vpso.b[]` from device `maxPerStageUpdateAfterBindResources` / `maxPerStageResources` (and static samplers from device sampler limits) and deduplicated repeated table-root writes per `(user_sgpr, root_param)`.
+- **`image_sample_d_cl` (4 power-of-2 logged mesh/PS in `q-e8b.log`, 248 Cube PS in `shaders.rpf`)**: Fixed `deriv_count(Cube) = 2` (`ds/dh, dt/dh, ds/dv, dt/dv`, 8 address dwords for Cube `image_sample_d_cl`), added exact `cube_grad(ds, dt, face)` Jacobian, and separated `g16` (16-bit packed gradients) from `a16` in `crates/vispot-rdna2/src/spirv_img.rs`.
+- **Tail categories from `q-e8b.log`**: Implemented non-prefix `image_store` dmasks (`0x9`, `0xd`, `0x2`, `0x4`), non-2D compute image atomics + `image_atomic_cmpswap` (including binding-2 `R32_UINT` views for non-2D dims in `vkexec.c`), multi-wave partial groups (`LocalSize` padded to whole waves + `subgroupBallot(tid < group_threads)` entry `EXEC`), `ds_bpermute_b32`, `s_brev_b64`, `v_add_nc_u16`/`v_sub_nc_u16`/`v_mul_lo_u16`, and `v_xnor_b32` in `spirv.rs`, `spirv_img.rs`, `resources.rs`, and `interp.rs`.
+
+**Verified**:
+- `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings`: pass (0 warnings).
+- `cargo test --workspace -- --nocapture` (under GPU lock on RTX 3050): all passed — 61 unit tests (incl. new Root SRV/UAV, `image_sample_d_cl`, non-prefix store/3D atomics, partial-wave tests), `gpu_ops` (138 runs, 40,292 dwords vs ref, 52,992 dwords CPU vs GPU + `[9,9,1]` multi-wave partial-group barrier+LDS wave32/wave64), `gpu_sampler_heap`, `gpu_table_window`, `spirv_emit` (29/29), and `title_corpus` (CS `2619/2689` = 97.4%, MS `3094/3094` = 100.0%, PS `1344/1345` = 99.9%, 0 `spirv-val` failures).
+- Offline corpus: `title_cs_report` = `2619/2689` (97.4%; remaining 70 = 64 BVH, 1 unknown sampler, 5 `v_add_f64`); `title_report` = PS `12086/12101` (99.9%, all 248 Cube `image_sample_d_cl` fixed), `--val --every 10` = `1417 ok, 0 failed`.
+- `shims/build.sh` and `tests/win/build.sh`: both pass cleanly (zero mingw warnings).
+
+**Unverified (WIP)**:
+- `tests/win/run.sh` (cancelled mid-run on priority preemption).
+- Title quality run (`VISPOT_GPU_CRUMBS=1 scripts/quality-run.sh <name> 1200 120`), before/after runtime `not translated` comparison vs `.cache/logs/q-e8b.log`, and `journalctl -k | grep -i Xid`.
+- Rebase/merge onto latest `origin/x109-title-va` (note: `origin/x109-title-va` has advanced 29 commits ahead of `834ab6d`).
+
+**Next 3 steps**:
+1. Rebase or merge `t3/binding-coverage-2` onto current `origin/x109-title-va` (resolve any `cache.rs` `EMITTER_REVISION` / `vkexec.c` / `spirv.rs` merge deltas cleanly), re-run `cargo clippy`, `cargo test` (GPU-locked), and `shims/build.sh`.
+2. Run `tests/win/build.sh && tests/win/run.sh` to completion.
+3. Run `VISPOT_GPU_CRUMBS=1 scripts/quality-run.sh bindcov 1200 120`, compare `not translated` counts (compute + graphics/mesh) against `.cache/logs/q-e8b.log`, check `journalctl -k | grep -i Xid`, update `analysis/rdna2-translator.md`, and finalize/push.

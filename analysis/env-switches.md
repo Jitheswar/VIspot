@@ -38,7 +38,7 @@ Classes:
 ## Traps
 
 - **Presence-based switches.** For these, any value turns the switch on,
-  including `0`: `CS_SAMPLER_HEAP`, `XDSP_SUBMIT_FAIL`, `TEX_NO_RT_UPLOAD`,
+  including `0`: `XDSP_SUBMIT_FAIL`, `TEX_NO_RT_UPLOAD`,
   `DRAW_TRACE`, `PSO_STREAM_TRACE`, `RAW_TABLE_TRACE`, `CS_PROBE`,
   `TEXTURE_MAP_TRACE`, `PSTORE_TRACE`, `GFX_NO_DEPTH`, `NATIVE_PROBE`,
   `NATIVE_BLEND_DEBUG`, `NATIVE_SAFE_STATE`, `NATIVE_STATE_DUMP`,
@@ -76,7 +76,7 @@ Classes:
 | `MEMWAIT_MS` | `shims/d3d12_xs/fence.c:271` | 100 | Maximum CPU wait for a WaitOnMemory32/64 condition before the submission is released. | b | keep |
 | `IMPORT_GRANULE` | `shims/d3d12_xs/memory.c:207` | 2 MiB (0 = whole run; non-power-of-two = 2 MiB) | Alignment of title-memory host imports; larger spans pin more RAM. | b | fold into default (keep 2 MiB) |
 | `IMPORT_STRICT` | `shims/d3d12_xs/memory.c:360` | 0 | `1` refuses GPU import of memory xmem never allocated (marked "experiment", commit aeb5fc2). | b | keep until the story-loading CPU corruption is explained (`analysis/story-loading.md:874`) |
-| `CS_SAMPLER_HEAP` | `shims/d3d12_xs/vkexec.c:1877` | unset = off | Setting it at all (even `0`) enables the compute programs that use the sampler heap; by default they are skipped as placeholders. | b | keep; re-test, then make it the default (`analysis/rdna2-translator.md:935-948`). Test presence is a trap: parse the value |
+| `CS_SAMPLER_HEAP` | `shims/d3d12_xs/vkexec.c:1976` | 1 (enabled; `=0` disables) | Controls compute programs that read S# from the sampler heap; enabled by default, `VISPOT_CS_SAMPLER_HEAP=0` keeps them as placeholders for bisect/A-B. | b | keep (A/B) |
 | `XDSP_SUBMIT_FAIL` | `shims/chad/chad.c:41` | unset = accept (S_OK) | Setting it at all makes `XDspSubmitCommand` return `E_FAIL`. With the default, the title dies at the first cutscene (`analysis/story-loading.md:836`). | b | keep until XDsp is implemented, then remove |
 | `TEX_RESIDENCY` | `shims/d3d12_xs/texture_upload.c:183` | 1 | Reserved (sparse) textures backed only while reachable; `0` = committed images. | b | keep (A/B) |
 | `TEX_RESERVED_MIN_KIB` | `shims/d3d12_xs/texture_upload.c:189` | 256 | Smallest texture that gets a reserved image. | b | fold into default |

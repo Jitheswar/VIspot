@@ -30,8 +30,9 @@
 
 #define SLOT 32u
 #define MAX_ROOT 64u
-#define MAX_BINDINGS 32u /* hardware + sampler records per compute PSO */
-#define MAX_HEAP_BINDINGS 8u /* abi.rs ABI 6: VR2_BIND_RESOURCE_HEAP records on top */
+/* Safety ceiling on per-PSO binding-record allocations (corrupt header guard);
+ * the actual limit is g.max_bindings, queried from Vulkan device limits. */
+#define MAX_BINDINGS_CAP 65536u
 
 /* ---- vispot_rdna2.dll C ABI (crates/vispot-rdna2-capi) ------------------ */
 #define VR2_ABI 9u
@@ -108,7 +109,7 @@ static struct {
     PFN_vkCmdEndConditionalRenderingEXT vkCmdEndConditionalRenderingEXT;
     int ftz32, subgroup_ctl, full_subgroups;
     uint32_t vspv_flags;
-    uint32_t subgroup_size, max_images;
+    uint32_t subgroup_size, max_images, max_bindings, max_static_samplers, max_sampler_heap;
     UINT inc;
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
@@ -528,10 +529,24 @@ void vkx_init(void *real_device) {
     if (g.max_images < BINDLESS_IMAGE_CAP)
         vs_log("d3d12_xs: RDNA2 executor: device allows %u bindless images, below the translator cap %u: an out-of-range "
                "index can still reach past the arrays", g.max_images, BINDLESS_IMAGE_CAP);
+    {
+        uint32_t res_lim = p12.maxPerStageUpdateAfterBindResources ? p12.maxPerStageUpdateAfterBindResources
+                                                                   : p.properties.limits.maxPerStageResources;
+        g.max_bindings = umin(res_lim, MAX_BINDINGS_CAP);
+        uint32_t smp_lim = umin(p.properties.limits.maxPerStageDescriptorSamplers,
+                                p.properties.limits.maxDescriptorSetSamplers);
+        if (p.properties.limits.maxSamplerAllocationCount)
+            smp_lim = umin(smp_lim, p.properties.limits.maxSamplerAllocationCount);
+        g.max_static_samplers = umin(smp_lim, 4096u);
+        uint32_t uab_smp = umin(p12.maxDescriptorSetUpdateAfterBindSamplers,
+                                p12.maxPerStageDescriptorUpdateAfterBindSamplers);
+        g.max_sampler_heap = umin(uab_smp ? uab_smp : SAMPLER_HEAP_SLOTS, SAMPLER_HEAP_SLOTS);
+    }
     vs_log("d3d12_xs: RDNA2 executor: VkDevice %p (%s), subgroup %u (control %d, full %d), ftz32 %d, "
-           "update-after-bind %d, BDA %d, bindless images %u, CBV/SRV/UAV increment %u",
+           "update-after-bind %d, BDA %d, bindless images %u, max bindings %u, static samplers %u, sampler heap %u, "
+           "CBV/SRV/UAV increment %u",
            (void *)g.vk, p.properties.deviceName, g.subgroup_size, g.subgroup_ctl, g.full_subgroups, g.ftz32, uab,
-           bda, g.max_images, g.inc);
+           bda, g.max_images, g.max_bindings, g.max_static_samplers, g.max_sampler_heap, g.inc);
     if (!uab || !bda || !g.max_images) { vs_log("d3d12_xs: RDNA2 executor: required device features not enabled"); return; }
     if (!load_vr2()) { vs_log("d3d12_xs: RDNA2 executor: vispot_rdna2.dll unusable"); return; }
     cache_dir_init();
@@ -837,7 +852,12 @@ static void encode_image_view(vview *v, ID3D12Resource *res, DXGI_FORMAT vf, UIN
     if (FAILED(IOP(PFN_IopResInfo1, IOP_GET_RESOURCE_INFO1)(g.interop, res, &handle, &off, &rf)) || !handle) return;
     VkFormat f = is_depth(rf) ? rf : vk_format(vf);
     if (f == VK_FORMAT_UNDEFINED) f = rf;
-    int b = !storage ? 0 : (vtype == VK_IMAGE_VIEW_TYPE_2D && (f == VK_FORMAT_R32_UINT || f == VK_FORMAT_R32_SINT)) ? 2 : 1;
+    /* Compute storage R32_UINT/SINT views populate binding 2 (uimage, for
+     * image_atomic_* on any dimension: 1D, 2D, 3D, 2D_ARRAY). Non-2D views
+     * also keep binding 1 so non-atomic storage reads/writes keep working. */
+    int want_u32 = storage && (f == VK_FORMAT_R32_UINT || f == VK_FORMAT_R32_SINT);
+    int b = !storage ? 0 : want_u32 ? 2 : 1;
+    VkFormat orig_f = f;
     if (b == 2) f = VK_FORMAT_R32_UINT;
     static const VkComponentSwizzle sw[6] = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B,
                                              VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE};
@@ -874,6 +894,19 @@ static void encode_image_view(vview *v, ID3D12Resource *res, DXGI_FORMAT vf, UIN
                                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &layout);
     v->view[b] = view;
     v->layout[b] = layout;
+    if (want_u32 && vtype != VK_IMAGE_VIEW_TYPE_2D) {
+        if (orig_f == VK_FORMAT_R32_UINT) {
+            v->view[1] = view;
+            v->layout[1] = layout;
+        } else {
+            ci.format = orig_f;
+            VkImageView view1 = VK_NULL_HANDLE;
+            if (g.vkCreateImageView(g.vk, &ci, NULL, &view1) == VK_SUCCESS) {
+                v->view[1] = view1;
+                v->layout[1] = layout;
+            }
+        }
+    }
 }
 
 /* Default (NULL-desc) view over the whole resource, any dimension. */
@@ -1835,8 +1868,8 @@ typedef struct {
     vr2_info info;
     uint32_t nb, serial;
     uint64_t code_id; /* FNV-1a 64 of the native ISA bytes (run-stable) */
-    vr2_binding b[MAX_BINDINGS + MAX_HEAP_BINDINGS];
     uint16_t table_slots[MAX_ROOT]; /* raw-table copy slots per root parameter (pso_stream.h) */
+    vr2_binding b[]; /* flexible array: info.nbindings records (bounded by g.max_bindings) */
 } vpso;
 
 static const char pso_tag[] = "rdna2-pso";
@@ -1927,31 +1960,42 @@ static VkSampler static_sampler(const uint32_t w[4]) {
  * samplers, and the pipeline layout {g.dsl, that set} (+ the sampler heap
  * set 2 when the module reads one). */
 static const char *make_sampler_set(vr2_module *m, uint32_t count, vpso *p) {
-    VkSampler smp[64];
-    if (count > sizeof smp / sizeof *smp) return "more than 64 static samplers";
+    if (count > g.max_static_samplers) return "static samplers exceed device limit";
+    VkSampler *smp = HeapAlloc(GetProcessHeap(), 0, (size_t)count * sizeof *smp);
+    if (!smp) return "out of memory";
+    const char *err = NULL;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t w[4];
-        if (!vr2.sampler(m, i, w) || !(smp[i] = static_sampler(w))) return "static sampler creation failed";
+        if (!vr2.sampler(m, i, w) || !(smp[i] = static_sampler(w))) { err = "static sampler creation failed"; break; }
     }
-    VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_SAMPLER, count, VK_SHADER_STAGE_COMPUTE_BIT, smp};
-    VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                           .bindingCount = 1, .pBindings = &b};
-    VkDescriptorSetLayout sets[3] = {g.dsl, VK_NULL_HANDLE, g.sdsl};
-    if (g.vkCreateDescriptorSetLayout(g.vk, &dci, NULL, &sets[1]) != VK_SUCCESS) return "sampler set layout";
-    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, PC_BYTES /* abi.rs PC_SIZE */};
-    VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                                      .setLayoutCount = p->sampler_heap ? 3 : 2,
-                                      .pSetLayouts = sets, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
-    if (g.vkCreatePipelineLayout(g.vk, &pli, NULL, &p->layout) != VK_SUCCESS) return "sampler pipeline layout";
-    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_SAMPLER, count};
-    VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1,
-                                     .poolSizeCount = 1, .pPoolSizes = &ps};
-    VkDescriptorPool pool;
-    if (g.vkCreateDescriptorPool(g.vk, &pi, NULL, &pool) != VK_SUCCESS) return "sampler descriptor pool";
-    VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool,
-                                      .descriptorSetCount = 1, .pSetLayouts = &sets[1]};
-    if (g.vkAllocateDescriptorSets(g.vk, &ai, &p->sampler_set) != VK_SUCCESS) return "sampler descriptor set";
-    return NULL;
+    if (!err) {
+        VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_SAMPLER, count, VK_SHADER_STAGE_COMPUTE_BIT, smp};
+        VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                               .bindingCount = 1, .pBindings = &b};
+        VkDescriptorSetLayout sets[3] = {g.dsl, VK_NULL_HANDLE, g.sdsl};
+        if (g.vkCreateDescriptorSetLayout(g.vk, &dci, NULL, &sets[1]) != VK_SUCCESS) err = "sampler set layout";
+        else {
+            VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, PC_BYTES /* abi.rs PC_SIZE */};
+            VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                              .setLayoutCount = p->sampler_heap ? 3 : 2,
+                                              .pSetLayouts = sets, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
+            if (g.vkCreatePipelineLayout(g.vk, &pli, NULL, &p->layout) != VK_SUCCESS) err = "sampler pipeline layout";
+            else {
+                VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_SAMPLER, count};
+                VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1,
+                                                 .poolSizeCount = 1, .pPoolSizes = &ps};
+                VkDescriptorPool pool;
+                if (g.vkCreateDescriptorPool(g.vk, &pi, NULL, &pool) != VK_SUCCESS) err = "sampler descriptor pool";
+                else {
+                    VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                                      .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &sets[1]};
+                    if (g.vkAllocateDescriptorSets(g.vk, &ai, &p->sampler_set) != VK_SUCCESS) err = "sampler descriptor set";
+                }
+            }
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, smp);
+    return err;
 }
 
 static uint64_t code_fnv(const void *code, size_t len) {
@@ -1991,24 +2035,22 @@ static void pso_dump_cs(uint64_t id, const char *part, const void *data, size_t 
 static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t code_id) {
     vr2_info info;
     vr2.info(m, &info);
-    vpso *p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *p);
     const char *why = NULL;
     char buf[128];
-    if (!p) why = "out of memory";
-    else if (info.nbindings > MAX_BINDINGS + MAX_HEAP_BINDINGS) why = "too many binding records";
+    if (info.nbindings > g.max_bindings) why = "binding records exceed device limit";
     else if (info.user_sgprs > 16) why = "more than 16 user SGPRs";
     else if (info.subgroup_size != g.subgroup_size && !g.subgroup_ctl) {
         snprintf(buf, sizeof buf, "needs subgroup size %u (device %u, no size control)", info.subgroup_size, g.subgroup_size);
         why = buf;
     }
-    uint32_t nheap_records = 0;
+    vpso *p = !why ? HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *p + (size_t)info.nbindings * sizeof p->b[0]) : NULL;
+    if (!why && !p) why = "out of memory";
     for (uint32_t i = 0; !why && i < info.nbindings; i++) {
         vr2.binding(m, i, &p->b[i]);
         uint32_t k = p->b[i].kind;
         if (k == VR2_BIND_STATIC_SAMPLER) continue;
         if (k == VR2_BIND_RESOURCE_HEAP) { /* abi.rs ABI 6: unrecorded bindless resource heap SGPR */
             if (p->b[i].user_sgpr >= 16) why = "user SGPR out of range";
-            nheap_records++;
             continue;
         }
         if (k == VR2_BIND_SAMPLER_HEAP || k == VR2_BIND_SAMPLER_TABLE) {
@@ -2017,18 +2059,18 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
             else if (k == VR2_BIND_SAMPLER_TABLE && p->b[i].root_param >= MAX_ROOT)
                 why = "root parameter index out of range";
             else if (!g.layout_sh) why = "no sampler heap layout";
-            /* Bisect 2026-11-30 (runs bis2/bis3): with the ~131 compute
-             * programs that read S# through the sampler heap enabled, the
-             * title's CPU data was corrupted during story loading (crashes at
-             * varying title sites); with them as placeholders it was not.
-             * They stay placeholders (as before ABI 4) until the cause is
-             * found; VISPOT_CS_SAMPLER_HEAP=1 enables them. Offline analysis
-             * (analysis/rdna2-translator.md section 14): they write only
-             * through recorded s4/s5 table descriptors, bounded by those
-             * V#s; ABI 6 fixed two read-side defects (heap SGPR under a root
-             * V# span, unbounded table window) but no stray-write path. */
-            else if (!GetEnvironmentVariableA("VISPOT_CS_SAMPLER_HEAP", NULL, 0))
-                why = "sampler-heap compute disabled (VISPOT_CS_SAMPLER_HEAP=1 enables)";
+            /* Sampler-heap compute is enabled by default; VISPOT_CS_SAMPLER_HEAP=0
+             * disables it for bisect/A-B. The earlier bis2/bis3 CPU corruption
+             * predated xmem keeping mapped pages (2c53a55), stale-placement
+             * remapping, ABI 6 bounded table windows, and ABI 7 typed buffers;
+             * post-fix title runs (q-sheap, q-sampler-sh1) passed story loading
+             * with zero CPU corruption crashes and zero sampler-heap Xids. */
+            else {
+                char off[4];
+                DWORD n = GetEnvironmentVariableA("VISPOT_CS_SAMPLER_HEAP", off, sizeof off);
+                if (n == 1 && off[0] == '0')
+                    why = "sampler-heap compute disabled (VISPOT_CS_SAMPLER_HEAP=0)";
+            }
             continue;
         }
         if (k != VR2_BIND_SRV_TABLE && k != VR2_BIND_UAV_TABLE && k != VR2_BIND_CBV_TABLE && k != VR2_BIND_ROOT_CBV &&
@@ -2044,15 +2086,11 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
             if (slots > p->table_slots[p->b[i].root_param]) p->table_slots[p->b[i].root_param] = slots;
         }
     }
-    /* The pre-ABI-6 limit applies to the hardware and sampler records, so
-     * the heap records never turn a translated program into a placeholder. */
-    if (!why && (info.nbindings - nheap_records > MAX_BINDINGS || nheap_records > MAX_HEAP_BINDINGS))
-        why = "too many binding records";
     if (!why) {
         p->layout = p->sampler_heap ? g.layout_sh : g.layout;
         if (info.nsamplers) why = make_sampler_set(m, info.nsamplers, p);
     }
-    if (why) { vr2.free(m); HeapFree(GetProcessHeap(), 0, p); return reject(why, len, &info, 0); }
+    if (why) { vr2.free(m); if (p) HeapFree(GetProcessHeap(), 0, p); return reject(why, len, &info, 0); }
     p->nb = info.nbindings;
     p->info = info;
     size_t nw = 0;
@@ -2679,10 +2717,10 @@ static void cs_probe(const vpso *p, lstate *s, vkx_heap *heap, const uint64_t *r
     int pi;
     if (!probe_listed(p->code_id, &pi)) return;
     static volatile LONG count[16];
-    static uint64_t last[16][40];
+    static uint64_t last[16][256];
     static volatile LONG lines;
     LONG k = InterlockedIncrement(&count[pi]);
-    for (uint32_t i = 0; i < p->nb && i < 40; i++) {
+    for (uint32_t i = 0; i < p->nb && i < 256; i++) {
         const vr2_binding *b = &p->b[i];
         if (b->root_param >= MAX_ROOT || b->kind == VR2_BIND_STATIC_SAMPLER || b->kind == VR2_BIND_SAMPLER_TABLE ||
             b->kind == VR2_BIND_SAMPLER_HEAP || b->kind == VR2_BIND_RESOURCE_HEAP)
@@ -2799,6 +2837,8 @@ static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsig
              InterlockedIncrement(&traced[p->serial]) <= 2;
     if (tr) vs_log("d3d12_xs: RDNA2 dispatch PSO #%u (%ux%ux%u) tables:", p->serial, x, y, z);
     trace_tables = tr;
+    int8_t table_root[16];
+    memset(table_root, -1, sizeof table_root);
     for (uint32_t i = 0; i < p->nb; i++) {
         const vr2_binding *b = &p->b[i];
         if (b->kind == VR2_BIND_STATIC_SAMPLER) continue; /* immutable, set 1 */
@@ -2824,9 +2864,9 @@ static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsig
         }
         if (b->kind == VR2_BIND_ROOT_VSHARP) {
             /* Root descriptor whose raw V# the shader reads from 4 user SGPRs
-             * (abi.rs raw_vsharp; the size is not known: no bound). */
+             * (abi.rs raw_vsharp; the size is bounded by mem_backing_bytes). */
             uint64_t va = s->cbv[b->root_param];
-            if (!va) return skip("root descriptor not set", p, b->root_param);
+            if (!va || (va >> 48)) return skip("root descriptor not set", p, b->root_param);
             pc[b->user_sgpr] = (uint32_t)va;
             pc[b->user_sgpr + 1] = (uint32_t)(va >> 32) & 0xffff;
             { /* bounded by the backend memory behind it (see raw_vsharp) */
@@ -2837,8 +2877,9 @@ static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsig
             continue;
         }
         if (b->kind == VR2_BIND_ROOT_CBV) {
+            /* 2-dword root GPU VA: root CBV (0x102), root SRV (0x100) or root UAV (0x103). */
             uint64_t va = s->cbv[b->root_param];
-            if (!va) return skip("root CBV not set", p, b->root_param);
+            if (!va || (va >> 48) || s->cs_constants[b->root_param]) return skip("root VA not set", p, b->root_param);
             pc[b->user_sgpr] = (uint32_t)va;
             pc[b->user_sgpr + 1] = (uint32_t)(va >> 32);
             /* abi.rs ABI 9: backing byte size of 2-dword root CBV/SRV/UAV in
@@ -2847,6 +2888,7 @@ static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsig
             if (b->user_sgpr < 16)
                 pc[24 + b->user_sgpr / 2] = avail && avail < 0xffffffffu ? (uint32_t)avail : 0;
         } else {
+            if (table_root[b->user_sgpr] == (int8_t)b->root_param) continue;
             uint64_t t = s->table[b->root_param];
             vkx_heap *h = t ? heap_for(t) : NULL;
             if (!t) return skip("descriptor table not set", p, b->root_param);
@@ -2858,12 +2900,14 @@ static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsig
                 }
                 if (!raw_off[b->root_param]) return skip("raw descriptor table unreadable", p, b->root_param);
                 pc[b->user_sgpr] = (uint32_t)(raw_off[b->root_param] - 1);
+                table_root[b->user_sgpr] = (int8_t)b->root_param;
                 continue;
             }
             if (!h) return skip("descriptor table outside shader-visible CBV/SRV/UAV heaps", p, b->root_param);
             if (heap && h != heap) return skip("descriptor tables in different heaps", p, b->root_param);
             heap = h;
             pc[b->user_sgpr] = (uint32_t)((t - h->gpu_start) / g.inc * SLOT);
+            table_root[b->user_sgpr] = (int8_t)b->root_param;
         }
     }
     trace_tables = 0;

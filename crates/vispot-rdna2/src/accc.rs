@@ -272,11 +272,11 @@ impl HwBinding {
         }
     }
 
-    /// A 4-SGPR root descriptor / root constants binding (kind `0x2` or
-    /// `0x100`): the host loads a root VA as a raw V# (or the root constants)
-    /// into its four user SGPRs (`VR2_BIND_ROOT_VSHARP`).
+    /// A 4-SGPR root descriptor / root constants binding (kind `0x2`, `0x100`,
+    /// or `0x103`): the host loads a root VA as a raw V# (or the root
+    /// constants) into its four user SGPRs (`VR2_BIND_ROOT_VSHARP`).
     pub fn is_root_vsharp(&self) -> bool {
-        matches!(self.kind, 0x2 | 0x100) && self.dwords == 4
+        matches!(self.kind, 0x2 | 0x100 | 0x103) && self.dwords == 4
     }
 
     /// A 2-SGPR root VA binding (kind `0x102` root CBV, or `0x100`/`0x103`
