@@ -1390,7 +1390,7 @@ impl<'a> E<'a> {
         let boolt = self.t.bool_;
         let fty = self.b.type_function(void, [u64t, u32t, u32t]);
         self.b
-            .begin_function(void, Some(fn_id), FunctionControl::NONE, fty)
+            .begin_function(void, Some(fn_id), FunctionControl::DONT_INLINE, fty)
             .map_err(berr)?;
         let addr = self.b.function_parameter(u64t).map_err(berr)?;
         let inst_off = self.b.function_parameter(u32t).map_err(berr)?;
