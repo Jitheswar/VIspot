@@ -1723,3 +1723,30 @@ backend in these measurements lacked the graphics cache-store marker.
 
 `cargo test --offline` passed 98 tests (15 ignored). The full Windows
 suite passed 30/30, including the explicit import-growth teardown.
+
+### Host-memory-6 fault provenance
+
+REA confirmed that the instruction at `game+0x75970e` reads slot 1
+of a vtable. Its caller uses the worker's TLS flags to select an index
+in a title-managed object table. The slot returned the object at
+`0x211d18f0`. Its first qword was `0x1ff00ff01ff0004`. The resulting
+noncanonical read address explains Wine's `0xffffffffffffffff` exception
+address. The title initializes this manager and uses it during worker
+setup and teardown.
+
+The older `game+0x4efca01` fault reached the same kind of virtual call
+through a different table and had a zero vtable pointer. Both objects
+occupied the private Onion allocation. Each historical log shows a
+GPU-writable implicit D3D12 buffer whose range covered the faulting object.
+
+| Run | Object VA | Implicit buffer base and size | VA that triggered lookup |
+|---|---:|---:|---:|
+| hm5-ledger | `0x211d18f0` | `0x20e00000` + 4 MiB | `0x211e4000` |
+| ac2 | `0x21b10760` | `0x21a00000` + 2 MiB | `0x21b1de80` |
+
+GDKX documents the recorded `0x22004` allocation protection as CPU
+read/write and coherent GPU read/write. The implicit resource therefore
+gives the GPU a path to both object addresses. The historical logs do
+not attribute a write to either object or establish that the table entries
+pointed to the intended objects at the time of the faults. A shared fault
+cause remains unconfirmed.
