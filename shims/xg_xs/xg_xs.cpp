@@ -684,6 +684,9 @@ bool official_available() {
 
 // Wrapper around an official computer: the title sees the official methods;
 // CopyIntoSubresource also reports the write to d3d12_xs.
+// Immutable once constructed: interned by exact D3D12_RESOURCE_DESC so tens of
+// thousands of placed textures sharing the same shape reuse one object instead
+// of holding ~420-930 MiB of duplicate XGTextureAddressComputer instances.
 struct OfficialComputer : VispotXGComputer {
     XGOfficial *xg;
     UINT data_plane[XG_MAX_PLANES], data_planes;
@@ -696,13 +699,65 @@ struct OfficialComputer : VispotXGComputer {
     CleanComputer *shadow;
     D3D12_RESOURCE_DESC desc;
     XgResourceLayout layout;
+    OfficialComputer *cache_next;
+    UINT cache_bucket;
+    bool in_cache;
 };
+
+constexpr UINT OFFICIAL_CACHE_BUCKETS = 4096;
+SRWLOCK official_cache_lock = SRWLOCK_INIT;
+OfficialComputer *official_buckets[OFFICIAL_CACHE_BUCKETS];
+volatile LONG official_cache_hits, official_cache_misses, official_cache_live;
+
+bool desc_equal(const D3D12_RESOURCE_DESC &a, const D3D12_RESOURCE_DESC &b) {
+    return a.Dimension == b.Dimension && a.Alignment == b.Alignment && a.Width == b.Width && a.Height == b.Height &&
+           a.DepthOrArraySize == b.DepthOrArraySize && a.MipLevels == b.MipLevels && a.Format == b.Format &&
+           a.SampleDesc.Count == b.SampleDesc.Count && a.SampleDesc.Quality == b.SampleDesc.Quality &&
+           a.Layout == b.Layout && a.Flags == b.Flags;
+}
+
+UINT desc_bucket(const D3D12_RESOURCE_DESC &d) {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    mix(d.Dimension);
+    mix(d.Alignment);
+    mix(d.Width);
+    mix(d.Height);
+    mix(d.DepthOrArraySize);
+    mix(d.MipLevels);
+    mix(d.Format);
+    mix(d.SampleDesc.Count);
+    mix(d.SampleDesc.Quality);
+    mix(d.Layout);
+    mix(d.Flags);
+    return static_cast<UINT>((h ^ (h >> 32)) & (OFFICIAL_CACHE_BUCKETS - 1));
+}
+
+bool try_add_ref(OfficialComputer *c) {
+    LONG r = c->refs;
+    while (r > 0) {
+        const LONG prev = InterlockedCompareExchange(&c->refs, r + 1, r);
+        if (prev == r) return true;
+        r = prev;
+    }
+    return false;
+}
 
 ULONG o_add_ref(OfficialComputer *c) { return InterlockedIncrement(&c->refs); }
 
 ULONG o_release(OfficialComputer *c) {
     const LONG refs = InterlockedDecrement(&c->refs);
     if (!refs) {
+        if (c->in_cache) {
+            AcquireSRWLockExclusive(&official_cache_lock);
+            OfficialComputer **pp = &official_buckets[c->cache_bucket];
+            while (*pp && *pp != c) pp = &(*pp)->cache_next;
+            if (*pp == c) {
+                *pp = c->cache_next;
+                InterlockedDecrement(&official_cache_live);
+            }
+            ReleaseSRWLockExclusive(&official_cache_lock);
+        }
         c->xg->Release();
         if (c->shadow) release(c->shadow);
         HeapFree(GetProcessHeap(), 0, c);
@@ -783,6 +838,24 @@ CleanComputer *as_clean(const VispotXGComputer *c) {
 
 HRESULT official_computer(const D3D12_RESOURCE_DESC &desc, OfficialComputer **out) {
     *out = nullptr;
+    static int intern = -1;
+    if (intern < 0) intern = env_uint("VISPOT_XG_INTERN", 1) != 0;
+    const UINT bucket = intern ? desc_bucket(desc) : 0;
+    if (intern) {
+        AcquireSRWLockShared(&official_cache_lock);
+        for (OfficialComputer *e = official_buckets[bucket]; e; e = e->cache_next) {
+            if (desc_equal(e->desc, desc) && try_add_ref(e)) {
+                ReleaseSRWLockShared(&official_cache_lock);
+                LONG h = InterlockedIncrement(&official_cache_hits);
+                if (vs_should_log(h))
+                    vs_log("xg_xs: official computer cache: %ld hits, %ld misses, %ld live",
+                           h, (long)official_cache_misses, (long)official_cache_live);
+                *out = e;
+                return S_OK;
+            }
+        }
+        ReleaseSRWLockShared(&official_cache_lock);
+    }
     XGOfficial *xg = nullptr;
     HRESULT hr = official_create(&desc, &xg);
     if (FAILED(hr) || !xg) return FAILED(hr) ? hr : E_FAIL;
@@ -813,6 +886,25 @@ HRESULT official_computer(const D3D12_RESOURCE_DESC &desc, OfficialComputer **ou
         if (plane.mip[0].swizzle_mode && SUCCEEDED(xg->GetSwizzlePatternInfo(p, &info)))
             c->block_bytes[p] = static_cast<uint64_t>(info.block_width) * info.block_height * info.block_slices *
                                 plane.bytes_per_element * std::max(1u, plane.mip[0].samples);
+    }
+    if (intern) {
+        AcquireSRWLockExclusive(&official_cache_lock);
+        for (OfficialComputer *e = official_buckets[bucket]; e; e = e->cache_next) {
+            if (desc_equal(e->desc, desc) && try_add_ref(e)) {
+                ReleaseSRWLockExclusive(&official_cache_lock);
+                InterlockedIncrement(&official_cache_hits);
+                o_release(c);
+                *out = e;
+                return S_OK;
+            }
+        }
+        c->cache_bucket = bucket;
+        c->cache_next = official_buckets[bucket];
+        c->in_cache = true;
+        official_buckets[bucket] = c;
+        InterlockedIncrement(&official_cache_misses);
+        InterlockedIncrement(&official_cache_live);
+        ReleaseSRWLockExclusive(&official_cache_lock);
     }
     *out = c;
     return S_OK;

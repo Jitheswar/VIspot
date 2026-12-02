@@ -354,6 +354,10 @@ __declspec(dllexport) void WINAPI VispotXMemGpuRef(const uint32_t *pfns, uint64_
     if (pfns) phys_gpu_ref(pfns, n, delta);
 }
 __declspec(dllexport) uint32_t WINAPI VispotXMemPageState(uint64_t pfn) { return phys_page_state(pfn); }
+__declspec(dllexport) void WINAPI VispotXMemStats(uint64_t *used_pages, uint64_t *total_pages,
+                                                  uint64_t *pending_free_pages) {
+    phys_stats(used_pages, total_pages, pending_free_pages);
+}
 
 /* VIspot-internal export for d3d12_xs: every page of the range mapped, no
  * physical page twice. */
@@ -537,6 +541,10 @@ static LONG CALLBACK emulate_amd(EXCEPTION_POINTERS *ep) {
  * unwound backtrace with module+offset. Logs the first VISPOT_FAULT_LOG (8)
  * faults only; never handles the exception. */
 static void frame_name(DWORD64 pc, char *out, size_t n) {
+    if (pc < 0x10000) {
+        snprintf(out, n, pc ? "(low)" : "(null)");
+        return;
+    }
     HMODULE m = NULL;
     char path[MAX_PATH] = "?";
     if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -552,8 +560,25 @@ static void frame_name(DWORD64 pc, char *out, size_t n) {
 
 static int readable_qword(uint64_t a) {
     MEMORY_BASIC_INFORMATION mbi;
-    return a && VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
+    return a >= 0x10000 && VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
            !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+}
+
+static void fault_dump_ptr(const char *reg, uint64_t a) {
+    if (!readable_qword(a)) return;
+    MEMORY_BASIC_INFORMATION mbi = {0};
+    VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof mbi);
+    uint32_t xprot = 0;
+    uint64_t xattrs = 0;
+    BOOL cls = VispotXMemClassOf((const void *)(uintptr_t)a, &xprot, &xattrs);
+    uint64_t q[4] = {0};
+    SIZE_T avail = (SIZE_T)((uintptr_t)mbi.BaseAddress + mbi.RegionSize - (uintptr_t)a);
+    for (int i = 0; i < 4 && (SIZE_T)(i + 1) * 8 <= avail; i++)
+        q[i] = *(volatile uint64_t *)(uintptr_t)(a + (uint64_t)i * 8);
+    vs_log("fault:   %s=%#llx (alloc %p type %#lx prot %#lx xmem=%d/%#x): %016llx %016llx %016llx %016llx",
+           reg, (unsigned long long)a, mbi.AllocationBase, (unsigned long)mbi.Type, (unsigned long)mbi.Protect,
+           cls, xprot, (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2],
+           (unsigned long long)q[3]);
 }
 
 static LONG CALLBACK fault_report(EXCEPTION_POINTERS *ep) {
@@ -586,6 +611,10 @@ static LONG CALLBACK fault_report(EXCEPTION_POINTERS *ep) {
         frame_name(c.Rax, ra, sizeof ra);
         frame_name(c.Rcx, rc, sizeof rc);
         vs_log("fault:   rax in %s, rcx in %s", ra, rc);
+        if (!cxx) {
+            fault_dump_ptr("rax", c.Rax);
+            fault_dump_ptr("rcx", c.Rcx);
+        }
     }
     log_backtrace("fault", c, 24);
     /* Diagnostics: VISPOT_FAULT_PEEK=addr[,addr...] (hex) logs the qword at each.

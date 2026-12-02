@@ -70,6 +70,7 @@ void tex_reclaim_restore_range(const void *address, uint64_t size);
 void tex_before_import(const void *base, uint64_t len);
 void tex_note_import(const void *base, uint64_t len);
 ID3D12Resource *mem_resource_at(uint64_t va, uint64_t *base);
+ID3D12Resource *mem_resource_at_sized(uint64_t va, uint64_t size, uint64_t *base);
 void mem_desc_to_desktop(D3D12_RESOURCE_DESC *d);
 DXGI_FORMAT mem_format_to_desktop(DXGI_FORMAT f);
 D3D12_RESOURCE_ALLOCATION_INFO *WINAPI dev_get_alloc_info(D3D12_RESOURCE_ALLOCATION_INFO *ret, void *obj, UINT mask,

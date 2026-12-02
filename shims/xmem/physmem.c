@@ -667,6 +667,16 @@ uint64_t phys_pages_in_use(void) {
     return n;
 }
 
+void phys_stats(uint64_t *used_pages, uint64_t *total_pages, uint64_t *pending_free_pages) {
+    AcquireSRWLockShared(&lock);
+    uint64_t used = 0;
+    for (uint32_t i = 0; i < nchunks; i++) used += CHUNK_PAGES - chunks[i]->nfree;
+    if (used_pages) *used_pages = used;
+    if (total_pages) *total_pages = (uint64_t)nchunks * CHUNK_PAGES;
+    if (pending_free_pages) *pending_free_pages = pending_frees;
+    ReleaseSRWLockShared(&lock);
+}
+
 /* VIspot-internal (not an Xbox API): contiguous run of mapped 64 KiB slots
  * containing `va`, so the D3D12 layer can import whole runs as GPU heaps. */
 int phys_mapped_run(const void *va, void **base, uint64_t *size) {

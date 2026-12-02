@@ -914,7 +914,14 @@ static void WINAPI dev_create_srv_x(void *obj, const D3D12_RESOURCE_DESC *rdesc,
     uint64_t base = 0;
     BOOL buffer = d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER ||
                   d.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN;
-    ID3D12Resource *res = buffer ? mem_resource_at(va, &base) : mem_texture_at(va);
+    uint64_t want = 1;
+    if (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        UINT stride = buffer_view_stride(d.Buffer.StructureByteStride, !!(d.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW),
+                                         d.Format);
+        uint64_t elems = d.Buffer.FirstElement + (uint64_t)d.Buffer.NumElements;
+        if (elems && elems <= (64ull << 20) / stride) want = elems * stride;
+    }
+    ID3D12Resource *res = buffer ? mem_resource_at_sized(va, want, &base) : mem_texture_at(va);
     if (!res && !buffer) res = mem_materialize_texture(obj, va, rdesc);
     if (!res) {
         static volatile LONG n;
@@ -1004,17 +1011,27 @@ static int is_placeholder_pso(void *o) {
     return *(void ***)o == m->slots && m->user == (void *)untranslated_tag;
 }
 
+static void *ph_pso_slots[VS_XSLOTS];
+static INIT_ONCE ph_pso_vtbl_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK ph_pso_vtbl_init(INIT_ONCE *o, void *p, void **c) {
+    (void)o; (void)p; (void)c;
+    vs_xobj_init_vtable(ph_pso_slots, 0);
+    ph_pso_slots[0] = (void *)ph_qi;
+    ph_pso_slots[1] = (void *)ph_addref;
+    ph_pso_slots[2] = (void *)ph_release;
+    return TRUE;
+}
+
 static void *placeholder_pso(const char *kind, const void *code, size_t len) {
-    /* vs_xobj_new and the metadata offset align the object. The title loads
-     * 32 bytes at +0x10 before deciding to take the list's vtable fallback. */
+    /* vs_xobj_new_shared and the metadata offset align the object. The title
+     * loads 32 bytes at +0x10 before deciding to take the list's vtable fallback. */
     _Static_assert(VS_XMETA_SIZE % 16 == 0, "Xbox PSO alignment");
-    void *p = vs_xobj_new("d3d12_xs.dll", "ID3D12PipelineStateX(untranslated)", NULL, 0, 0x30 - sizeof(void *));
+    InitOnceExecuteOnce(&ph_pso_vtbl_once, ph_pso_vtbl_init, NULL, NULL);
+    void *p = vs_xobj_new_shared("d3d12_xs.dll", "ID3D12PipelineStateX(untranslated)", NULL, ph_pso_slots,
+                                 0x30 - sizeof(void *));
     if (!p) return NULL;
     vs_xmeta *m = vs_meta(p);
     m->user = (void *)untranslated_tag;
-    m->slots[0] = (void *)ph_qi;
-    m->slots[1] = (void *)ph_addref;
-    m->slots[2] = (void *)ph_release;
     m->def_ret = S_OK;
     static volatile LONG n;
     LONG k = InterlockedIncrement(&n);
@@ -1092,18 +1109,32 @@ static ULONG WINAPI gfx_pso_release(void *obj) {
     return (ULONG)refs;
 }
 
+static void *gfx_pso_slots[VS_XSLOTS], *gfx_pso_pending_slots[VS_XSLOTS];
+static INIT_ONCE gfx_pso_vtbl_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK gfx_pso_vtbl_init(INIT_ONCE *o, void *p, void **c) {
+    (void)o; (void)p; (void)c;
+    vs_xobj_init_vtable(gfx_pso_slots, 9);
+    gfx_pso_slots[0] = (void *)gfx_pso_qi;
+    gfx_pso_slots[1] = (void *)ph_addref;
+    gfx_pso_slots[2] = (void *)gfx_pso_release;
+    vs_xobj_init_vtable(gfx_pso_pending_slots, 0);
+    gfx_pso_pending_slots[0] = (void *)gfx_pso_qi;
+    gfx_pso_pending_slots[1] = (void *)ph_addref;
+    gfx_pso_pending_slots[2] = (void *)gfx_pso_release;
+    return TRUE;
+}
+
 static void *wrap_graphics_pso(ID3D12PipelineState *pso) {
     /* A pending wrapper (pso NULL, backend compile deferred) forwards nothing:
      * ID3D12Object calls such as SetName return S_OK until it is ready. */
-    void *obj = vs_xobj_new("d3d12_xs.dll", pso ? "ID3D12PipelineStateX(graphics)" : "ID3D12PipelineStateX(compiling)",
-                            pso, pso ? 9 : 0, 0x30 - sizeof(void *));
+    InitOnceExecuteOnce(&gfx_pso_vtbl_once, gfx_pso_vtbl_init, NULL, NULL);
+    void *obj = vs_xobj_new_shared("d3d12_xs.dll",
+                                   pso ? "ID3D12PipelineStateX(graphics)" : "ID3D12PipelineStateX(compiling)",
+                                   pso, pso ? gfx_pso_slots : gfx_pso_pending_slots, 0x30 - sizeof(void *));
     if (!obj) return NULL;
     vs_xmeta *m = vs_meta(obj);
     m->user = (void *)graphics_pso_tag;
     if (!pso) m->def_ret = S_OK;
-    m->slots[0] = (void *)gfx_pso_qi;
-    m->slots[1] = (void *)ph_addref;
-    m->slots[2] = (void *)gfx_pso_release;
     return obj;
 }
 

@@ -125,8 +125,19 @@ int main(void) {
     HRESULT hr = place((UINT64)(uintptr_t)(cpu + 0x1000), 0x1000, &cb);
     REQUIRE(FAILED(hr) && !cb);
 
+    /* 4. Unclassed plain VirtualAlloc (Wine/process heap) and PE image memory:
+     * refused under default strict import filtering (never DMA-pinned). */
+    BYTE *plain = VirtualAlloc(NULL, 0x100000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    REQUIRE(plain);
+    ID3D12Resource *ub = NULL;
+    hr = place((UINT64)(uintptr_t)(plain + 0x1000), 0x1000, &ub);
+    REQUIRE(FAILED(hr) && !ub);
+    ID3D12Resource *ib = NULL;
+    hr = place((UINT64)(uintptr_t)GetModuleHandleA(NULL), 0x1000, &ib);
+    REQUIRE(FAILED(hr) && !ib);
+
     ID3D12Resource_Release(pb);
     ID3D12Resource_Release(gb);
-    printf("PASS d3d12 import placement: physical chunk and graphics buffers GPU-exact, CPU-only memory refused\n");
+    printf("PASS d3d12 import placement: physical chunk and graphics buffers GPU-exact, CPU-only/unclassed/image memory refused\n");
     return 0;
 }
