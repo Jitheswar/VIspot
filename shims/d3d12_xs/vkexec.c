@@ -2753,6 +2753,7 @@ typedef struct {
      * in `giants`; pass 2 (mode 1) compiles the giants under the giant limit. */
     int mode;
     LONG *giants, *order;
+    uint64_t *cids; /* per record, filled in pass 1 */
     volatile LONG n_giants;
 } cs_precompile_ctx;
 
@@ -2808,6 +2809,7 @@ static void cs_precompile_one_cjob(cs_precompile_ctx *c, LONG idx) {
     int cok = compile_module(m, clen, is_parts ? "cjob-native" : "cjob-accc", cid, 0, NULL, c->mode, &tmp, err, &cms,
                              NULL, &skipped);
     if (skipped == 2) {
+        if (c->cids) c->cids[idx] = cid;
         if (c->giants) c->giants[InterlockedIncrement(&c->n_giants) - 1] = idx;
     } else if (skipped) InterlockedIncrement(&c->present);
     else if (cok) { InterlockedIncrement(&c->compiled); InterlockedAdd64(&c->compile_ms, cms); }
@@ -2826,6 +2828,48 @@ static DWORD WINAPI cs_precompile_worker(void *arg) {
         if (InterlockedIncrement(&c->done) % 128 == 0) cs_precompile_progress(c, "progress");
     }
     return 0;
+}
+
+/* Orders the deferred giants by VISPOT_PRECOMPILE_FIRST, a text file of
+ * code ids (hex, one per line) in the order a title run first needed them
+ * (scripts/precompile.sh builds it from the run logs), so a partly warmed
+ * store holds the giants the boot reaches first. Unlisted giants follow. */
+typedef struct { LONG rank, idx; } cs_giant_rank;
+static int cs_giant_cmp(const void *a, const void *b) {
+    const cs_giant_rank *x = a, *y = b;
+    return x->rank != y->rank ? (x->rank < y->rank ? -1 : 1) : (x->idx < y->idx ? -1 : x->idx > y->idx);
+}
+static void cs_order_giants(cs_precompile_ctx *c) {
+    char path[MAX_PATH];
+    DWORD n = GetEnvironmentVariableA("VISPOT_PRECOMPILE_FIRST", path, sizeof path);
+    if (!n || n >= sizeof path || !c->cids || c->n_giants < 2) return;
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size;
+    char *text = NULL;
+    DWORD got = 0;
+    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < (1 << 24))
+        text = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)size.QuadPart + 1);
+    if (text && !ReadFile(f, text, (DWORD)size.QuadPart, &got, NULL)) got = 0;
+    CloseHandle(f);
+    cs_giant_rank *r = text ? HeapAlloc(GetProcessHeap(), 0, (SIZE_T)c->n_giants * sizeof *r) : NULL;
+    if (!r) { if (text) HeapFree(GetProcessHeap(), 0, text); return; }
+    text[got] = 0;
+    for (LONG i = 0; i < c->n_giants; i++) r[i] = (cs_giant_rank){LONG_MAX, c->giants[i]};
+    LONG line = 0, matched = 0;
+    for (char *t = text, *e; *t; t = e) {
+        const unsigned long long id = strtoull(t, &e, 16);
+        if (e == t) { e = t + 1; continue; }
+        for (LONG i = 0; i < c->n_giants; i++)
+            if (r[i].rank == LONG_MAX && c->cids[r[i].idx] == id) { r[i].rank = line; matched++; }
+        line++;
+    }
+    qsort(r, (size_t)c->n_giants, sizeof *r, cs_giant_cmp);
+    for (LONG i = 0; i < c->n_giants; i++) c->giants[i] = r[i].idx;
+    vs_log("vispot precompile (compute): %ld of %ld giants first, in title first-use order (%s, %ld ids)",
+           (long)matched, (long)c->n_giants, path, (long)line);
+    HeapFree(GetProcessHeap(), 0, r);
+    HeapFree(GetProcessHeap(), 0, text);
 }
 
 int vkx_precompile(int threads) {
@@ -2850,12 +2894,14 @@ int vkx_precompile(int threads) {
     if (threads > c.n_cjob) threads = c.n_cjob;
     vs_log("vispot precompile (compute): %ld cjob records, %d workers", (long)c.n_cjob, threads);
     c.giants = c.n_cjob ? HeapAlloc(GetProcessHeap(), 0, (SIZE_T)c.n_cjob * sizeof *c.giants) : NULL;
+    c.cids = c.n_cjob ? HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)c.n_cjob * sizeof *c.cids) : NULL;
     HANDLE *workers = threads ? HeapAlloc(GetProcessHeap(), 0, (SIZE_T)threads * sizeof *workers) : NULL;
     for (int pass = 0; pass < 2; pass++) {
         if (pass) {
             if (!c.giants || !c.n_giants) break;
             cs_precompile_progress(&c, "small modules done");
             vs_log("vispot precompile (compute): compiling %ld deferred giant modules", (long)c.n_giants);
+            cs_order_giants(&c);
             c.order = c.giants;
             c.next = 0;
         }
@@ -2876,6 +2922,7 @@ int vkx_precompile(int threads) {
     }
     if (workers) HeapFree(GetProcessHeap(), 0, workers);
     if (c.giants) HeapFree(GetProcessHeap(), 0, c.giants);
+    if (c.cids) HeapFree(GetProcessHeap(), 0, c.cids);
     cs_precompile_progress(&c, "done");
     if (c.paths) HeapFree(GetProcessHeap(), 0, c.paths);
     return (int)c.failed;
