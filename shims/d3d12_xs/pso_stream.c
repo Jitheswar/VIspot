@@ -953,7 +953,7 @@ static BOOL mesh_job_record(mesh_job *j) {
     r->desc.Flags = g->Flags;
     memcpy(r + 1, g->VS.pShaderBytecode, vs);
     if (ps) memcpy((char *)(r + 1) + vs, g->PS.pShaderBytecode, ps);
-    mjob_record *mapped = corpus_map(j->dkey, r, len);
+    mjob_record *mapped = corpus_map(j->dkey, r, len, sizeof *r);
     if (mapped) {
         HeapFree(GetProcessHeap(), 0, r);
         r = mapped;

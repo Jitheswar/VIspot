@@ -301,7 +301,7 @@ const char *corpus_dir(void) {
     InitOnceExecuteOnce(&corpus_once, corpus_init, NULL, NULL);
     return cdir;
 }
-void *corpus_map(uint64_t dkey, const void *rec, size_t len) {
+void *corpus_map(uint64_t dkey, const void *rec, size_t len, size_t shader_offset) {
     if (!corpus_dir()[0]) return NULL;
     char path[MAX_PATH + 64];
     snprintf(path, sizeof path, "%s/%016llx.mjob", cdir, (unsigned long long)dkey);
@@ -311,7 +311,11 @@ void *corpus_map(uint64_t dkey, const void *rec, size_t len) {
     }
     size_t mapped_len;
     void *mapped = map_cache_file(path, &mapped_len);
-    if (mapped && mapped_len == len && !memcmp(mapped, rec, len)) return mapped;
+    /* The descriptor in an existing record may carry different padding.
+     * Only the shader bytes are consumed through this runtime mapping. */
+    if (mapped && mapped_len == len &&
+        !memcmp((const BYTE *)mapped + shader_offset, (const BYTE *)rec + shader_offset, len - shader_offset))
+        return mapped;
     pcache_free(mapped);
     return NULL;
 }
