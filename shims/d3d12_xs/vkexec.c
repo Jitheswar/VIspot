@@ -2823,32 +2823,7 @@ int vkx_precompile(int threads) {
     cs_precompile_ctx c = {.t0 = GetTickCount64()};
     const char *dir = corpus_dir();
     if (!dir[0]) return -1;
-    char pat[MAX_PATH + 16];
-    snprintf(pat, sizeof pat, "%s/*.cjob", dir);
-    LONG cap = 0;
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pat, &fd);
-    DWORD enum_error;
-    if (h != INVALID_HANDLE_VALUE) {
-        enum_error = ERROR_SUCCESS;
-        do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            if (c.n_cjob == cap) {
-                cap = cap ? cap * 2 : 1024;
-                void *np = c.paths ? HeapReAlloc(GetProcessHeap(), 0, c.paths, (SIZE_T)cap * sizeof *c.paths)
-                                   : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)cap * sizeof *c.paths);
-                if (!np) { enum_error = ERROR_NOT_ENOUGH_MEMORY; break; }
-                c.paths = np;
-            }
-            snprintf(c.paths[c.n_cjob++], sizeof *c.paths, "%s/%s", dir, fd.cFileName);
-        } while (FindNextFileA(h, &fd));
-        if (enum_error == ERROR_SUCCESS && GetLastError() != ERROR_NO_MORE_FILES)
-            enum_error = GetLastError();
-        FindClose(h);
-    } else {
-        enum_error = GetLastError();
-        if (enum_error == ERROR_FILE_NOT_FOUND) enum_error = ERROR_SUCCESS;
-    }
+    const DWORD enum_error = corpus_collect(".cjob", &c.paths, &c.n_cjob);
     if (enum_error != ERROR_SUCCESS) {
         vs_log("vispot precompile (compute): cannot enumerate corpus (Win32 error %lu)", (unsigned long)enum_error);
         if (c.paths) HeapFree(GetProcessHeap(), 0, c.paths);

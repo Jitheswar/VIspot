@@ -18,7 +18,7 @@ void pcache_store(const uint64_t key[2], ID3D12PipelineState *pso, ULONGLONG com
  * pipelines with large translated stages, compile into their own
  * VkPipelineCache, which is lent to vkd3d-proton for that one creation
  * (CachedPSO marker, third_party/vkd3d-proton patch) and kept as
- * <VKD3D_SHADER_CACHE_PATH>/store/<key>.vkpc. */
+ * <VKD3D_SHADER_CACHE_PATH>/store/<xx>/<key>.vkpc. */
 typedef struct {
     uint32_t magic, version; /* vkd3d-proton state.c vispot_cache_marker */
     uint64_t cache;
@@ -38,15 +38,20 @@ int pstore_begin(const uint64_t key[2], pstore_ticket *t);
 void pstore_end(const uint64_t key[2], pstore_ticket *t, HRESULT hr, ULONGLONG ms, int async);
 void pstore_stats(char *buf, size_t n);
 /* Mesh PSO corpus: one record per distinct deferred mesh request, kept as
- * <VKD3D_SHADER_CACHE_PATH>/corpus/<dkey>.mjob for `vispot precompile`. */
+ * <VKD3D_SHADER_CACHE_PATH>/corpus/<xx>/<dkey>.mjob for `vispot precompile`
+ * (xx: top byte of the key; the store and corpus directories are sharded). */
 const char *corpus_dir(void); /* "" when unavailable */
 void corpus_put(uint64_t dkey, const void *rec, size_t len);
-/* Compute PSO corpus: <VKD3D_SHADER_CACHE_PATH>/corpus/<dkey>.cjob. */
+/* Compute PSO corpus: <VKD3D_SHADER_CACHE_PATH>/corpus/<xx>/<dkey>.cjob. */
 void corpus_put_cs(uint64_t dkey, const void *rec, size_t len);
+/* Lists every corpus record with extension ext (".mjob"/".cjob") across the
+ * shard directories into a HeapAlloc'd array (*paths, *n; NULL/0 on error).
+ * Returns ERROR_SUCCESS or the Win32 enumeration error. */
+DWORD corpus_collect(const char *ext, char (**paths)[MAX_PATH + 64], LONG *n);
 
 /* Per-pipeline compute store (vkexec.c, default on, VISPOT_CS_PSTORE=0 off):
  * one VkPipelineCache per translated RDNA2 compute pipeline under
- * <VKD3D_SHADER_CACHE_PATH>/compute-store/<key>.vkpc, keyed by translator ABI,
+ * <VKD3D_SHADER_CACHE_PATH>/compute-store/<xx>/<key>.vkpc, keyed by translator ABI,
  * emitter revision, Vulkan driver identity (vendor/device/driver/UUID),
  * pipeline state (subgroup, flags, static samplers) and the full SPIR-V
  * bytecode. Reuses pipeline_cache.c atomic write and stale self-healing. */

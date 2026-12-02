@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Offline pipeline warming (`vispot precompile`): compiles RDNA2 compute
-# shaders (.cache/pipelines/corpus/*.cjob) into
+# shaders (.cache/pipelines/corpus/<xx>/*.cjob) into
 # .cache/pipelines/compute-store and recorded mesh PSOs (.mjob) into
 # .cache/pipelines/store, so the next title boot creates them from driver
 # binaries instead of compiling. Resumable and incremental: stored pipelines
@@ -14,7 +14,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 dll_dir="${VISPOT_DLL_DIR:-$root/target/win64-dlls}"
 exe="$dll_dir/tools/vispot_precompile.exe"
 [ -f "$exe" ] || { echo "precompile.sh: $exe missing (shims/build.sh d3d12_xs)" >&2; exit 1; }
-nm=$(find "$root/.cache/pipelines/corpus" -maxdepth 1 -name '*.mjob' 2>/dev/null | wc -l || true)
-nc=$(find "$root/.cache/pipelines/corpus" -maxdepth 1 -name '*.cjob' 2>/dev/null | wc -l || true)
+nm=$(find "$root/.cache/pipelines/corpus" -maxdepth 2 -name '*.mjob' 2>/dev/null | wc -l || true)
+nc=$(find "$root/.cache/pipelines/corpus" -maxdepth 2 -name '*.cjob' 2>/dev/null | wc -l || true)
 echo "precompile.sh: $nc compute (.cjob) + $nm mesh (.mjob) corpus records"
 exec "$root/scripts/run.sh" --headless --timeout "${2:-14400}" -- "$exe" "${1:-0}"

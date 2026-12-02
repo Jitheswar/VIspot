@@ -1420,23 +1420,10 @@ int pso_stream_precompile(ID3D12Device *device, int threads) {
     }
     InitOnceExecuteOnce(&vspv_once, load_vspv, NULL, NULL);
     precompile_ctx c = {.device = device, .t0 = GetTickCount64()};
-    char pat[MAX_PATH + 16];
-    snprintf(pat, sizeof pat, "%s/*.mjob", dir);
-    LONG cap = 0;
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pat, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (c.n == cap) {
-                cap = cap ? cap * 2 : 4096;
-                void *np = c.paths ? HeapReAlloc(GetProcessHeap(), 0, c.paths, (SIZE_T)cap * sizeof *c.paths)
-                                   : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)cap * sizeof *c.paths);
-                if (!np) break;
-                c.paths = np;
-            }
-            snprintf(c.paths[c.n++], sizeof *c.paths, "%s/%s", dir, fd.cFileName);
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
+    const DWORD enum_error = corpus_collect(".mjob", &c.paths, &c.n);
+    if (enum_error != ERROR_SUCCESS) {
+        vs_log("vispot precompile: cannot enumerate corpus (Win32 error %lu)", (unsigned long)enum_error);
+        return -1;
     }
     if (threads < 1) {
         SYSTEM_INFO si;

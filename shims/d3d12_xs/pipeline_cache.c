@@ -157,13 +157,45 @@ void pcache_key(uint64_t key[2], const D3D12_SHADER_BYTECODE *stages, unsigned n
  * its draws. Here every mesh pipeline gets its own VkPipelineCache (initial
  * data from its file when there is one), lent to vkd3d-proton for that one
  * creation through a CachedPSO marker blob. After a miss the cache data is
- * written to <dir>/<key>.vkpc (atomic rename); a hit that still compiled
+ * written to <dir>/<xx>/<key>.vkpc (atomic rename); a hit that still compiled
  * slowly (>= VISPOT_PSTORE_STALE_MS, 250) is rewritten, so a driver or
  * vkd3d-proton change heals itself. The key hashes the translated stages and
  * pointer-free state (pcache_key): run-stable, independent of creation order.
  * The driver validates the header (vendor, device, pipelineCacheUUID).
  * VISPOT_PSTORE=0 disables; it is also off in application-cache mode
  * (VISPOT_PIPELINE_CACHE=1) and when the backend lacks the marker patch. */
+/* Sharded directories. Wine resolves a path whose last component does not
+ * exist (every store miss, every new entry, every temporary file) by reading
+ * the whole directory for a case-insensitive match, so with ~40k entries in
+ * one flat directory each miss or write cost 100+ ms on the title's PSO
+ * threads (cold boot: 32k graphics PSOs). Entries live in <dir>/<xx>/, xx the
+ * key's top byte; flat entries from older builds are moved in once. */
+static void shard_dirs(const char *d, const char *const *exts, int n_ext) {
+    char p[MAX_PATH + 64];
+    for (int i = 0; i < 256; i++) {
+        snprintf(p, sizeof p, "%s/%02x", d, i);
+        CreateDirectoryA(p, NULL);
+    }
+    long moved = 0;
+    for (int e = 0; e < n_ext; e++) {
+        snprintf(p, sizeof p, "%s/*%s", d, exts[e]);
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(p, &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            const char *f = fd.cFileName;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || strlen(f) < 3 ||
+                !strchr("0123456789abcdef", f[0]) || !strchr("0123456789abcdef", f[1]))
+                continue;
+            char from[MAX_PATH + 64], to[MAX_PATH + 72];
+            snprintf(from, sizeof from, "%s/%s", d, f);
+            snprintf(to, sizeof to, "%s/%.2s/%s", d, f, f);
+            if (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING)) moved++;
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    if (moved) vs_log("d3d12_xs: moved %ld flat entries of %s into shard directories", moved, d);
+}
 static char sdir[MAX_PATH + 16];
 static LONG stale_ms = 250;
 static LONG cs_stale_ms = 250;
@@ -199,6 +231,7 @@ static BOOL CALLBACK pstore_init(INIT_ONCE *o, void *p, void **c) {
     char d[MAX_PATH + 16];
     snprintf(d, sizeof d, "Z:%s/store", v);
     CreateDirectoryA(d, NULL);
+    shard_dirs(d, (const char *const[]){".vkpc"}, 1);
     memcpy(sdir, d, sizeof sdir);
     vs_log("d3d12_xs: pipeline store %s (per-pipeline VkPipelineCache for mesh pipelines)", sdir);
     return TRUE;
@@ -208,7 +241,7 @@ int pstore_enabled(void) {
     return sdir[0] != 0;
 }
 static void spath(const uint64_t key[2], char *out, size_t n) {
-    snprintf(out, n, "%s/%016llx%016llx.vkpc", sdir, (unsigned long long)key[0], (unsigned long long)key[1]);
+    snprintf(out, n, "%s/%02x/%016llx%016llx.vkpc", sdir, (unsigned)(key[0] >> 56), (unsigned long long)key[0], (unsigned long long)key[1]);
 }
 static void *read_file(const char *path, size_t *len) {
     *len = 0;
@@ -387,6 +420,7 @@ static BOOL CALLBACK corpus_init(INIT_ONCE *o, void *p, void **c) {
     char d[MAX_PATH + 16];
     snprintf(d, sizeof d, "Z:%s/corpus", v);
     CreateDirectoryA(d, NULL);
+    shard_dirs(d, (const char *const[]){".mjob", ".cjob"}, 2);
     memcpy(cdir, d, sizeof cdir);
     return TRUE;
 }
@@ -397,7 +431,7 @@ const char *corpus_dir(void) {
 void corpus_put(uint64_t dkey, const void *rec, size_t len) {
     if (!corpus_dir()[0] || !corpus_recording) return;
     char path[MAX_PATH + 64];
-    snprintf(path, sizeof path, "%s/%016llx.mjob", cdir, (unsigned long long)dkey);
+    snprintf(path, sizeof path, "%s/%02x/%016llx.mjob", cdir, (unsigned)(dkey >> 56), (unsigned long long)dkey);
     if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) return;
     static volatile LONG k;
     if (write_atomic(path, rec, len)) VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: mesh PSO corpus: recorded #%ld", k);
@@ -406,10 +440,66 @@ void corpus_put(uint64_t dkey, const void *rec, size_t len) {
 void corpus_put_cs(uint64_t dkey, const void *rec, size_t len) {
     if (!corpus_dir()[0] || !corpus_recording) return;
     char path[MAX_PATH + 64];
-    snprintf(path, sizeof path, "%s/%016llx.cjob", cdir, (unsigned long long)dkey);
+    snprintf(path, sizeof path, "%s/%02x/%016llx.cjob", cdir, (unsigned)(dkey >> 56), (unsigned long long)dkey);
     if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) return;
     static volatile LONG k;
     if (write_atomic(path, rec, len)) VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: compute PSO corpus: recorded #%ld", k);
+}
+
+static DWORD corpus_each(const char *ext, void (*cb)(void *ctx, const char *path), void *ctx) {
+    if (!corpus_dir()[0]) return ERROR_PATH_NOT_FOUND;
+    for (int i = 0; i < 256; i++) {
+        char pat[MAX_PATH + 64];
+        snprintf(pat, sizeof pat, "%s/%02x/*%s", cdir, i, ext);
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(pat, &fd);
+        if (h == INVALID_HANDLE_VALUE) {
+            DWORD e = GetLastError();
+            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) continue;
+            return e;
+        }
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            char path[2 * MAX_PATH + 32];
+            if (snprintf(path, sizeof path, "%s/%02x/%s", cdir, i, fd.cFileName) < MAX_PATH + 64) cb(ctx, path);
+        } while (FindNextFileA(h, &fd));
+        DWORD e = GetLastError();
+        FindClose(h);
+        if (e != ERROR_NO_MORE_FILES) return e;
+    }
+    return ERROR_SUCCESS;
+}
+
+typedef struct {
+    char (*paths)[MAX_PATH + 64];
+    LONG n, cap;
+    BOOL oom;
+} corpus_list;
+static void corpus_add(void *ctx, const char *path) {
+    corpus_list *l = ctx;
+    if (l->oom) return;
+    if (l->n == l->cap) {
+        LONG cap = l->cap ? l->cap * 2 : 1024;
+        void *np = l->paths ? HeapReAlloc(GetProcessHeap(), 0, l->paths, (SIZE_T)cap * sizeof *l->paths)
+                            : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)cap * sizeof *l->paths);
+        if (!np) { l->oom = TRUE; return; }
+        l->paths = np;
+        l->cap = cap;
+    }
+    snprintf(l->paths[l->n++], sizeof *l->paths, "%s", path);
+}
+DWORD corpus_collect(const char *ext, char (**paths)[MAX_PATH + 64], LONG *n) {
+    corpus_list l = {0};
+    DWORD e = corpus_each(ext, corpus_add, &l);
+    if (e == ERROR_SUCCESS && l.oom) e = ERROR_NOT_ENOUGH_MEMORY;
+    if (e != ERROR_SUCCESS && l.paths) {
+        HeapFree(GetProcessHeap(), 0, l.paths);
+        l.paths = NULL;
+        l.n = 0;
+    }
+    *paths = l.paths;
+    *n = l.n;
+    return e;
 }
 
 /* ---- per-pipeline compute store (vkexec.c) ----------------------------- */
@@ -441,6 +531,7 @@ static BOOL CALLBACK pstore_cs_init(INIT_ONCE *o, void *p, void **c) {
     char d[MAX_PATH + 32];
     snprintf(d, sizeof d, "Z:%s/compute-store", v);
     CreateDirectoryA(d, NULL);
+    shard_dirs(d, (const char *const[]){".vkpc"}, 1);
     memcpy(cs_sdir, d, sizeof cs_sdir);
     vs_log("d3d12_xs: compute pipeline store %s (per-pipeline VkPipelineCache for RDNA2 compute)", cs_sdir);
     return TRUE;
@@ -452,7 +543,7 @@ int pstore_cs_enabled(void) {
 }
 
 static void cs_spath(const uint64_t key[2], char *out, size_t n) {
-    snprintf(out, n, "%s/%016llx%016llx.vkpc", cs_sdir, (unsigned long long)key[0], (unsigned long long)key[1]);
+    snprintf(out, n, "%s/%02x/%016llx%016llx.vkpc", cs_sdir, (unsigned)(key[0] >> 56), (unsigned long long)key[0], (unsigned long long)key[1]);
 }
 
 static void mix_bytes(uint64_t *a, uint64_t *b, const void *ptr, size_t len) {
