@@ -2106,8 +2106,8 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
      * anonymous RSS to 8.7 GiB and the host to 86 MiB available. */
     const BOOL giant = nw * 4 > (1u << 20);
     if (giant) {
-        compile_admit();
         giant_compile_begin();
+        compile_admit();
     }
     double ms = 0;
     if (r == VK_SUCCESS) {
@@ -2124,8 +2124,8 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
         pcache_end(pkey, local_cache, pcache_hit, r, ms, nw);
     }
     if (giant) {
-        giant_compile_end();
         compile_done();
+        giant_compile_end();
     }
     title_hold_end();
     if (ms >= 1000) {
