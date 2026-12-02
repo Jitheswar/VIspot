@@ -3625,6 +3625,16 @@ static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsig
                     vs_log("d3d12_xs: CB peek PSO %016llx (%ux%ux%u) root %u raw table %#llx%s", (unsigned long long)p->code_id,
                            x, y, z, b->root_param, (unsigned long long)t, d ? "" : " unreadable");
                     for (int k = 0; d && k < 32; k++) {
+                        uint32_t rid;
+                        if (!(k & 1) && desc_rec_id(d + k * 4, &rid)) { /* a VIspot view record (32-byte slot) */
+                            const vview *v = view_get(rid, 0);
+                            vs_log("d3d12_xs:   slot +%#05x view %u%s: %08x %08x %08x %08x | %08x %08x %08x %08x title %#llx",
+                                   k * 16, rid, !v ? " (unknown)" : v->image ? " image" : "", v ? v->w[0] : 0,
+                                   v ? v->w[1] : 0, v ? v->w[2] : 0, v ? v->w[3] : 0, v ? v->w[4] : 0, v ? v->w[5] : 0,
+                                   v ? v->w[6] : 0, v ? v->w[7] : 0, v ? (unsigned long long)v->title_va : 0ull);
+                            k++;
+                            continue;
+                        }
                         uint64_t base = d[k * 4] | ((uint64_t)(d[k * 4 + 1] & 0xffff) << 32);
                         if (!base) continue;
                         const uint32_t *c = mem_cpu_view(base, 32);
