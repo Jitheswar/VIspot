@@ -706,6 +706,20 @@ static void log_snapshot_backtrace(const char *tag, CONTEXT c, size_t copied, in
             c.Rip = *(DWORD64 *)(uintptr_t)c.Rsp;
             c.Rsp += 8;
         } else {
+            /* A frame-pointer function unwinds from its frame register, not
+             * rsp (UNWIND_INFO byte 3, low nibble; x64 numbering matches the
+             * CONTEXT Rax..R15 order). Run h5e: a vispot_rdna2 frame had that
+             * register holding a non-stack value (~0x30) and RtlVirtualUnwind
+             * read 0x68, killing the title from inside the stall dump. Rebase
+             * it into the copy like rbp, or stop the walk when it is not a
+             * stack address. */
+            const uint8_t *ui = (const uint8_t *)(uintptr_t)(base + fn->UnwindData);
+            unsigned fr = ui[3] & 15u;
+            if (fr) {
+                DWORD64 *reg = &c.Rax + fr;
+                if (fr != 5 && *reg >= stall_stack_va && *reg < stall_stack_va + copied) *reg += delta;
+                if (*reg < lo || *reg >= lo + copied) break;
+            }
             void *hd;
             DWORD64 ef;
             RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, fn, &c, &hd, &ef, NULL);
