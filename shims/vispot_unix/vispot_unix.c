@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* vispot_unix.dll: Wine builtin PE half of VIspot's Unixlib (the "memfd/mmap
- * Unixlib fallback" of AGENTS.md). Two host memory operations that no Win32
+ * Unixlib fallback" of AGENTS.md). Host memory operations that no Win32
  * call provides under Wine 11.20 (tests/win/d3d12_reclaim and the probe notes
  * in analysis/texture-residency.md):
  *  - VispotUnixDiscardShared: madvise(MADV_REMOVE) on a view of a pagefile
@@ -9,6 +9,7 @@
  *  - VispotUnixWriteForce: writes bytes into this process through
  *    /proc/self/mem, which reaches PAGE_NOACCESS private pages without making
  *    them accessible to other threads first.
+ *  - VispotUnixResidentBytes: mincore over a shared backing view for telemetry.
  * Raw `syscall` from PE code does not reach Linux under Wine 11 (it is taken
  * as an NT system call), hence the Unixlib. The .so half is
  * unix/vispot_unix_so.c. Loaded by Wine as a builtin (scripts/run.sh:
@@ -26,9 +27,10 @@ static uint64_t unix_handle;
 static dispatch_fn dispatch;
 static BOOL ready;
 
-enum { UNIX_DISCARD_SHARED, UNIX_WRITE_FORCE };
+enum { UNIX_DISCARD_SHARED, UNIX_WRITE_FORCE, UNIX_RESIDENT_BYTES };
 struct discard_args { uint64_t addr, len; int32_t result, pad; };
 struct write_args { uint64_t dst, src, len; int32_t result, pad; };
+struct resident_args { uint64_t addr, len, bytes; int32_t result, pad; };
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
@@ -58,4 +60,14 @@ __declspec(dllexport) int WINAPI VispotUnixWriteForce(void *dst, const void *src
     if (!ready) return -38;
     struct write_args a = {(uint64_t)(uintptr_t)dst, (uint64_t)(uintptr_t)src, len, 0, 0};
     return dispatch(unix_handle, UNIX_WRITE_FORCE, &a) ? -38 : a.result;
+}
+
+/* Count resident backing over one shared view, including pages resident
+ * through aliases that have never faulted into this view's page tables. */
+__declspec(dllexport) BOOL WINAPI VispotUnixResidentBytes(const void *addr, SIZE_T len, uint64_t *bytes) {
+    if (!ready || !bytes) return FALSE;
+    struct resident_args a = {(uint64_t)(uintptr_t)addr, len, 0, 0, 0};
+    if (dispatch(unix_handle, UNIX_RESIDENT_BYTES, &a) || a.result) return FALSE;
+    *bytes = a.bytes;
+    return TRUE;
 }

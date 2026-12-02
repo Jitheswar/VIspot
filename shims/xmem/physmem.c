@@ -667,6 +667,16 @@ uint64_t phys_pages_in_use(void) {
     return n;
 }
 
+void phys_stats(uint64_t *used_pages, uint64_t *total_pages, uint64_t *pending_free_pages) {
+    AcquireSRWLockShared(&lock);
+    uint64_t used = 0;
+    for (uint32_t i = 0; i < nchunks; i++) used += CHUNK_PAGES - chunks[i]->nfree;
+    if (used_pages) *used_pages = used;
+    if (total_pages) *total_pages = (uint64_t)nchunks * CHUNK_PAGES;
+    if (pending_free_pages) *pending_free_pages = pending_frees;
+    ReleaseSRWLockShared(&lock);
+}
+
 /* VIspot-internal (not an Xbox API): contiguous run of mapped 64 KiB slots
  * containing `va`, so the D3D12 layer can import whole runs as GPU heaps. */
 int phys_mapped_run(const void *va, void **base, uint64_t *size) {
@@ -942,18 +952,49 @@ static void *chunk_page(uint64_t pfn) { return chunks[pfn / CHUNK_PAGES]->view +
 void phys_set_guard_hook(vispot_xmem_guard_hook hook) { guard_hook = hook; }
 
 typedef int (WINAPI *discard_fn)(void *, SIZE_T);
-static discard_fn discard_shared(void) {
+static discard_fn unix_discard;
+static BOOL (WINAPI *unix_resident)(const void *, SIZE_T, uint64_t *);
+
+static void init_unix_memory(void) {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
-    static discard_fn fn;
     BOOL pending = FALSE;
     if (InitOnceBeginInitialize(&once, 0, &pending, NULL) && pending) {
         HMODULE m = LoadLibraryA("vispot_unix.dll");
         BOOL (WINAPI *ready)(void) = m ? (void *)GetProcAddress(m, "VispotUnixReady") : NULL;
-        fn = ready && ready() ? (discard_fn)(void *)GetProcAddress(m, "VispotUnixDiscardShared") : NULL;
+        if (ready && ready()) {
+            unix_discard = (void *)GetProcAddress(m, "VispotUnixDiscardShared");
+            unix_resident = (void *)GetProcAddress(m, "VispotUnixResidentBytes");
+        }
         InitOnceComplete(&once, 0, NULL);
     }
-    return fn;
 }
+
+static discard_fn discard_shared(void) {
+    init_unix_memory();
+    return unix_discard;
+}
+
+BOOL phys_resident_bytes(uint64_t *bytes) {
+    init_unix_memory();
+    if (!unix_resident) return FALSE;
+
+    /* Chunks and their whole views survive for the process lifetime. */
+    const void *views[MAX_CHUNKS];
+    AcquireSRWLockShared(&lock);
+    uint32_t n = nchunks;
+    for (uint32_t i = 0; i < n; i++) views[i] = chunks[i]->view;
+    ReleaseSRWLockShared(&lock);
+
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t resident_bytes;
+        if (!unix_resident(views[i], CHUNK_PAGES * PG, &resident_bytes)) return FALSE;
+        total += resident_bytes;
+    }
+    *bytes = total;
+    return TRUE;
+}
+
 BOOL phys_guard_available(void) { return discard_shared() != NULL; }
 
 /* Every mapped title alias of the requested pages (sorted by pfn), via the

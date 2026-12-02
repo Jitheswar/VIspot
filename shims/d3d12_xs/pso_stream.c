@@ -862,8 +862,10 @@ static void mesh_job_run(mesh_job *j) {
     }
     const BOOL heavy = bytes >= pstore_min_bytes() && !warm;
     BOOL giant = heavy && bytes > (1u << 20) && giant_slots;
-    if (heavy) compile_admit();
+    /* Check available RAM after obtaining the giant slot. Queued workers
+     * can otherwise pass admission long before any compiler memory is used. */
     if (giant) WaitForSingleObject(giant_slots, INFINITE);
+    if (heavy) compile_admit();
     const ULONGLONG t_create = GetTickCount64();
     int slot = mesh_begin(&j->g.VS, &j->g.PS);
     HRESULT hr = create_cached(j->device, &j->g, TRUE, &pso);
@@ -873,6 +875,7 @@ static void mesh_job_run(mesh_job *j) {
         vs_log("d3d12_xs: mesh PSO slow create %lld ms at %.0f s (MS %zu B, PS %zu B, waited %llu ms in queue)",
                (long long)create_ms, vs_uptime_s(), j->size[0], j->size[1],
                (unsigned long long)(t_start - j->queued_at));
+    if (heavy) compile_done();
     if (giant) ReleaseSemaphore(giant_slots, 1, NULL);
     if (SUCCEEDED(hr) && j->hybrid.root) {
         hr = ID3D12PipelineState_SetPrivateDataInterface(pso, &hybrid_root_key, (IUnknown *)j->hybrid.root);
@@ -889,7 +892,6 @@ static void mesh_job_run(mesh_job *j) {
     free_vspv(j->bytecode[0], j->size[0]);
     free_vspv(j->bytecode[1], j->size[1]);
     ID3D12Device_Release(j->device);
-    if (heavy) compile_done();
     mesh_jobs_note((LONG64)(t_start - j->queued_at), (LONG64)(t_translated - t_start), create_ms, giant, pso != NULL);
     mesh_job_finish(j, pso);
 }

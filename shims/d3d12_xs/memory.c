@@ -21,7 +21,6 @@
 #include "d3d12_xs_internal.h"
 
 #define PG ((uint64_t)64 * 1024)
-#define MAX_HEAPS 4096
 #define MAX_RANGES 65536
 
 typedef HRESULT(STDMETHODCALLTYPE *PFN_Open1)(void *, const void *, SIZE_T, REFIID, void **);
@@ -63,8 +62,10 @@ typedef struct {
 } range_ent;
 
 static SRWLOCK lock = SRWLOCK_INIT;
-static heap_ent heaps[MAX_HEAPS];
+static heap_ent *heaps;
 static unsigned nheaps;
+static size_t heap_capacity;
+static volatile LONG64 imported_bytes;
 static range_ent *ranges; /* sorted by va */
 static unsigned nranges;
 static void *dev13;
@@ -80,11 +81,14 @@ typedef SIZE_T(WINAPI *PFN_MapChanges)(uint64_t *, uintptr_t *, uint64_t *, SIZE
 typedef uint64_t(WINAPI *PFN_PagesOf)(const void *, uint64_t, uint32_t *);
 typedef void(WINAPI *PFN_GpuRef)(const uint32_t *, uint64_t, int);
 typedef uint32_t(WINAPI *PFN_PageState)(uint64_t);
+typedef void(WINAPI *PFN_XMemStats)(uint64_t *, uint64_t *, uint64_t *);
 static PFN_MapGeneration map_generation;
 static PFN_MapChanges map_changes;
 static PFN_PagesOf pages_of;
 static PFN_GpuRef gpu_ref;
 static PFN_PageState page_state;
+static PFN_XMemStats xmem_stats;
+static BOOL (WINAPI *xmem_resident_bytes)(uint64_t *);
 
 void mem_init(void *real_device) {
     mem_device = real_device;
@@ -100,9 +104,33 @@ void mem_init(void *real_device) {
     pages_of = x ? (PFN_PagesOf)(void *)GetProcAddress(x, "VispotXMemPagesOf") : NULL;
     gpu_ref = x ? (PFN_GpuRef)(void *)GetProcAddress(x, "VispotXMemGpuRef") : NULL;
     page_state = x ? (PFN_PageState)(void *)GetProcAddress(x, "VispotXMemPageState") : NULL;
+    xmem_stats = x ? (PFN_XMemStats)(void *)GetProcAddress(x, "VispotXMemStats") : NULL;
+    xmem_resident_bytes = x ? (void *)GetProcAddress(x, "VispotXMemResidentBytes") : NULL;
     if (!map_generation || !map_changes || !pages_of)
         vs_log("d3d12_xs: xmem lacks map-change tracking: placements over remapped title memory are not refreshed");
     ranges = VirtualAlloc(NULL, MAX_RANGES * sizeof(range_ent), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
+/* Caller holds lock. Grow before importing so a failed bookkeeping
+ * allocation creates no host pin. No heap_ent pointer outlives the lock. */
+static int reserve_heap_entry(void) {
+    if (nheaps < heap_capacity) return 1;
+    if (heap_capacity > UINT_MAX / 2 || heap_capacity > SIZE_MAX / sizeof(*heaps) / 2) return 0;
+    size_t cap = heap_capacity ? heap_capacity * 2 : 64;
+    HANDLE allocator = GetProcessHeap();
+    heap_ent *next = heaps ? HeapReAlloc(allocator, 0, heaps, cap * sizeof *heaps)
+                           : HeapAlloc(allocator, 0, cap * sizeof *heaps);
+    if (!next) return 0;
+    heaps = next;
+    heap_capacity = cap;
+    return 1;
+}
+
+static heap_ent *append_heap(heap_ent entry) {
+    heap_ent *h = &heaps[nheaps++];
+    *h = entry;
+    InterlockedAdd64(&imported_bytes, (LONG64)entry.size);
+    return h;
 }
 
 static ID3D12Heap *open_heap(void *base, uint64_t len) {
@@ -199,14 +227,14 @@ static void verify_alias(ID3D12Resource *buf, uint64_t buf_off, const uint8_t *c
  * permanent whole view is imported once (never re-imported as the title maps
  * more pages, so no overlapping or growing imports). Caller holds lock. */
 /* VISPOT_IMPORT_GRANULE: alignment of imported spans (default 2 MiB; 0 =
- * whole runs/chunks). A host import pins every page it covers. */
+ * whole runs). A host import pins every page it covers. */
 static uint64_t import_granule(void) {
     static int64_t granule = -1;
     if (granule < 0) {
         char v[24];
         DWORD n = GetEnvironmentVariableA("VISPOT_IMPORT_GRANULE", v, sizeof v);
         int64_t g = n && n < sizeof v ? _atoi64(v) : 2 << 20;
-        granule = g > 0 && (g & (g - 1)) ? 2 << 20 : g; /* a power of two, or 0 */
+        granule = g < 0 || (g > 0 && (g & (g - 1))) ? 2 << 20 : g; /* a power of two, or 0 */
     }
     return (uint64_t)granule;
 }
@@ -224,20 +252,23 @@ static int chunk_heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
         return 0;
     }
     /* Chunk offset of va; import only the granule-aligned span around the
-     * request (pages the title never touched stay unpinned). */
+     * request, clamped to the mapped contiguous physical run [run_off,
+     * run_off + run_len) so unrelated texture or free pages in the same
+     * 256 MiB chunk are never DMA-pinned. */
     uint64_t off = run_off + (uint64_t)(va - (const uint8_t *)run_va), g = import_granule();
-    uint64_t lo = g ? off & ~(g - 1) : 0, hi = g ? (off + size + g - 1) & ~(g - 1) : bytes;
+    uint64_t lo = g ? off & ~(g - 1) : run_off, hi = g ? (off + size + g - 1) & ~(g - 1) : run_off + run_len;
+    if (lo < run_off) lo = run_off;
+    if (hi > run_off + run_len) hi = run_off + run_len;
     if (hi > bytes) hi = bytes;
     uint8_t *need = (uint8_t *)view + off;
     heap_ent *h = NULL;
     for (unsigned i = 0; i < nheaps && !h; i++)
         if (heaps[i].chunk && need >= heaps[i].base && need + size <= heaps[i].base + heaps[i].size) h = &heaps[i];
     if (!h) {
-        if (nheaps >= MAX_HEAPS) return 0;
+        if (!reserve_heap_entry()) return 0;
         ID3D12Heap *heap = open_heap((uint8_t *)view + lo, hi - lo);
         if (!heap) return 0;
-        heaps[nheaps] = (heap_ent){.base = (uint8_t *)view + lo, .size = hi - lo, .heap = heap, .chunk = 1};
-        h = &heaps[nheaps++];
+        h = append_heap((heap_ent){.base = (uint8_t *)view + lo, .size = hi - lo, .heap = heap, .chunk = 1});
         static volatile LONG imports;
         LONG k = InterlockedIncrement(&imports);
         if (vs_should_log(k))
@@ -304,12 +335,12 @@ static int heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
             if (!heaps[i].chunk && lo >= heaps[i].base && hi <= heaps[i].base + heaps[i].size &&
                 !heap_retired(&heaps[i], lo, hi))
                 h = &heaps[i];
-        if (!h && nheaps < MAX_HEAPS) {
+        if (!h && reserve_heap_entry()) {
             ID3D12Heap *heap = open_heap(lo, (uint64_t)(hi - lo));
             if (heap) {
                 uint32_t np = 0, *pf = physical_pages((uint64_t)(uintptr_t)lo, (uint64_t)(hi - lo), &np);
-                heaps[nheaps] = (heap_ent){.base = lo, .size = (uint64_t)(hi - lo), .heap = heap, .pfns = pf, .npages = np};
-                h = &heaps[nheaps++];
+                h = append_heap((heap_ent){.base = lo, .size = (uint64_t)(hi - lo), .heap = heap,
+                                           .pfns = pf, .npages = np});
                 static volatile LONG exact;
                 LONG k = InterlockedIncrement(&exact);
                 if (vs_should_log(k))
@@ -350,10 +381,11 @@ static int heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
         uint32_t prot = 0;
         uint64_t attrs = 0;
         BOOL classed = class_of(va, &prot, &attrs);
-        /* VISPOT_IMPORT_STRICT=1 (experiment): memory that xmem never
-         * allocated (plain VirtualAlloc/heap: CPU-only on the console) is
+        /* VISPOT_IMPORT_STRICT=1 (diagnostic): memory that xmem never allocated
+         * (plain VirtualAlloc/Wine heap/PE images: CPU-only on the console) is
          * never imported for the GPU. A misread descriptor whose base lands in
-         * the title's CPU heap otherwise becomes a GPU-writable buffer. */
+         * the Wine heap or a thread stack otherwise becomes a GPU-writable
+         * buffer and triggers 0x8007000e import errors. */
         static int strict = -1;
         if (strict < 0) {
             char v[4];
@@ -396,8 +428,8 @@ static heap_ent *heap_for_va(const uint8_t *va, uint64_t size) {
         if (!heaps[i].chunk && va >= heaps[i].base && va + size <= heaps[i].base + heaps[i].size &&
             !heap_retired(&heaps[i], va, va + size))
             return &heaps[i];
-    if (nheaps >= MAX_HEAPS) {
-        heap_why = "heap table full";
+    if (!reserve_heap_entry()) {
+        heap_why = "cannot grow host import ledger";
         return NULL;
     }
     void *base = NULL;
@@ -411,9 +443,9 @@ static heap_ent *heap_for_va(const uint8_t *va, uint64_t size) {
          * extra prefix (the interface vertex ring: intermittent black UI,
          * analysis/native-pso.md). VISPOT_IMPORT_WHOLE_ALLOCATION=0 restores
          * the per-query start. */
-        MEMORY_BASIC_INFORMATION mbi;
-        if (!VirtualQuery(va, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) {
-            heap_why = "memory neither a mapped physical run nor committed";
+        MEMORY_BASIC_INFORMATION mbi = {0};
+        if (!VirtualQuery(va, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || mbi.Type == MEM_IMAGE) {
+            heap_why = mbi.Type == MEM_IMAGE ? "PE image memory" : "memory neither a mapped physical run nor committed";
             return NULL;
         }
         base = mbi.BaseAddress;
@@ -501,9 +533,9 @@ static heap_ent *heap_for_va(const uint8_t *va, uint64_t size) {
         vs_log("d3d12_xs: imported the tight range %p+%#llx instead", base, (unsigned long long)len);
     }
     uint32_t np = 0, *pf = physical_pages((uint64_t)(uintptr_t)base, len, &np);
-    heaps[nheaps] = (heap_ent){.base = base, .size = len, .heap = h, .pfns = pf, .npages = np};
+    heap_ent *entry = append_heap((heap_ent){.base = base, .size = len, .heap = h, .pfns = pf, .npages = np});
     VS_INFO("d3d12_xs: imported title memory %p+%#llx as heap %p", base, (unsigned long long)len, (void *)h);
-    return &heaps[nheaps++];
+    return entry;
 }
 
 /* Caller holds lock. Keep the predecessor search bounded when another
@@ -1967,12 +1999,8 @@ int mem_device_demand(uint64_t *demand, uint64_t *budget) {
         FAILED(IDXGIAdapter3_QueryVideoMemoryInfo(adapter, 0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal)) ||
         !local.Budget)
         return 0;
-    /* Callers hold upload_lock, which ranks below `lock` (memory.c lock ->
-     * upload_lock): read the import table without it. It is a fixed static
-     * array, so a racing append only makes the sum momentarily stale. */
-    uint64_t pinned = 0;
-    unsigned n = *(volatile unsigned *)&nheaps;
-    for (unsigned i = 0; i < n && i < MAX_HEAPS; i++) pinned += *(volatile uint64_t *)&heaps[i].size;
+    /* Callers can hold upload_lock, which ranks below the memory lock. */
+    uint64_t pinned = (uint64_t)InterlockedCompareExchange64(&imported_bytes, 0, 0);
     uint64_t host = (uint64_t)ledger_bytes[MEM_TITLE_HOST] + (uint64_t)ledger_bytes[MEM_STAGING];
     uint64_t spill = nonlocal.CurrentUsage > pinned + host ? nonlocal.CurrentUsage - pinned - host : 0;
     *demand = local.CurrentUsage + spill;
@@ -2034,9 +2062,8 @@ int mem_vram(uint64_t *usage, uint64_t *budget) {
 
 void mem_log_budget(void) {
     IDXGIAdapter3 *adapter = budget_adapter();
-    uint64_t pinned = 0;
     AcquireSRWLockShared(&lock);
-    for (unsigned i = 0; i < nheaps; i++) pinned += heaps[i].size;
+    uint64_t pinned = (uint64_t)InterlockedCompareExchange64(&imported_bytes, 0, 0);
     unsigned n = nheaps;
     ReleaseSRWLockShared(&lock);
     DXGI_QUERY_VIDEO_MEMORY_INFO local = {0}, nonlocal = {0};
@@ -2051,6 +2078,16 @@ void mem_log_budget(void) {
            local.CurrentUsage / 1048576.0, local.Budget / 1048576.0, peak_local / 1048576.0,
            nonlocal.CurrentUsage / 1048576.0, nonlocal.Budget / 1048576.0, peak_nonlocal / 1048576.0, n,
            pinned / 1048576.0);
+    if (xmem_stats) {
+        uint64_t used = 0, total = 0, pending = 0;
+        xmem_stats(&used, &total, &pending);
+        vs_log("d3d12_xs: xmem physical: %.0f/%.0f MiB used (%llu/%llu pages, %llu deferred frees)",
+               used / 16.0, total / 16.0, (unsigned long long)used, (unsigned long long)total,
+               (unsigned long long)pending);
+    }
+    uint64_t resident;
+    if (xmem_resident_bytes && xmem_resident_bytes(&resident))
+        vs_log("d3d12_xs: xmem backing resident: %.1f MiB", resident / 1048576.0);
     log_ledger(local.CurrentUsage, nonlocal.CurrentUsage, pinned);
 }
 
@@ -2065,3 +2102,25 @@ __declspec(dllexport) uint64_t WINAPI VispotD3D12DeviceAddress(void *res) {
 /* Diagnostics/tests: the address the GPU gets for title VA `va` right now
  * (as for a root argument). */
 __declspec(dllexport) uint64_t WINAPI VispotD3D12TranslateVA(uint64_t va) { return mem_translate_va(va); }
+
+/* Test shutdown after the caller drains its queues and releases its objects.
+ * Release the host imports while Wine and the Vulkan device are still live. */
+__declspec(dllexport) BOOL WINAPI VispotD3D12ReleaseTestImports(void) {
+    AcquireSRWLockExclusive(&lock);
+    BOOL idle = nranges == 0 && plive == 0;
+    for (unsigned i = 0; idle && i < nheaps; ++i)
+        idle = heaps[i].implicit == NULL;
+    if (idle) {
+        for (unsigned i = 0; i < nheaps; ++i) {
+            ID3D12Heap_Release(heaps[i].heap);
+            if (heaps[i].pfns) HeapFree(GetProcessHeap(), 0, heaps[i].pfns);
+        }
+        if (heaps) HeapFree(GetProcessHeap(), 0, heaps);
+        heaps = NULL;
+        nheaps = 0;
+        heap_capacity = 0;
+        InterlockedExchange64(&imported_bytes, 0);
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return idle;
+}

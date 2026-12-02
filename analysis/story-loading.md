@@ -1490,3 +1490,236 @@ Run slow1: master 9c345c7, `VISPOT_GPU_CRUMBS=1 VISPOT_GPU_CRUMBS_SLOW_MS=40`, l
   - To check: log, at hang time, the ExecuteIndirect argument buffer contents (thread-group counts, count
     buffer) for the in-flight items. Their backing is CPU-readable when it is imported title memory.
   - Then find which producer wrote them, and whether that producer was skipped or mistranslated.
+
+## 13. Host memory and the story-cutscene object fault
+
+### Fault provenance
+
+REA/Ghidra confirms that the call at `game+0x4efc9f4` invokes the
+title-side lookup at `game+0x4efca30`. The caller at `game+0x4f8850b` passes
+the global table manager and an ID loaded from its input at +4. The lookup
+selects between arrays at manager offsets +0x10 and +0x20, then indexes the
+selected array with the upper 16 bits of the ID, minus 1000 for the second
+array. For ac2 ID `0x062002d6`, this selects entry 568 of the second array.
+The two writes to the global manager pointer found by REA initialize it
+from a title allocator at startup and clear it at teardown.
+
+The lookup returned the nonzero pointer `0x21b10760` in RAX. The next
+instruction loaded RCX from the first qword of that object, then faulted on
+the virtual method fetch at `[RCX+0x78]`. RCX was zero. The object address is
+inside the 1,162 MiB private Onion allocation recorded in §11. This
+allocation uses ordinary committed memory, so an xmem physical page
+remap cannot directly replace its backing. The lookup calls no shim or
+allocator. The operation that left the object's first qword zero remains
+unknown. NVIDIA import failures in this run
+included addresses inside PE images, which are evidence of bad candidate
+addresses as well as memory pressure.
+
+### Host memory baseline
+
+MiB. RSS components are sampled at each run's peak RSS. Import and device
+figures come from the last ledger sample and may overlap resident pages.
+They cannot be added to process RSS. The historical hm0 capture is from an
+earlier session and stopped before the comparable ac2 cutscene workload.
+
+| Metric | ac2, cutscene entry | hm0, earlier diagnostic |
+|---|---:|---:|
+| Peak process RSS | 10,395 | 8,051 |
+| Lowest system MemAvailable with title present | 638 | 1,711 |
+| Anonymous RSS at peak | 3,554 | 6,058 |
+| File RSS at peak | 443 | 443 |
+| Shared RSS at peak, including xmem views | 6,368 | 1,551 |
+| NVIDIA host import span | 3,332 | 1,121 |
+| CPU-source texture device copies | 2,415 | 1,096 |
+| Tile pools | 512 | 192 |
+| Staging at last ledger sample | 1 | 0 |
+| Outcome | ~6,800 frames, object fault | Story loading, no comparable fault sample |
+
+The xmem mappings can count multiple times in shared RSS. The new sampler
+records proportional shared and anonymous RSS, swap, and
+locked memory from `smaps_rollup`. Vulkan host-import bytes are tracked
+separately because DMA pins need not appear in the kernel's Locked field.
+The aggregate anonymous RSS includes title heap, Wine, Vulkan driver and
+compile allocations. These totals do not resolve owners within anonymous
+RSS. The allocation trace attributes PE virtual allocations to call sites,
+and stall stacks separate compilation from submission and streaming stalls.
+
+ac2 reached the cutscene by audio and submission telemetry. The
+360-second capture was a flat green main image with a black border. It
+does not verify correct cutscene rendering.
+
+### Lossless memory changes under test
+
+- Compute pipelines use short-lived Vulkan caches seeded from individual disk
+  entries. They avoid loading the old 1.6 GiB monolithic cache into the driver.
+  Entries are keyed by the shader and pipeline settings and checked against
+  the Vulkan cache header. Cache load, compilation and save share the giant
+  compile admission window.
+- Xbox PSO wrappers share immutable vtables and per-class call counters.
+  Official XG computers with identical resource descriptions share one live
+  layout object. Zero remaining users removes an XG entry.
+- Physical chunk imports stop at the current contiguous physical run's
+  boundaries. The default 2 MiB import window and ordinary committed memory
+  support are preserved. PE image spans are refused.
+- The opt-in allocation tracer reports process commit failures. The fault
+  logger reports the containing allocation for non-null registers without
+  dereferencing the suspected object a second time.
+
+The historical hm0 allocation trace near 450 s reported title allocations of
+1,277 MiB and 1,162 MiB through xmem, and at least 310 MiB in two large
+official-XG call stacks. Those are virtual allocation sizes. A nearby
+`smaps` snapshot at 414 s attributed 538 MiB of RSS to the sampled Onion
+region, 371 MiB to the sampled Garlic region, and 1,093 MiB to the process
+brk heap. Anonymous arena mappings and driver compilation allocations
+remain mixed at that layer.
+
+`cargo test --workspace` passed 98 tests (15 ignored).
+`tests/win/run.sh` passed all 29 tests, including import placement, stale
+placement, texture residency and presentation.
+
+The continued branch counts resident shmem backing once per xmem chunk with
+`mincore`, even when pages are resident only through an alias. This measures
+populated backing, including any resident pages in the chunk's free pool.
+Allocated pages and deferred frees remain separate counters. The Windows
+physical-page test checks that adding an alias leaves the resident-byte
+count unchanged.
+
+Compute cache reads now map their input file, and Vulkan writes the save
+blob directly to a temporary file mapping before atomic replacement. This
+removes the heap buffer for each cached pipeline. Both giant compute and mesh
+compiles acquire their compile slot before checking available RAM, so jobs
+queued for a slot cannot enter the compiler on an earlier RAM measurement.
+These changes preserve the pipeline and shader inputs.
+
+### Run hm3 and the host import ledger limit
+
+`VISPOT_GPU_CRUMBS=1 scripts/quality-run.sh hm3 1200 60` ran at
+`6319a87`. It reused the local shader and driver caches and populated the new
+per-compute cache on demand. It passed Legal Notices and reached cutscene
+entry by the same two DSP activations as ac2. The captures during story
+loading and cutscene entry remained dark. Its last periodic present count
+was 20,880, including the extra cold-cache loading presents. The process
+exited at about 1,094 s with an AV at `game+0xfe544e`, reading 0x10, in the
+title's BVH batch preparation. The original `game+0x4efca01` fault did not
+appear in this run.
+
+The faulting thread logged five rejected `CreatePlacedResourceX` attempts
+for the same 8-byte buffer immediately before the fault. The ledger had
+reached its fixed 4,096-entry capacity at 2,180 MiB of imports, and placement
+returned `E_OUTOFMEMORY` without asking the driver. This is a shim failure
+independent of the host-memory budget. Smaller physical import spans made
+the old entry limit reachable with fewer pinned bytes. The ledger now
+grows on demand while holding its existing lock, and budget checks use an
+atomic imported-byte total. The Windows regression places 4,097 buffers
+on distinct physical pages and checks GPU readback from both ends.
+
+| Owner or metric (MiB) | ac2 | hm3 |
+|---|---:|---:|
+| Title process peak sampled RSS | 10,395 | 10,923 |
+| System minimum MemAvailable while title present | 638 | 1,039 |
+| Title ordinary xmem arena PSS near peak, sampled mappings | unavailable | 502 |
+| Title xmem physical backing resident, final ledger | unavailable | 3,181 |
+| Title xmem physical allocated, final ledger | unavailable | 4,712 |
+| NVIDIA host import spans, final ledger | 3,332 | 2,180 |
+| CPU-source texture device copies, final ledger | 2,415 | 2,420 |
+| Tile pools, final ledger | 512 | 960 |
+| Device-local spill estimate, final ledger | 383 | 256 |
+| Staging allocations, final ledger | 1 | 20 |
+| Shader compilation | mixed anonymous RSS | mixed anonymous RSS |
+| Wine image mappings PSS near peak, as seen in the title | unavailable | 2.2 |
+
+The title arena PSS covers VMAs contained in logged ordinary xmem allocations.
+Wine image PSS counts mapped Wine modules. Other title allocations, Wine heap
+and stack pages, and anonymous compiler/driver allocations are mixed and
+cannot be attributed separately from these samples. Imports, device
+allocations, PSS and RSS overlap or describe different kinds of memory. At
+the hm3 RSS peak near 1,062 s, `smaps_rollup` reported 10,545 MiB RSS,
+8,439 MiB PSS, and 8,392 MiB of per-process swap accounting. The cold run
+also reached 8,216 MiB anonymous RSS at 290 s during compilation while
+system-wide GPU memory was 656 MiB. It saved 112 MiB of compute cache blobs.
+
+The old sampler emitted a 15,228 MiB RSS outlier during Wine's crash
+handoff while reporting only 9,837 MiB across its three RSS components.
+The table uses the highest consistent sample. Future samples take RSS
+and its components from one status read for the oldest title PID.
+The kernel logged zero NVIDIA out-of-memory events in hm3.
+
+Workspace tests at `6319a87` passed 98 tests with 15 ignored. The Windows
+suite at that revision passed 29/29, including xmem residency across
+aliases. The run itself wrote its metrics and exited on the fault. The
+shell's Python lacked NumPy, so the quality report was regenerated with
+the system Python.
+
+### Run hm5-ledger
+
+`VISPOT_GPU_CRUMBS=1 scripts/quality-run.sh hm5-ledger 1500 60` used
+the same backend DLLs as hm4 and a local snapshot of its warm caches.
+It reached both cutscene DSP activations and produced a dark capture at
+360 s. At about 392 s the title faulted at `game+0x75970e`. The log
+contains zero `CreatePlacedResourceX` failures and no NVIDIA Xid. The
+last periodic ledger recorded 4,050 imports (2,221 MiB), so this run
+did not independently verify crossing 4,096 in game. Hm4 recorded 4,124
+imports and no placement failures before its Xid.
+
+At cutscene entry, xmem reported 4,712 MiB of allocated physical pages
+and 3,603 MiB resident. The D3D12 ledger reported 2,412 MiB of CPU-source
+texture images and zero live staging. The images are device allocations.
+A nearby `smaps` snapshot reported about 5,070 MiB RSS / 2,924 MiB PSS for
+shared section mappings, 2,877 MiB of unnamed mappings, and 596 MiB in
+the Linux brk heap. Shared section mappings include xmem aliases.
+The unnamed mappings mix title, Wine and driver allocations.
+Peak sampled `smaps_rollup` RSS was 9,066 MiB with 5,097 MiB of swap at the
+same sample. The fault at `game+0x4efca01` did not recur.
+
+### Import-growth regression teardown
+
+The 4,097 physical-import regression read back both endpoints correctly,
+then exited with status 137. The failure reproduced in 2.9 s with a 90 s
+launcher timeout. Releasing the command list, allocator, queue, fence,
+readback buffer and device reference still reproduced status 137, under
+both executable names tested. The shim's cache still owned all the
+imported heaps when Wine exited.
+
+The regression now drains the queue, releases its objects, and releases
+the cached heaps before reporting success. The same-name diagnostic
+exited with status zero in 2.3 s with explicit heap release. The exact
+source of the exit signal inside process teardown remains unconfirmed.
+
+### Run hm5-memory
+
+This follow-up used the same backend as hm5-ledger, mapped pipeline
+cache blobs, released translated SPIR-V immediately after creating the
+Vulkan shader module, and ran with `VISPOT_IMPORT_GRANULE=262144` in
+place of the 2 MiB default. These changes preserve pipeline keys,
+shader inputs and rendering settings. The two runs share warm cache
+lineage. They do not isolate the shader changes from import sizing or
+from the additional cache entries written by the first run.
+
+| Near cutscene entry, MiB | hm5-ledger | hm5-memory |
+|---|---:|---:|
+| RSS at 392 s, smaps rollup | 9,066 | 7,787 |
+| PSS at 392 s, smaps rollup | 6,885 | 5,698 |
+| Swap at 392 s, smaps rollup | 5,097 | 4,216 |
+| Host-import span, nearby ledger | 2,221 | 1,676 |
+| Number of host imports | 4,050 | 6,252 |
+
+The smaller granule reduced the reported span by 545 MiB while
+increasing the heap count by 2,202. The comparison uses one sample near
+the same workload milestone in each run. The spans count imported
+bytes, which can overlap title RSS and xmem resident backing.
+
+The final ledger at cutscene entry showed 6,383 imports (1,696 MiB)
+and zero placement failures. Xmem reported 4,712 MiB allocated and
+4,238 MiB resident. The device ledger showed 2,482 MiB of CPU-source
+texture images and a live staging allocation below 1 MiB. These data
+do not show a staging leak or identify which CPU texture pages can
+safely be discarded. The 256 KiB granule remains a run-time override.
+
+The 420 s capture was dark. Xid 109 stopped the run around 449 s, and
+the log recorded a different CPU fault (`game+0x23cf683`) after the
+device-loss report. The `game+0x4efca01` fault did not recur in either
+follow-up. Post-cutscene rendering remains unverified. The default
+backend in these measurements lacked the graphics cache-store marker.
+
+`cargo test --offline` passed 98 tests (15 ignored). The full Windows
+suite passed 30/30, including the explicit import-growth teardown.

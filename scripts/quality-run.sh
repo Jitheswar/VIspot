@@ -38,21 +38,32 @@ start_iso=$(date '+%Y-%m-%d %H:%M:%S')
 (
   end=$((SECONDS + secs + 120))
   echo "t,vram_mib,game_rss_mib,game_cpu_s,rss_anon_mib,rss_file_mib,rss_shmem_mib,sys_avail_mib" > "$out/mem.csv"
+  echo "t,pid,rss_kib,pss_kib,pss_anon_kib,pss_file_kib,pss_shmem_kib,swap_kib,locked_kib" > "$out/smaps-rollup.csv"
   tck=$(getconf CLK_TCK)
   while [ $SECONDS -lt $end ]; do
     v=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1)
-    r=$(ps -eo rss,comm | awk '$2 ~ /^game_scarlett_m/ {s+=$1} END {print int(s/1024)}')
-    # Cumulative CPU seconds (user + system) of the game process.
+    elapsed=$(( $(date +%s) - start_epoch ))
+    # Use one title PID for every memory column. A fault can briefly leave a
+    # second same-name process during Wine's debugger handoff.
+    p=$(pgrep -o -x game_scarlett_m)
     cpu=0
-    for p in $(pgrep -x game_scarlett_m); do
-      cpu=$((cpu + $(awk '{print $14 + $15}' "/proc/$p/stat" 2>/dev/null || echo 0)))
-    done
-    # RSS by owner: anonymous (heaps, driver, Wine), file-backed, shared memory
-    # (xmem physical pages, which are the title's own memory).
-    split=$(for p in $(pgrep -x game_scarlett_m); do cat "/proc/$p/status" 2>/dev/null; done |
-      awk '/^RssAnon/ {a+=$2} /^RssFile/ {f+=$2} /^RssShmem/ {s+=$2} END {printf "%d,%d,%d", a/1024, f/1024, s/1024}')
+    sample=0,0,0,0
+    if [ -n "$p" ]; then
+      cpu=$(awk '{print $14 + $15}' "/proc/$p/stat" 2>/dev/null)
+      sample=$(awk '
+        /^VmRSS:/ {r=$2} /^RssAnon:/ {a=$2} /^RssFile:/ {f=$2} /^RssShmem:/ {s=$2}
+        END {printf "%d,%d,%d,%d", r/1024, a/1024, f/1024, s/1024}
+      ' "/proc/$p/status" 2>/dev/null)
+      awk -v t="$elapsed" -v pid="$p" '
+        { fields[$1] = $2 }
+        END { if ("Rss:" in fields)
+          printf "%d,%d,%d,%d,%d,%d,%d,%d,%d\n", t, pid, fields["Rss:"], fields["Pss:"],
+            fields["Pss_Anon:"], fields["Pss_File:"], fields["Pss_Shmem:"], fields["Swap:"], fields["Locked:"] }
+      ' "/proc/$p/smaps_rollup" 2>/dev/null >> "$out/smaps-rollup.csv"
+    fi
+    IFS=, read -r r a f s <<< "${sample:-0,0,0,0}"
     avail=$(awk '/^MemAvailable/ {print int($2/1024)}' /proc/meminfo)
-    echo "$(( $(date +%s) - start_epoch )),${v:-0},${r:-0},$((cpu / tck)),${split:-0,0,0},${avail:-0}" >> "$out/mem.csv"
+    echo "$elapsed,${v:-0},${r:-0},$((${cpu:-0} / tck)),${a:-0},${f:-0},${s:-0},${avail:-0}" >> "$out/mem.csv"
     sleep 5
   done
 ) &

@@ -113,7 +113,6 @@ static struct {
     VkDescriptorSetLayout sdsl, empty_dsl;
     VkPipelineLayout layout_sh;
     VkSampler default_sampler;
-    VkPipelineCache pcache;
     char cache_dir[1024];
     vkx_heap *null_heap;
     int va_checked;
@@ -249,88 +248,156 @@ static lstate *list_state(void *list, int create) {
 }
 
 
-/* ---- persistent VkPipelineCache (<VKD3D_SHADER_CACHE_PATH>/vkexec.pcache) ---- */
-static char pcache_path[1024];
-static volatile LONG pcache_dirty;
-static void *pcache_file_load(size_t *len) {
-    char v[900];
-    *len = 0;
+/* ---- per-pipeline VkPipelineCache (<VKD3D_SHADER_CACHE_PATH>/vkexec/<key>.vkpc) ----
+ * Replaces the old monolithic vkexec.pcache: loading a 1.6 GiB monolithic
+ * pipeline cache kept ~2.2-2.5 GiB permanently in NVIDIA driver RAM across
+ * dozens of glibc arenas from t=0, plus a 1.53 GiB save mapping spike.
+ * Each compute pipeline gets a temporary VkPipelineCache seeded from its
+ * own <key>.vkpc file. Its lifetime ends after compilation and cache write. */
+static char pcache_dir[1024];
+static LONG pcache_min_ms = 25;
+static volatile LONG pcache_hits, pcache_misses, pcache_stored, pcache_stale, pcache_rejected;
+static volatile LONG64 pcache_stored_bytes;
+static VkPipelineCacheHeaderVersionOne pcache_header;
+static uint32_t pcache_driver_version;
+
+static void pcache_dir_init(const VkPhysicalDeviceProperties *props) {
+    char v[900], off[16];
     DWORD n = GetEnvironmentVariableA("VKD3D_SHADER_CACHE_PATH", v, sizeof v);
-    char off[4];
     DWORD m = GetEnvironmentVariableA("VISPOT_VKEXEC_PCACHE", off, sizeof off);
-    if (!n || n >= sizeof v || v[0] != '/' || (m == 1 && off[0] == '0')) return NULL; /* =0: off */
-    snprintf(pcache_path, sizeof pcache_path, "Z:%s/vkexec.pcache", v);
-    for (char *p = pcache_path; *p; p++) if (*p == '/') *p = '\\';
-    HANDLE f = CreateFileA(pcache_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) return NULL;
-    LARGE_INTEGER size;
+    if (!n || n >= sizeof v || v[0] != '/' || (m == 1 && off[0] == '0')) return; /* =0: off */
+    if ((m = GetEnvironmentVariableA("VISPOT_VKEXEC_PCACHE_MIN_MS", off, sizeof off)) && m < sizeof off)
+        pcache_min_ms = atol(off);
+    pcache_header = (VkPipelineCacheHeaderVersionOne){
+        .headerSize = sizeof pcache_header,
+        .headerVersion = VK_PIPELINE_CACHE_HEADER_VERSION_ONE,
+        .vendorID = props->vendorID,
+        .deviceID = props->deviceID,
+    };
+    memcpy(pcache_header.pipelineCacheUUID, props->pipelineCacheUUID, VK_UUID_SIZE);
+    pcache_driver_version = props->driverVersion;
+    snprintf(pcache_dir, sizeof pcache_dir, "Z:%s/vkexec", v);
+    for (char *p = pcache_dir; *p; p++) if (*p == '/') *p = '\\';
+    CreateDirectoryA(pcache_dir, NULL);
+}
+
+static void pcache_key_for(uint64_t key[2], const uint32_t *words, size_t nw, uint32_t nsamplers, int use_sh,
+                           VkPipelineShaderStageCreateFlags stage_flags, uint32_t subgroup_size) {
+    uint64_t a = 1469598103934665603ull, b = 0x9e3779b97f4a7c15ull;
+    const uint32_t meta[] = {VR2_ABI, nsamplers, (uint32_t)use_sh, (uint32_t)stage_flags, subgroup_size,
+                             (uint32_t)nw, g.max_images, pcache_driver_version};
+    for (size_t i = 0; i < sizeof meta / sizeof *meta; i++) {
+        a = (a ^ meta[i]) * 1099511628211ull;
+        b = (b ^ meta[i]) * 0x100000001b3ull + (b >> 29);
+    }
+    for (size_t i = 0; i < nw; i++) {
+        a = (a ^ words[i]) * 1099511628211ull;
+        b = (b ^ words[i]) * 0x100000001b3ull + (b >> 29);
+    }
+    key[0] = a;
+    key[1] = b;
+}
+
+static void pcache_file_for(const uint64_t key[2], char *out, size_t n) {
+    snprintf(out, n, "%s\\%016llx%016llx.vkpc", pcache_dir, (unsigned long long)key[0], (unsigned long long)key[1]);
+}
+
+static VkPipelineCache pcache_begin(const uint64_t key[2], int *hit) {
+    *hit = 0;
+    if (!pcache_dir[0]) return VK_NULL_HANDLE;
+    char path[1100];
+    pcache_file_for(key, path, sizeof path);
     void *data = NULL;
-    DWORD got = 0;
-    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < (1ll << 31) &&
-        (data = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)size.QuadPart)) &&
-        ReadFile(f, data, (DWORD)size.QuadPart, &got, NULL) && got == (DWORD)size.QuadPart)
-        *len = got;
-    else if (data) { HeapFree(GetProcessHeap(), 0, data); data = NULL; }
-    CloseHandle(f);
-    return data;
+    size_t len = 0;
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER size;
+        if (GetFileSizeEx(f, &size) && size.QuadPart >= (LONGLONG)sizeof pcache_header && size.QuadPart < (1ll << 31)) {
+            HANDLE mapping = CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL);
+            if (mapping) {
+                data = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+                CloseHandle(mapping);
+                if (data) len = (size_t)size.QuadPart;
+            }
+        }
+        CloseHandle(f);
+    }
+    VkPipelineCache cache = VK_NULL_HANDLE;
+    VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                                    .initialDataSize = len, .pInitialData = data};
+    if (len >= sizeof pcache_header && !memcmp(data, &pcache_header, sizeof pcache_header) &&
+        g.vkCreatePipelineCache(g.vk, &ci, NULL, &cache) == VK_SUCCESS) {
+        *hit = 1;
+    } else {
+        if (data) InterlockedIncrement(&pcache_rejected);
+        ci.initialDataSize = 0;
+        ci.pInitialData = NULL;
+        g.vkCreatePipelineCache(g.vk, &ci, NULL, &cache);
+    }
+    if (data) UnmapViewOfFile(data);
+    return cache;
 }
-/* Background saver: once slow pipeline creations have been quiet for
- * PCACHE_QUIET_MS (or at most every PCACHE_MAX_MS while compiles keep coming),
- * the whole cache is written to a temporary file and renamed over the old
- * one. The cache grows past 1 GiB with title compute shaders, so it is
- * written through a mapping of the temporary file (page cache, reclaimable)
- * rather than an anonymous heap copy: saving every 5 s with a heap copy
- * (run cov3) held 1.2 GiB of anonymous memory over and over. */
-enum { PCACHE_POLL_MS = 1000, PCACHE_QUIET_MS = 15000, PCACHE_MAX_MS = 120000 };
-static volatile LONG64 pcache_last_slow;
-static BOOL pcache_write(void) {
-    size_t n = 0;
-    if (g.vkGetPipelineCacheData(g.vk, g.pcache, &n, NULL) != VK_SUCCESS || !n || n >= (1ull << 32)) return FALSE;
-    char tmp[1100];
-    snprintf(tmp, sizeof tmp, "%s.tmp", pcache_path);
-    HANDLE f = CreateFileA(tmp, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) return FALSE;
+
+/* Serialize directly into the temporary file's pages. Publish the file only
+ * after the driver has produced a complete cache blob and the view is gone. */
+size_t vkx_pipeline_cache_store(uint64_t handle, const char *path) {
+    VkPipelineCache cache = (VkPipelineCache)handle;
+    size_t size = 0;
+    if (!cache || g.vkGetPipelineCacheData(g.vk, cache, &size, NULL) != VK_SUCCESS ||
+        !size || size >= (1ull << 31)) return 0;
+    char tmp[1140];
+    snprintf(tmp, sizeof tmp, "%s.%lx.%lx.tmp", path, (unsigned long)GetCurrentProcessId(),
+             (unsigned long)GetCurrentThreadId());
+    HANDLE file = CreateFileA(tmp, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+
+    size_t got = size;
     BOOL ok = FALSE;
-    size_t got = n;
-    HANDLE m = CreateFileMappingA(f, NULL, PAGE_READWRITE, 0, (DWORD)n, NULL);
-    void *view = m ? MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, n) : NULL;
-    /* VK_INCOMPLETE: the cache grew between the two calls; retry later. */
-    if (view) ok = g.vkGetPipelineCacheData(g.vk, g.pcache, &got, view) == VK_SUCCESS && got == n;
-    if (view) UnmapViewOfFile(view);
-    if (m) CloseHandle(m);
-    CloseHandle(f);
-    if (ok && MoveFileExA(tmp, pcache_path, MOVEFILE_REPLACE_EXISTING)) {
-        vs_log("d3d12_xs: RDNA2 executor: pipeline cache saved (%.1f MiB)", n / 1048576.0);
-        return TRUE;
+    HANDLE mapping = CreateFileMappingA(file, NULL, PAGE_READWRITE, 0, (DWORD)size, NULL);
+    if (mapping) {
+        void *data = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, size);
+        if (data) {
+            ok = g.vkGetPipelineCacheData(g.vk, cache, &got, data) == VK_SUCCESS && got > 0 && got <= size;
+            UnmapViewOfFile(data);
+        }
+        CloseHandle(mapping);
     }
+    if (ok && got != size) {
+        LARGE_INTEGER end = {.QuadPart = (LONGLONG)got};
+        ok = SetFilePointerEx(file, end, NULL, FILE_BEGIN) && SetEndOfFile(file);
+    }
+    CloseHandle(file);
+    if (ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) return got;
     DeleteFileA(tmp);
-    return FALSE;
-}
-static DWORD WINAPI pcache_saver(void *arg) {
-    (void)arg;
-    ULONGLONG dirty_since = 0;
-    for (;;) {
-        Sleep(PCACHE_POLL_MS);
-        if (!pcache_path[0]) continue;
-        const ULONGLONG now = GetTickCount64();
-        if (InterlockedExchange(&pcache_dirty, 0) && !dirty_since) dirty_since = now;
-        if (!dirty_since) continue;
-        const ULONGLONG quiet = now - (ULONGLONG)pcache_last_slow;
-        if (quiet < PCACHE_QUIET_MS && now - dirty_since < PCACHE_MAX_MS) continue;
-        if (pcache_write()) dirty_since = 0;
-        else dirty_since = now; /* failed or raced: try again after the next interval */
-    }
     return 0;
 }
-static void pcache_note_slow(double ms) {
-    static volatile LONG started;
-    if (!pcache_path[0] || ms < 250) return;
-    InterlockedExchange64(&pcache_last_slow, (LONG64)GetTickCount64());
-    InterlockedExchange(&pcache_dirty, 1);
-    if (!started && !InterlockedExchange(&started, 1)) {
-        HANDLE t = CreateThread(NULL, 0, pcache_saver, NULL, 0, NULL);
-        if (t) CloseHandle(t);
+
+static void pcache_end(const uint64_t key[2], VkPipelineCache cache, int hit, VkResult r, double ms, size_t nw) {
+    if (!cache) return;
+    if (r == VK_SUCCESS) {
+        if (hit && ms < 250.0) {
+            InterlockedIncrement(&pcache_hits);
+        } else {
+            if (hit) InterlockedIncrement(&pcache_stale);
+            else InterlockedIncrement(&pcache_misses);
+            const BOOL should_store = hit || ms >= (double)pcache_min_ms || nw >= 16384;
+            if (should_store && pcache_dir[0]) {
+                char path[1100];
+                pcache_file_for(key, path, sizeof path);
+                size_t got = vkx_pipeline_cache_store((uint64_t)cache, path);
+                if (got) {
+                    LONG k = InterlockedIncrement(&pcache_stored);
+                    InterlockedAdd64(&pcache_stored_bytes, (LONG64)got);
+                    if (vs_should_log(k) || ms >= 1000.0)
+                        vs_log("d3d12_xs: RDNA2 compute pcache: stored #%ld (%zu KiB, %.0f ms%s; %ld hits, %ld misses, %lld MiB)",
+                               (long)k, got >> 10, ms, hit ? ", stale" : "", (long)pcache_hits,
+                               (long)pcache_misses, (long long)(pcache_stored_bytes >> 20));
+                }
+            }
+        }
     }
+    g.vkDestroyPipelineCache(g.vk, cache, NULL);
 }
 
 /* Pipeline caches on the backend's VkDevice for pipeline_cache.c (per-pipeline
@@ -344,18 +411,6 @@ int vkx_pipeline_cache_create(const void *data, size_t len, uint64_t *cache) {
     if (g.vkCreatePipelineCache(g.vk, &ci, NULL, &c) != VK_SUCCESS) return 0;
     *cache = (uint64_t)c;
     return 1;
-}
-void *vkx_pipeline_cache_data(uint64_t cache, size_t *len) {
-    *len = 0;
-    size_t n = 0;
-    if (!cache || g.vkGetPipelineCacheData(g.vk, (VkPipelineCache)cache, &n, NULL) != VK_SUCCESS || !n) return NULL;
-    void *data = HeapAlloc(GetProcessHeap(), 0, n);
-    if (data && g.vkGetPipelineCacheData(g.vk, (VkPipelineCache)cache, &n, data) == VK_SUCCESS) {
-        *len = n;
-        return data;
-    }
-    if (data) HeapFree(GetProcessHeap(), 0, data);
-    return NULL;
 }
 void vkx_pipeline_cache_destroy(uint64_t cache) {
     if (cache) g.vkDestroyPipelineCache(g.vk, (VkPipelineCache)cache, NULL);
@@ -584,35 +639,14 @@ void vkx_init(void *real_device) {
             g.sdsl = VK_NULL_HANDLE;
         }
     }
-    VkPipelineCacheCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    /* Persistent pipeline cache: the title creates FidelityFX's translated
-     * compute pipelines synchronously at world entry (1.7 M SPIR-V words
-     * each); the NVIDIA compiler takes tens of seconds per module and its own
-     * disk cache does not keep them, so the title's 30 s stall watchdog fired
-     * every boot (run s1, thread stacks). The driver validates the header
-     * (vendor, device, pipelineCacheUUID) and ignores data that does not
-     * match. */
-    size_t init_len = 0;
-    void *init = pcache_file_load(&init_len);
-    pci.initialDataSize = init_len;
-    pci.pInitialData = init;
-    if (r == VK_SUCCESS) r = g.vkCreatePipelineCache(g.vk, &pci, NULL, &g.pcache);
-    if (r != VK_SUCCESS && init) { /* rejected data: start empty */
-        pci.initialDataSize = 0;
-        pci.pInitialData = NULL;
-        r = g.vkCreatePipelineCache(g.vk, &pci, NULL, &g.pcache);
-    }
-    if (init) {
-        vs_log("d3d12_xs: RDNA2 executor: pipeline cache %s loaded (%.1f MiB)", pcache_path, init_len / 1048576.0);
-        HeapFree(GetProcessHeap(), 0, init);
-    }
+    pcache_dir_init(&p.properties);
     if (r != VK_SUCCESS) { vs_log("d3d12_xs: RDNA2 executor: layout creation failed (%d)", r); return; }
     g.ok = 1;
     g.null_heap = vkx_heap_create(0, 1, 0);
     crumbs_init();
     addr_check_init();
-    vs_log("d3d12_xs: RDNA2 executor ready (translator ABI %u, SPIR-V cache %s)", VR2_ABI,
-           g.cache_dir[0] ? g.cache_dir : "(none)");
+    vs_log("d3d12_xs: RDNA2 executor ready (translator ABI %u, SPIR-V cache %s, compute pcache %s)", VR2_ABI,
+           g.cache_dir[0] ? g.cache_dir : "(none)", pcache_dir[0] ? pcache_dir : "(off)");
 }
 
 /* ---- view encoding ------------------------------------------------------- */
@@ -2016,9 +2050,6 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
     p->info = info;
     size_t nw = 0;
     const uint32_t *words = vr2.words(m, &nw);
-    VkShaderModuleCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = words};
-    VkShaderModule sm = VK_NULL_HANDLE;
-    VkResult r = g.vkCreateShaderModule(g.vk, &si, NULL, &sm);
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
         .requiredSubgroupSize = info.subgroup_size};
@@ -2029,9 +2060,11 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
                   .flags = g.full_subgroups && info.local_size[0] % info.subgroup_size == 0
                                ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0,
                   .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                  .module = sm,
                   .pName = "main"},
         .layout = p->layout};
+    uint64_t pkey[2];
+    pcache_key_for(pkey, words, nw, info.nsamplers, p->sampler_heap, ci.stage.flags,
+                   g.subgroup_ctl ? info.subgroup_size : 0);
     LARGE_INTEGER c0, c1, cf;
     uint64_t spv_hash = 0xcbf29ce484222325ull;
     if (nw >= 200000) { /* large module: say so before the driver compile (stall diagnosis) */
@@ -2055,7 +2088,6 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
             }
         }
     }
-    QueryPerformanceCounter(&c0);
     title_hold_begin(); /* the title waits for this (FidelityFX at world entry) */
     /* Giant modules (> 1 MiB of SPIR-V) pass the same host-memory admission
      * and giant-compile limit as giant mesh pipelines: ~12 title threads
@@ -2063,43 +2095,60 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
      * anonymous RSS to 8.7 GiB and the host to 86 MiB available. */
     const BOOL giant = nw * 4 > (1u << 20);
     if (giant) {
-        compile_admit();
         giant_compile_begin();
+        compile_admit();
     }
-    if (r == VK_SUCCESS) r = g.vkCreateComputePipelines(g.vk, g.pcache, 1, &ci, NULL, &p->pipe);
+    /* Allocate the driver's shader copy inside the admission window. Vulkan
+     * only needs the SPIR-V input for vkCreateShaderModule, so release the
+     * translator's copy before the pipeline compiler and cache import run. */
+    VkShaderModuleCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = words};
+    VkShaderModule sm = VK_NULL_HANDLE;
+    VkResult r = g.vkCreateShaderModule(g.vk, &si, NULL, &sm);
+    vr2.free(m);
+    double ms = 0;
+    if (r == VK_SUCCESS) {
+        int pcache_hit;
+        ci.stage.module = sm;
+        VkPipelineCache local_cache = pcache_begin(pkey, &pcache_hit);
+        QueryPerformanceCounter(&c0);
+        r = g.vkCreateComputePipelines(g.vk, local_cache, 1, &ci, NULL, &p->pipe);
+        QueryPerformanceCounter(&c1);
+        QueryPerformanceFrequency(&cf);
+        ms = 1000.0 * (c1.QuadPart - c0.QuadPart) / cf.QuadPart;
+        g.vkDestroyShaderModule(g.vk, sm, NULL);
+        pcache_end(pkey, local_cache, pcache_hit, r, ms, nw);
+    }
     if (giant) {
-        giant_compile_end();
         compile_done();
+        giant_compile_end();
     }
     title_hold_end();
-    QueryPerformanceCounter(&c1);
-    QueryPerformanceFrequency(&cf);
-    {
-        double ms = 1000.0 * (c1.QuadPart - c0.QuadPart) / cf.QuadPart;
-        pcache_note_slow(ms);
-        if (ms >= 1000) {
-            static volatile LONG slow;
-            LONG k = InterlockedIncrement(&slow);
-            if (k <= 64 || vs_should_log(k))
-                vs_log("d3d12_xs: RDNA2 compute pipeline #%ld took %.1f s (%zu SPIR-V words)", (long)k, ms / 1000.0,
-                       nw);
-        }
+    if (ms >= 1000) {
+        static volatile LONG slow;
+        LONG k = InterlockedIncrement(&slow);
+        if (k <= 64 || vs_should_log(k))
+            vs_log("d3d12_xs: RDNA2 compute pipeline #%ld took %.1f s (%zu SPIR-V words)", (long)k, ms / 1000.0, nw);
     }
-    if (sm) g.vkDestroyShaderModule(g.vk, sm, NULL);
-    vr2.free(m);
     if (r != VK_SUCCESS) {
         snprintf(buf, sizeof buf, "Vulkan pipeline creation failed (%d)", r);
         HeapFree(GetProcessHeap(), 0, p);
         return reject(buf, len, &info, 0);
     }
-    void *o = vs_xobj_new("d3d12_xs.dll", "ID3D12PipelineStateX(rdna2)", NULL, 0, 0x100);
+    static void *rdna2_pso_slots[VS_XSLOTS];
+    static INIT_ONCE rdna2_pso_once = INIT_ONCE_STATIC_INIT;
+    BOOL pending_init = FALSE;
+    if (InitOnceBeginInitialize(&rdna2_pso_once, 0, &pending_init, NULL) && pending_init) {
+        vs_xobj_init_vtable(rdna2_pso_slots, 0);
+        rdna2_pso_slots[0] = (void *)pso_qi;
+        rdna2_pso_slots[1] = (void *)pso_addref;
+        rdna2_pso_slots[2] = (void *)pso_release;
+        InitOnceComplete(&rdna2_pso_once, 0, NULL);
+    }
+    void *o = vs_xobj_new_shared("d3d12_xs.dll", "ID3D12PipelineStateX(rdna2)", NULL, rdna2_pso_slots, 0x100);
     if (!o) return NULL;
     vs_xmeta *xm = vs_meta(o);
     xm->user = (void *)pso_tag;
     xm->flags = (uint64_t)(uintptr_t)p;
-    xm->slots[0] = (void *)pso_qi;
-    xm->slots[1] = (void *)pso_addref;
-    xm->slots[2] = (void *)pso_release;
     xm->def_ret = S_OK;
     xm->refs = 1;
     p->serial = (uint32_t)InterlockedIncrement(&n_translated);
