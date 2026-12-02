@@ -1553,6 +1553,10 @@ exercise the indirect calls seen in slow1.
   atomically adds 1. It covers a single command, count 0, count 5 with max 1, two commands at
   stride 16, and DISPATCH_L2. The old build fails 4 of 5 cases with counter 0, and the new build
   passes all 5.
-- **Also skipped (separate commit).** ExecuteIndirect with a slot-57 native graphics PSO
-  bound (flags `0x11`) never resolved its backend pipeline. Only direct draws call
-  `native57_prepare_draw`, so every indirect draw and mesh dispatch of those PSOs was skipped.
+- **Still skipped (known gap).** ExecuteIndirect with a slot-57 native graphics PSO bound
+  (flags `0x11`) never resolves its backend pipeline. Only direct draws call
+  `native57_prepare_draw`, so indirect draws and mesh dispatches of those PSOs are skipped.
+  Run ih3 resolved them. That queued about 12,700 cold mesh-PSO compiles at story loading,
+  against 98 in ih2. Presents stalled after 240 s and the picture stayed black for the
+  rest of the run. The change was reverted. These PSOs first need the pipeline corpus and
+  `vispot precompile` (pipeline-warming.md).
