@@ -1684,3 +1684,42 @@ The regression now drains the queue, releases its objects, and releases
 the cached heaps before reporting success. The same-name diagnostic
 exited with status zero in 2.3 s with explicit heap release. The exact
 source of the exit signal inside process teardown remains unconfirmed.
+
+### Run hm5-memory
+
+This follow-up used the same backend as hm5-ledger, mapped pipeline
+cache blobs, released translated SPIR-V immediately after creating the
+Vulkan shader module, and ran with `VISPOT_IMPORT_GRANULE=262144` in
+place of the 2 MiB default. These changes preserve pipeline keys,
+shader inputs and rendering settings. The two runs share warm cache
+lineage. They do not isolate the shader changes from import sizing or
+from the additional cache entries written by the first run.
+
+| Near cutscene entry, MiB | hm5-ledger | hm5-memory |
+|---|---:|---:|
+| RSS at 392 s, smaps rollup | 9,066 | 7,787 |
+| PSS at 392 s, smaps rollup | 6,885 | 5,698 |
+| Swap at 392 s, smaps rollup | 5,097 | 4,216 |
+| Host-import span, nearby ledger | 2,221 | 1,676 |
+| Number of host imports | 4,050 | 6,252 |
+
+The smaller granule reduced the reported span by 545 MiB while
+increasing the heap count by 2,202. The comparison uses one sample near
+the same workload milestone in each run. The spans count imported
+bytes, which can overlap title RSS and xmem resident backing.
+
+The final ledger at cutscene entry showed 6,383 imports (1,696 MiB)
+and zero placement failures. Xmem reported 4,712 MiB allocated and
+4,238 MiB resident. The device ledger showed 2,482 MiB of CPU-source
+texture images and a live staging allocation below 1 MiB. These data
+do not show a staging leak or identify which CPU texture pages can
+safely be discarded. The 256 KiB granule remains a run-time override.
+
+The 420 s capture was dark. Xid 109 stopped the run around 449 s, and
+the log recorded a different CPU fault (`game+0x23cf683`) after the
+device-loss report. The `game+0x4efca01` fault did not recur in either
+follow-up. Post-cutscene rendering remains unverified. The default
+backend in these measurements lacked the graphics cache-store marker.
+
+`cargo test --offline` passed 98 tests (15 ignored). The full Windows
+suite passed 30/30, including the explicit import-growth teardown.
