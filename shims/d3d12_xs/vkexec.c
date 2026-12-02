@@ -985,6 +985,17 @@ static void view_clamp_log(uint32_t id, const char *kind, ID3D12Resource *res, u
                (unsigned long long)(off + req - (off < width ? width : off)));
 }
 
+/* VISPOT_VIEW_CLAMP=0 (diagnostics): keep the title's full buffer view range. */
+static int view_clamp_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        char v[4];
+        on = !(GetEnvironmentVariableA("VISPOT_VIEW_CLAMP", v, sizeof v) == 1 && v[0] == '0');
+        if (!on) vs_log("d3d12_xs: buffer view clamp OFF (VISPOT_VIEW_CLAMP=0, diagnostics)");
+    }
+    return on;
+}
+
 void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const void *c, uint64_t extra) {
     if (!g.ok) return;
     vview *v = view_get(id, 1);
@@ -1011,7 +1022,10 @@ void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const
             uint64_t avail = off < width ? width - off : 0;
             uint64_t req = (uint64_t)d->Buffer.NumElements * stride;
             uint64_t size = req < avail ? req : avail;
-            if (size < req) view_clamp_log(id, "SRV", res, off, req, width);
+            if (size < req) {
+                view_clamp_log(id, "SRV", res, off, req, width);
+                if (!view_clamp_on()) size = req;
+            }
             encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + off, size);
             v->structured_stride = d->Buffer.StructureByteStride;
             v->cpu = probe_view_cpu(res, off);
@@ -1058,7 +1072,10 @@ void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const
             uint64_t avail = off < width ? width - off : 0;
             uint64_t req = (uint64_t)d->Buffer.NumElements * stride;
             uint64_t size = req < avail ? req : avail;
-            if (size < req) view_clamp_log(id, "UAV", res, off, req, width);
+            if (size < req) {
+                view_clamp_log(id, "UAV", res, off, req, width);
+                if (!view_clamp_on()) size = req;
+            }
             encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + off, size);
             v->structured_stride = d->Buffer.StructureByteStride;
             v->cpu = probe_view_cpu(res, off);
