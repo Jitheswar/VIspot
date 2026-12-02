@@ -38,7 +38,9 @@ void pstore_stats(char *buf, size_t n);
 /* Mesh PSO corpus: one record per distinct deferred mesh request, kept as
  * <VKD3D_SHADER_CACHE_PATH>/corpus/<dkey>.mjob for `vispot precompile`. */
 const char *corpus_dir(void); /* "" when unavailable */
-void corpus_put(uint64_t dkey, const void *rec, size_t len);
+/* Returns a read-only mapping only when it matches the whole record.
+ * Release it with pcache_free. */
+void *corpus_map(uint64_t dkey, const void *rec, size_t len);
 /* Seconds since process creation (log timestamps). */
 double vs_uptime_s(void);
 #endif

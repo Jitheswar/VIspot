@@ -301,13 +301,19 @@ const char *corpus_dir(void) {
     InitOnceExecuteOnce(&corpus_once, corpus_init, NULL, NULL);
     return cdir;
 }
-void corpus_put(uint64_t dkey, const void *rec, size_t len) {
-    if (!corpus_dir()[0]) return;
+void *corpus_map(uint64_t dkey, const void *rec, size_t len) {
+    if (!corpus_dir()[0]) return NULL;
     char path[MAX_PATH + 64];
     snprintf(path, sizeof path, "%s/%016llx.mjob", cdir, (unsigned long long)dkey);
-    if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) return;
-    static volatile LONG k;
-    if (write_atomic(path, rec, len)) VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: mesh PSO corpus: recorded #%ld", k);
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+        static volatile LONG k;
+        if (write_atomic(path, rec, len)) VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: mesh PSO corpus: recorded #%ld", k);
+    }
+    size_t mapped_len;
+    void *mapped = map_cache_file(path, &mapped_len);
+    if (mapped && mapped_len == len && !memcmp(mapped, rec, len)) return mapped;
+    pcache_free(mapped);
+    return NULL;
 }
 
 double vs_uptime_s(void) {
