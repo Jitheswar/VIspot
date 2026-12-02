@@ -14,6 +14,15 @@
  *   two         stride 16, MaxCommandCount 2: (1x1x1) + (2x1x1).
  *   dispatch-l2 Xbox DISPATCH_L2 signature (type 105, flags 0; the backend
  *               rejects it): same layout as DISPATCH (2x1x1).
+ *   dispatch-x  list slot 80 DispatchX(3, 2, 1, W32 | ENABLE_OUT_OF_ORDER):
+ *               hint flags only, so it dispatches like Dispatch. Until
+ *               2026-12-02 slot 80 was unimplemented and XboxBvhBuilder.dll's
+ *               dispatches were dropped.
+ *
+ * It also checks list slot 148 AllocateFromCommandAllocatorX: aligned,
+ * writable title memory (the unimplemented trace had returned 0x80004001 as
+ * the pointer), a fresh block per call, large requests, and rewinding when
+ * the allocator is Reset.
  *
  * The program (wave32, 64 threads per group, llvm-mc gfx1030 encodings):
  *   s_mov_b32 s8, s4 ; s_mov_b32 s9, 0 ; s_load_dwordx4 s[8:11], s[8:9], 0
@@ -39,6 +48,9 @@ typedef HRESULT(WINAPI *PFN_XboxCreate)(void *, const void *, REFIID, void **);
 typedef HRESULT(WINAPI *PFN_NativePso)(ID3D12Device *, const uint64_t *, const GUID *, void **);
 typedef UINT64 (*PFN_TitleHandle)(void *); /* title ABI: 8-byte aggregate in RAX */
 /* Xbox list slot 61 = desktop ExecuteIndirect (59). */
+/* Xbox list slot 80 = DispatchX, slot 148 = AllocateFromCommandAllocatorX (GDKX tables). */
+typedef void(WINAPI *PFN_DispatchX)(void *, UINT, UINT, UINT, UINT);
+typedef void *(WINAPI *PFN_AllocateX)(void *, UINT, UINT);
 typedef void(WINAPI *PFN_ExecuteIndirect)(void *, ID3D12CommandSignature *, UINT, ID3D12Resource *, UINT64,
                                           ID3D12Resource *, UINT64);
 
@@ -121,7 +133,10 @@ static int run_case(const char *name, ID3D12CommandSignature *sig, UINT max, UIN
     ID3D12GraphicsCommandList_SetComputeRootSignature(list, root);
     ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, 0, (D3D12_GPU_DESCRIPTOR_HANDLE){heap_gpu});
     ID3D12GraphicsCommandList_SetPipelineState(list, pso);
-    ((PFN_ExecuteIndirect)(*(void ***)list)[61])(list, sig, max, args, off, count, coff);
+    if (sig)
+        ((PFN_ExecuteIndirect)(*(void ***)list)[61])(list, sig, max, args, off, count, coff);
+    else /* DispatchX(3, 2, 1, D3D12XBOX_DISPATCH_FLAG_W32 | ENABLE_OUT_OF_ORDER) */
+        ((PFN_DispatchX)(*(void ***)list)[80])(list, 3, 2, 1, 0x8000 | 0x40);
     b = transition(counter, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);
     ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, 0, counter, 0, BYTES);
@@ -208,7 +223,25 @@ int main(void) {
     fail |= run_case("count-5", s12, 1, 0x10, args, 0x84, 6 * LANES);
     fail |= run_case("two", s16, 2, 0x40, NULL, 0, 3 * LANES);
     fail |= run_case("dispatch-l2", l2, 1, 0x50, NULL, 0, 2 * LANES);
+    fail |= run_case("dispatch-x", NULL, 0, 0, NULL, 0, 6 * LANES);
     if (fail) return 1;
-    printf("PASS d3d12 indirect dispatch: ExecuteIndirect runs translated RDNA2 compute with the recorded group counts\n");
+
+    /* AllocateFromCommandAllocatorX on an open list. */
+    CHECK(ID3D12CommandAllocator_Reset(alloc));
+    CHECK(ID3D12GraphicsCommandList_Reset(list, alloc, NULL));
+    PFN_AllocateX allocate = (PFN_AllocateX)(*(void ***)list)[148];
+    uint8_t *a0 = allocate(list, 0xa8, 0x10), *a1 = allocate(list, 0x30, 0x100), *big = allocate(list, 3u << 20, 0x10);
+    if (!a0 || !a1 || !big || ((uintptr_t)a0 & 0xf) || ((uintptr_t)a1 & 0xff)) FAILF("allocate %p %p %p", a0, a1, big);
+    if (a1 < a0 + 0xa8 && a1 + 0x30 > a0) FAILF("allocations overlap: %p+0xa8, %p+0x30", a0, a1);
+    memset(a0, 0x5a, 0xa8), memset(a1, 0xa5, 0x30), memset(big, 1, 3u << 20);
+    if (a0[0xa7] != 0x5a) FAILF("first block overwritten");
+    CHECK(ID3D12GraphicsCommandList_Close(list));
+    CHECK(ID3D12CommandAllocator_Reset(alloc));
+    CHECK(ID3D12GraphicsCommandList_Reset(list, alloc, NULL));
+    uint8_t *again = allocate(list, 0xa8, 0x10);
+    CHECK(ID3D12GraphicsCommandList_Close(list));
+    if (again != a0) FAILF("allocator Reset did not rewind: %p then %p", a0, again);
+    printf("ok   allocate-x   %p %p %p, rewound on Reset\n", a0, a1, big);
+    printf("PASS d3d12 indirect dispatch: ExecuteIndirect and DispatchX run translated RDNA2 compute with the recorded group counts\n");
     return 0;
 }

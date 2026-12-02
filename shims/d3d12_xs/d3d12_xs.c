@@ -131,6 +131,7 @@ typedef struct {
     D3D12_RECT sc0;
     UINT nvp, nsc;
     D3D12_PRIMITIVE_TOPOLOGY topology;
+    void *alloc;         /* wrapped command allocator of the open list (slot 148) */
 } list_draw_state;
 
 /* Keep shim state after the Xbox-visible command-list body. */
@@ -142,6 +143,9 @@ static void WINAPI list_set_descriptor_heaps(void *, UINT, void *const *);
 static void WINAPI list_draw(void *, UINT, UINT, UINT, UINT);
 static void WINAPI list_draw_indexed(void *, UINT, UINT, UINT, INT, UINT);
 static void WINAPI list_dispatch(void *, UINT, UINT, UINT);
+#define XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH_L2 105 /* d3d12_xs.h: DISPATCH + direct D3D12XBOX_DISPATCH_FLAGS */
+#define XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS 0x20u
+#define XBOX_DISPATCH_FLAG_ENABLE_ORDERED_APPEND 0x8u
 static void WINAPI list_dispatch_mesh(void *, UINT, UINT, UINT);
 #define LIST_FLAG_UNTRANSLATED_PSO 1ull
 #define LIST_FLAG_GRAPHICS_PSO 4ull
@@ -382,11 +386,74 @@ static HRESULT WINAPI alloc_set_memory_callback(void *a, void *fn, void *ctx) {
         vs_log("d3d12_xs: CommandAllocatorX[9] memory callback %p ctx %p recorded (backend owns command memory)", fn, ctx);
     return S_OK;
 }
+/* AllocateFromCommandAllocatorX memory (list slot 148): per-allocator bump
+ * arena over committed title-visible chunks. On Xbox the returned pointer is
+ * both the CPU write address and the GPU VA (XboxBvhBuilder.dll writes its
+ * per-dispatch constants there and binds the address), so the chunks are
+ * plain committed memory that mem_translate_va imports on first GPU use.
+ * D3D12 resets an allocator only after the GPU finished its lists, so Reset
+ * rewinds the arena; chunks stay mapped (and imported) for reuse. */
+#define CMD_ARENA_CHUNK (2u << 20)
+typedef struct cmd_chunk {
+    struct cmd_chunk *next;
+    uint8_t *base;
+    size_t size;
+} cmd_chunk;
+typedef struct {
+    cmd_chunk *head, *cur; /* cur: chunk being filled (NULL: none yet) */
+    size_t used;           /* bytes used in cur */
+} cmd_arena;
+/* Kept in the wrapper metadata, never in the object body the title may touch. */
+static cmd_arena *alloc_arena(void *a) { return vs_meta(a)->aux; }
+static void *cmd_arena_alloc(cmd_arena *ar, size_t size, size_t align) {
+    if (!align || (align & (align - 1))) align = 16;
+    if (align > 65536) align = 65536;
+    for (cmd_chunk *c = ar->cur ? ar->cur : ar->head; c; c = c->next) {
+        size_t off = c == ar->cur ? (ar->used + align - 1) & ~(align - 1) : 0;
+        if (off <= c->size && size <= c->size - off) {
+            ar->cur = c;
+            ar->used = off + size;
+            return c->base + off;
+        }
+    }
+    size_t bytes = size > CMD_ARENA_CHUNK ? (size + 0xffff) & ~(size_t)0xffff : CMD_ARENA_CHUNK;
+    cmd_chunk *c = HeapAlloc(GetProcessHeap(), 0, sizeof *c);
+    uint8_t *base = c ? VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) : NULL;
+    if (!base) {
+        if (c) HeapFree(GetProcessHeap(), 0, c);
+        vs_log("d3d12_xs: AllocateFromCommandAllocatorX: out of memory for %#zx bytes", size);
+        return NULL;
+    }
+    *c = (cmd_chunk){NULL, base, bytes};
+    if (ar->cur) { c->next = ar->cur->next; ar->cur->next = c; }
+    else { c->next = ar->head; ar->head = c; }
+    ar->cur = c;
+    ar->used = size;
+    static volatile LONG64 total;
+    static volatile LONG chunks;
+    LONG64 t = InterlockedAdd64(&total, (LONG64)bytes);
+    LONG k = InterlockedIncrement(&chunks);
+    if (vs_should_log(k))
+        vs_log("d3d12_xs: AllocateFromCommandAllocatorX chunk #%ld %p+%#zx (%.1f MiB in all)", (long)k, (void *)base,
+               bytes, t / 1048576.0);
+    return base;
+}
+static HRESULT WINAPI alloc_reset(void *a) {
+    void *real = vs_real(a);
+    HRESULT hr = ((HRESULT(WINAPI *)(void *))(*(void ***)real)[8])(real);
+    if (SUCCEEDED(hr)) {
+        cmd_arena *ar = alloc_arena(a);
+        if (ar) { ar->cur = NULL; ar->used = 0; }
+    }
+    return hr;
+}
 static void *wrap_alloc(void *real) {
     void *a = vs_xobj_new("d3d12_xs.dll", "ID3D12CommandAllocatorX", real, 9, 0x1000);
     if (a) {
         vs_meta(a)->user = (void *)&alloc_tag;
+        vs_meta(a)->slots[8] = (void *)alloc_reset;
         vs_meta(a)->slots[9] = (void *)alloc_set_memory_callback;
+        vs_meta(a)->aux = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(cmd_arena));
     }
     return a;
 }
@@ -467,6 +534,7 @@ static HRESULT WINAPI list_reset(void *obj, void *alloc, void *pso) {
     disable_inline_recording(obj);
     vkx_graphics_reset(obj);
     *draw_state(obj) = (list_draw_state){0};
+    draw_state(obj)->alloc = is_xalloc(alloc) ? alloc : NULL;
     vs_meta(obj)->flags &= ~(LIST_FLAG_GRAPHICS_PSO | LIST_FLAG_NATIVE57 | LIST_FLAG_PRESENT_RT);
     if (pso) { list_set_pso(obj, pso); return hr; }
     vs_xmeta *m = vs_meta(obj);
@@ -748,6 +816,43 @@ static void WINAPI list_copy_resource_x(void *obj, ID3D12Resource *dst, ID3D12Re
     list_copy_resource(obj, dst, src);
 }
 
+/* Slot 148 = AllocateFromCommandAllocatorX(size, alignment) (GDKX
+ * ID3D12GraphicsCommandList8 table). XboxBvhBuilder.dll allocates its
+ * per-dispatch constants here before each DispatchX; the unimplemented trace
+ * returned 0x80004001 as the pointer, so those constants were written to a
+ * garbage address and the BVH dispatches never ran. */
+static void *WINAPI list_allocate_from_allocator_x(void *obj, UINT size, UINT align) {
+    void *a = draw_state(obj)->alloc;
+    void *p = a && alloc_arena(a) ? cmd_arena_alloc(alloc_arena(a), size, align) : NULL;
+    static volatile LONG n;
+    LONG k = InterlockedIncrement(&n);
+    if (!p || k <= 4 || vs_should_log(k))
+        vs_log("d3d12_xs: AllocateFromCommandAllocatorX #%ld (%#x bytes, align %#x, allocator %p) -> %p", (long)k, size,
+               align, a, p);
+    return p;
+}
+
+/* Slot 80 = DispatchX(x, y, z, D3D12XBOX_DISPATCH_FLAGS). Most flags are
+ * wave-launch and L1 cache hints with no Vulkan counterpart; thread-count
+ * dimensions need the bound shader's group size (not supported yet). */
+static void WINAPI list_dispatch_x(void *obj, UINT x, UINT y, UINT z, UINT flags) {
+    static volatile LONG n, thread_dims, ordered;
+    LONG k = InterlockedIncrement(&n);
+    if (k <= 4 || vs_should_log(k))
+        vs_log("d3d12_xs: DispatchX #%ld (%u, %u, %u) flags %#x", (long)k, x, y, z, flags);
+    if (flags & XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS) {
+        LONG t = InterlockedIncrement(&thread_dims);
+        if (vs_should_log(t))
+            vs_log("d3d12_xs: UNIMPL DispatchX USE_THREAD_DIMENSIONS (%u, %u, %u) skipped #%ld", x, y, z, (long)t);
+        return;
+    }
+    if (flags & XBOX_DISPATCH_FLAG_ENABLE_ORDERED_APPEND) {
+        LONG t = InterlockedIncrement(&ordered);
+        if (vs_should_log(t)) vs_log("d3d12_xs: DispatchX ENABLE_ORDERED_APPEND (no GDS ordering) #%ld", (long)t);
+    }
+    list_dispatch(obj, x, y, z);
+}
+
 static void WINAPI list_barrier(void *obj, UINT count, const D3D12_RESOURCE_BARRIER *barriers) {
     tex_record_barriers(&vs_meta(obj)->texture_ops, count, barriers);
     ID3D12GraphicsCommandList_ResourceBarrier((ID3D12GraphicsCommandList *)vs_real(obj), count, barriers);
@@ -823,6 +928,8 @@ static void *wrap_list(void *real, int type) {
         m->slots[73] = (void *)list_wait32;
         m->slots[85] = (void *)list_copy_texture_region_x;
         m->slots[86] = (void *)list_copy_resource_x;
+        m->slots[80] = (void *)list_dispatch_x;
+        m->slots[148] = (void *)list_allocate_from_allocator_x;
         m->slots[74] = (void *)list_wait64;
         m->slots[126] = vs_fwd_table[77]; /* RSSetShadingRate */
         m->slots[129] = (void *)list_dispatch_mesh;
@@ -854,6 +961,7 @@ static HRESULT WINAPI dev_create_list(void *obj, UINT mask, int type, void *allo
     HRESULT hr = ((PFN_CreateList)(*(void ***)real)[12])(real, mask, type, unwrap_alloc(alloc), NULL, iid, &l);
     if (FAILED(hr) || !out) { if (out) *out = NULL; return hr; }
     *out = wrap_list(l, type);
+    if (*out) draw_state(*out)->alloc = is_xalloc(alloc) ? alloc : NULL;
     if (*out && pso) list_set_pso(*out, pso);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
@@ -901,6 +1009,7 @@ static HRESULT WINAPI dev_create_list_x(void *obj, const uint8_t *desc, void *al
         return hr;
     }
     *out = wrap_list(l, (int)type);
+    if (*out) draw_state(*out)->alloc = is_xalloc(alloc) ? alloc : NULL;
     if (*out && pso) list_set_pso(*out, pso);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
@@ -1447,8 +1556,6 @@ static const GUID draw_only_signature_key = {0x40956b09, 0xce2f, 0x4abd, {0xb9, 
  * (backend signatures: private data; placeholders: sig_info). */
 static const GUID indirect_signature_key = {0x53c6f5ce, 0x7cc0, 0x4ff9, {0xbc, 0x21, 0x95, 0x63, 0x5c, 0xd3, 0x1c, 0xce}};
 typedef struct { UINT type, stride, flags; } sig_info;
-#define XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH_L2 105 /* d3d12_xs.h: DISPATCH + direct D3D12XBOX_DISPATCH_FLAGS */
-#define XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS 0x20u
 static int signature_info(void *sig, sig_info *out) {
     if (!sig) return 0;
     if (is_placeholder_sig(sig)) {
