@@ -300,3 +300,18 @@ has a path to compile:
 - Urgent compiles get one giant slot beyond `VISPOT_MESH_GIANT_COMPILES`.
 - Background workers are niced and fewer, so urgent compiles get the CPU.
 A warm compute store removes these compiles entirely.
+
+**Store lookups scanned a 41k-entry directory (first dc3cold attempt).** With
+the compute store and driver cache empty, the graphics store hits took 5-14
+ms each, and the 1,371 misses before 95 s took 165 ms each. All screenshots
+up to 240 s were black. `/proc/<pid>/task/*/wchan` put the title's PSO threads
+in `getdents64` and `btrfs_inode_lock`. Wine resolves a path whose last
+component does not exist by reading the whole directory for a
+case-insensitive match. That covers every store miss, `pstore_exists` probe,
+new entry and temporary file. With 41,205 flat files in `.cache/pipelines/store`,
+each such lookup cost O(directory). The store, compute store and corpus are
+now sharded into `<dir>/<xx>/` (xx is the key's top byte, so about 200 entries
+per directory). `pstore_init` moves flat entries from older builds in once, and
+`corpus_collect` walks the shards for `vispot precompile`. A one-time
+migration of 41k files through Wine is slow. `find <dir> -maxdepth 1 -type f`
+with `mv` into `${name:0:2}/` does it from Linux in seconds.
