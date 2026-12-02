@@ -266,6 +266,7 @@ static HRESULT run(xapu *x, const command_id *id, xapu_result *r) {
 __declspec(dllexport) HRESULT WINAPI XApuEnqueueCommand(uint64_t handle, command_id *id, uint32_t *total) {
     xapu *x = from_handle(handle);
     if (!x || !id) return E_INVALIDARG;
+    uint32_t output_frames = 0;
     EnterCriticalSection(&x->lock);
     HRESULT hr = S_OK;
     if (x->count >= x->cap) {
@@ -277,6 +278,7 @@ __declspec(dllexport) HRESULT WINAPI XApuEnqueueCommand(uint64_t handle, command
         memset(r, 0, sizeof *r);
         r->id = *id;
         r->error = run(x, id, r);
+        output_frames = r->output_frames;
         QueryPerformanceCounter(&t1);
         r->execution_time = (uint64_t)(t1.QuadPart - t0.QuadPart);
         x->count++;
@@ -290,8 +292,21 @@ __declspec(dllexport) HRESULT WINAPI XApuEnqueueCommand(uint64_t handle, command
     LeaveCriticalSection(&x->lock);
     if (SUCCEEDED(hr) && (id->options & OPT_SIGNAL)) SetEvent(x->event);
     static volatile LONG calls;
-    VS_LOG_ONCE_PER_POW2(calls, "xapu: XApuEnqueueCommand #%ld (type %u stream %u seq %u options %#x) -> %#lx", calls,
-                         id->type, id->stream, id->sequence, id->options, (unsigned long)hr);
+    LONG call = InterlockedIncrement(&calls);
+    if (vs_should_log(call)) {
+        FILETIME created, exited, kernel, user;
+        long long cpu_us = -1;
+        if (GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) {
+            ULONGLONG user_ticks = ((ULONGLONG)user.dwHighDateTime << 32) | user.dwLowDateTime;
+            ULONGLONG kernel_ticks = ((ULONGLONG)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime;
+            cpu_us = (long long)((user_ticks + kernel_ticks) / 10);
+        }
+        const process_cmd *process = id->type == CMD_PROCESS ? (const process_cmd *)id : NULL;
+        vs_log("xapu: XApuEnqueueCommand #%ld (type %u stream %u seq %u options %#x) -> %#lx "
+               "at %llu ms, caller CPU %lld us, first %u requested %u output %u frames",
+               call, id->type, id->stream, id->sequence, id->options, (unsigned long)hr, GetTickCount64(), cpu_us,
+               process ? process->first_frame : 0, process ? process->frame_count : 0, output_frames);
+    }
     return hr;
 }
 
