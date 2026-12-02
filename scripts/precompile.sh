@@ -17,4 +17,7 @@ exe="$dll_dir/tools/vispot_precompile.exe"
 nm=$(find "$root/.cache/pipelines/corpus" -maxdepth 2 -name '*.mjob' 2>/dev/null | wc -l || true)
 nc=$(find "$root/.cache/pipelines/corpus" -maxdepth 2 -name '*.cjob' 2>/dev/null | wc -l || true)
 echo "precompile.sh: $nc compute (.cjob) + $nm mesh (.mjob) corpus records"
+# Offline, nothing else competes for host memory: one more giant compile than
+# in the title (compile admission still keeps the memory reserve).
+export VISPOT_MESH_GIANT_COMPILES="${VISPOT_MESH_GIANT_COMPILES:-3}"
 exec "$root/scripts/run.sh" --headless --timeout "${2:-14400}" -- "$exe" "${1:-0}"

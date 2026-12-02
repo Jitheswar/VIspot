@@ -2070,8 +2070,12 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
     if (smp_words) HeapFree(GetProcessHeap(), 0, smp_words);
 
     const int warm = use_store && pstore_cs_exists(key);
-    if (precompile_only && warm) {
-        if (skipped_out) *skipped_out = 1;
+    /* precompile_only 2: the first precompile pass defers giant modules
+     * (*skipped_out = 2) so they do not hold workers behind the giant limit
+     * while the cheap majority waits. */
+    const int defer = precompile_only == 2 && !warm && nw * 4 > (1u << 20);
+    if (precompile_only && (warm || defer)) {
+        if (skipped_out) *skipped_out = warm ? 1 : 2;
         if (p->layout && p->layout != g.layout && p->layout != g.layout_sh)
             g.vkDestroyPipelineLayout(g.vk, p->layout, NULL);
         if (tmp_dsl) g.vkDestroyDescriptorSetLayout(g.vk, tmp_dsl, NULL);
@@ -2745,12 +2749,17 @@ typedef struct {
     volatile LONG next, done, present, compiled, failed, untranslated;
     volatile LONG64 compile_ms;
     ULONGLONG t0;
+    /* Pass 1 (mode 2) compiles everything but giant modules and lists those
+     * in `giants`; pass 2 (mode 1) compiles the giants under the giant limit. */
+    int mode;
+    LONG *giants, *order;
+    volatile LONG n_giants;
 } cs_precompile_ctx;
 
 static void cs_precompile_progress(cs_precompile_ctx *c, const char *what) {
     char st[256];
     pstore_cs_stats(st, sizeof st);
-    const LONG total = c->n_cjob;
+    const LONG total = c->n_cjob + (c->order ? c->n_giants : 0); /* giants are counted in both passes */
     vs_log("vispot precompile (compute): %s %ld/%ld in %.0f s: %ld already stored, "
            "%ld compiled (%.0f ms mean), %ld failed, %ld untranslated | %s",
            what, (long)c->done, (long)total,
@@ -2758,7 +2767,8 @@ static void cs_precompile_progress(cs_precompile_ctx *c, const char *what) {
            c->compiled ? (double)c->compile_ms / c->compiled : 0.0, (long)c->failed, (long)c->untranslated, st);
 }
 
-static void cs_precompile_one_cjob(cs_precompile_ctx *c, const char *path) {
+static void cs_precompile_one_cjob(cs_precompile_ctx *c, LONG idx) {
+    const char *path = c->paths[idx];
     HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) { InterlockedIncrement(&c->failed); return; }
     LARGE_INTEGER size;
@@ -2795,8 +2805,11 @@ static void cs_precompile_one_cjob(cs_precompile_ctx *c, const char *path) {
     char err[160] = "";
     LONG64 cms = 0;
     int skipped = 0;
-    int cok = compile_module(m, clen, is_parts ? "cjob-native" : "cjob-accc", cid, 0, NULL, 1, &tmp, err, &cms, NULL, &skipped);
-    if (skipped) InterlockedIncrement(&c->present);
+    int cok = compile_module(m, clen, is_parts ? "cjob-native" : "cjob-accc", cid, 0, NULL, c->mode, &tmp, err, &cms,
+                             NULL, &skipped);
+    if (skipped == 2) {
+        if (c->giants) c->giants[InterlockedIncrement(&c->n_giants) - 1] = idx;
+    } else if (skipped) InterlockedIncrement(&c->present);
     else if (cok) { InterlockedIncrement(&c->compiled); InterlockedAdd64(&c->compile_ms, cms); }
     else {
         InterlockedIncrement(&c->failed);
@@ -2807,9 +2820,9 @@ static void cs_precompile_one_cjob(cs_precompile_ctx *c, const char *path) {
 static DWORD WINAPI cs_precompile_worker(void *arg) {
     cs_precompile_ctx *c = arg;
     title_hold_worker();
-    const LONG total = c->n_cjob;
+    const LONG total = c->order ? c->n_giants : c->n_cjob;
     for (LONG i; (i = InterlockedIncrement(&c->next) - 1) < total;) {
-        cs_precompile_one_cjob(c, c->paths[i]);
+        cs_precompile_one_cjob(c, c->order ? c->order[i] : i);
         if (InterlockedIncrement(&c->done) % 128 == 0) cs_precompile_progress(c, "progress");
     }
     return 0;
@@ -2836,20 +2849,33 @@ int vkx_precompile(int threads) {
     }
     if (threads > c.n_cjob) threads = c.n_cjob;
     vs_log("vispot precompile (compute): %ld cjob records, %d workers", (long)c.n_cjob, threads);
+    c.giants = c.n_cjob ? HeapAlloc(GetProcessHeap(), 0, (SIZE_T)c.n_cjob * sizeof *c.giants) : NULL;
     HANDLE *workers = threads ? HeapAlloc(GetProcessHeap(), 0, (SIZE_T)threads * sizeof *workers) : NULL;
-    int nt = 0;
-    if (workers) {
-        for (int i = 0; i < threads; i++) {
-            HANDLE worker = CreateThread(NULL, 0, cs_precompile_worker, &c, 0, NULL);
-            if (worker) workers[nt++] = worker;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) {
+            if (!c.giants || !c.n_giants) break;
+            cs_precompile_progress(&c, "small modules done");
+            vs_log("vispot precompile (compute): compiling %ld deferred giant modules", (long)c.n_giants);
+            c.order = c.giants;
+            c.next = 0;
+        }
+        c.mode = pass || !c.giants ? 1 : 2;
+        const int want = pass && c.n_giants < threads ? (int)c.n_giants : threads;
+        int nt = 0;
+        if (workers) {
+            for (int i = 0; i < want; i++) {
+                HANDLE worker = CreateThread(NULL, 0, cs_precompile_worker, &c, 0, NULL);
+                if (worker) workers[nt++] = worker;
+            }
+        }
+        if (!nt && want) cs_precompile_worker(&c);
+        for (int i = 0; i < nt; i++) {
+            WaitForSingleObject(workers[i], INFINITE);
+            CloseHandle(workers[i]);
         }
     }
-    if (!nt && threads) cs_precompile_worker(&c);
-    for (int i = 0; i < nt; i++) {
-        WaitForSingleObject(workers[i], INFINITE);
-        CloseHandle(workers[i]);
-    }
     if (workers) HeapFree(GetProcessHeap(), 0, workers);
+    if (c.giants) HeapFree(GetProcessHeap(), 0, c.giants);
     cs_precompile_progress(&c, "done");
     if (c.paths) HeapFree(GetProcessHeap(), 0, c.paths);
     return (int)c.failed;
