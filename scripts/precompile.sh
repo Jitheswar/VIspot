@@ -14,4 +14,6 @@ exe="$dll_dir/tools/vispot_precompile.exe"
 [ -f "$exe" ] || { echo "precompile.sh: $exe missing (shims/build.sh d3d12_xs)" >&2; exit 1; }
 n=$(ls "$root/.cache/pipelines/corpus" 2>/dev/null | wc -l)
 echo "precompile.sh: $n corpus records"
+# Long background work: queue behind tests and title runs.
+export VISPOT_RUN_PRIO=${VISPOT_RUN_PRIO:-2}
 exec "$root/scripts/run.sh" --headless --timeout "${2:-14400}" -- "$exe" "${1:-0}"

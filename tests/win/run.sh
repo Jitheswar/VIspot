@@ -3,6 +3,12 @@
 # needs Wine, and the GPU for d3d12_smoke). Exit status != 0 on any failure.
 set -uo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
+# Hold the GPU run lock for the whole suite at test priority, so a queued
+# title run cannot slip in between two tests (run.sh reuses this lock).
+mkdir -p "$root/.cache/run"
+. "$root/scripts/run-lock.sh"
+VISPOT_RUN_PRIO=${VISPOT_RUN_PRIO:-0} vispot_run_lock 7 "$root/.cache/run/run.lock" "${VISPOT_RUN_LOCK_WAIT:-5400}" ||
+  { echo "tests/win/run.sh: GPU still busy (run lock)" >&2; exit 75; }
 "$root/shims/build.sh" >/dev/null && "$root/tests/win/build.sh" >/dev/null && \
   "$root/shims/xg_xs/build.sh" --test >/dev/null || exit 1
 t="$root/target/win-tests"; fail=0
