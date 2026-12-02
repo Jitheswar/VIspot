@@ -50,15 +50,18 @@ typedef void (*pso_ready_fn)(void *ctx, ID3D12PipelineState *pso);
 void pso_stream_prioritize(void *ctx);
 HRESULT pso_stream_create_graphics_async(ID3D12Device *device, const xbox_gfx_pso *p, ID3D12PipelineState **out,
                                         const char **why, pso_ready_fn ready, void *ctx);
-/* ABI v1 graphics data plus two mirror lengths: resource BDA, sampler BDA,
- * VS user[24], PS user[24], resource bytes, sampler bytes. Slots in the
- * synthetic root are constants, the resource heap, and the sampler heap. */
-enum { GFX_USER_WORDS = 24, GFX_PUSH_WORDS = 54 };
-/* vr2_binding kinds (crates/vispot-rdna2-capi). GFX_SAMPLER_HEAP (abi.rs
- * ABI 5): the title's bindless sampler heap, read with no binding record;
- * the host writes the graphics sampler-window base (0x80000000). */
+/* ABI 9 graphics push constants: resource BDA @0, sampler BDA @8,
+ * VS/MS user[24] @16, PS user[24] @112, mirror lengths[2] @208,
+ * image_slots @216, root_bounds[4] @220 (VS/MS [0..2], PS [2..4]).
+ * Slots in the synthetic root are constants, the resource heap, and the
+ * sampler heap (59 + 1 + 1 = 61 <= 64 D3D12 root signature dwords). */
+enum { GFX_USER_WORDS = 24, GFX_STAGE_ROOT_BOUNDS = 2, GFX_PUSH_WORDS = 59 };
+/* vr2_binding kinds (crates/vispot-rdna2-capi). GFX_SAMPLER_HEAP (ABI 5):
+ * bindless sampler heap -> 0x80000000. GFX_RESOURCE_HEAP (ABI 9): unrecorded
+ * bindless resource heap -> 0 (table-window base). */
 enum { GFX_SRV_TABLE, GFX_UAV_TABLE, GFX_ROOT_CBV, GFX_STATIC_SAMPLER,
-       GFX_OTHER, GFX_CBV_TABLE, GFX_ROOT_VSHARP, GFX_SAMPLER_TABLE, GFX_SAMPLER_HEAP };
+       GFX_OTHER, GFX_CBV_TABLE, GFX_ROOT_VSHARP, GFX_SAMPLER_TABLE, GFX_SAMPLER_HEAP,
+       GFX_RESOURCE_HEAP };
 /* Raw descriptor tables (title memory, vkexec.c raw_table / cs_raw_table)
  * are copied in 32-byte slots, as far as the pipeline's descriptor fetches
  * from that table reach (vr2_table_bytes, abi.rs ABI 5): at least MIN, at
@@ -82,6 +85,9 @@ typedef struct {
     gfx_sgpr stage[2][GFX_USER_WORDS];
     /* Per root parameter: raw-table copy slots (max over both stages); 0 = not known. */
     uint16_t table_slots[64];
+    /* ABI 9: root parameter index for each dedicated root-bound push-constant slot. */
+    uint8_t n_root_bounds[2];
+    uint8_t root_bound_param[2][GFX_STAGE_ROOT_BOUNDS];
 } gfx_hybrid;
 HRESULT pso_get_hybrid(ID3D12PipelineState *pso, gfx_hybrid *data);
 extern const GUID pso_root_blob_key;

@@ -266,6 +266,17 @@ impl Report {
         self.root_bounds.get(&inst).copied()
     }
 
+    /// Sorted unique user SGPRs referenced by [`Self::root_bounds`] (ABI 9:
+    /// index in this slice is the push-constant root-bound slot).
+    pub fn root_bound_sgprs(&self) -> Vec<u8> {
+        self.root_bounds
+            .values()
+            .map(|r| r.user_sgpr)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     pub fn resolved(&self) -> usize {
         self.uses
             .iter()

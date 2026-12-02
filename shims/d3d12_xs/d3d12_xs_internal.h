@@ -37,6 +37,8 @@ uint64_t mem_translate_va(uint64_t va);
 uint64_t mem_backing_bytes(uint64_t va);
 uint64_t mem_translate_vertex_va(uint64_t va, UINT size);
 const void *mem_cpu_view(uint64_t va, size_t n); /* diagnostics: title VA -> CPU bytes, or NULL */
+uint64_t mem_buffer_info(void *res, uint64_t *width, uint32_t *heap_type); /* diagnostics: title VA (0 if none), size, heap type (0=placed) */
+int mem_read_buffer(void *res, uint64_t off, void *dst, size_t n); /* diagnostics: copy CPU-readable bytes from buffer */
 void mem_sync_placements(void); /* before each submission: refresh placements over remapped memory */
 #ifdef __d3d12_h__
 /* Backend buffer for resource-relative use of title resource `res` (itself

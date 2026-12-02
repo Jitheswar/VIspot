@@ -43,7 +43,10 @@ use std::path::{Path, PathBuf};
 /// 12: buffer accesses through a V# the shader builds from a 4-SGPR root
 /// descriptor's address words are bounded by the root size in user SGPR
 /// `u + 2` (ABI 8; aa2a2ee0d26579bf, story-loading.md §12.14).
-pub const EMITTER_REVISION: u32 = 12;
+/// 13: ABI 9: dedicated push-constant root-bound slots (never colliding with
+/// adjacent bindings or heap SGPRs), graphics `VR2_BIND_RESOURCE_HEAP`, and
+/// hybrid bindless image/sampler index clamping (story-loading.md §12.18).
+pub const EMITTER_REVISION: u32 = 13;
 
 pub struct ShaderCache {
     dir: PathBuf,

@@ -290,9 +290,16 @@ struct E<'a> {
     hybrid_samplers: Vec<Word>,
     sampler_window: Word,
     mirror_bytes: [Word; 2],
+    /// Hybrid graphics (ABI 9): resource descriptor heap slot count (`GFX_PC_IMAGE_SLOTS`).
+    image_slots: Word,
     /// Compute (ABI 6): byte size of the table window (`PC_TABLE_BYTES`),
     /// bounding table-window descriptor fetches (0 = no bound).
     table_bytes: Option<Word>,
+    /// Sorted unique user SGPRs referenced by `fe.resources.root_bounds` and
+    /// their corresponding byte-size values loaded from dedicated push-constant
+    /// slots (`PC_ROOT_BOUNDS` / `GFX_PC_ROOT_BOUNDS`, ABI 9).
+    root_bound_sgprs: Vec<u8>,
+    root_bound_sizes: Vec<Word>,
     relocations: Vec<(Word, vkd3d::Descriptor)>,
     vkd3d_buffers: HashMap<vkd3d::Descriptor, Word>,
     sampler_heap_var: Word,
@@ -1341,17 +1348,28 @@ impl<'a> E<'a> {
     }
 
     /// Root-descriptor bound of buffer access `k` (`resources::RootBound`,
-    /// abi.rs ABI 8): (byte size from user SGPR `u + 2` as u64, whether it is
-    /// known (not `u32::MAX`), byte offset of the V# base from the root VA).
+    /// abi.rs ABI 9): (byte size from the dedicated push-constant root-bound
+    /// slot as u64, whether it is known (neither `0` nor `u32::MAX`), byte
+    /// offset of the V# base from the root VA).
     fn root_limit(&mut self, k: usize) -> R<Option<(Word, Word, u32)>> {
         let Some(rb) = self.fe.resources.root_bound(k) else {
             return Ok(None);
         };
-        let Some(&size) = self.user.get(rb.user_sgpr as usize + 2) else {
+        let Some(slot) = self
+            .root_bound_sgprs
+            .iter()
+            .position(|&u| u == rb.user_sgpr)
+        else {
             return Ok(None);
         };
+        let Some(&size) = self.root_bound_sizes.get(slot) else {
+            return Ok(None);
+        };
+        let zero = self.u(0);
         let all = self.u(u32::MAX);
-        let known = self.bin(Op::INotEqual, size, all)?;
+        let nz = self.bin(Op::INotEqual, size, zero)?;
+        let nmax = self.bin(Op::INotEqual, size, all)?;
+        let known = self.bin(Op::LogicalAnd, nz, nmax)?;
         let size64 = self.op(Op::UConvert, self.t.u64, &[size])?;
         Ok(Some((size64, known, rb.byte_offset)))
     }
@@ -2072,6 +2090,17 @@ impl<'a> E<'a> {
     /// `abi::BINDLESS_IMAGE_CAP`).
     fn clamp_image_index(&mut self, index: Word) -> R<Word> {
         let last = self.u(abi::BINDLESS_IMAGE_CAP - 1);
+        self.ext(self.t.u32, GLOp::UMin, &[index, last])
+    }
+
+    /// Clamps a hybrid bindless descriptor index into `[0, count - 1]` when
+    /// `count > 0`, else `0` (ABI 9).
+    fn clamp_hybrid_index(&mut self, index: Word, count: Word) -> R<Word> {
+        let zero = self.u(0);
+        let one = self.u(1);
+        let has = self.bin(Op::UGreaterThan, count, zero)?;
+        let minus1 = self.bin(Op::ISub, count, one)?;
+        let last = self.op(Op::Select, self.t.u32, &[has, minus1, zero])?;
         self.ext(self.t.u32, GLOp::UMin, &[index, last])
     }
 
@@ -6510,27 +6539,25 @@ fn emit_impl<'a>(
         ptr_img_u32_texel: b.type_pointer(None, StorageClass::Image, u32t),
     };
 
-    // Push constants. Compute: { uint user[16]; uint64_t table_window; uint64_t va_map; }
-    // Graphics: { uint64_t table_window; uint64_t va_map; uint user[48]; } (abi.rs).
+    // Push constants (abi.rs ABI 9).
     let (pc_struct, m_user, m_window) = if let Some(layout) = &vkd3d {
         vkd3d::push_block(&mut b, u32t, layout)
     } else if graphics {
         let cn = b.constant_bit32(u32t, 2 * abi::GFX_MAX_USER_SGPRS as u32);
         let arr = b.type_array(u32t, cn);
         b.decorate(arr, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
-        let st = if hybrid {
-            let st = b.type_struct([u64t, u64t, arr, u32t, u32t]);
-            for (member, offset) in [(3, abi::GFX_PC_SIZE), (4, abi::GFX_PC_SIZE + 4)] {
-                b.member_decorate(st, member, Decoration::Offset, [SOp::LiteralBit32(offset)]);
-            }
-            st
-        } else {
-            b.type_struct([u64t, u64t, arr])
-        };
+        let crb = b.constant_bit32(u32t, 2 * abi::GFX_STAGE_ROOT_BOUNDS as u32);
+        let arr_rb = b.type_array(u32t, crb);
+        b.decorate(arr_rb, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
+        let st = b.type_struct([u64t, u64t, arr, u32t, u32t, u32t, arr_rb]);
         for (m, off) in [
             (0, abi::GFX_PC_TABLE_WINDOW),
             (1, abi::GFX_PC_VA_MAP),
             (2, abi::GFX_PC_USER),
+            (3, abi::GFX_PC_MIRROR_BYTES),
+            (4, abi::GFX_PC_MIRROR_BYTES + 4),
+            (5, abi::GFX_PC_IMAGE_SLOTS),
+            (6, abi::GFX_PC_ROOT_BOUNDS),
         ] {
             b.member_decorate(st, m, Decoration::Offset, [SOp::LiteralBit32(off)]);
         }
@@ -6539,7 +6566,10 @@ fn emit_impl<'a>(
         let c16 = b.constant_bit32(u32t, abi::MAX_USER_SGPRS as u32);
         let arr16 = b.type_array(u32t, c16);
         b.decorate(arr16, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
-        let st = b.type_struct([arr16, u64t, u64t, u64t, u32t, u32t]);
+        let crb = b.constant_bit32(u32t, abi::MAX_ROOT_BOUNDS as u32);
+        let arr_rb = b.type_array(u32t, crb);
+        b.decorate(arr_rb, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
+        let st = b.type_struct([arr16, u64t, u64t, u64t, u32t, u32t, arr_rb]);
         for (m, off) in [
             (0, abi::PC_USER_SGPRS),
             (1, abi::PC_TABLE_WINDOW),
@@ -6547,6 +6577,7 @@ fn emit_impl<'a>(
             (3, abi::PC_SAMPLER_WINDOW),
             (4, abi::PC_SAMPLER_BYTES),
             (5, abi::PC_TABLE_BYTES),
+            (6, abi::PC_ROOT_BOUNDS),
         ] {
             b.member_decorate(st, m, Decoration::Offset, [SOp::LiteralBit32(off)]);
         }
@@ -6865,7 +6896,10 @@ fn emit_impl<'a>(
         hybrid_samplers: vec![],
         sampler_window: 0,
         mirror_bytes: [0; 2],
+        image_slots: 0,
         table_bytes: None,
+        root_bound_sgprs: vec![],
+        root_bound_sizes: vec![],
         relocations: vec![],
         vkd3d_buffers: HashMap::new(),
         mesh_sgid: 0,
@@ -6994,6 +7028,44 @@ fn emit_impl<'a>(
                 e.b.access_chain(pc_u32, None, pcv, [member])
                     .map_err(berr)?;
             e.mirror_bytes[i] = e.b.load(u32t, None, ptr, None, vec![]).map_err(berr)?;
+        }
+        let m5 = e.u(5);
+        let ptr = e.b.access_chain(pc_u32, None, pcv, [m5]).map_err(berr)?;
+        e.image_slots = e.b.load(u32t, None, ptr, None, vec![]).map_err(berr)?;
+    }
+    if e.vkd3d.is_none() {
+        let rb_sgprs = fe.resources.root_bound_sgprs();
+        if !rb_sgprs.is_empty() {
+            let (rb_cap, rb_base) = match &gfx_if {
+                None => (abi::MAX_ROOT_BOUNDS, 0usize),
+                Some(g) => (
+                    abi::GFX_STAGE_ROOT_BOUNDS,
+                    if g.stage == crate::translator::Stage::Pixel {
+                        abi::GFX_STAGE_ROOT_BOUNDS
+                    } else {
+                        0
+                    },
+                ),
+            };
+            if rb_sgprs.len() > rb_cap {
+                return Err(EmitError::Unsupported {
+                    offset: 0,
+                    what: format!(
+                        "{} distinct root-bound SGPRs (ABI maximum {rb_cap})",
+                        rb_sgprs.len()
+                    ),
+                });
+            }
+            let m6 = e.u(6);
+            for k in 0..rb_sgprs.len() {
+                let idx = e.u((rb_base + k) as u32);
+                let ptr =
+                    e.b.access_chain(pc_u32, None, pcv, [m6, idx])
+                        .map_err(berr)?;
+                let val = e.b.load(u32t, None, ptr, None, vec![]).map_err(berr)?;
+                e.root_bound_sizes.push(val);
+            }
+            e.root_bound_sgprs = rb_sgprs;
         }
     }
     for (axis, sg) in hw.rsrc2.system_sgprs().tgid.iter().enumerate() {
@@ -7635,5 +7707,134 @@ mod tests {
             emit(&fe, EmitOptions::default()),
             Err(EmitError::Unsupported { .. })
         ));
+    }
+
+    #[test]
+    fn hybrid_clamps_bindless_image_and_sampler_indices_and_uses_dedicated_root_bound() {
+        // Synthetic graphics stage matching title 5e17e686f0db9f84 / 12527e9642d4d991:
+        // - s4: kind 0x100 (dwords=4) root SRV backing an inline V# with num_records=-1
+        // - s6: kind 0x2 (dwords=4) b500 root constants overlapping s4+2
+        // - s8: unrecorded bindless resource heap overlapping s6+2 (dynamic T# fetch)
+        // - s9: unrecorded bindless sampler heap overlapping s6+3 (dynamic S# fetch)
+        //
+        // llvm-mc -mcpu=gfx1030 -mattr=+wavefrontsize32:
+        //   s_mov_b32 s10, s4 ; s_mov_b32 s11, s5 ; s_bitset1_b32 s11, 16
+        //   s_mov_b32 s12, -1 ; s_mov_b32 s13, 0x11014fac
+        //   s_buffer_load_dword s14, s[10:13], 0x0
+        //   s_mov_b32 s15, 0 ; s_mov_b32 s14, s8 ; s_load_dwordx8 s[16:23], s[14:15], s0
+        //   s_mov_b32 s25, 0 ; s_mov_b32 s24, s9 ; s_load_dwordx4 s[28:31], s[24:25], s1
+        //   s_waitcnt lgkmcnt(0)
+        //   image_sample_lz v[0:3], v[0:1], s[16:23], s[28:31] dmask:0xf dim:SQ_RSRC_IMG_2D
+        //   s_endpgm
+        let prog: [u32; 21] = [
+            0xbe8a_0304,
+            0xbe8b_0305,
+            0xbe8b_1d90,
+            0xbe8c_03c1,
+            0xbe8d_03ff,
+            0x1101_4fac,
+            0xf420_0385,
+            0xfa00_0000,
+            0xbe8f_0380,
+            0xbe8e_0308,
+            0xf40c_0407,
+            0x0000_0000,
+            0xbe99_0380,
+            0xbe98_0309,
+            0xf408_070c,
+            0x0200_0000,
+            0xbf8c_c07f,
+            0xf09c_0f08,
+            0x00e4_0000,
+            0xbf81_0000,
+            0xbf9f_0000,
+        ];
+        let code: Vec<u8> = prog.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let bindings = vec![
+            crate::accc::HwBinding {
+                kind: 0x100,
+                table_dword_offset: 0,
+                register: 0,
+                dimension: 1,
+                dwords: 4,
+                user_sgpr: 4,
+                root_param: 2,
+            },
+            crate::accc::HwBinding {
+                kind: 0x2,
+                table_dword_offset: 0,
+                register: 500,
+                dimension: 0,
+                dwords: 4,
+                user_sgpr: 6,
+                root_param: 3,
+            },
+        ];
+        let gp = crate::translator::GraphicsProgram {
+            code,
+            user_sgprs: 14,
+            bindings,
+            interface: crate::translator::GraphicsStage {
+                stage: crate::translator::Stage::Vertex,
+                wave32: true,
+                inputs: vec![],
+                outputs: vec![],
+                vs: None,
+                ps: None,
+                mesh: None,
+                link: None,
+            },
+            hash: None,
+        };
+        let fe = crate::translator::graphics_frontend(&gp).unwrap();
+        assert_eq!(fe.resources.root_bound_sgprs(), vec![4]);
+        assert_eq!(
+            fe.resources.resource_heaps(&[4, 6], 14),
+            std::collections::BTreeSet::from([8])
+        );
+        assert_eq!(
+            fe.resources.sampler_tables().unwrap(),
+            std::collections::BTreeSet::from([9])
+        );
+        let (m, _) = emit_hybrid(&fe, EmitOptions::default()).unwrap();
+        let module = rspirv::dr::load_words(&m.words).unwrap();
+        // Verify push-constant member offsets 216 (GFX_PC_IMAGE_SLOTS) and 220 (GFX_PC_ROOT_BOUNDS).
+        let member_offsets: HashSet<u32> = module
+            .annotations
+            .iter()
+            .filter(|i| {
+                i.class.opcode == Op::MemberDecorate
+                    && matches!(i.operands.get(2), Some(SOp::Decoration(Decoration::Offset)))
+            })
+            .filter_map(|i| i.operands.get(3).map(|o| o.unwrap_literal_bit32()))
+            .collect();
+        assert!(member_offsets.contains(&abi::GFX_PC_IMAGE_SLOTS));
+        assert!(member_offsets.contains(&abi::GFX_PC_ROOT_BOUNDS));
+        // Verify BOTH image and sampler indices are clamped via GLSL.std.450 UMin before OpAccessChain.
+        let mut umin_ids = HashSet::new();
+        let mut clamped_access_chains = 0usize;
+        for inst in module
+            .functions
+            .iter()
+            .flat_map(|f| f.blocks.iter())
+            .flat_map(|b| &b.instructions)
+        {
+            if inst.class.opcode == Op::ExtInst
+                && matches!(inst.operands.get(1), Some(SOp::LiteralExtInstInteger(x)) if *x == GLOp::UMin as u32)
+                && let Some(id) = inst.result_id
+            {
+                umin_ids.insert(id);
+            }
+            if inst.class.opcode == Op::AccessChain
+                && inst.operands.len() == 2
+                && umin_ids.contains(&inst.operands[1].unwrap_id_ref())
+            {
+                clamped_access_chains += 1;
+            }
+        }
+        assert!(
+            clamped_access_chains >= 2,
+            "expected UMin-clamped OpAccessChain for both image and sampler arrays, got {clamped_access_chains}"
+        );
     }
 }

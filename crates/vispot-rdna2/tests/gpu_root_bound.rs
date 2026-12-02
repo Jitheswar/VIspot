@@ -371,10 +371,14 @@ unsafe fn run(g: &Gpu, words: &[u32], size: u32, offsets: &[u32]) -> Vec<[u32; 3
                 |at: u32, b: &[u8]| pc[at as usize..at as usize + b.len()].copy_from_slice(b);
             put(0, &off.to_le_bytes()); // s0: run-time byte offset
             put(8, &out.2.to_le_bytes()); // s[2:3]: output address
-            // s4..s7: the root V# as the host writes it (abi.rs ABI 8).
-            for (k, v) in abi::raw_vsharp(ta, size).iter().enumerate() {
-                put(16 + 4 * k as u32, &v.to_le_bytes());
-            }
+            // s4..s5: root VA; deliberately put garbage in s6..s7 (u+2/u+3) to
+            // prove ABI 9's dedicated PC_ROOT_BOUNDS slot is unaffected when an
+            // adjacent binding or bindless heap occupies s(u+2).
+            put(16, &(ta as u32).to_le_bytes());
+            put(20, &((ta >> 32) as u32 & 0xffff).to_le_bytes());
+            put(24, &0xdead_beefu32.to_le_bytes());
+            put(28, &0x1234_5678u32.to_le_bytes());
+            put(abi::PC_ROOT_BOUNDS, &size.to_le_bytes());
             d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
             d.cmd_dispatch(cb, 1, 1, 1);
         }
@@ -480,7 +484,11 @@ fn interp(fe: &vispot_rdna2::translator::Frontend, size: u32, off: u32) -> [u32;
     user_sgprs[0] = off;
     user_sgprs[2] = out as u32;
     user_sgprs[3] = (out >> 32) as u32;
-    user_sgprs[4..8].copy_from_slice(&abi::raw_vsharp(root, size));
+    user_sgprs[4] = root as u32;
+    user_sgprs[5] = (root >> 32) as u32 & 0xffff;
+    // Deliberately put garbage in s6..s7 (ABI 9: root bound travels in root_bounds[0]).
+    user_sgprs[6] = 0xdead_beef;
+    user_sgprs[7] = 0x1234_5678;
     run_interp(
         fe,
         &mut mem,
@@ -491,6 +499,7 @@ fn interp(fe: &vispot_rdna2::translator::Frontend, size: u32, off: u32) -> [u32;
             groups: [1, 1, 1],
             budget: 1000,
             ftz32: true,
+            root_bounds: [size, 0, 0, 0],
         },
     )
     .unwrap();
@@ -529,7 +538,8 @@ fn inline_vsharp_from_a_root_va_is_bounded_by_the_root_size() {
             "interpreter, offset {o:#x}"
         );
     }
-    // Unknown size (u32::MAX): unbounded, as before ABI 8.
+    // Unknown size (0 or u32::MAX): unbounded, as before ABI 8/9.
+    assert_eq!(interp(&fe, 0, ROOT_BYTES), [0x210; 3]);
     assert_eq!(interp(&fe, u32::MAX, ROOT_BYTES), [0x210; 3]);
     // Without a root binding at s4 the V# is not bounded.
     let plain = program(&code, vec![]);
@@ -548,7 +558,9 @@ fn inline_vsharp_from_a_root_va_is_bounded_by_the_root_size() {
     for (k, &o) in offsets.iter().enumerate() {
         assert_eq!(r[k], want(o), "GPU, offset {o:#x}");
     }
-    // Unknown size: the in-buffer word past 64 bytes is read.
+    // Unknown size (0 or u32::MAX): the in-buffer word past 64 bytes is read.
+    let r0 = unsafe { run(&g, &m.words, 0, &[ROOT_BYTES]) };
+    assert_eq!(r0[0], [0x210; 3]);
     let r = unsafe { run(&g, &m.words, u32::MAX, &[ROOT_BYTES]) };
     assert_eq!(r[0], [0x210; 3]);
 }

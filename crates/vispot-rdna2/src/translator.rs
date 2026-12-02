@@ -300,6 +300,13 @@ pub struct GraphicsTranslation {
     /// User SGPRs holding the title's bindless sampler heap: the base of S#
     /// fetches with no binding record (numbered like `bindings`).
     pub sampler_heaps: Vec<u8>,
+    /// User SGPRs holding the title's bindless resource heap: the base of
+    /// run-time-offset descriptor fetches with no binding record (numbered
+    /// like `bindings`; ABI 9).
+    pub resource_heaps: Vec<u8>,
+    /// Sorted unique user SGPRs referenced by `root_bounds` (numbered like
+    /// `bindings`; index = push-constant root-bound slot, ABI 9).
+    pub root_bound_sgprs: Vec<u8>,
 }
 
 /// Translates one title graphics stage from the DXBC container the title
@@ -383,21 +390,49 @@ fn translate_graphics(
     // Built on cache hits too: the host metadata below comes from the
     // resource analysis.
     let fe = graphics_frontend(&p)?;
+    let recorded_all: Vec<u8> = p
+        .bindings
+        .iter()
+        .filter(|b| b.kind != 0x401)
+        .map(|b| b.user_sgpr)
+        .collect();
+    let raw_resource_heaps = fe.resources.resource_heaps(&recorded_all, p.user_sgprs);
+    let raw_sampler_tables = fe.resources.sampler_tables().unwrap_or_default();
     let (emitted, relocations) = match hit {
         Some(e) => (e, vec![]),
         None => {
             if hybrid {
                 // FSSM can describe root bindings the stage never reads.
-                // Only require a title argument for a live input SGPR.
+                // Only require a title argument for a live input SGPR, stopping
+                // each multi-SGPR binding before the next binding or heap SGPR
+                // so a live heap at `u + 2` never keeps a dead 4-dword binding.
+                let occupied: std::collections::BTreeSet<u8> = recorded_all
+                    .iter()
+                    .copied()
+                    .chain(raw_resource_heaps.iter().copied())
+                    .chain(raw_sampler_tables.iter().copied())
+                    .collect();
                 let live = crate::ir::liveness(&fe.cfg, &fe.insts, !p.interface.wave32);
                 if let Some(entry) = live.live_in.first() {
                     bindings.retain(|b| {
-                        b.kind == 0x401
-                            || (0..b.dwords.max(1)).any(|d| {
-                                b.user_sgpr
-                                    .checked_add(d)
-                                    .is_some_and(|reg| entry.contains(&crate::ir::Reg::S(reg)))
-                            })
+                        if b.kind == 0x401 {
+                            return true;
+                        }
+                        let mut span = b.dwords.max(1);
+                        for d in 1..span {
+                            if b.user_sgpr
+                                .checked_add(d)
+                                .is_some_and(|r| occupied.contains(&r))
+                            {
+                                span = d;
+                                break;
+                            }
+                        }
+                        (0..span).any(|d| {
+                            b.user_sgpr
+                                .checked_add(d)
+                                .is_some_and(|reg| entry.contains(&crate::ir::Reg::S(reg)))
+                        })
                     });
                 }
             }
@@ -441,10 +476,7 @@ fn translate_graphics(
         .collect();
     // A table that holds both S# and T#/V# (none in the title corpus) gets
     // no sampler-heap record.
-    let sampler_heaps = fe
-        .resources
-        .sampler_tables()
-        .unwrap_or_default()
+    let sampler_heaps = raw_sampler_tables
         .into_iter()
         .filter_map(|sgpr| sgpr.checked_sub(base))
         .filter(|&sgpr| {
@@ -452,6 +484,16 @@ fn translate_graphics(
                 .iter()
                 .any(|b| b.kind == 0x301 && b.user_sgpr == sgpr)
         })
+        .collect();
+    let resource_heaps = raw_resource_heaps
+        .into_iter()
+        .filter_map(|sgpr| sgpr.checked_sub(base))
+        .collect();
+    let root_bound_sgprs = fe
+        .resources
+        .root_bound_sgprs()
+        .into_iter()
+        .filter_map(|sgpr| sgpr.checked_sub(base))
         .collect();
     Ok((
         GraphicsTranslation {
@@ -463,6 +505,8 @@ fn translate_graphics(
             vertex_fetch: p.interface.vs.as_ref().is_some_and(|v| v.fetch_shader),
             table_extents,
             sampler_heaps,
+            resource_heaps,
+            root_bound_sgprs,
         },
         relocations,
     ))

@@ -1393,6 +1393,66 @@ const void *mem_cpu_view(uint64_t va, size_t n) {
     return (const void *)(uintptr_t)va;
 }
 
+/* Diagnostics (VISPOT_INDIRECT_PEEK): title VA, width and heap kind (0 = title
+ * placed, else D3D12_HEAP_TYPE) of a buffer resource. */
+uint64_t mem_buffer_info(void *res, uint64_t *width, uint32_t *heap_type) {
+    if (width) *width = 0;
+    if (heap_type) *heap_type = 0;
+    if (!res) return 0;
+    AcquireSRWLockShared(&lock);
+    placed_ent *p = placed_find(res);
+    uint64_t va = p ? p->va : 0;
+    uint64_t w = p ? p->width : 0;
+    ReleaseSRWLockShared(&lock);
+    if (p) {
+        if (width) *width = w;
+        if (heap_type) *heap_type = 0;
+        return va;
+    }
+    va = stored_title_va(res);
+    D3D12_RESOURCE_DESC d = {0};
+    void **vt = *(void ***)res;
+    void *fn = abi_original(vt, 10);
+    ((D3D12_RESOURCE_DESC * (WINAPI *)(void *, D3D12_RESOURCE_DESC *))(fn ? fn : vt[10]))(res, &d);
+    if (width) *width = d.Width;
+    D3D12_HEAP_PROPERTIES hp = {0};
+    D3D12_HEAP_FLAGS hf = 0;
+    if (heap_type && SUCCEEDED(ID3D12Resource_GetHeapProperties((ID3D12Resource *)res, &hp, &hf)))
+        *heap_type = (uint32_t)hp.Type;
+    return va;
+}
+
+/* Diagnostics (VISPOT_INDIRECT_PEEK): copy up to `n` CPU-readable bytes from
+ * `res` at `off` into `dst` (zero-padding any tail past buffer width). */
+int mem_read_buffer(void *res, uint64_t off, void *dst, size_t n) {
+    if (!res || !dst || !n) return 0;
+    memset(dst, 0, n);
+    uint64_t w = 0;
+    uint32_t ht = 0;
+    uint64_t va = mem_buffer_info(res, &w, &ht);
+    if (w && off >= w) return 0;
+    size_t avail = w && w - off < n ? (size_t)(w - off) : n;
+    if (va) {
+        const void *p = mem_cpu_view(va + off, avail);
+        if (p) {
+            memcpy(dst, p, avail);
+            return 1;
+        }
+    }
+    if (ht == D3D12_HEAP_TYPE_UPLOAD || ht == D3D12_HEAP_TYPE_READBACK || ht == D3D12_HEAP_TYPE_CUSTOM) {
+        LONG i = texture_hook_index(res);
+        void *p = NULL;
+        const D3D12_RANGE none = {0, 0};
+        HRESULT hr = i >= 0 ? texture_hooks[i].map(res, 0, &none, &p)
+                            : ID3D12Resource_Map((ID3D12Resource *)res, 0, &none, &p);
+        if (SUCCEEDED(hr) && p) {
+            memcpy(dst, (const uint8_t *)p + off, avail);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static volatile LONG materialized_views; /* VA-only SRV textures created by mem_materialize_texture */
 
 /* Device +0x428 (slot 133). */

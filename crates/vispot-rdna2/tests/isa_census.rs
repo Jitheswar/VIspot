@@ -107,6 +107,7 @@ fn classify(code: &[u8], wave64: bool) -> (Verdict, Verdict) {
         groups: [1, 1, 1],
         budget: 10_000,
         ftz32: true,
+        ..Default::default()
     };
     let ip = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         interp::run(&fe, &mut mem, &mut Images::default(), &d)

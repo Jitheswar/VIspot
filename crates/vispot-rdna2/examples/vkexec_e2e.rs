@@ -230,6 +230,7 @@ fn prepare(dll: &[u8], dir: &Path, index: usize) -> Result<(), String> {
         groups: GROUPS,
         budget: 40_000_000,
         ftz32: false,
+        ..Default::default()
     };
     let st = interp::run(&fe, &mut mem, &mut Images::default(), &d)
         .map_err(|e| format!("CPU interpreter: {e}"))?;

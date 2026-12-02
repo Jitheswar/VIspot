@@ -129,6 +129,9 @@ pub struct Vr2Module {
     bindings: Vec<Vr2Binding>,
     /// (user SGPR, [`vr2_table_bytes`] value) per table SGPR the code reads.
     table_bytes: Vec<(u32, u32)>,
+    /// Sorted unique user SGPRs referenced by `root_bounds` (numbered like
+    /// `bindings`; index = push-constant root-bound slot, ABI 9).
+    root_bounds: Vec<u32>,
 }
 
 /// [`vr2_table_bytes`] values of a resource analysis' table extents.
@@ -142,12 +145,21 @@ fn table_bytes(
 }
 
 /// Binding records of a graphics translation: the FSSM records plus one
-/// `VR2_BIND_SAMPLER_HEAP` per bindless sampler-heap SGPR.
+/// `VR2_BIND_SAMPLER_HEAP` per bindless sampler-heap SGPR and one
+/// `VR2_BIND_RESOURCE_HEAP` per unrecorded bindless resource-heap SGPR (ABI 9).
 fn graphics_bindings(t: &vispot_rdna2::translator::GraphicsTranslation) -> Vec<Vr2Binding> {
     let mut v: Vec<Vr2Binding> = t.bindings.iter().map(binding_of).collect();
     for &sgpr in &t.sampler_heaps {
         v.push(Vr2Binding {
             kind: VR2_BIND_SAMPLER_HEAP,
+            user_sgpr: sgpr as u32,
+            root_param: u32::MAX,
+            ..Default::default()
+        });
+    }
+    for &sgpr in &t.resource_heaps {
+        v.push(Vr2Binding {
+            kind: VR2_BIND_RESOURCE_HEAP,
             user_sgpr: sgpr as u32,
             root_param: u32::MAX,
             ..Default::default()
@@ -205,6 +217,7 @@ pub fn translate_graphics(
     })?;
     let bindings = graphics_bindings(&t);
     let table_bytes = table_bytes(&t.table_extents);
+    let root_bounds: Vec<u32> = t.root_bound_sgprs.iter().map(|&s| s as u32).collect();
     let e = &t.emitted;
     let info = Vr2Info {
         local_size: e.local_size,
@@ -223,6 +236,7 @@ pub fn translate_graphics(
         info,
         bindings,
         table_bytes,
+        root_bounds,
     }))
 }
 
@@ -446,11 +460,18 @@ fn finish(
         from_cache,
         fourcc,
     };
+    let root_bounds: Vec<u32> = fe
+        .resources
+        .root_bound_sgprs()
+        .into_iter()
+        .map(u32::from)
+        .collect();
     Ok(Box::new(Vr2Module {
         emitted,
         info,
         bindings,
         table_bytes: table_bytes(&fe.resources.table_extents()),
+        root_bounds,
     }))
 }
 
@@ -641,6 +662,25 @@ pub unsafe extern "C" fn vr2_table_bytes(m: *const Vr2Module, user_sgpr: u32) ->
         .iter()
         .find(|t| t.0 == user_sgpr)
         .map_or(0, |t| t.1)
+}
+
+/// ABI 9: sorted unique user SGPRs whose 4-dword root descriptor backs an
+/// inline V# (`resources::RootBound`). Writes up to `cap` entries into `out`
+/// (if non-null) and returns the total count. Entry `i` corresponds to
+/// push-constant root-bound slot `i` (`abi::PC_ROOT_BOUNDS` /
+/// `abi::GFX_PC_ROOT_BOUNDS`).
+///
+/// # Safety
+/// `m` must come from a `vr2_translate*` call; if `out` is non-null it must
+/// hold at least `cap` `u32`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vr2_root_bounds(m: *const Vr2Module, out: *mut u32, cap: u32) -> u32 {
+    let rb = &unsafe { &*m }.root_bounds;
+    if !out.is_null() {
+        let n = rb.len().min(cap as usize);
+        unsafe { std::ptr::copy_nonoverlapping(rb.as_ptr(), out, n) };
+    }
+    rb.len() as u32
 }
 
 /// # Safety
@@ -890,6 +930,7 @@ pub unsafe extern "C" fn vr2_translate_vspv_hybrid(
                 t.emitted.words = vec![]; // this API returns bytecode separately
                 let bindings = graphics_bindings(&t);
                 let table_bytes = table_bytes(&t.table_extents);
+                let root_bounds: Vec<u32> = t.root_bound_sgprs.iter().map(|&s| s as u32).collect();
                 let e = &t.emitted;
                 let info = Vr2Info {
                     local_size: e.local_size,
@@ -910,6 +951,7 @@ pub unsafe extern "C" fn vr2_translate_vspv_hybrid(
                         info,
                         bindings,
                         table_bytes,
+                        root_bounds,
                     },
                 ))
             });
@@ -1228,6 +1270,94 @@ mod tests {
             "the heap SGPR is reported after the root V# that covers it"
         );
         assert_eq!(m.bindings[1].root_param, u32::MAX);
+    }
+
+    #[test]
+    fn reports_root_bounds_and_graphics_resource_heap() {
+        // Compute shader with kind 0x100 root SRV at s4 (inline V# with num_records=-1),
+        // kind 0x2 root constants at s6 (overlapping s4+2), and bindless resource heap at s8.
+        let hw: Vec<u8> = [
+            0x4005_cf00u32,
+            0x6c09_0102,
+            0,
+            0x0001_0040,
+            1,
+            0x402c_0343,
+            10 << 1,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let id: Vec<u8> = [0x1237u32, 3, 0, 0, 0]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        // s_mov s10, s4 ; s_mov s11, s5 ; s_bitset1 s11, 16 ; s_mov s12, -1 ;
+        // s_mov s13, 0x11014fac ; s_buffer_load_dword s14, s[10:13], 0x0 ;
+        // s_mov s9, 0 ; s_load_dwordx4 s[16:19], s[8:9], s0 ; s_endpgm
+        let words = [
+            0xbe8a_0304u32,
+            0xbe8b_0305,
+            0xbe8b_1d90,
+            0xbe8c_03c1,
+            0xbe8d_03ff,
+            0x1101_4fac,
+            0xf420_0385,
+            0xfa00_0000,
+            0xbe89_0380,
+            0xf408_0404,
+            0x0000_0000,
+            0xbf81_0000,
+            0xbf9f_0000,
+            0xbf9f_0000,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let rec0 = [0x41u32, 0x100, 0, 0, 1, 4 | 4 << 8 | 1 << 16, u32::MAX, 0];
+        let rec1 = [0x41u32, 0x2, 0, 500, 0, 4 | 6 << 8 | 2 << 16, u32::MAX, 0];
+        let mut bind = vec![0x403u32, 0, words.len() as u32, 0, 0, 2 << 15 | 0x440];
+        bind.extend(rec0);
+        bind.extend(rec1);
+        bind[1] = (bind.len() * 4 - 20) as u32;
+        let bind: Vec<u8> = bind.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let m = translate_parts(&hw, &id, &code, &bind, false, None).unwrap();
+        let mut rb = [0u32; 4];
+        let n = unsafe { vr2_root_bounds(&*m, rb.as_mut_ptr(), 4) };
+        assert_eq!(n, 1);
+        assert_eq!(rb[0], 4);
+        let kinds: Vec<(u32, u32)> = m.bindings.iter().map(|b| (b.kind, b.user_sgpr)).collect();
+        assert_eq!(
+            kinds,
+            [
+                (VR2_BIND_ROOT_VSHARP, 4),
+                (VR2_BIND_ROOT_VSHARP, 6),
+                (VR2_BIND_RESOURCE_HEAP, 8),
+            ]
+        );
+        // Graphics helper emits VR2_BIND_RESOURCE_HEAP alongside VR2_BIND_SAMPLER_HEAP.
+        let gt = vispot_rdna2::translator::GraphicsTranslation {
+            emitted: m.emitted.clone(),
+            stage: vispot_rdna2::translator::Stage::Vertex,
+            user_sgprs: 14,
+            bindings: vec![],
+            hash: None,
+            vertex_fetch: false,
+            table_extents: Default::default(),
+            sampler_heaps: vec![13],
+            resource_heaps: vec![12],
+            root_bound_sgprs: vec![10],
+        };
+        let gb = graphics_bindings(&gt);
+        let gk: Vec<(u32, u32, u32)> = gb
+            .iter()
+            .map(|b| (b.kind, b.user_sgpr, b.root_param))
+            .collect();
+        assert_eq!(
+            gk,
+            [
+                (VR2_BIND_SAMPLER_HEAP, 13, u32::MAX),
+                (VR2_BIND_RESOURCE_HEAP, 12, u32::MAX),
+            ]
+        );
     }
 
     #[test]

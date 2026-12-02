@@ -158,11 +158,14 @@ impl<'a> E<'a> {
         descriptor: Option<vkd3d::Descriptor>,
     ) -> R<(Word, Word)> {
         let (var, it) = self.image_array(kind, descriptor)?;
-        // Our own (non-vkd3d) arrays: clamp into the host's array size.
-        let index = if descriptor.is_none() && !self.hybrid {
-            self.clamp_image_index(index)?
-        } else {
+        // Clamp bindless image indices into the host's descriptor heap / array:
+        // a garbage T# must never read out of bounds (NVIDIA Xid 109).
+        let index = if descriptor.is_some() {
             index
+        } else if self.hybrid {
+            self.clamp_hybrid_index(index, self.image_slots)?
+        } else {
+            self.clamp_image_index(index)?
         };
         let p = self.b.type_pointer(None, StorageClass::UniformConstant, it);
         let ip = self.b.access_chain(p, None, var, [index]).map_err(berr)?;
@@ -239,6 +242,14 @@ impl<'a> E<'a> {
             return unsup(i, "sampler operand");
         };
         let index = self.rd_s(idx)?;
+        let index = if self.hybrid {
+            let shift = self.u(abi::SAMPLER_SLOT_BYTES.trailing_zeros());
+            let slots = self.bin(Op::ShiftRightLogical, self.mirror_bytes[1], shift)?;
+            self.clamp_hybrid_index(index, slots)?
+        } else {
+            let last = self.u(abi::SAMPLER_HEAP_SLOTS - 1);
+            self.ext(self.t.u32, GLOp::UMin, &[index, last])?
+        };
         let heap = self.sampler_heap();
         let psamp = self
             .b

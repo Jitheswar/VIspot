@@ -92,13 +92,35 @@
 //!   9,282 title mesh shaders, 1,026 VS and 46 CS build such V#s
 //!   (`examples/smem_pointer_report.rs`). Before ABI 8 graphics hosts wrote
 //!   65536 (CBV) / `u32::MAX` there.
+//! * **Collision-free root bounds, graphics resource heap & hybrid clamping**
+//!   (ABI 9): on Xbox Scarlett a 4-dword `kind 0x2` / `0x100` binding only
+//!   occupies as many user SGPRs as sit before the next binding or heap SGPR
+//!   (e.g. root SRV at `s10` + bindless resource heap at `s12` in title VS
+//!   `5e17e686f0db9f84`; root SRV at `s19` + `b500` root constants at `s21` +
+//!   bindless resource heap at `s23` in title MS `12527e9642d4d991`). In the
+//!   title corpus `u + 2` overlapped another binding or heap in 945/1,026 VS,
+//!   7,386/9,178 MS, and 46/46 CS with `root_bound`, and a 4-dword write
+//!   clobbered the unrecorded graphics bindless resource heap in 64 VS, 6,328
+//!   PS, and 7,229 MS (`story-loading.md` §12.18).
+//!   - Root-descriptor byte sizes now travel in dedicated push-constant slots
+//!     (`PC_ROOT_BOUNDS` u32[4] for compute, `GFX_PC_ROOT_BOUNDS` u32[4] for
+//!     graphics: `[0..2]` VS/MS, `[2..4]` PS; `0` or `u32::MAX` = unbounded),
+//!     indexed by the sorted unique `user_sgpr`s from `vr2_root_bounds`.
+//!   - Graphics modules now report unrecorded bindless resource-heap SGPRs as
+//!     `VR2_BIND_RESOURCE_HEAP` (like compute ABI 6); hosts write 0 there, set
+//!     the resource window, and never let a 4-dword `VR2_BIND_ROOT_VSHARP`
+//!     overwrite subsequent bound or heap SGPRs.
+//!   - Hybrid graphics passes the resource descriptor heap's slot count at
+//!     `GFX_PC_IMAGE_SLOTS` (byte 216) and clamps bindless image indices into
+//!     `[0, image_slots - 1]` and bindless sampler indices into
+//!     `[0, sampler_slots - 1]` (derived from `mirror_bytes[1] >> 4`).
 //! * **Address translation hook**: addresses read from title memory (not from
 //!   user SGPRs or V# words) would still be title VAs. None occur in the
 //!   FidelityFX corpus; the emitter rejects nothing on that basis, but the
 //!   contract reserves push-constant bytes 72..80 for a future
 //!   translation-table BDA (`va_map`, sorted `{title_va, size, device_addr}`).
 
-pub const TRANSLATOR_ABI: u32 = 8;
+pub const TRANSLATOR_ABI: u32 = 9;
 
 /// Device address `s_getpc_b64` reports for byte 0 of a program's code image
 /// (within the 48-bit V# base range, far from any real allocation). Loads
@@ -126,7 +148,12 @@ pub const PC_SAMPLER_BYTES: u32 = 88;
 /// Compute table window size in bytes (ABI 6, u32): table-window fetches
 /// that would end past it read 0; 0 = unbounded (hosts before ABI 6).
 pub const PC_TABLE_BYTES: u32 = 92;
-pub const PC_SIZE: u32 = 96;
+/// Compute root-descriptor byte sizes (ABI 9, `u32[MAX_ROOT_BOUNDS]`):
+/// slot `i` bounds inline V# accesses derived from `root_bound_sgprs()[i]`.
+/// `0` or `u32::MAX` = unknown / unbounded.
+pub const MAX_ROOT_BOUNDS: usize = 4;
+pub const PC_ROOT_BOUNDS: u32 = 96;
+pub const PC_SIZE: u32 = PC_ROOT_BOUNDS + 4 * MAX_ROOT_BOUNDS as u32;
 /// Sampler-window slot size: the console S# stride the title's ISA uses.
 pub const SAMPLER_SLOT_BYTES: u32 = 16;
 /// Compute sampler heap: set 2 binding 0 `sampler[SAMPLER_HEAP_SLOTS]`
@@ -142,17 +169,29 @@ pub const SAMPLER_HEAP_SLOTS: u32 = 2048;
 /// outside the array, which is undefined and hung NVIDIA GPUs (Xid 109).
 pub const BINDLESS_IMAGE_CAP: u32 = 1 << 19;
 
-/// Graphics stages (title VS/PS, same set 0 bindings): one push-constant
-/// block shared by both stages of a pipeline:
-/// `{ u64 table_window @0; u64 va_map @8; u32 user[2 * GFX_MAX_USER_SGPRS] @16 }`
-/// where the VS user SGPRs are `user[0..24]` and the PS ones `user[24..48]`.
+/// Graphics stages (title VS/MS/PS): one push-constant block shared by both
+/// stages of a pipeline:
+/// `{ u64 table_window @0; u64 sampler_window_or_va_map @8;
+///    u32 user[2 * GFX_MAX_USER_SGPRS] @16;
+///    u32 mirror_bytes[2] @208; u32 image_slots @216;
+///    u32 root_bounds[2 * GFX_STAGE_ROOT_BOUNDS] @220 }`
+/// where VS/MS user SGPRs are `user[0..24]` and PS are `user[24..48]`, and
+/// VS/MS root bounds are `root_bounds[0..2]` and PS are `root_bounds[2..4]`.
 pub const GFX_PC_TABLE_WINDOW: u32 = 0;
 pub const GFX_PC_VA_MAP: u32 = 8;
 pub const GFX_PC_USER: u32 = 16;
 pub const GFX_MAX_USER_SGPRS: usize = 24;
 /// Index of the first PS user SGPR in `user[]`.
 pub const GFX_PS_USER_BASE: usize = GFX_MAX_USER_SGPRS;
-pub const GFX_PC_SIZE: u32 = GFX_PC_USER + 8 * GFX_MAX_USER_SGPRS as u32;
+/// Resource and sampler mirror lengths in bytes (`u32[2]`, hybrid ABI 5).
+pub const GFX_PC_MIRROR_BYTES: u32 = GFX_PC_USER + 8 * GFX_MAX_USER_SGPRS as u32;
+/// Hybrid resource descriptor heap slot count (`u32`, ABI 9) for image index clamping.
+pub const GFX_PC_IMAGE_SLOTS: u32 = GFX_PC_MIRROR_BYTES + 8;
+/// Per-stage root-descriptor byte-size slots (`u32[2 * GFX_STAGE_ROOT_BOUNDS]`, ABI 9).
+/// `0` or `u32::MAX` = unknown / unbounded.
+pub const GFX_STAGE_ROOT_BOUNDS: usize = 2;
+pub const GFX_PC_ROOT_BOUNDS: u32 = GFX_PC_IMAGE_SLOTS + 4;
+pub const GFX_PC_SIZE: u32 = GFX_PC_ROOT_BOUNDS + 8 * GFX_STAGE_ROOT_BOUNDS as u32;
 /// Static samplers live in a per-pipeline set (compute and graphics).
 pub const SAMPLER_SET: u32 = 1;
 pub const GFX_SAMPLER_SET: u32 = SAMPLER_SET;

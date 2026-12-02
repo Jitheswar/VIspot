@@ -161,6 +161,7 @@ fn finalize(s: &mut Setup, addrs: &[u64], heap_addr: u64) -> (Dispatch, u64) {
             groups: s.groups,
             budget: 40_000_000,
             ftz32: true,
+            ..Default::default()
         },
         heap_addr,
     )

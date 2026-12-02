@@ -3,7 +3,7 @@
  * Runs native RDNA2 (ACCC/FSPX) compute shaders translated by vispot-rdna2
  * (vispot_rdna2.dll, C ABI in crates/vispot-rdna2-capi) inside vkd3d-proton
  * command lists, through vkd3d-proton's DXVK interop interfaces. Binding
- * contract: crates/vispot-rdna2/src/abi.rs (TRANSLATOR_ABI 8). Design and
+ * contract: crates/vispot-rdna2/src/abi.rs (TRANSLATOR_ABI 9). Design and
  * state interplay: analysis/rdna2-translator.md ("In-title execution").
  */
 #ifndef D3D12_XS_VKEXEC_H
@@ -76,9 +76,18 @@ void vkx_probe_tables(int on);
 /* GPU breadcrumbs (VISPOT_GPU_CRUMBS=1, diagnostics): brackets one dispatch or
  * draw on backend list `real` (kind: 0 compute, 1 slot-57 draw, 2 slot-86
  * draw, 3 mesh, 4 indirect, 5 other draw). begin returns 0 when off. */
+typedef struct {
+    uint32_t stride;
+    uint32_t num_args;
+    uint32_t types[8];
+} vkx_cmd_sig_info;
 int vkx_crumbs_on(void);
+int vkx_indirect_peek_on(void);
 uint32_t vkx_crumb_begin(void *list, void *real, uint32_t kind, uint64_t id, uint32_t serial, uint32_t x, uint32_t y,
                          uint32_t z);
+void vkx_crumb_indirect(void *list, uint32_t crumb, const vkx_cmd_sig_info *sig, uint32_t max_count, void *orig_args,
+                        void *rec_args, uint64_t off, uint64_t ad, void *orig_cnt, void *rec_cnt, uint64_t coff,
+                        uint64_t cd);
 void vkx_crumb_end(void *real, uint32_t crumb);
 extern void *volatile vkx_probe_aux;
 #endif

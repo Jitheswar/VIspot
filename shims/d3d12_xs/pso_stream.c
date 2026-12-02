@@ -153,6 +153,7 @@ static void (*hybrid_info)(const vr2_module *, vr2_info *);
 static int (*hybrid_binding)(const vr2_module *, uint32_t, vr2_binding *);
 static int (*hybrid_sampler)(const vr2_module *, uint32_t, uint32_t *);
 static uint32_t (*hybrid_table_bytes)(const vr2_module *, uint32_t);
+static uint32_t (*hybrid_root_bounds)(const vr2_module *, uint32_t *, uint32_t);
 static void (*hybrid_free)(vr2_module *);
 
 HRESULT pso_get_hybrid(ID3D12PipelineState *pso, gfx_hybrid *data) {
@@ -177,6 +178,7 @@ static BOOL CALLBACK load_vspv(PINIT_ONCE once, PVOID param, PVOID *context) {
         hybrid_binding = (void *)GetProcAddress(dll, "vr2_binding");
         hybrid_sampler = (void *)GetProcAddress(dll, "vr2_sampler");
         hybrid_table_bytes = (void *)GetProcAddress(dll, "vr2_table_bytes"); /* ABI 5 */
+        hybrid_root_bounds = (void *)GetProcAddress(dll, "vr2_root_bounds"); /* ABI 9 */
         hybrid_free = (void *)GetProcAddress(dll, "vr2_free");
     }
     return TRUE;
@@ -214,7 +216,7 @@ static HRESULT make_hybrid_root(ID3D12Device *device, vr2_module *const modules[
             vr2_binding b;
             if (!hybrid_binding(modules[stage], i, &b)) return E_INVALIDARG;
             if (b.kind == GFX_STATIC_SAMPLER || b.kind == GFX_OTHER) continue;
-            if (b.kind == GFX_SAMPLER_HEAP) b.param = 0; /* no root parameter (u32::MAX) */
+            if (b.kind == GFX_SAMPLER_HEAP || b.kind == GFX_RESOURCE_HEAP) b.param = 0; /* no root parameter (u32::MAX) */
             if (b.sgpr >= GFX_USER_WORDS || b.param >= 64) return E_INVALIDARG;
             gfx_sgpr *slot = &data->stage[stage][b.sgpr];
             if (slot->kind_plus_one && slot->root_param != b.param) return E_NOTIMPL;
@@ -233,6 +235,16 @@ static HRESULT make_hybrid_root(ID3D12Device *device, vr2_module *const modules[
                 if (slots > data->table_slots[b.param]) data->table_slots[b.param] = slots;
             }
         }
+        uint32_t rb_sgprs[GFX_STAGE_ROOT_BOUNDS];
+        uint32_t n_rb = hybrid_root_bounds(modules[stage], rb_sgprs, GFX_STAGE_ROOT_BOUNDS);
+        if (n_rb > GFX_STAGE_ROOT_BOUNDS) return E_NOTIMPL;
+        for (UINT i = 0; i < n_rb; ++i) {
+            if (rb_sgprs[i] >= GFX_USER_WORDS) return E_INVALIDARG;
+            gfx_sgpr slot = data->stage[stage][rb_sgprs[i]];
+            if (!slot.kind_plus_one) return E_INVALIDARG;
+            data->root_bound_param[stage][i] = slot.root_param;
+        }
+        data->n_root_bounds[stage] = (uint8_t)n_rb;
         for (UINT i = 0; i < info.nsamplers; ++i) {
             uint32_t w[4];
             if (!hybrid_sampler(modules[stage], i, w)) return E_INVALIDARG;
@@ -1001,9 +1013,9 @@ static HRESULT translate_stages(ID3D12Device *device, D3D12_GRAPHICS_PIPELINE_ST
         return E_NOTIMPL;
     }
     if (use_hybrid) {
-        /* vr2_table_bytes: ABI 5 (a DLL without it lacks the graphics sampler-heap records too). */
+        /* vr2_root_bounds: ABI 9 (also requires ABI 5 vr2_table_bytes). */
         if (!translate_hybrid || !hybrid_info || !hybrid_binding || !hybrid_sampler || !hybrid_table_bytes ||
-            !hybrid_free) {
+            !hybrid_root_bounds || !hybrid_free) {
             *why = "hybrid translator unavailable";
             return E_NOTIMPL;
         }
@@ -1157,7 +1169,7 @@ static HRESULT create_graphics(ID3D12Device *device, const xbox_gfx_pso *p, ID3D
             return E_NOTIMPL;
         }
         if (!translate_vspv || !free_vspv || !last_error || !translate_hybrid || !hybrid_info ||
-            !hybrid_binding || !hybrid_sampler || !hybrid_free) {
+            !hybrid_binding || !hybrid_sampler || !hybrid_table_bytes || !hybrid_root_bounds || !hybrid_free) {
             *why = "hybrid translator unavailable";
             return E_NOTIMPL;
         }

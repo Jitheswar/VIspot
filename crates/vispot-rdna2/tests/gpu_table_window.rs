@@ -524,6 +524,7 @@ fn flat_load_from_table_plus_vgpr_is_a_bounded_window_fetch() {
             groups: [1, 1, 1],
             budget: 1000,
             ftz32: true,
+            ..Default::default()
         },
     )
     .unwrap();

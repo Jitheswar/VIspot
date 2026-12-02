@@ -56,7 +56,7 @@ pub struct Images {
     pub by_slot: HashMap<u32, Image>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Dispatch {
     pub user_sgprs: [u32; 16],
     pub table_window: u64,
@@ -65,6 +65,10 @@ pub struct Dispatch {
     pub budget: u64,
     /// Flush fp32 denormals (must match the emitted `DenormFlushToZero`).
     pub ftz32: bool,
+    /// Dedicated root-descriptor byte sizes (`abi::PC_ROOT_BOUNDS`, ABI 9):
+    /// slot `i` bounds inline V# accesses from `fe.resources.root_bound_sgprs()[i]`.
+    /// `0` or `u32::MAX` = unknown / unbounded.
+    pub root_bounds: [u32; crate::abi::MAX_ROOT_BOUNDS],
 }
 
 /// Execution statistics.
@@ -169,8 +173,9 @@ struct Ctx<'a> {
     d: &'a Dispatch,
     hit: Vec<bool>,
     gfx: Option<GfxCtx>,
-    /// User SGPRs as the host loaded them (root-descriptor sizes, ABI 8).
-    user: Vec<u32>,
+    /// Dedicated root-descriptor byte sizes (ABI 9).
+    root_bound_sgprs: Vec<u8>,
+    root_bounds: Vec<u32>,
 }
 
 /// Graphics-stage inputs/outputs of one CPU wave.
@@ -199,6 +204,8 @@ pub struct GfxWave {
     pub table_window: u64,
     pub budget: u64,
     pub ftz32: bool,
+    /// Dedicated root-descriptor byte sizes (`abi::GFX_PC_ROOT_BOUNDS`, ABI 9).
+    pub root_bounds: [u32; crate::abi::GFX_STAGE_ROOT_BOUNDS],
 }
 
 /// Exports of a graphics wave: target -> per-lane components (None = not written).
@@ -254,6 +261,7 @@ fn run_graphics_wave_inner(
         groups: [1, 1, 1],
         budget: g.budget,
         ftz32: g.ftz32,
+        root_bounds: [0; crate::abi::MAX_ROOT_BOUNDS],
     };
     let mut ctx = Ctx {
         fe,
@@ -271,7 +279,8 @@ fn run_graphics_wave_inner(
         window_fetch: fe.resources.fetches.iter().map(|f| f.inst).collect(),
         d: &d,
         hit: vec![false; fe.insts.len()],
-        user: g.user_sgprs.clone(),
+        root_bound_sgprs: fe.resources.root_bound_sgprs(),
+        root_bounds: g.root_bounds.to_vec(),
         gfx: Some(GfxCtx {
             attrs: g.attrs.clone(),
             vertex_inputs: g.vertex_inputs.clone(),
@@ -381,7 +390,8 @@ fn run_inner(fe: &Frontend, mem: &mut Memory, imgs: &mut Images, d: &Dispatch) -
         d,
         hit: vec![false; fe.insts.len()],
         gfx: None,
-        user: d.user_sgprs.to_vec(),
+        root_bound_sgprs: fe.resources.root_bound_sgprs(),
+        root_bounds: d.root_bounds.to_vec(),
     };
     let nv = fe
         .insts
@@ -1198,13 +1208,22 @@ impl Ctx<'_> {
 
     /// The `bytes` at `rel` bytes from the V# base of buffer access `k` lie
     /// inside its root-descriptor bound (`resources::RootBound`, abi.rs ABI
-    /// 8: the size in user SGPR `u + 2`, `u32::MAX` = unknown).
+    /// 9: dedicated root-bound slot; `0` or `u32::MAX` = unknown).
     fn root_ok(&self, k: usize, rel: u64, bytes: u64) -> bool {
         let Some(rb) = self.fe.resources.root_bound(k) else {
             return true;
         };
-        match self.user.get(rb.user_sgpr as usize + 2) {
-            Some(&size) if size != u32::MAX => rel + bytes + rb.byte_offset as u64 <= size as u64,
+        let Some(slot) = self
+            .root_bound_sgprs
+            .iter()
+            .position(|&u| u == rb.user_sgpr)
+        else {
+            return true;
+        };
+        match self.root_bounds.get(slot) {
+            Some(&size) if size != 0 && size != u32::MAX => {
+                rel + bytes + rb.byte_offset as u64 <= size as u64
+            }
             _ => true,
         }
     }

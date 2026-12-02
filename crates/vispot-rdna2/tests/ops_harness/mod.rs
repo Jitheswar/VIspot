@@ -345,6 +345,7 @@ pub fn run_cpu(
         groups: [1, 1, 1],
         budget: 1_000_000,
         ftz32,
+        ..Default::default()
     };
     interp::run(fe, &mut mem, &mut Images::default(), &d).map_err(|e| format!("{e:?}"))?;
     Ok(mem.regions[1].1.clone())

@@ -34,13 +34,14 @@
 #define MAX_HEAP_BINDINGS 8u /* abi.rs ABI 6: VR2_BIND_RESOURCE_HEAP records on top */
 
 /* ---- vispot_rdna2.dll C ABI (crates/vispot-rdna2-capi) ------------------ */
-#define VR2_ABI 8u
-/* abi.rs ABI 6: compute table-window size at PC_TABLE_BYTES (pc[23]) and the
- * bindless resource-heap SGPR reported as VR2_BIND_RESOURCE_HEAP.
- * abi.rs ABI 4: push constants, compute sampler heap (set 2), sampler window.
- * ABI 5: graphics sampler window in 16-byte slots, graphics sampler-heap
- * records, vr2_table_bytes (raw descriptor-table copy sizes). */
-#define PC_BYTES 96u
+#define VR2_ABI 9u
+#define MAX_ROOT_BOUNDS 4u /* abi.rs MAX_ROOT_BOUNDS (ABI 9) */
+/* abi.rs ABI 9: dedicated compute root-bound slots at PC_ROOT_BOUNDS (pc[24..27],
+ * PC_BYTES = 112), graphics VR2_BIND_RESOURCE_HEAP + root-bound slots + hybrid
+ * descriptor index clamping, and non-clobbering 4-dword root V# writes.
+ * ABI 6: PC_TABLE_BYTES (pc[23]) and compute VR2_BIND_RESOURCE_HEAP.
+ * ABI 4/5: sampler window, sampler heap, vr2_table_bytes. */
+#define PC_BYTES 112u
 #define PC_WORDS (PC_BYTES / 4)
 #define SAMPLER_SLOT 16u
 #define SAMPLER_HEAP_SLOTS 2048u
@@ -69,6 +70,7 @@ static struct {
     const uint32_t *(*words)(const vr2_module *, size_t *);
     int (*binding)(const vr2_module *, uint32_t, vr2_binding *);
     uint32_t (*table_bytes)(const vr2_module *, uint32_t);
+    uint32_t (*root_bounds)(const vr2_module *, uint32_t *, uint32_t);
     void (*free)(vr2_module *);
 } vr2;
 
@@ -204,6 +206,10 @@ typedef struct {
     /* VISPOT_CS_PROBE: probed slots, logged again at submit. */
     struct probe_later *probes[32];
     uint32_t nprobes;
+    /* VISPOT_INDIRECT_PEEK: indirect crumbs recorded on this list, snapshotted
+     * again at submit (and checked for stale backing). */
+    uint32_t *ind_crumbs;
+    uint32_t nind, ind_cap;
 } lstate;
 static lstate **lmap;
 static uint32_t lcap, lcount;
@@ -360,6 +366,7 @@ static int load_vr2(void) {
     LOAD(info, "vr2_info") LOAD(words, "vr2_words") LOAD(binding, "vr2_binding") LOAD(free, "vr2_free")
     LOAD(translate_parts, "vr2_translate_parts") LOAD(sampler, "vr2_sampler")
     LOAD(native_compute_desc, "vr2_native_compute_desc") LOAD(table_bytes, "vr2_table_bytes")
+    LOAD(root_bounds, "vr2_root_bounds")
 #undef LOAD
     if (vr2.abi_version() != VR2_ABI) {
         vs_log("d3d12_xs: RDNA2 executor: vispot_rdna2.dll translator ABI %u, expected %u", vr2.abi_version(), VR2_ABI);
@@ -1743,6 +1750,9 @@ typedef struct {
     uint64_t code_id; /* FNV-1a 64 of the native ISA bytes (run-stable) */
     vr2_binding b[MAX_BINDINGS + MAX_HEAP_BINDINGS];
     uint16_t table_slots[MAX_ROOT]; /* raw-table copy slots per root parameter (pso_stream.h) */
+    uint16_t bound_sgprs; /* bitmask of user SGPRs owned by non-static bindings (ABI 9) */
+    uint8_t n_root_bounds;
+    uint8_t root_bound_param[MAX_ROOT_BOUNDS];
 } vpso;
 
 static const char pso_tag[] = "rdna2-pso";
@@ -1914,6 +1924,7 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
         if (k == VR2_BIND_STATIC_SAMPLER) continue;
         if (k == VR2_BIND_RESOURCE_HEAP) { /* abi.rs ABI 6: unrecorded bindless resource heap SGPR */
             if (p->b[i].user_sgpr >= 16) why = "user SGPR out of range";
+            else p->bound_sgprs |= (uint16_t)(1u << p->b[i].user_sgpr);
             nheap_records++;
             continue;
         }
@@ -1935,6 +1946,7 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
              * V# span, unbounded table window) but no stray-write path. */
             else if (!GetEnvironmentVariableA("VISPOT_CS_SAMPLER_HEAP", NULL, 0))
                 why = "sampler-heap compute disabled (VISPOT_CS_SAMPLER_HEAP=1 enables)";
+            else p->bound_sgprs |= (uint16_t)(1u << p->b[i].user_sgpr);
             continue;
         }
         if (k != VR2_BIND_SRV_TABLE && k != VR2_BIND_UAV_TABLE && k != VR2_BIND_CBV_TABLE && k != VR2_BIND_ROOT_CBV &&
@@ -1943,12 +1955,31 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
             why = buf;
         }
         else if (p->b[i].root_param >= MAX_ROOT) why = "root parameter index out of range";
-        else if (p->b[i].user_sgpr + (k == VR2_BIND_ROOT_CBV) + 3 * (k == VR2_BIND_ROOT_VSHARP) >= 16)
+        else if (p->b[i].user_sgpr + (k == VR2_BIND_ROOT_CBV) >= 16)
             why = "user SGPR out of range";
-        else if (k == VR2_BIND_SRV_TABLE || k == VR2_BIND_UAV_TABLE || k == VR2_BIND_CBV_TABLE) {
-            uint16_t slots = raw_table_slots(vr2.table_bytes(m, p->b[i].user_sgpr));
-            if (slots > p->table_slots[p->b[i].root_param]) p->table_slots[p->b[i].root_param] = slots;
+        else {
+            p->bound_sgprs |= (uint16_t)(1u << p->b[i].user_sgpr);
+            if (k == VR2_BIND_SRV_TABLE || k == VR2_BIND_UAV_TABLE || k == VR2_BIND_CBV_TABLE) {
+                uint16_t slots = raw_table_slots(vr2.table_bytes(m, p->b[i].user_sgpr));
+                if (slots > p->table_slots[p->b[i].root_param]) p->table_slots[p->b[i].root_param] = slots;
+            }
         }
+    }
+    if (!why) {
+        uint32_t rb_sgprs[MAX_ROOT_BOUNDS];
+        uint32_t n_rb = vr2.root_bounds(m, rb_sgprs, MAX_ROOT_BOUNDS);
+        if (n_rb > MAX_ROOT_BOUNDS) why = "too many root-bound SGPRs";
+        for (uint32_t r = 0; !why && r < n_rb; r++) {
+            uint32_t found = MAX_ROOT;
+            for (uint32_t i = 0; i < info.nbindings; i++)
+                if (p->b[i].kind == VR2_BIND_ROOT_VSHARP && p->b[i].user_sgpr == rb_sgprs[r]) {
+                    found = p->b[i].root_param;
+                    break;
+                }
+            if (found >= MAX_ROOT) why = "root-bound SGPR has no root V# binding";
+            else p->root_bound_param[r] = (uint8_t)found;
+        }
+        if (!why) p->n_root_bounds = (uint8_t)n_rb;
     }
     /* The pre-ABI-6 limit applies to the hardware and sampler records, so
      * the heap records never turn a translated program into a placeholder. */
@@ -2169,6 +2200,7 @@ void vkx_graphics_reset(void *list) {
     lstate *s = list_state(list, 0);
     if (!s) return;
     s->npend = 0; /* a new recording: its own raw tables */
+    s->nind = 0;
     for (uint32_t i = 0; i < s->nprobes; i++) HeapFree(GetProcessHeap(), 0, s->probes[i]);
     s->nprobes = 0;
     s->gfx_root = NULL;
@@ -2316,22 +2348,21 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
             const uint64_t arg = s->gfx_args[param].value;
             if (kind == GFX_ROOT_VSHARP && type == GFX_ARG_CONSTANTS) {
                 /* Root 32-bit constants in user SGPRs, as the console loads
-                 * them: every title VS/PS/MS 4-dword root binding (kind 0x2
-                 * b500..b505, 0x100) reads its SGPRs as values, none as a V#
-                 * (examples/root_binding_use.rs). An upload V# here gave the
-                 * shader the upload's address as its constants (story-loading
-                 * section 12.9), the graphics form of the compute defect fixed
-                 * in vkx_dispatch (section 12.5). */
-                if (reg + 4 > GFX_USER_WORDS) return gfx_skip("root constants past the user SGPRs", param);
-                for (UINT k = 0; k < 4; k++)
+                 * them. Stop before any subsequent bound or heap SGPR (ABI 9)
+                 * so a 2-SGPR b500 block never clobbers the bindless resource
+                 * or sampler heap that follows it. */
+                UINT span = 0;
+                for (UINT k = 0; k < 4 && reg + k < GFX_USER_WORDS; k++) {
+                    if (k > 0 && s->gfx.stage[stage][reg + k].kind_plus_one) break;
                     user[reg + k] = binding.word + k < 64 ? s->gfx_args[param].words[binding.word + k] : 0;
-                if (fp_on) fp_consts = fp_mix(fp_consts, user + reg, 4 * sizeof *user);
+                    span = k + 1;
+                }
+                if (fp_on && span) fp_consts = fp_mix(fp_consts, user + reg, span * sizeof *user);
                 continue;
             }
             if (kind == GFX_ROOT_CBV || kind == GFX_ROOT_VSHARP) {
-                UINT words = kind == GFX_ROOT_VSHARP ? 4 : 2;
                 uint64_t written = s->gfx_args[param].written;
-                if (type == GFX_ARG_CONSTANTS && written && reg + words <= GFX_USER_WORDS) {
+                if (type == GFX_ARG_CONSTANTS && written && reg + 2 <= GFX_USER_WORDS) {
                     /* A shader can access a root-constant block through a
                      * buffer binding. Snapshot its payload when recording. */
                     UINT bytes = (64 - __builtin_clzll(written)) * sizeof(uint32_t);
@@ -2344,7 +2375,7 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
                         for (uint64_t mask = written; mask; mask &= mask - 1) {
                             UINT bit = __builtin_ctzll(mask);
                             dst[bit] = s->gfx_args[param].words[bit];
-                        if (fp_on) fp_consts = fp_mix(fp_consts, s->gfx_args[param].words, bytes);
+                            if (fp_on) fp_consts = fp_mix(fp_consts, s->gfx_args[param].words, bytes);
                         }
                         constants_va[param] = h->gfx_va + off;
                     }
@@ -2352,16 +2383,18 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
                     if (va >> 48) return gfx_skip("root constant address out of range", param);
                     user[reg] = (uint32_t)va;
                     user[reg + 1] = (uint32_t)(va >> 32);
-                    if (words == 4) {
+                    if (kind == GFX_ROOT_VSHARP && reg + 2 < GFX_USER_WORDS &&
+                        !s->gfx.stage[stage][reg + 2].kind_plus_one) {
                         user[reg + 2] = bytes;
-                        user[reg + 3] = 0x31016facu;
+                        if (reg + 3 < GFX_USER_WORDS && !s->gfx.stage[stage][reg + 3].kind_plus_one)
+                            user[reg + 3] = 0x31016facu;
                     }
                     static volatile LONG uploads;
                     VS_LOG_ONCE_PER_POW2(uploads, "d3d12_xs: hybrid root constant block (param %u, %u bytes)",
                                         param, bytes);
                     continue;
                 }
-                if (type < GFX_ARG_CBV || type > GFX_ARG_UAV || !arg || (arg >> 48) || reg + words > GFX_USER_WORDS) {
+                if (type < GFX_ARG_CBV || type > GFX_ARG_UAV || !arg || (arg >> 48) || reg + 2 > GFX_USER_WORDS) {
                     static volatile LONG missing;
                     VS_LOG_ONCE_PER_POW2(missing,
                         "d3d12_xs: hybrid root argument param %u stage %u SGPR %u kind %u type %u value %#llx mask %#llx",
@@ -2371,22 +2404,26 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
                 }
                 user[reg] = (uint32_t)arg;
                 user[reg + 1] = (uint32_t)(arg >> 32);
-                if (words == 4) {
-                    /* abi.rs ABI 8: num_records = the bytes behind the VA.
-                     * The shader also bounds V#s it builds from these
-                     * address words by it (mesh aa2a2ee0d26579bf reads a
-                     * root SRV with num_records -1 at data-computed offsets:
-                     * past the buffer's end that was unmapped memory, Xid
-                     * 109, story-loading.md 12.13). */
+                if (kind == GFX_ROOT_VSHARP && reg + 2 < GFX_USER_WORDS &&
+                    !s->gfx.stage[stage][reg + 2].kind_plus_one) {
+                    /* Raw V# words 2..3 only when the shader actually owns
+                     * those SGPRs (no subsequent binding or bindless heap).
+                     * Inline V# root bounds travel separately in pc[55..58]
+                     * (abi.rs ABI 9). */
                     uint64_t avail = s->gfx_args[param].bytes;
                     user[reg + 2] = avail ? (uint32_t)(avail < UINT32_MAX ? avail : UINT32_MAX)
                                           : type == GFX_ARG_CBV ? 65536 : UINT32_MAX;
-                    user[reg + 3] = 0x31016facu; /* raw V# */
+                    if (reg + 3 < GFX_USER_WORDS && !s->gfx.stage[stage][reg + 3].kind_plus_one)
+                        user[reg + 3] = 0x31016facu; /* raw V# */
                 }
             } else if (kind == GFX_SAMPLER_HEAP) {
                 /* abi.rs ABI 5: the bindless sampler heap = graphics sampler window base. */
                 user[reg] = 0x80000000u;
                 need_heap[1] = 1;
+            } else if (kind == GFX_RESOURCE_HEAP) {
+                /* abi.rs ABI 9: unrecorded bindless resource heap = table-window base (0). */
+                user[reg] = 0;
+                need_heap[0] = 1;
             } else {
                 UINT sampler = kind == GFX_SAMPLER_TABLE;
                 vkx_heap *heap = s->gfx_heaps[sampler];
@@ -2435,6 +2472,19 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
         pc[2 * i] = (uint32_t)va;
         pc[2 * i + 1] = (uint32_t)(va >> 32);
         pc[4 + 2 * GFX_USER_WORDS + i] = i ? s->gfx_heaps[i]->n * SAMPLER_SLOT : (s->gfx_heaps[i]->n + RAW_RING_SLOTS) * SLOT;
+    }
+    /* abi.rs ABI 9: resource heap slot count (image index clamping) at pc[54],
+     * and per-stage dedicated root-bound byte sizes at pc[55..58] (0 = unbounded). */
+    pc[4 + 2 * GFX_USER_WORDS + 2] = s->gfx_heaps[0] ? s->gfx_heaps[0]->n : 0;
+    for (UINT stage = 0; stage < 2; ++stage) {
+        for (UINT k = 0; k < s->gfx.n_root_bounds[stage] && k < GFX_STAGE_ROOT_BOUNDS; ++k) {
+            unsigned p = s->gfx.root_bound_param[stage][k];
+            unsigned t = s->gfx_args[p].type;
+            uint64_t avail = s->gfx_args[p].bytes;
+            uint32_t bound = avail ? (uint32_t)(avail < UINT32_MAX ? avail : UINT32_MAX)
+                                   : t == GFX_ARG_CBV ? 65536u : 0u;
+            pc[4 + 2 * GFX_USER_WORDS + 3 + stage * GFX_STAGE_ROOT_BOUNDS + k] = bound;
+        }
     }
     ID3D12GraphicsCommandList_SetGraphicsRootSignature(real, s->gfx.root);
     ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(real, 0, GFX_PUSH_WORDS, pc, 0);
@@ -2700,25 +2750,28 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
             continue;
         }
         if (b->kind == VR2_BIND_ROOT_VSHARP && s->cs_constants[b->root_param]) {
-            /* Root 32-bit constants in user SGPRs, as the console loads
-             * them. Writing a root VA here gave ea26413226671308 the loop
-             * count 0xba29b3e0 (Xid 109; story-loading.md section 12.5). */
+            /* Root 32-bit constants in user SGPRs, stopping before any
+             * subsequent bound or heap SGPR (abi.rs ABI 9). */
             uint32_t at = b->table_byte_offset / 4;
-            for (uint32_t k = 0; k < 4; k++) pc[b->user_sgpr + k] = at + k < 64 ? s->cs_words[b->root_param][at + k] : 0;
+            for (uint32_t k = 0; k < 4 && b->user_sgpr + k < 16; k++) {
+                if (k > 0 && (p->bound_sgprs & (1u << (b->user_sgpr + k)))) break;
+                pc[b->user_sgpr + k] = at + k < 64 ? s->cs_words[b->root_param][at + k] : 0;
+            }
             continue;
         }
         if (b->kind == VR2_BIND_ROOT_VSHARP) {
-            /* Root descriptor whose raw V# the shader reads from 4 user SGPRs
-             * (abi.rs raw_vsharp; the size is not known: no bound). */
+            /* Root descriptor VA; words 2..3 only when not owned by a
+             * subsequent binding or heap SGPR (abi.rs ABI 9). */
             uint64_t va = s->cbv[b->root_param];
-            if (!va) return skip("root descriptor not set", p, b->root_param);
+            if (!va || b->user_sgpr + 2 > 16) return skip("root descriptor not set", p, b->root_param);
             pc[b->user_sgpr] = (uint32_t)va;
             pc[b->user_sgpr + 1] = (uint32_t)(va >> 32) & 0xffff;
-            { /* bounded by the backend memory behind it (see raw_vsharp) */
+            if (b->user_sgpr + 2 < 16 && !(p->bound_sgprs & (1u << (b->user_sgpr + 2)))) {
                 uint64_t avail = mem_backing_bytes(s->cbv_title[b->root_param]);
                 pc[b->user_sgpr + 2] = avail && avail < 0xffffffffu ? (uint32_t)avail : 0xffffffffu;
+                if (b->user_sgpr + 3 < 16 && !(p->bound_sgprs & (1u << (b->user_sgpr + 3))))
+                    pc[b->user_sgpr + 3] = 0x31016facu; /* abi.rs RAW_VSHARP_WORD3 */
             }
-            pc[b->user_sgpr + 3] = 0x31016facu; /* abi.rs RAW_VSHARP_WORD3 */
             continue;
         }
         if (b->kind == VR2_BIND_ROOT_CBV) {
@@ -2758,6 +2811,15 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
         pc[20] = (uint32_t)sheap->mirror_va;
         pc[21] = (uint32_t)(sheap->mirror_va >> 32);
         pc[22] = umin(sheap->n, SAMPLER_HEAP_SLOTS) * SAMPLER_SLOT;
+    }
+    /* abi.rs PC_ROOT_BOUNDS (ABI 9, pc[24..27]): dedicated root-bound byte
+     * sizes (0 = unknown / unbounded). */
+    for (uint32_t i = 0; i < p->n_root_bounds && i < MAX_ROOT_BOUNDS; i++) {
+        uint32_t param = p->root_bound_param[i];
+        if (!s->cs_constants[param] && s->cbv_title[param]) {
+            uint64_t avail = mem_backing_bytes(s->cbv_title[param]);
+            pc[24 + i] = avail && avail < 0xffffffffu ? (uint32_t)avail : 0;
+        }
     }
     { /* VISPOT_CB_PEEK=<code id> (diagnostics): root descriptor bytes at record time */
         char v[24];
@@ -2862,9 +2924,12 @@ static struct {
     uint64_t submits, tables, gfx_tables, slots, changed, gfx_changed, unreadable, ticks, max_ticks;
     ULONGLONG t0;
 } rs = {.lk = SRWLOCK_INIT};
+static void indirect_submit_check(lstate *s);
 void vkx_list_submit(void *list) {
     lstate *s = list_state(list, 0);
-    if (!s || (!s->npend && !s->nprobes)) return;
+    if (!s || (!s->npend && !s->nprobes && !s->nind)) return;
+    if (s->nind) indirect_submit_check(s);
+    if (!s->npend && !s->nprobes) return;
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     uint64_t slots = 0, changed = 0, gfx_tables = 0, gfx_changed = 0, unreadable = 0;
@@ -2945,12 +3010,28 @@ typedef struct {
     uint32_t kind, serial, x, y, z, tid;
     LONG64 frame;
 } crumb_meta;
+typedef struct {
+    uint32_t crumb;
+    vkx_cmd_sig_info sig;
+    uint32_t max_count;
+    void *orig_args, *rec_args;
+    void *orig_cnt, *rec_cnt;
+    uint64_t args_off, args_delta, args_tva, args_gva, args_w;
+    uint64_t cnt_off, cnt_delta, cnt_tva, cnt_gva, cnt_w;
+    uint32_t args_heap, cnt_heap;
+    uint32_t rec_ok, sub_ok, rec_cnt_ok, sub_cnt_ok;
+    uint32_t rec_dw[8], sub_dw[8];
+    uint32_t rec_cnt_val, sub_cnt_val;
+    uint32_t sub_stale_args, sub_stale_cnt;
+} crumb_indirect;
 static struct {
     int on;
+    int ind_peek;
     ID3D12Resource *res;
     uint64_t va;
     volatile uint32_t *map; /* [4 * slot] = start, [+1] = done, [+2] = prior work done (seq) */
     crumb_meta *meta;
+    crumb_indirect *ind;
     volatile LONG next;
     /* abi.rs PC_DIAG: one 512-byte loop diagnostic record per compute
      * crumb (ring of DIAG_N), filled by the first invocation that reaches
@@ -2965,6 +3046,106 @@ static struct {
 #define DIAG_MAGIC 0x47444956u
 #define DIAG_SGPR_DWORD 8u
 static const char *const crumb_kind[] = {"compute", "draw57", "draw86", "mesh", "indirect", "draw"};
+
+static void fmt_ind_args(char *buf, size_t n, const vkx_cmd_sig_info *sig, const uint32_t dw[8], int ok) {
+    if (!ok) { snprintf(buf, n, "<unreadable>"); return; }
+    uint32_t t0 = sig->num_args ? sig->types[0] : 999u;
+    if (sig->num_args == 1 && t0 == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)
+        snprintf(buf, n, "DRAW(vtx=%u inst=%u startV=%u startI=%u) [%08x %08x %08x %08x]",
+                 dw[0], dw[1], dw[2], dw[3], dw[0], dw[1], dw[2], dw[3]);
+    else if (sig->num_args == 1 && t0 == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)
+        snprintf(buf, n, "DRAW_IDX(idx=%u inst=%u startIdx=%u baseV=%d startI=%u) [%08x %08x %08x %08x %08x]",
+                 dw[0], dw[1], dw[2], (int32_t)dw[3], dw[4], dw[0], dw[1], dw[2], dw[3], dw[4]);
+    else if (sig->num_args == 1 && (t0 == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH || t0 == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH))
+        snprintf(buf, n, "%s(%u, %u, %u) [%08x %08x %08x %08x]",
+                 t0 == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH ? "MESH" : "DISP",
+                 dw[0], dw[1], dw[2], dw[0], dw[1], dw[2], dw[3]);
+    else
+        snprintf(buf, n, "[%08x %08x %08x %08x %08x %08x %08x %08x]",
+                 dw[0], dw[1], dw[2], dw[3], dw[4], dw[5], dw[6], dw[7]);
+}
+
+static void indirect_peek_log(uint32_t s, const char *why) {
+    if (!cr.ind_peek || !cr.ind || !s) return;
+    uint32_t k = s & (CRUMB_N - 1);
+    const crumb_indirect *ci = &cr.ind[k];
+    if (ci->crumb != s) return;
+    const crumb_meta *m = &cr.meta[k];
+    char types[64] = "";
+    size_t to = 0;
+    for (uint32_t i = 0; i < ci->sig.num_args && i < 8 && to + 8 < sizeof types; i++)
+        to += (size_t)snprintf(types + to, sizeof types - to, "%s%u", i ? "," : "", ci->sig.types[i]);
+    uint32_t now_dw[8] = {0}, now_cnt = 0;
+    int now_ok = 0, now_cnt_ok = 0;
+    if (ci->args_tva) {
+        uint64_t rem = ci->args_w && ci->args_off < ci->args_w ? ci->args_w - ci->args_off : sizeof now_dw;
+        size_t avail = rem < sizeof now_dw ? (size_t)rem : sizeof now_dw;
+        const void *p = avail ? mem_cpu_view(ci->args_tva, avail) : NULL;
+        if (p) { memcpy(now_dw, p, avail); now_ok = 1; }
+    }
+    if (ci->cnt_tva) {
+        const void *p = mem_cpu_view(ci->cnt_tva, 4);
+        if (p) { memcpy(&now_cnt, p, 4); now_cnt_ok = 1; }
+    }
+    char rbuf[160], sbuf[160], nbuf[160];
+    fmt_ind_args(rbuf, sizeof rbuf, &ci->sig, ci->rec_dw, ci->rec_ok);
+    fmt_ind_args(sbuf, sizeof sbuf, &ci->sig, ci->sub_dw, ci->sub_ok);
+    fmt_ind_args(nbuf, sizeof nbuf, &ci->sig, now_dw, now_ok);
+    vs_log("indirect peek (%s): #%u id %016llx frame %lld sig(stride=%u n=%u types=[%s]) max=%u | "
+           "args %p+%#llx (d=%#llx tva=%#llx gva=%#llx w=%#llx ht=%u stale=%u) | "
+           "cnt %p+%#llx (d=%#llx tva=%#llx gva=%#llx ht=%u stale=%u)",
+           why, s, (unsigned long long)m->id, (long long)m->frame, ci->sig.stride, ci->sig.num_args, types,
+           ci->max_count, ci->orig_args, (unsigned long long)ci->args_off, (unsigned long long)ci->args_delta,
+           (unsigned long long)ci->args_tva, (unsigned long long)ci->args_gva, (unsigned long long)ci->args_w,
+           ci->args_heap, ci->sub_stale_args, ci->orig_cnt, (unsigned long long)ci->cnt_off,
+           (unsigned long long)ci->cnt_delta, (unsigned long long)ci->cnt_tva, (unsigned long long)ci->cnt_gva,
+           ci->cnt_heap, ci->sub_stale_cnt);
+    vs_log("indirect peek (%s): #%u   rec: %s | sub: %s | now: %s", why, s, rbuf, sbuf, nbuf);
+    if (ci->orig_cnt)
+        vs_log("indirect peek (%s): #%u   count: rec=%s(%u/%#x) sub=%s(%u/%#x) now=%s(%u/%#x)", why, s,
+               ci->rec_cnt_ok ? "ok" : "no", ci->rec_cnt_val, ci->rec_cnt_val,
+               ci->sub_cnt_ok ? "ok" : "no", ci->sub_cnt_val, ci->sub_cnt_val,
+               now_cnt_ok ? "ok" : "no", now_cnt, now_cnt);
+}
+
+static void indirect_submit_check(lstate *s) {
+    if (!cr.ind_peek || !cr.ind) return;
+    static volatile LONG total_checked, total_changed, total_stale;
+    for (uint32_t i = 0; i < s->nind; i++) {
+        uint32_t c = s->ind_crumbs[i];
+        crumb_indirect *ci = &cr.ind[c & (CRUMB_N - 1)];
+        if (ci->crumb != c) continue;
+        ci->sub_ok = (uint32_t)mem_read_buffer(ci->orig_args, ci->args_off, ci->sub_dw, sizeof ci->sub_dw);
+        uint64_t ad = 0, cd = 0;
+        void *cur_args = mem_buffer_backing(ci->orig_args, &ad, NULL);
+        if (cur_args != ci->rec_args || ad != ci->args_delta) {
+            ci->sub_stale_args = 1;
+            LONG st = InterlockedIncrement(&total_stale);
+            if (st <= 16 || vs_should_log(st))
+                vs_log("indirect peek (submit): #%u STALE args backing! rec=%p(d=%#llx) now=%p(d=%#llx) tva=%#llx",
+                       c, ci->rec_args, (unsigned long long)ci->args_delta, cur_args, (unsigned long long)ad,
+                       (unsigned long long)ci->args_tva);
+        }
+        if (ci->orig_cnt) {
+            ci->sub_cnt_ok = (uint32_t)mem_read_buffer(ci->orig_cnt, ci->cnt_off, &ci->sub_cnt_val, 4);
+            void *cur_cnt = mem_buffer_backing(ci->orig_cnt, &cd, NULL);
+            if (cur_cnt != ci->rec_cnt || cd != ci->cnt_delta) {
+                ci->sub_stale_cnt = 1;
+                LONG st = InterlockedIncrement(&total_stale);
+                if (st <= 16 || vs_should_log(st))
+                    vs_log("indirect peek (submit): #%u STALE cnt backing! rec=%p(d=%#llx) now=%p(d=%#llx) tva=%#llx",
+                           c, ci->rec_cnt, (unsigned long long)ci->cnt_delta, cur_cnt, (unsigned long long)cd,
+                           (unsigned long long)ci->cnt_tva);
+            }
+        }
+        LONG chk = InterlockedIncrement(&total_checked);
+        if (ci->rec_ok && ci->sub_ok && memcmp(ci->rec_dw, ci->sub_dw, sizeof ci->rec_dw) != 0)
+            InterlockedIncrement(&total_changed);
+        if (chk <= 8 || vs_should_log(chk))
+            vs_log("indirect peek (submit stats): checked=%ld rec->sub_changed=%ld stale_backing=%ld",
+                   (long)chk, (long)total_changed, (long)total_stale);
+    }
+}
 
 /* Logs the loop diagnostic record of compute crumb `s`, if it was filled. */
 static void diag_log(uint32_t s, const char *why) {
@@ -3052,6 +3233,7 @@ static DWORD WINAPI crumb_watch(void *arg) {
                            m->list, t, crumb_kind[cr.meta[q].kind % 6], (unsigned long long)cr.meta[q].id,
                            cr.meta[q].serial, cr.meta[q].x, cr.meta[q].y, cr.meta[q].z, cr.map[4 * q] == t,
                            cr.map[4 * q + 1] == t);
+                    if (cr.meta[q].kind == 4) indirect_peek_log(t, "before");
                 }
             }
             uint64_t id = m->id; /* slot 57: ngfx_stable_id (the VISPOT_PSO_DUMP id) */
@@ -3061,6 +3243,7 @@ static DWORD WINAPI crumb_watch(void *arg) {
                    (unsigned long long)id, m->serial, m->x, m->y, m->z, m->tid, (long long)m->frame,
                    cr.map[4 * k + 2] == s ? " RUNNING (all earlier work done)"
                                           : " waiting on earlier work (not this one)");
+            if (m->kind == 4 && (first || logged < 8)) indirect_peek_log(s, first ? "FIRST IN FLIGHT" : "in flight");
             logged++;
         }
     }
@@ -3093,6 +3276,7 @@ static DWORD WINAPI crumb_timer(void *arg) {
                     vs_log("gpu crumbs: slow %s id %016llx serial %u (%u, %u, %u) in flight %.1f ms frame %lld",
                            crumb_kind[m->kind % 6], (unsigned long long)m->id, m->serial, m->x, m->y, m->z, ms,
                            (long long)m->frame);
+                    if (m->kind == 4) indirect_peek_log(cur, "slow");
                 }
                 cur = 0;
             } else {
@@ -3113,13 +3297,16 @@ static DWORD WINAPI crumb_timer(void *arg) {
 
 static void crumbs_init(void) {
     char v[4];
-    if (GetEnvironmentVariableA("VISPOT_GPU_CRUMBS", v, sizeof v) != 1 || v[0] != '1') return;
+    int crumbs = GetEnvironmentVariableA("VISPOT_GPU_CRUMBS", v, sizeof v) == 1 && v[0] == '1';
+    int ind_peek = GetEnvironmentVariableA("VISPOT_INDIRECT_PEEK", v, sizeof v) == 1 && v[0] == '1';
+    if (!crumbs && !ind_peek) return;
     D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_READBACK};
     D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = CRUMB_N * 16ull, .Height = 1,
                               .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
                               .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     void *map = NULL;
     cr.meta = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CRUMB_N * sizeof *cr.meta);
+    if (ind_peek) cr.ind = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CRUMB_N * sizeof *cr.ind);
     HRESULT hr = cr.meta ? ID3D12Device_CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
                                                                 D3D12_RESOURCE_STATE_COPY_DEST, NULL,
                                                                 &IID_ID3D12Resource, (void **)&cr.res)
@@ -3131,6 +3318,7 @@ static void crumbs_init(void) {
     cr.va = ID3D12Resource_GetGPUVirtualAddress(cr.res);
     cr.next = 1;
     cr.on = 1;
+    cr.ind_peek = ind_peek && cr.ind != NULL;
     rd.Width = (UINT64)DIAG_N * DIAG_DW * 4;
     void *dmap = NULL;
     if (SUCCEEDED(ID3D12Device_CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
@@ -3149,11 +3337,57 @@ static void crumbs_init(void) {
         t = CreateThread(NULL, 0, crumb_timer, (void *)(intptr_t)atoi(sv), 0, NULL);
         if (t) CloseHandle(t);
     }
-    vs_log("d3d12_xs: GPU crumbs on (%u-entry ring at %#llx, loop diagnostics %s)", CRUMB_N, (unsigned long long)cr.va,
-           cr.diag ? "on" : "off");
+    vs_log("d3d12_xs: GPU crumbs on (%u-entry ring at %#llx, loop diagnostics %s, indirect peek %s)", CRUMB_N,
+           (unsigned long long)cr.va, cr.diag ? "on" : "off", cr.ind_peek ? "on" : "off");
 }
 
 int vkx_crumbs_on(void) { return cr.on; }
+int vkx_indirect_peek_on(void) { return cr.ind_peek; }
+
+void vkx_crumb_indirect(void *list, uint32_t crumb, const vkx_cmd_sig_info *sig, uint32_t max_count, void *orig_args,
+                        void *rec_args, uint64_t off, uint64_t ad, void *orig_cnt, void *rec_cnt, uint64_t coff,
+                        uint64_t cd) {
+    if (!cr.ind_peek || !cr.ind || !crumb) return;
+    uint32_t k = crumb & (CRUMB_N - 1);
+    crumb_indirect *ci = &cr.ind[k];
+    memset(ci, 0, sizeof *ci);
+    ci->crumb = crumb;
+    if (sig) ci->sig = *sig;
+    ci->max_count = max_count;
+    ci->orig_args = orig_args;
+    ci->rec_args = rec_args;
+    ci->orig_cnt = orig_cnt;
+    ci->rec_cnt = rec_cnt;
+    ci->args_off = off;
+    ci->args_delta = ad;
+    ci->cnt_off = coff;
+    ci->cnt_delta = cd;
+    if (orig_args) {
+        uint64_t base = mem_buffer_info(orig_args, &ci->args_w, &ci->args_heap);
+        ci->args_tva = base ? base + off : 0;
+        ci->args_gva = rec_args ? ID3D12Resource_GetGPUVirtualAddress((ID3D12Resource *)rec_args) + off + ad : 0;
+        ci->rec_ok = (uint32_t)mem_read_buffer(orig_args, off, ci->rec_dw, sizeof ci->rec_dw);
+    }
+    if (orig_cnt) {
+        uint64_t base = mem_buffer_info(orig_cnt, &ci->cnt_w, &ci->cnt_heap);
+        ci->cnt_tva = base ? base + coff : 0;
+        ci->cnt_gva = rec_cnt ? ID3D12Resource_GetGPUVirtualAddress((ID3D12Resource *)rec_cnt) + coff + cd : 0;
+        ci->rec_cnt_ok = (uint32_t)mem_read_buffer(orig_cnt, coff, &ci->rec_cnt_val, 4);
+    }
+    lstate *s = list_state(list, 1);
+    if (s) {
+        if (s->nind == s->ind_cap) {
+            uint32_t cap = s->ind_cap ? s->ind_cap * 2 : 64;
+            uint32_t *nb = s->ind_crumbs ? HeapReAlloc(GetProcessHeap(), 0, s->ind_crumbs, cap * sizeof *nb)
+                                         : HeapAlloc(GetProcessHeap(), 0, cap * sizeof *nb);
+            if (nb) { s->ind_crumbs = nb; s->ind_cap = cap; }
+        }
+        if (s->nind < s->ind_cap) s->ind_crumbs[s->nind++] = crumb;
+    }
+    static volatile LONG seen;
+    LONG n = InterlockedIncrement(&seen);
+    if (n <= 12 || vs_should_log(n)) indirect_peek_log(crumb, "sample");
+}
 
 /* abi.rs PC_DIAG (push constant words 18..19): the dispatch's loop
  * diagnostic record, cleared and tagged with its crumb. */
