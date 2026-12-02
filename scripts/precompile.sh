@@ -14,8 +14,8 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 dll_dir="${VISPOT_DLL_DIR:-$root/target/win64-dlls}"
 exe="$dll_dir/tools/vispot_precompile.exe"
 [ -f "$exe" ] || { echo "precompile.sh: $exe missing (shims/build.sh d3d12_xs)" >&2; exit 1; }
-nm=$(find "$root/.cache/pipelines/corpus" -maxdepth 2 -name '*.mjob' 2>/dev/null | wc -l || true)
-nc=$(find "$root/.cache/pipelines/corpus" -maxdepth 2 -name '*.cjob' 2>/dev/null | wc -l || true)
+nm=$(find "$root/.cache/pipelines/corpus/" -maxdepth 2 -name '*.mjob' 2>/dev/null | wc -l || true)
+nc=$(find "$root/.cache/pipelines/corpus/" -maxdepth 2 -name '*.cjob' 2>/dev/null | wc -l || true)
 echo "precompile.sh: $nc compute (.cjob) + $nm mesh (.mjob) corpus records"
 # Giant compute modules compile last, in the order title runs first needed
 # them (cold compiles and dispatch waits in .cache/logs), so a partly warmed

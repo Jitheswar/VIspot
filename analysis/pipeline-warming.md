@@ -371,3 +371,16 @@ and memory admission still keeps the reserve.
   No single pattern dominates. Shrinking these means emitter work: skip
   predication where EXEC is provably full, and promote registers out of
   Function variables.
+
+**Shared stores.** `scripts/run.sh` (via `scripts/shared-stores.sh`, under the
+global run lock) now symlinks each checkout's `.cache/pipelines/{store,
+compute-store,corpus}` to the main checkout's `.cache/pipelines/`. A store
+warmed by `vispot precompile` or by a run in any worktree is then hit by every
+branch. On first use, a worktree's own entries are moved in (renames, existing
+entries kept), and flat entries from older builds are sharded. Keys hash the
+translated SPIR-V or stages, the translator ABI and the driver identity
+(vendor, device, driver version, pipelineCacheUUID), so branches with
+different translators only miss each other's entries. The vkd3d-proton
+monolithic cache and `.cache/driver` stay per checkout.
+`VISPOT_SHARED_PIPELINES=<dir>` points the stores elsewhere; `0` keeps them
+local.

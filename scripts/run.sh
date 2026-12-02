@@ -136,6 +136,9 @@ export WINEDLLOVERRIDES="mscoree,mshtml=;${shim_overrides:+$shim_overrides=n;}${
 export WINEDEBUG="${WINEDEBUG:-err+all,fixme-all}"
 export XDG_CACHE_HOME="$c/xdg"
 export VKD3D_SHADER_CACHE_PATH="$c/pipelines"
+# Per-pipeline stores and corpus are shared by all checkouts (scripts/shared-stores.sh).
+. "$root/scripts/shared-stores.sh"
+vispot_shared_stores "$c/pipelines"
 export __GL_SHADER_DISK_CACHE_PATH="$c/driver" __GL_SHADER_DISK_CACHE=1
 # The NVIDIA cache is wiped once it outgrows its size limit (~1 GB): giant
 # RDNA2 compute binaries filled it and the next boot cold-compiled the title's
