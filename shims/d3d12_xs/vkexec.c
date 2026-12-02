@@ -2126,8 +2126,12 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
             refresh = !loaded;
         }
         if (!loaded) {
+            /* Background compiles of any size also wait for host memory: the
+             * driver compiler holds hundreds of MiB per large module, and ten
+             * at once left ~1.3 GB of 15 GB free during boot (run dc3a). */
+            const BOOL admit = heavy || (!precompile_only && !InterlockedCompareExchange(priority, 0, 0));
             const ULONGLONG admission_start = GetTickCount64();
-            if (heavy) compile_admit(giant, priority);
+            if (admit) compile_admit(giant, priority);
             const ULONGLONG t0 = GetTickCount64();
             admission_ms = t0 - admission_start;
             r = g.vkCreateComputePipelines(g.vk, cache, 1, &ci, NULL, &p->pipe);
@@ -2140,7 +2144,7 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
             } else if (cached) {
                 pstore_cs_end(key, pcache_h, hit, 1, refresh, ms);
             }
-            if (heavy) compile_done(giant);
+            if (admit) compile_done(giant);
         } else {
             pstore_cs_end(key, pcache_h, hit, 1, 0, ms);
         }
@@ -2202,9 +2206,9 @@ typedef struct cs_follower {
 } cs_follower;
 
 struct cs_job {
-    struct cs_job *next;  /* FIFO queue link while queued == 1 */
+    struct cs_job *next;  /* FIFO queue link while queued */
     struct cs_job *hnext; /* active hash bucket link */
-    int queued;           /* 1 while in queue, 0 once claimed by worker or waiter */
+    int queued;           /* CS_Q_BACKGROUND / CS_Q_URGENT while queued, 0 once claimed */
     volatile LONG priority; /* promoted by a bind or first use */
     int is_parts;
     uint8_t *buf; /* owned copy: [code] or [hw|id|code|bind] */
@@ -2218,10 +2222,53 @@ struct cs_job {
 };
 
 #define CS_ACTIVE_BUCKETS 1024
+/* Two FIFOs under cs_q_lock. Every new job enters the background queue, served
+ * by niced workers (title_background_worker). A bind or first use of a still
+ * queued job moves it to the urgent queue, served by a few workers at the
+ * title's priority; a dispatch that finds its job still queued compiles it
+ * inline instead. */
+enum { CS_Q_BACKGROUND = 1, CS_Q_URGENT = 2 };
+typedef struct { cs_job *head, *tail; } cs_fifo;
 static CRITICAL_SECTION cs_q_lock;
-static CONDITION_VARIABLE cs_q_cv = CONDITION_VARIABLE_INIT;
+static CONDITION_VARIABLE cs_q_cv = CONDITION_VARIABLE_INIT;  /* background queue */
+static CONDITION_VARIABLE cs_uq_cv = CONDITION_VARIABLE_INIT; /* urgent queue */
 static CONDITION_VARIABLE cs_done_cv = CONDITION_VARIABLE_INIT;
-static cs_job *cs_q_head, *cs_q_tail;
+static cs_fifo cs_fifos[3]; /* [CS_Q_BACKGROUND], [CS_Q_URGENT] */
+static volatile LONG cs_urgent_moves;
+
+static void cs_fifo_push(cs_job *j, int q) {
+    cs_fifo *f = &cs_fifos[q];
+    j->next = NULL;
+    j->queued = q;
+    if (f->tail) f->tail->next = j;
+    else f->head = j;
+    f->tail = j;
+}
+static cs_job *cs_fifo_pop(int q) {
+    cs_fifo *f = &cs_fifos[q];
+    cs_job *j = f->head;
+    if (!j) return NULL;
+    f->head = j->next;
+    if (!f->head) f->tail = NULL;
+    j->next = NULL;
+    j->queued = 0;
+    return j;
+}
+/* Unlinks queued job j from its FIFO. Returns 1 if it was there. */
+static int cs_fifo_unlink(cs_job *j) {
+    if (!j->queued) return 0;
+    cs_fifo *f = &cs_fifos[j->queued];
+    for (cs_job *prev = NULL, *it = f->head; it; prev = it, it = it->next) {
+        if (it != j) continue;
+        if (prev) prev->next = j->next;
+        else f->head = j->next;
+        if (f->tail == j) f->tail = prev;
+        j->next = NULL;
+        j->queued = 0;
+        return 1;
+    }
+    return 0;
+}
 static cs_job *cs_active[CS_ACTIVE_BUCKETS];
 static volatile LONG cs_q_len;
 static volatile LONG cs_done_cnt, cs_fail_cnt, cs_giant_cnt, cs_joined_cnt, cs_last_logged;
@@ -2240,12 +2287,12 @@ static void cs_jobs_log(const char *why) {
     pstore_cs_stats(st, sizeof st);
     vs_log("d3d12_xs: compute jobs (%s) at %.0f s: %ld done, %ld failed, %ld queued, %ld giant | qwait mean %.0f max %lld ms"
            " | translate mean %.1f max %lld ms | create mean %.1f max %lld ms, <10ms %ld <100ms %ld <1s %ld <10s %ld"
-           " <30s %ld >=30s %ld | joined %ld | dispatch-waits %ld (stole %ld, total %lld ms, max %lld ms) | %s",
+           " <30s %ld >=30s %ld | joined %ld | urgent %ld | dispatch-waits %ld (stole %ld, total %lld ms, max %lld ms) | %s",
            why, vs_uptime_s(), (long)d, (long)cs_fail_cnt, (long)cs_q_len, (long)cs_giant_cnt,
            d ? (double)cs_qwait_ms / d : 0.0, (long long)cs_qwait_max, d ? (double)cs_tr_ms / d : 0.0,
            (long long)cs_tr_max, d ? (double)cs_cr_ms / d : 0.0, (long long)cs_cr_max, (long)cs_hist[0],
            (long)cs_hist[1], (long)cs_hist[2], (long)cs_hist[3], (long)cs_hist[4], (long)cs_hist[5],
-           (long)cs_joined_cnt, (long)cs_disp_waits, (long)cs_disp_steals, (long long)cs_dwait_ms,
+           (long)cs_joined_cnt, (long)cs_urgent_moves, (long)cs_disp_waits, (long)cs_disp_steals, (long long)cs_dwait_ms,
            (long long)cs_dwait_max, st);
 }
 
@@ -2369,17 +2416,18 @@ static void cs_job_run(cs_job *j, int on_waiter) {
 }
 
 static DWORD WINAPI cs_worker(void *arg) {
-    (void)arg;
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    title_hold_worker();
+    const int q = (int)(intptr_t)arg;
+    if (q == CS_Q_BACKGROUND) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        title_background_worker();
+    } else {
+        title_hold_worker();
+    }
+    CONDITION_VARIABLE *cv = q == CS_Q_URGENT ? &cs_uq_cv : &cs_q_cv;
     for (;;) {
         EnterCriticalSection(&cs_q_lock);
-        while (!cs_q_head) SleepConditionVariableCS(&cs_q_cv, &cs_q_lock, INFINITE);
-        cs_job *j = cs_q_head;
-        cs_q_head = j->next;
-        if (!cs_q_head) cs_q_tail = NULL;
-        j->next = NULL;
-        j->queued = 0;
+        cs_job *j;
+        while (!(j = cs_fifo_pop(q))) SleepConditionVariableCS(cv, &cs_q_lock, INFINITE);
         LeaveCriticalSection(&cs_q_lock);
         InterlockedDecrement(&cs_q_len);
         cs_job_run(j, 0);
@@ -2388,7 +2436,7 @@ static DWORD WINAPI cs_worker(void *arg) {
 }
 
 static INIT_ONCE cs_pool_once = INIT_ONCE_STATIC_INIT;
-static int cs_workers;
+static int cs_workers, cs_urgent_workers;
 static BOOL CALLBACK cs_pool_init(INIT_ONCE *o, void *p, void **c) {
     (void)o; (void)p; (void)c;
     InitializeCriticalSection(&cs_q_lock);
@@ -2396,16 +2444,25 @@ static BOOL CALLBACK cs_pool_init(INIT_ONCE *o, void *p, void **c) {
     DWORD n = GetEnvironmentVariableA("VISPOT_CS_ASYNC_THREADS", e, sizeof e);
     SYSTEM_INFO si;
     GetSystemInfo(&si);
-    int threads = n && n < sizeof e ? atoi(e) : (int)si.dwNumberOfProcessors / 2;
+    /* Background compiles only warm the store ahead of first use (the corpus
+     * and `vispot precompile` warm the rest), so few workers suffice; many
+     * competed with the title for host memory and CPU during boot. */
+    int threads = n && n < sizeof e ? atoi(e) : (int)si.dwNumberOfProcessors / 8;
     if (threads < 1) threads = 1;
-    for (int i = 0; i < threads; i++) {
-        HANDLE t = CreateThread(NULL, 0, cs_worker, NULL, 0, NULL);
+    n = GetEnvironmentVariableA("VISPOT_CS_URGENT_THREADS", e, sizeof e);
+    int urgent = n && n < sizeof e ? atoi(e) : (int)si.dwNumberOfProcessors / 8;
+    if (urgent < 1) urgent = 1;
+    for (int i = 0; i < threads + urgent; i++) {
+        const int q = i < threads ? CS_Q_BACKGROUND : CS_Q_URGENT;
+        HANDLE t = CreateThread(NULL, 0, cs_worker, (void *)(intptr_t)q, 0, NULL);
         if (t) {
-            cs_workers++;
+            if (q == CS_Q_BACKGROUND) cs_workers++;
+            else cs_urgent_workers++;
             CloseHandle(t);
         }
     }
-    vs_log("d3d12_xs: %d RDNA2 compute PSO compile workers", cs_workers);
+    if (!cs_urgent_workers) cs_workers = 0; /* nothing would serve promoted jobs: compile synchronously */
+    vs_log("d3d12_xs: %d background + %d urgent RDNA2 compute PSO compile workers", cs_workers, cs_urgent_workers);
     return TRUE;
 }
 
@@ -2424,24 +2481,16 @@ static void cs_prioritize(vpso *p) {
     EnterCriticalSection(&cs_q_lock);
     cs_job *target = p->job;
     if (target) InterlockedExchange(&target->priority, 1);
-    if (target && target->queued && target != cs_q_head) {
-        for (cs_job *prev = NULL, *j = cs_q_head; j; prev = j, j = j->next) {
-            if (j != target) continue;
-            if (prev) {
-                prev->next = j->next;
-                if (cs_q_tail == j) cs_q_tail = prev;
-                j->next = cs_q_head;
-                cs_q_head = j;
-                moved = TRUE;
-            }
-            break;
-        }
+    if (target && target->queued == CS_Q_BACKGROUND && cs_fifo_unlink(target)) {
+        cs_fifo_push(target, CS_Q_URGENT);
+        moved = TRUE;
     }
     LeaveCriticalSection(&cs_q_lock);
     if (moved) {
-        WakeConditionVariable(&cs_q_cv);
-        static volatile LONG n;
-        VS_LOG_ONCE_PER_POW2(n, "d3d12_xs: bound pending compute PSO #%u moved to the queue front #%ld", p->serial, n);
+        WakeConditionVariable(&cs_uq_cv);
+        LONG n = InterlockedIncrement(&cs_urgent_moves);
+        if (vs_should_log(n))
+            vs_log("d3d12_xs: bound pending compute PSO #%u moved to the urgent queue #%ld", p->serial, (long)n);
     }
 }
 
@@ -2461,18 +2510,7 @@ static int cs_wait_ready(vpso *p) {
     if (st == CS_STATE_PENDING) {
         cs_job *target = p->job;
         if (target) InterlockedExchange(&target->priority, 1);
-        if (target && target->queued) {
-            for (cs_job *prev = NULL, *j = cs_q_head; j; prev = j, j = j->next) {
-                if (j != target) continue;
-                if (prev) prev->next = j->next;
-                else cs_q_head = j->next;
-                if (cs_q_tail == j) cs_q_tail = prev;
-                j->next = NULL;
-                j->queued = 0;
-                stolen = j;
-                break;
-            }
-        }
+        if (target && cs_fifo_unlink(target)) stolen = target;
         if (!stolen) {
             while ((st = InterlockedCompareExchange(&p->state, 0, 0)) == CS_STATE_PENDING)
                 SleepConditionVariableCS(&cs_done_cv, &cs_q_lock, INFINITE);
@@ -2591,7 +2629,6 @@ static void *submit_compute_pso(int is_parts, uint8_t *buf, size_t hw_len, size_
     j->queued_at = GetTickCount64();
     j->owner = p;
     j->owner_obj = o;
-    j->queued = 1;
     p->job = j;
     pso_addref(o); /* the job's reference */
     cs_follower *follower = HeapAlloc(GetProcessHeap(), 0, sizeof *follower);
@@ -2612,9 +2649,7 @@ static void *submit_compute_pso(int is_parts, uint8_t *buf, size_t hw_len, size_
     }
     j->hnext = cs_active[dkey[0] % CS_ACTIVE_BUCKETS];
     cs_active[dkey[0] % CS_ACTIVE_BUCKETS] = j;
-    if (cs_q_tail) cs_q_tail->next = j;
-    else cs_q_head = j;
-    cs_q_tail = j;
+    cs_fifo_push(j, CS_Q_BACKGROUND);
     LONG qn = InterlockedIncrement(&cs_q_len);
     LeaveCriticalSection(&cs_q_lock);
     WakeConditionVariable(&cs_q_cv);

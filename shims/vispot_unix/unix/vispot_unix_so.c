@@ -5,12 +5,15 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 typedef int NTSTATUS;
 typedef NTSTATUS (*unixlib_entry_t)(void *args);
 struct discard_args { uint64_t addr, len; int32_t result, pad; };
 struct write_args { uint64_t dst, src, len; int32_t result, pad; };
+struct nice_args { int32_t nice, result; };
 
 static NTSTATUS discard_shared(void *p) {
     struct discard_args *a = p;
@@ -40,7 +43,17 @@ static NTSTATUS write_force(void *p) {
     return 0;
 }
 
+/* Linux nice values are per thread: this lowers only the calling thread's
+ * CPU weight. Without RLIMIT_NICE (0 on the owner's host) it cannot be raised
+ * again, so it is for dedicated background workers only. */
+static NTSTATUS set_thread_nice(void *p) {
+    struct nice_args *a = p;
+    a->result = setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), a->nice) ? -errno : 0;
+    return 0;
+}
+
 __attribute__((visibility("default"))) const unixlib_entry_t __wine_unix_call_funcs[] = {
     discard_shared,
     write_force,
+    set_thread_nice,
 };

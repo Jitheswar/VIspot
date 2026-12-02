@@ -137,6 +137,12 @@ export WINEDEBUG="${WINEDEBUG:-err+all,fixme-all}"
 export XDG_CACHE_HOME="$c/xdg"
 export VKD3D_SHADER_CACHE_PATH="$c/pipelines"
 export __GL_SHADER_DISK_CACHE_PATH="$c/driver" __GL_SHADER_DISK_CACHE=1
+# The NVIDIA cache is wiped once it outgrows its size limit (~1 GB): giant
+# RDNA2 compute binaries filled it and the next boot cold-compiled the title's
+# ~32k graphics PSOs synchronously (~100 s before the first frames, run dc3a).
+# It lives in .cache/driver, so keep it (VISPOT_DRIVER_CACHE_CLEANUP=1 restores
+# the driver's cleanup).
+[ "${VISPOT_DRIVER_CACHE_CLEANUP:-0}" = 1 ] || export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
 export MESA_SHADER_CACHE_DIR="$c/driver"
 unset DISPLAY
 if [ "$headless" = 1 ]; then unset WAYLAND_DISPLAY; fi

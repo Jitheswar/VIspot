@@ -457,9 +457,8 @@ static int format_int_class(DXGI_FORMAT f) {
  * passed as CachedPSO (dropped and recompiled if the backend rejects it);
  * slow compiles are stored for the next boot. */
 static _Thread_local int in_mesh_worker; /* background compile worker (not the title) */
-/* Non-mesh graphics pipelines use the per-pipeline store from this many bytes
- * of translated stages (VISPOT_PSTORE_MIN_KIB, default 256): smaller ones stay
- * with the driver's own disk cache, which keeps them. */
+/* Compiles from this many bytes of translated stages (VISPOT_PSTORE_MIN_KIB,
+ * default 256) are heavy: they pass host-memory admission (compile_admit). */
 static size_t pstore_min_bytes(void) {
     static LONG64 v = -1;
     if (v < 0) {
@@ -524,12 +523,58 @@ static void gfx_key(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, BOOL mesh, u
         pcache_key(key, stages, 5, &st, sizeof st);
     }
 }
+/* Non-mesh graphics pipelines use the per-pipeline store from this many bytes
+ * of stages (VISPOT_PSTORE_GFX_MIN_KIB, default 0: all of them). The title
+ * creates ~32k of them synchronously before its first frames; left to the
+ * driver's disk cache, they cold-compiled whenever that cache was cleaned up
+ * (~60 s of boot in run dc3a). */
+static size_t pstore_gfx_min_bytes(void) {
+    static LONG64 v = -1;
+    if (v < 0) {
+        char e[16];
+        DWORD n = GetEnvironmentVariableA("VISPOT_PSTORE_GFX_MIN_KIB", e, sizeof e);
+        v = (n && n < sizeof e ? _atoi64(e) : 0) << 10;
+    }
+    return (size_t)v;
+}
 static BOOL wants_store(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *g, BOOL mesh) {
-    return !pcache_enabled() && (mesh || g->VS.BytecodeLength + g->PS.BytecodeLength >= pstore_min_bytes()) &&
+    return !pcache_enabled() && (mesh || g->VS.BytecodeLength + g->PS.BytecodeLength >= pstore_gfx_min_bytes()) &&
            pstore_enabled();
 }
+static HRESULT create_cached_inner(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, BOOL mesh,
+                                   ID3D12PipelineState **out);
+/* Synchronous creations run on the title's PSO threads, which boot waits for:
+ * "graphics PSO sync creates" lines (count, total, max, with uptime) and each
+ * creation of 1 s or more. */
+static volatile LONG gs_n, gs_slow;
+static volatile LONG64 gs_ms, gs_max;
 static HRESULT create_cached(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, BOOL mesh,
                              ID3D12PipelineState **out) {
+    if (in_mesh_worker) return create_cached_inner(device, desc, mesh, out);
+    const ULONGLONG t0 = GetTickCount64();
+    HRESULT hr = create_cached_inner(device, desc, mesh, out);
+    const LONG64 ms = (LONG64)(GetTickCount64() - t0);
+    LONG n = InterlockedIncrement(&gs_n);
+    InterlockedAdd64(&gs_ms, ms);
+    for (LONG64 o = gs_max; ms > o; o = gs_max)
+        if (InterlockedCompareExchange64(&gs_max, ms, o) == o) break;
+    if (ms >= 1000) {
+        LONG k = InterlockedIncrement(&gs_slow);
+        if (k <= 32 || vs_should_log(k))
+            vs_log("d3d12_xs: graphics PSO sync create #%ld took %lld ms at %.0f s (%s, VS %zu B, PS %zu B)", (long)k,
+                   (long long)ms, vs_uptime_s(), mesh ? "mesh" : "graphics", (size_t)desc->VS.BytecodeLength,
+                   (size_t)desc->PS.BytecodeLength);
+    }
+    if (vs_should_log(n) && n >= 256) {
+        char st[256];
+        pstore_stats(st, sizeof st);
+        vs_log("d3d12_xs: graphics PSO sync creates at %.0f s: %ld, %.1f s total, %lld ms max, %ld slow | %s",
+               vs_uptime_s(), (long)n, gs_ms / 1000.0, (long long)gs_max, (long)gs_slow, st);
+    }
+    return hr;
+}
+static HRESULT create_cached_inner(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, BOOL mesh,
+                                   ID3D12PipelineState **out) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC g = *desc;
     uint64_t key[2] = {0, 0};
     void *blob = NULL;
@@ -802,7 +847,9 @@ void compile_admit(BOOL giant, volatile LONG *priority) {
         MEMORYSTATUSEX m = {.dwLength = sizeof m};
         BOOL room = !compile_reserve || !compiles_running ||
                     (GlobalMemoryStatusEx(&m) && m.ullAvailPhys > compile_reserve);
-        if (room && (!giant || giants_running < giant_limit) && (urgent || !priority_waiters))
+        /* One giant slot beyond the limit is kept for a pipeline the title
+         * waits for, so a first use never queues behind background giants. */
+        if (room && (!giant || giants_running < giant_limit + (urgent ? 1 : 0)) && (urgent || !priority_waiters))
             break;
         if (!room && !waited) {
             waited = TRUE;
