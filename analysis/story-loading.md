@@ -1731,8 +1731,10 @@ of a vtable. Its caller uses the worker's TLS flags to select an index
 in a title-managed object table. The slot returned the object at
 `0x211d18f0`. Its first qword was `0x1ff00ff01ff0004`. The resulting
 noncanonical read address explains Wine's `0xffffffffffffffff` exception
-address. The title initializes this manager and uses it during worker
-setup and teardown.
+address. The title populates this manager at `game+0x35ddb10` with two
+objects constructed by `game+0x557b5f0`. That constructor writes the
+title-image vtable as the first field before allocating and initializing
+the objects' working buffers. The expected vtable comes from title code.
 
 The older `game+0x4efca01` fault reached the same kind of virtual call
 through a different table and had a zero vtable pointer. Both objects
