@@ -51,6 +51,11 @@ void *vkx_create_compute_pso_parts(const void *hw, size_t hw_len, const void *id
 void *vkx_create_compute_pso_native(const void *desc);
 int vkx_is_pso(void *pso);
 uint32_t vkx_pso_serial(void *pso);
+uint64_t vkx_pso_code_id(void *pso);
+/* Reason of the last vkx_dispatch / vkx_dispatch_indirect skip on this thread. */
+const char *vkx_last_skip(void);
+/* GPU crumbs: CPU-only record of skipped work (see vkexec.c). */
+void vkx_crumb_skip(void *list, const char *why, uint64_t id, uint32_t serial, uint32_t x, uint32_t y, uint32_t z);
 /* Reason of this thread's last vkx_create_compute_pso* rejection. */
 const char *vkx_last_reject(void);
 /* SetPipelineState on wrapped list `list` (pso: translated PSO or NULL).
@@ -61,6 +66,8 @@ void vkx_list_set_pso(void *list, void *pso);
 int vkx_list_wait_pso(void *list);
 /* 1 if the list's bound RDNA2 compute PSO originated from native slot 67. */
 int vkx_list_pso_is_native(void *list);
+/* Code id (and serial) of the list's bound RDNA2 compute PSO, 0 if none. */
+uint64_t vkx_list_pso_id(void *list, uint32_t *serial);
 /* Dispatch with a translated PSO bound: waits if deferred compilation is still
  * pending, then records into the backend list. Returns 1 if executed, 0 if
  * skipped (missing binding/heap), -1 if deferred translation/compile failed. */

@@ -132,6 +132,7 @@ typedef struct {
     UINT nvp, nsc;
     D3D12_PRIMITIVE_TOPOLOGY topology;
     void *alloc;         /* wrapped command allocator of the open list (slot 148) */
+    uint32_t ph_serial;  /* bound placeholder PSO serial (GPU crumbs' skipped records) */
 } list_draw_state;
 
 /* Keep shim state after the Xbox-visible command-list body. */
@@ -835,6 +836,7 @@ static void *WINAPI list_allocate_from_allocator_x(void *obj, UINT size, UINT al
 /* Slot 80 = DispatchX(x, y, z, D3D12XBOX_DISPATCH_FLAGS). Most flags are
  * wave-launch and L1 cache hints with no Vulkan counterpart; thread-count
  * dimensions need the bound shader's group size (not supported yet). */
+static void crumb_skip(void *obj, const char *what, UINT x, UINT y, UINT z);
 static void WINAPI list_dispatch_x(void *obj, UINT x, UINT y, UINT z, UINT flags) {
     static volatile LONG n, thread_dims, ordered;
     LONG k = InterlockedIncrement(&n);
@@ -844,6 +846,7 @@ static void WINAPI list_dispatch_x(void *obj, UINT x, UINT y, UINT z, UINT flags
         LONG t = InterlockedIncrement(&thread_dims);
         if (vs_should_log(t))
             vs_log("d3d12_xs: UNIMPL DispatchX USE_THREAD_DIMENSIONS (%u, %u, %u) skipped #%ld", x, y, z, (long)t);
+        crumb_skip(obj, "DispatchX USE_THREAD_DIMENSIONS", x, y, z);
         return;
     }
     if (flags & XBOX_DISPATCH_FLAG_ENABLE_ORDERED_APPEND) {
@@ -1640,6 +1643,7 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
     state->native_bound = NULL;
     state->native_slot = 0;
     state->native_serial = 0;
+    state->ph_serial = 0;
     state->slot86 = NULL;
     vkx_graphics_set_pso(obj, NULL);
     /* The separate vkexec compute PSOs only run through list_dispatch. */
@@ -1657,6 +1661,7 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
         uint32_t serial = (uint32_t)(vs_meta(pso)->flags >> 8);
         state->native_slot = ns;
         state->native_serial = ns == 57 ? serial : 0;
+        state->ph_serial = serial;
         if (ns == 57) m->flags |= LIST_FLAG_NATIVE57;
         if (ns == 57 || ns == 67) {
             LONG k = InterlockedIncrement(&xnative_binds[ns == 57]);
@@ -1722,6 +1727,29 @@ static int skip_work(void *obj) {
     LONG n = InterlockedIncrement(&skipped_work);
     if (vs_should_log(n)) vs_log("d3d12_xs: skipped %ld draws/dispatches with untranslated pipelines", n);
     return 1;
+}
+/* GPU crumbs: record skipped work (CPU only) so a hang report lists what
+ * VIspot dropped before the stuck item of the same list. */
+static void crumb_skip(void *obj, const char *what, UINT x, UINT y, UINT z) {
+    if (!vkx_crumbs_on()) return;
+    const list_draw_state *st = draw_state(obj);
+    uint64_t f = vs_meta(obj)->flags, id = 0;
+    uint32_t serial = 0;
+    const char *why = what;
+    if (f & LIST_FLAG_RDNA2_PSO) {
+        id = vkx_list_pso_id(obj, &serial);
+        if (!why) why = vkx_last_skip();
+        if (!why) why = "RDNA2 work skipped";
+    } else if (f & LIST_FLAG_GRAPHICS_PSO) {
+        id = st->slot86_id;
+    } else if (f & LIST_FLAG_UNTRANSLATED_PSO) {
+        serial = st->ph_serial;
+        if (!why && st->native_slot == 67 && serial < 4096 && xnative_why[serial][0]) why = xnative_why[serial];
+        if (!why) why = st->native_slot == 57 ? "slot-57 placeholder" : st->native_slot == 67 ? "slot-67 placeholder"
+                                                                                                  : "placeholder PSO";
+        if (st->native_slot == 57) id = ngfx_stable_id(serial);
+    }
+    vkx_crumb_skip(obj, why ? why : "skipped", id, serial, x, y, z);
 }
 static int skip_draw_inner(void *obj);
 static int skip_draw_native(void *obj);
@@ -2241,6 +2269,7 @@ static int skip_draw_inner(void *obj) {
     vkx_probe_tables(0);
     if (!began) {
         LONG n = InterlockedIncrement(&skipped);
+        crumb_skip(obj, (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) ? NULL : "draw: graphics state not ready", 0, 0, 0);
         if (vs_should_log(n) || trace) vs_log("d3d12_xs: direct draws skipped #%ld", n);
         return 1;
     }
@@ -2395,6 +2424,7 @@ static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
         if (rc > 0) InterlockedIncrement(&st[ST_DISP_RDNA2]);
         else if (rc == 0) InterlockedIncrement(&st[ST_DISP_RDNA2_SKIP]);
         else InterlockedIncrement(&st[vkx_list_pso_is_native(obj) ? ST_DISP_PH67 : ST_DISP_PH_OTHER]);
+        if (rc <= 0) crumb_skip(obj, NULL, x, y, z);
         return;
     }
     if (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) xnative_count(obj, 0);
@@ -2403,6 +2433,7 @@ static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
         ID3D12GraphicsCommandList_Dispatch((ID3D12GraphicsCommandList *)vs_real(obj), x, y, z);
     } else {
         InterlockedIncrement(&st[draw_state(obj)->native_slot == 67 ? ST_DISP_PH67 : ST_DISP_PH_OTHER]);
+        crumb_skip(obj, NULL, x, y, z);
     }
 }
 void d3d12_xs_stats(void) {
@@ -2430,6 +2461,7 @@ static int execute_indirect_rdna2(void *obj, void *sig, UINT n, void *args, UINT
         if (vs_should_log(k))
             vs_log("d3d12_xs: UNIMPL ExecuteIndirect DISPATCH_L2 flags %#x (thread dimensions) #%ld: skipped", si.flags, k);
         InterlockedIncrement(&st[ST_IND_SKIP]);
+        crumb_skip(obj, "ExecuteIndirect DISPATCH_L2 thread dimensions", n, 0, 0);
         return 1;
     }
     uint64_t ad = 0, cd = 0;
@@ -2438,7 +2470,9 @@ static int execute_indirect_rdna2(void *obj, void *sig, UINT n, void *args, UINT
     ind.count = cnt ? mem_buffer_backing(cnt, &cd, NULL) : NULL;
     ind.offset = off + ad;
     ind.count_offset = cnt ? coff + cd : 0;
-    InterlockedIncrement(&st[vkx_dispatch_indirect(obj, vs_real(obj), &ind) ? ST_IND : ST_IND_SKIP]);
+    int rc = vkx_dispatch_indirect(obj, vs_real(obj), &ind);
+    InterlockedIncrement(&st[rc > 0 ? ST_IND : ST_IND_SKIP]);
+    if (rc <= 0) crumb_skip(obj, NULL, n, 0, 0);
     return 1;
 }
 
@@ -2472,6 +2506,8 @@ static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *arg
         InterlockedIncrement(&st[ST_IND_SKIP]);
         if (untranslated && (vs_meta(obj)->flags & LIST_FLAG_PENDING_PSO)) InterlockedIncrement(&st[ST_PENDING_IND]);
         LONG k = InterlockedIncrement(&skipped);
+        crumb_skip(obj, unsupported ? "ExecuteIndirect: unsupported signature"
+                        : untranslated ? NULL : "ExecuteIndirect: hybrid root arguments", n, 0, 0);
         if (vs_should_log(k) || trace) {
             sig_info si = {0};
             signature_info(sig, &si);

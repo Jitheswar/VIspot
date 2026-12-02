@@ -1821,6 +1821,7 @@ int vkx_is_pso(void *o) {
 static _Thread_local char last_reject[160];
 const char *vkx_last_reject(void) { return last_reject; }
 uint32_t vkx_pso_serial(void *o) { return vkx_is_pso(o) ? ((const vpso *)(uintptr_t)vs_meta(o)->flags)->serial : 0; }
+uint64_t vkx_pso_code_id(void *o) { return vkx_is_pso(o) ? ((const vpso *)(uintptr_t)vs_meta(o)->flags)->code_id : 0; }
 
 /* Rejections other than "not ACCC" (e.g. real DXIL) are always logged. */
 static void *reject(const char *why, size_t len, const vr2_info *info, int common) {
@@ -2909,6 +2910,13 @@ int vkx_list_wait_pso(void *list) {
     return cs_wait_ready((vpso *)(uintptr_t)vs_meta(s->pso)->flags);
 }
 
+uint64_t vkx_list_pso_id(void *list, uint32_t *serial) {
+    lstate *s = list_state(list, 0);
+    void *pso = s ? s->pso : NULL;
+    if (serial) *serial = vkx_pso_serial(pso);
+    return vkx_pso_code_id(pso);
+}
+
 int vkx_list_pso_is_native(void *list) {
     lstate *s = list_state(list, 0);
     if (!s || !vkx_is_pso(s->pso)) return 0;
@@ -3286,7 +3294,10 @@ void vkx_hook_list_slots(void **slots, unsigned shift) {
     slots[41 + shift] = (void *)rs_uav;   /* SetComputeRootUnorderedAccessView */
 }
 
+static _Thread_local const char *last_skip_why;
+const char *vkx_last_skip(void) { return last_skip_why; }
 static int skip(const char *why, const vpso *p, UINT param) {
+    last_skip_why = why;
     LONG k = InterlockedIncrement(&n_skipped);
     if (vs_should_log(k))
         vs_log("d3d12_xs: RDNA2 dispatch skipped (PSO #%u, root param %u): %s [skipped %ld, executed %ld]",
@@ -3454,6 +3465,7 @@ static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsig
         if (!InterlockedExchange(&pm->fail_logged, 1))
             vs_log("d3d12_xs: RDNA2 compute PSO #%u (%016llx) failed deferred compile: %s",
                    pm->serial, (unsigned long long)pm->code_id, pm->reject_reason);
+        last_skip_why = "RDNA2 PSO failed deferred compile";
         return -1;
     }
     const vpso *p = pm;
@@ -3829,6 +3841,7 @@ typedef struct {
     void *list;
     uint32_t kind, serial, x, y, z, tid;
     LONG64 frame;
+    const char *why; /* kind 6 (CPU-only "skipped" record): the skip reason */
 } crumb_meta;
 /* Five dwords for the largest simple command, then one count dword. */
 #define IND_PEEK_WORDS 6u
@@ -3863,7 +3876,9 @@ static struct {
 #define DIAG_DW 128u /* abi.rs DIAG_RECORD_BYTES / 4 */
 #define DIAG_MAGIC 0x47444956u
 #define DIAG_SGPR_DWORD 8u
-static const char *const crumb_kind[] = {"compute", "draw57", "draw86", "mesh", "indirect", "draw"};
+static const char *const crumb_kind[] = {"compute", "draw57", "draw86", "mesh", "indirect", "draw", "SKIPPED"};
+#define CRUMB_KINDS 7u
+#define CRUMB_SKIPPED 6u
 
 static int indirect_peek_log(uint32_t s) {
     uint32_t k = s & (CRUMB_N - 1);
@@ -4009,21 +4024,33 @@ static DWORD WINAPI crumb_watch(void *arg) {
             int first = j == nl;
             if (first && nl < 16) lists[nl++] = m->list;
             if (first) {
-                uint32_t back = 0;
-                for (uint32_t t = s - 1; t >= lo && t > 0 && back < 3; t--) {
+                /* The last 3 executed records of this list, and every
+                 * skipped record (work VIspot did not run) in between, up
+                 * to 32, newest first: a consumer hang on data no producer
+                 * wrote names the skipped producer candidates here. */
+                uint32_t back = 0, skips = 0;
+                for (uint32_t t = s - 1; t >= lo && t > 0 && back < 3 && s - t < 8192; t--) {
                     uint32_t q = t & (CRUMB_N - 1);
                     if (cr.meta[q].list != m->list) continue;
+                    if (cr.meta[q].kind == CRUMB_SKIPPED) {
+                        if (skips++ < 32)
+                            vs_log("gpu crumbs:   list %p before: #%u SKIPPED %s id %016llx serial %u (%u, %u, %u)",
+                                   m->list, t, cr.meta[q].why ? cr.meta[q].why : "?", (unsigned long long)cr.meta[q].id,
+                                   cr.meta[q].serial, cr.meta[q].x, cr.meta[q].y, cr.meta[q].z);
+                        continue;
+                    }
                     back++;
                     vs_log("gpu crumbs:   list %p before: #%u %s id %016llx serial %u (%u, %u, %u) start %d done %d",
-                           m->list, t, crumb_kind[cr.meta[q].kind % 6], (unsigned long long)cr.meta[q].id,
+                           m->list, t, crumb_kind[cr.meta[q].kind % CRUMB_KINDS], (unsigned long long)cr.meta[q].id,
                            cr.meta[q].serial, cr.meta[q].x, cr.meta[q].y, cr.meta[q].z, cr.map[4 * q] == t,
                            cr.map[4 * q + 1] == t);
                 }
+                if (skips > 32) vs_log("gpu crumbs:   list %p before: ... %u more skipped", m->list, skips - 32);
             }
             uint64_t id = m->id; /* slot 57: ngfx_stable_id (the VISPOT_PSO_DUMP id) */
             if (m->kind == 0) diag_log(s, "in flight");
             vs_log("gpu crumbs:   list %p %s #%u %s id %016llx serial %u (%u, %u, %u) thread %04x frame %lld%s",
-                   m->list, first ? "FIRST IN FLIGHT" : "in flight", s, crumb_kind[m->kind % 6],
+                   m->list, first ? "FIRST IN FLIGHT" : "in flight", s, crumb_kind[m->kind % CRUMB_KINDS],
                    (unsigned long long)id, m->serial, m->x, m->y, m->z, m->tid, (long long)m->frame,
                    cr.map[4 * k + 2] == s ? " RUNNING (all earlier work done)"
                                           : " waiting on earlier work (not this one)");
@@ -4058,7 +4085,7 @@ static DWORD WINAPI crumb_timer(void *arg) {
                     const crumb_meta *m = &cr.meta[k];
                     if (logged < 400) logged++;
                     vs_log("gpu crumbs: slow %s id %016llx serial %u (%u, %u, %u) in flight %.1f ms frame %lld",
-                           crumb_kind[m->kind % 6], (unsigned long long)m->id, m->serial, m->x, m->y, m->z, ms,
+                           crumb_kind[m->kind % CRUMB_KINDS], (unsigned long long)m->id, m->serial, m->x, m->y, m->z, ms,
                            (long long)m->frame);
                     if (m->kind == 4) indirect_peek_log(cur);
                 }
@@ -4171,7 +4198,7 @@ uint32_t vkx_crumb_begin(void *list, void *real, uint32_t kind, uint64_t id, uin
     if (!s) s = (uint32_t)InterlockedIncrement(&cr.next) - 1; /* 0 means none */
     uint32_t k = s & (CRUMB_N - 1);
     cr.map[4 * k] = cr.map[4 * k + 1] = cr.map[4 * k + 2] = cr.map[4 * k + 3] = 0;
-    cr.meta[k] = (crumb_meta){id, list, kind, serial, x, y, z, GetCurrentThreadId(), d3d12_present_count};
+    cr.meta[k] = (crumb_meta){id, list, kind, serial, x, y, z, GetCurrentThreadId(), d3d12_present_count, NULL};
     /* MARKER_IN: the command processor reached the work (top of pipe; it
      * runs ahead of earlier work still executing). MARKER_OUT here: every
      * earlier command of the queue completed, so the work itself is the
@@ -4182,6 +4209,17 @@ uint32_t vkx_crumb_begin(void *list, void *real, uint32_t kind, uint64_t id, uin
                                             D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT};
     ID3D12GraphicsCommandList2_WriteBufferImmediate((ID3D12GraphicsCommandList2 *)real, 2, p, m);
     return s;
+}
+
+/* CPU-only record of work VIspot skipped (no GPU markers): listed by the
+ * hang report among the work before the first in-flight item of its list. */
+void vkx_crumb_skip(void *list, const char *why, uint64_t id, uint32_t serial, uint32_t x, uint32_t y, uint32_t z) {
+    if (!cr.on || !list) return;
+    uint32_t s = (uint32_t)InterlockedIncrement(&cr.next) - 1;
+    if (!s) s = (uint32_t)InterlockedIncrement(&cr.next) - 1;
+    uint32_t k = s & (CRUMB_N - 1);
+    cr.map[4 * k] = cr.map[4 * k + 1] = cr.map[4 * k + 2] = cr.map[4 * k + 3] = 0;
+    cr.meta[k] = (crumb_meta){id, list, CRUMB_SKIPPED, serial, x, y, z, GetCurrentThreadId(), d3d12_present_count, why};
 }
 
 int vkx_indirect_peek_on(void) { return cr.ind_map != NULL; }
