@@ -66,4 +66,5 @@ kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null
 mv .cache/logs/"q-$name".log "$log" 2>/dev/null || true
 journalctl -k --since "$start_iso" 2>/dev/null | grep -c "NV_ERR_NO_MEMORY" > "$out/nvrm_oom.txt" || echo 0 > "$out/nvrm_oom.txt"
 
-python3 scripts/quality-report.py "$name" "$secs"
+# The system Python carries NumPy; a PATH-first mise Python may not.
+"${VISPOT_PYTHON:-/usr/bin/python3}" scripts/quality-report.py "$name" "$secs"
