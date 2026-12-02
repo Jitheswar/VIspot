@@ -4,7 +4,8 @@
  * Process per packet (input copied into the connection's baseData) ->
  * XApuDequeueResult. Checks the 4-byte-packed command/result layout, the
  * result FIFO (XAPU_E_PENDING_RESULTS when empty) and packet output windows
- * against the complete PCM from an independent libopus decoder. */
+ * against the complete PCM from an independent libopus decoder. It also
+ * checks that unity-pitch ConvertPCM preserves the first stereo block. */
 #include <windows.h>
 #include <math.h>
 #include <stdint.h>
@@ -99,6 +100,27 @@ int main(void) {
     command_id d = {2 /* Deactivate */, 0, 0, 0, NULL};
     if (FAILED(enqueue(h, &d, NULL)) || FAILED(dequeue(h, &r)) || r.id.type != 2) FAIL("deactivate");
     if (FAILED(disconnect(h))) FAIL("disconnect");
+
+    enum { PCM_FRAMES = 512, PCM_CHANNELS = 2, PCM_BYTES = PCM_FRAMES * PCM_CHANNELS * sizeof(float) };
+    in = (connect_in){3 /* ConvertPCM */, 1, 4, 2 * PCM_BYTES, PCM_FRAMES, 0};
+    if (FAILED(xconnect(&in, &out, &h)) || !out.base_data) FAIL("connect PCM");
+    a.channels = PCM_CHANNELS;
+    if (FAILED(enqueue(h, &a.id, NULL)) || FAILED(dequeue(h, &r)) || FAILED(r.error))
+        FAIL("activate PCM");
+    float *stereo = out.base_data;
+    output = stereo + PCM_FRAMES * PCM_CHANNELS;
+    for (int frame = 0; frame < PCM_FRAMES; frame++) {
+        stereo[2 * frame] = (float)frame / PCM_FRAMES;
+        stereo[2 * frame + 1] = -stereo[2 * frame];
+    }
+    process_cmd c = {{3 /* Process */, 0, 0, 0, NULL}, 0, 1.0f, 0, PCM_FRAMES, PCM_BYTES,
+                     stereo, PCM_BYTES, output};
+    if (FAILED(enqueue(h, &c.id, NULL)) || FAILED(dequeue(h, &r)) || FAILED(r.error) ||
+        !(r.state & 1 /* OutputReady */) || r.out_frames != PCM_FRAMES || r.out_length != PCM_BYTES ||
+        memcmp(stereo, output, PCM_BYTES) != 0)
+        FAIL("unity-pitch conversion must preserve all PCM frames and both channels");
+    if (FAILED(disconnect(h))) FAIL("disconnect PCM");
+
     printf("PASS xapu opus: %u frames match reference packet windows\n", frames);
     return 0;
 }
