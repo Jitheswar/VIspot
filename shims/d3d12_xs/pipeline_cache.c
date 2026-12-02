@@ -450,7 +450,7 @@ int pstore_cs_begin(const uint64_t key[2], uint64_t *cache, int *hit) {
     return 1;
 }
 
-void pstore_cs_end(const uint64_t key[2], uint64_t cache, int hit, int ok, ULONGLONG ms) {
+void pstore_cs_end(const uint64_t key[2], uint64_t cache, int hit, int ok, int refresh, ULONGLONG ms) {
     if (!cache) return;
     if (!ok) {
         InterlockedIncrement(&cs_failed);
@@ -459,7 +459,7 @@ void pstore_cs_end(const uint64_t key[2], uint64_t cache, int hit, int ok, ULONG
             cs_spath(key, path, sizeof path);
             DeleteFileA(path);
         }
-    } else if (hit && (LONG64)ms < cs_stale_ms) {
+    } else if (hit && !refresh && (LONG64)ms < cs_stale_ms) {
         InterlockedIncrement(&cs_hits);
         InterlockedAdd64(&cs_hit_ms, (LONG64)ms);
     } else {

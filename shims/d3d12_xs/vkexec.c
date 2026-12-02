@@ -106,7 +106,7 @@ static struct {
     VkDevice vk;
     PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2;
     VK_DEVICE_FNS(DECL_FN)
-    int ftz32, subgroup_ctl, full_subgroups;
+    int ftz32, subgroup_ctl, full_subgroups, pipeline_cache_control;
     uint32_t vspv_flags;
     uint32_t subgroup_size, max_images, max_bindings, max_static_samplers, max_sampler_heap;
     UINT inc;
@@ -338,6 +338,12 @@ static void scan_features(const VkPhysicalDeviceFeatures2 *f, int *uab, int *bda
             const VkPhysicalDeviceVulkan13Features *v = (const void *)s;
             g.subgroup_ctl |= !!v->subgroupSizeControl;
             g.full_subgroups |= !!v->computeFullSubgroups;
+            g.pipeline_cache_control |= !!v->pipelineCreationCacheControl;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES: {
+            const VkPhysicalDevicePipelineCreationCacheControlFeatures *v = (const void *)s;
+            g.pipeline_cache_control |= !!v->pipelineCreationCacheControl;
             break;
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: {
@@ -475,9 +481,9 @@ void vkx_init(void *real_device) {
     }
     vs_log("d3d12_xs: RDNA2 executor: VkDevice %p (%s), subgroup %u (control %d, full %d), ftz32 %d, "
            "update-after-bind %d, BDA %d, bindless images %u, max bindings %u, static samplers %u, sampler heap %u, "
-           "CBV/SRV/UAV increment %u",
+           "CBV/SRV/UAV increment %u, pipeline cache control %d",
            (void *)g.vk, p.properties.deviceName, g.subgroup_size, g.subgroup_ctl, g.full_subgroups, g.ftz32, uab,
-           bda, g.max_images, g.max_bindings, g.max_static_samplers, g.max_sampler_heap, g.inc);
+           bda, g.max_images, g.max_bindings, g.max_static_samplers, g.max_sampler_heap, g.inc, g.pipeline_cache_control);
     if (!uab || !bda || !g.max_images) { vs_log("d3d12_xs: RDNA2 executor: required device features not enabled"); return; }
     if (!load_vr2()) { vs_log("d3d12_xs: RDNA2 executor: vispot_rdna2.dll unusable"); return; }
     cache_dir_init();
@@ -2100,26 +2106,45 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
     const BOOL giant = spv_bytes > (1u << 20);
     if (giant_out) *giant_out = giant;
     if (hold_title) title_hold_begin();
-    const ULONGLONG admission_start = GetTickCount64();
-    if (heavy && r == VK_SUCCESS) compile_admit(giant, priority);
-    ULONGLONG t0 = GetTickCount64();
-    const ULONGLONG admission_ms = t0 - admission_start;
-    const BOOL admitted = heavy && r == VK_SUCCESS;
     uint64_t pcache_h = 0;
     int hit = 0;
-    const int stored = use_store && r == VK_SUCCESS && pstore_cs_begin(key, &pcache_h, &hit);
-    if (r == VK_SUCCESS)
-        r = g.vkCreateComputePipelines(g.vk, stored ? (VkPipelineCache)pcache_h : VK_NULL_HANDLE, 1, &ci, NULL, &p->pipe);
-    ULONGLONG ms = GetTickCount64() - t0;
-    if (stored) {
-        pstore_cs_end(key, pcache_h, hit, r == VK_SUCCESS, ms);
-        if (r != VK_SUCCESS) { /* never lose a pipeline to a bad cache entry */
-            t0 = GetTickCount64();
-            r = g.vkCreateComputePipelines(g.vk, VK_NULL_HANDLE, 1, &ci, NULL, &p->pipe);
+    const int cached = use_store && r == VK_SUCCESS && pstore_cs_begin(key, &pcache_h, &hit);
+    const VkPipelineCache cache = (VkPipelineCache)pcache_h;
+    BOOL refresh = FALSE;
+    ULONGLONG ms = 0, admission_ms = 0;
+    if (r == VK_SUCCESS) {
+        /* Prove that a heavy cache hit can load without compilation before
+         * bypassing the memory and giant limits. The driver may reject a
+         * valid cache blob or decide that it still needs to compile. */
+        BOOL loaded = FALSE;
+        if (heavy && hit && g.pipeline_cache_control) {
+            ci.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+            ULONGLONG t0 = GetTickCount64();
+            loaded = g.vkCreateComputePipelines(g.vk, cache, 1, &ci, NULL, &p->pipe) == VK_SUCCESS;
             ms = GetTickCount64() - t0;
+            ci.flags = 0;
+            refresh = !loaded;
+        }
+        if (!loaded) {
+            const ULONGLONG admission_start = GetTickCount64();
+            if (heavy) compile_admit(giant, priority);
+            const ULONGLONG t0 = GetTickCount64();
+            admission_ms = t0 - admission_start;
+            r = g.vkCreateComputePipelines(g.vk, cache, 1, &ci, NULL, &p->pipe);
+            ms += GetTickCount64() - t0;
+            if (cached && r != VK_SUCCESS) {
+                pstore_cs_end(key, pcache_h, hit, 0, refresh, ms);
+                const ULONGLONG retry_start = GetTickCount64();
+                r = g.vkCreateComputePipelines(g.vk, VK_NULL_HANDLE, 1, &ci, NULL, &p->pipe);
+                ms += GetTickCount64() - retry_start;
+            } else if (cached) {
+                pstore_cs_end(key, pcache_h, hit, 1, refresh, ms);
+            }
+            if (heavy) compile_done(giant);
+        } else {
+            pstore_cs_end(key, pcache_h, hit, 1, 0, ms);
         }
     }
-    if (admitted) compile_done(giant);
     if (hold_title) title_hold_end();
     if (create_ms_out) *create_ms_out = (LONG64)ms;
     if (!precompile_only && (ms >= 1000 || admission_ms >= 1000)) {
@@ -2128,7 +2153,7 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
         if (k <= 64 || vs_should_log(k))
             vs_log("d3d12_xs: RDNA2 compute pipeline #%ld (%016llx) took %.1f s after %.1f s admission (%zu SPIR-V words, %s)",
                    (long)k, (unsigned long long)code_id, ms / 1000.0, admission_ms / 1000.0, nw,
-                   hit ? "store hit" : "cold");
+                   refresh ? "store needed compile" : hit ? "store hit" : "cold");
     }
     if (sm) g.vkDestroyShaderModule(g.vk, sm, NULL);
     vr2.free(m);

@@ -141,9 +141,7 @@ shader input and queue the translation and Vulkan creation. Requests for
 the same active job share its result. Binding promotes a pending job.
 A dispatch waits for publication of the pipeline, layout, samplers, and
 binding metadata, or compiles its own job if it is still queued. Heavy
-Vulkan compiles use shared host-memory admission and giant compiles use
-the shared semaphore, including candidates loaded from disk because a
-driver can still recompile. Existing D3D12 root state remains on the
+Vulkan compiles share host-memory admission and the giant-pipeline limit. Existing D3D12 root state remains on the
 command list and is read at dispatch.
 
 The `ExecuteIndirect` hook also waits for a bound RDNA2 PSO, but vkexec
@@ -201,7 +199,12 @@ Direct compute was already executing and the present count increased by 600
 per 20 seconds between the 107 and 187 s telemetry samples. The only logged
 first-use wait before the first changed capture was 1.7 s. The first
 120 presents took about 83.6 s in cd1 and 7.1 s in ac2, accounting for
-about 76.5 s of the difference in early progress. The CPU and memory
+about 76.5 s of the difference in early progress. The first stall dumps
+precede the large compute queue. Symbolizing cd1's shim shows a title
+worker inside synchronous graphics pipeline creation
+(`dev_create_pso_stream_x` → `create_graphics` → `create_cached`)
+at the 20 s stall snapshot. That identifies a separate stall during
+early boot. The CPU and memory
 cost of background compilation was concurrent with startup. By 118 s there
 were 2,545 jobs queued and the shared memory gate logged below-reserve
 conditions. The timing alone cannot isolate the initial delay to compilation.
@@ -220,7 +223,11 @@ memory gate or giant semaphore. The shared compiler admission now grants
 the two resources together and gives promoted compute jobs priority
 without bypassing either limit. Live dispatch can still claim a queued job
 or wait for its published pipeline. Slow-create logs report admission time
-separately from Vulkan create time. The corpus records jobs before enqueue
+separately from Vulkan create time. If the backend enabled
+`pipelineCreationCacheControl`, vkexec can probe a heavy cache entry with
+`FAIL_ON_PIPELINE_COMPILE_REQUIRED` before admission. Successful loads
+bypass admission. A result that requires compilation takes the normal
+admission path and refreshes the blob. The corpus records jobs before enqueue
 so offline replay can warm pipelines that never reached a compiler during
 the capture. A replay reports a failure if Vulkan creates a pipeline but
 leaves no usable cache entry on disk.

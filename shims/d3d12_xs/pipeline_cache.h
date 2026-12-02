@@ -71,7 +71,7 @@ void pstore_cs_key(uint64_t key[2], const pstore_cs_state *state, const uint32_t
                    const uint32_t *spirv_words, size_t spirv_word_count);
 int pstore_cs_exists(const uint64_t key[2]);
 int pstore_cs_begin(const uint64_t key[2], uint64_t *cache, int *hit);
-void pstore_cs_end(const uint64_t key[2], uint64_t cache, int hit, int ok, ULONGLONG ms);
+void pstore_cs_end(const uint64_t key[2], uint64_t cache, int hit, int ok, int refresh, ULONGLONG ms);
 void pstore_cs_stats(char *buf, size_t n);
 /* Seconds since process creation (log timestamps). */
 double vs_uptime_s(void);
