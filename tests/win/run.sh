@@ -45,6 +45,7 @@ run d3d12_reclaim 'PASS d3d12 reclaim' env VISPOT_TEX_RECLAIM=1 VISPOT_TEX_SCAN_
 # Descriptors written after a dispatch is recorded (heap slots and raw tables) reach the GPU (story-loading 12.16).
 run d3d12_late_descriptors 'PASS d3d12 late descriptors' $R "$t/d3d12_late_descriptors.exe"
 run d3d12_import_placement 'PASS d3d12 import placement' $R "$t/d3d12_import_placement.exe"
+run d3d12_import_growth 'PASS d3d12 import ledger grew' $R "$t/d3d12_import_placement.exe" --many-imports
 # Placements follow a remap of their pages (story-loading section 11); detect-only reproduces the old corruption.
 run d3d12_stale_placement 'PASS d3d12 stale placement: GPU' $R "$t/d3d12_stale_placement.exe"
 run d3d12_stale_placement_detect 'PASS d3d12 stale placement \(detect only\)' $R "$t/d3d12_stale_placement.exe" --detect-only

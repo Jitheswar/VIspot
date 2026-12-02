@@ -21,7 +21,6 @@
 #include "d3d12_xs_internal.h"
 
 #define PG ((uint64_t)64 * 1024)
-#define MAX_HEAPS 4096
 #define MAX_RANGES 65536
 
 typedef HRESULT(STDMETHODCALLTYPE *PFN_Open1)(void *, const void *, SIZE_T, REFIID, void **);
@@ -63,8 +62,10 @@ typedef struct {
 } range_ent;
 
 static SRWLOCK lock = SRWLOCK_INIT;
-static heap_ent heaps[MAX_HEAPS];
+static heap_ent *heaps;
 static unsigned nheaps;
+static size_t heap_capacity;
+static volatile LONG64 imported_bytes;
 static range_ent *ranges; /* sorted by va */
 static unsigned nranges;
 static void *dev13;
@@ -108,6 +109,28 @@ void mem_init(void *real_device) {
     if (!map_generation || !map_changes || !pages_of)
         vs_log("d3d12_xs: xmem lacks map-change tracking: placements over remapped title memory are not refreshed");
     ranges = VirtualAlloc(NULL, MAX_RANGES * sizeof(range_ent), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
+/* Caller holds lock. Grow before importing so a failed bookkeeping
+ * allocation creates no host pin. No heap_ent pointer outlives the lock. */
+static int reserve_heap_entry(void) {
+    if (nheaps < heap_capacity) return 1;
+    if (heap_capacity > UINT_MAX / 2 || heap_capacity > SIZE_MAX / sizeof(*heaps) / 2) return 0;
+    size_t cap = heap_capacity ? heap_capacity * 2 : 64;
+    HANDLE allocator = GetProcessHeap();
+    heap_ent *next = heaps ? HeapReAlloc(allocator, 0, heaps, cap * sizeof *heaps)
+                           : HeapAlloc(allocator, 0, cap * sizeof *heaps);
+    if (!next) return 0;
+    heaps = next;
+    heap_capacity = cap;
+    return 1;
+}
+
+static heap_ent *append_heap(heap_ent entry) {
+    heap_ent *h = &heaps[nheaps++];
+    *h = entry;
+    InterlockedAdd64(&imported_bytes, (LONG64)entry.size);
+    return h;
 }
 
 static ID3D12Heap *open_heap(void *base, uint64_t len) {
@@ -242,11 +265,10 @@ static int chunk_heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
     for (unsigned i = 0; i < nheaps && !h; i++)
         if (heaps[i].chunk && need >= heaps[i].base && need + size <= heaps[i].base + heaps[i].size) h = &heaps[i];
     if (!h) {
-        if (nheaps >= MAX_HEAPS) return 0;
+        if (!reserve_heap_entry()) return 0;
         ID3D12Heap *heap = open_heap((uint8_t *)view + lo, hi - lo);
         if (!heap) return 0;
-        heaps[nheaps] = (heap_ent){.base = (uint8_t *)view + lo, .size = hi - lo, .heap = heap, .chunk = 1};
-        h = &heaps[nheaps++];
+        h = append_heap((heap_ent){.base = (uint8_t *)view + lo, .size = hi - lo, .heap = heap, .chunk = 1});
         static volatile LONG imports;
         LONG k = InterlockedIncrement(&imports);
         if (vs_should_log(k))
@@ -313,12 +335,12 @@ static int heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
             if (!heaps[i].chunk && lo >= heaps[i].base && hi <= heaps[i].base + heaps[i].size &&
                 !heap_retired(&heaps[i], lo, hi))
                 h = &heaps[i];
-        if (!h && nheaps < MAX_HEAPS) {
+        if (!h && reserve_heap_entry()) {
             ID3D12Heap *heap = open_heap(lo, (uint64_t)(hi - lo));
             if (heap) {
                 uint32_t np = 0, *pf = physical_pages((uint64_t)(uintptr_t)lo, (uint64_t)(hi - lo), &np);
-                heaps[nheaps] = (heap_ent){.base = lo, .size = (uint64_t)(hi - lo), .heap = heap, .pfns = pf, .npages = np};
-                h = &heaps[nheaps++];
+                h = append_heap((heap_ent){.base = lo, .size = (uint64_t)(hi - lo), .heap = heap,
+                                           .pfns = pf, .npages = np});
                 static volatile LONG exact;
                 LONG k = InterlockedIncrement(&exact);
                 if (vs_should_log(k))
@@ -406,8 +428,8 @@ static heap_ent *heap_for_va(const uint8_t *va, uint64_t size) {
         if (!heaps[i].chunk && va >= heaps[i].base && va + size <= heaps[i].base + heaps[i].size &&
             !heap_retired(&heaps[i], va, va + size))
             return &heaps[i];
-    if (nheaps >= MAX_HEAPS) {
-        heap_why = "heap table full";
+    if (!reserve_heap_entry()) {
+        heap_why = "cannot grow host import ledger";
         return NULL;
     }
     void *base = NULL;
@@ -511,9 +533,9 @@ static heap_ent *heap_for_va(const uint8_t *va, uint64_t size) {
         vs_log("d3d12_xs: imported the tight range %p+%#llx instead", base, (unsigned long long)len);
     }
     uint32_t np = 0, *pf = physical_pages((uint64_t)(uintptr_t)base, len, &np);
-    heaps[nheaps] = (heap_ent){.base = base, .size = len, .heap = h, .pfns = pf, .npages = np};
+    heap_ent *entry = append_heap((heap_ent){.base = base, .size = len, .heap = h, .pfns = pf, .npages = np});
     VS_INFO("d3d12_xs: imported title memory %p+%#llx as heap %p", base, (unsigned long long)len, (void *)h);
-    return &heaps[nheaps++];
+    return entry;
 }
 
 /* Caller holds lock. Keep the predecessor search bounded when another
@@ -1977,12 +1999,8 @@ int mem_device_demand(uint64_t *demand, uint64_t *budget) {
         FAILED(IDXGIAdapter3_QueryVideoMemoryInfo(adapter, 0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal)) ||
         !local.Budget)
         return 0;
-    /* Callers hold upload_lock, which ranks below `lock` (memory.c lock ->
-     * upload_lock): read the import table without it. It is a fixed static
-     * array, so a racing append only makes the sum momentarily stale. */
-    uint64_t pinned = 0;
-    unsigned n = *(volatile unsigned *)&nheaps;
-    for (unsigned i = 0; i < n && i < MAX_HEAPS; i++) pinned += *(volatile uint64_t *)&heaps[i].size;
+    /* Callers can hold upload_lock, which ranks below the memory lock. */
+    uint64_t pinned = (uint64_t)InterlockedCompareExchange64(&imported_bytes, 0, 0);
     uint64_t host = (uint64_t)ledger_bytes[MEM_TITLE_HOST] + (uint64_t)ledger_bytes[MEM_STAGING];
     uint64_t spill = nonlocal.CurrentUsage > pinned + host ? nonlocal.CurrentUsage - pinned - host : 0;
     *demand = local.CurrentUsage + spill;
@@ -2044,9 +2062,8 @@ int mem_vram(uint64_t *usage, uint64_t *budget) {
 
 void mem_log_budget(void) {
     IDXGIAdapter3 *adapter = budget_adapter();
-    uint64_t pinned = 0;
     AcquireSRWLockShared(&lock);
-    for (unsigned i = 0; i < nheaps; i++) pinned += heaps[i].size;
+    uint64_t pinned = (uint64_t)InterlockedCompareExchange64(&imported_bytes, 0, 0);
     unsigned n = nheaps;
     ReleaseSRWLockShared(&lock);
     DXGI_QUERY_VIDEO_MEMORY_INFO local = {0}, nonlocal = {0};
