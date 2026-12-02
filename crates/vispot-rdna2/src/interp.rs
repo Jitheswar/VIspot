@@ -63,6 +63,16 @@ pub struct Dispatch {
     /// indexed by `user_sgpr / 2` (`0` or `u32::MAX` = unknown/unbounded).
     pub root_sizes: [u32; crate::abi::ROOT_SIZE_SLOTS],
     pub table_window: u64,
+    /// `abi::PC_TABLE_BYTES`: the table window's byte size (0 = unbounded).
+    /// Descriptor fetches that end past it read 0, as on the GPU.
+    pub table_bytes: u32,
+    /// `abi::PC_SAMPLER_WINDOW` / `abi::PC_SAMPLER_BYTES`: the sampler-heap
+    /// mirror and its size (compute ABI 4). Every fetch must fit the window.
+    pub sampler_window: u64,
+    pub sampler_bytes: u32,
+    /// The host's samplers, indexed by an S# dword 0 fetched from the sampler
+    /// window (set 2 `sampler[]` on the GPU).
+    pub sampler_heap: Vec<SamplerDesc>,
     pub groups: [u32; 3],
     /// Per-workgroup instruction budget (all waves).
     pub budget: u64,
@@ -169,6 +179,8 @@ struct Ctx<'a> {
     by_offset: HashMap<u32, usize>,
     uses: HashMap<usize, Vec<ResourceUse>>,
     window_fetch: HashSet<usize>,
+    /// `s_load` sites the emitter reads from the sampler window.
+    sampler_fetch: HashSet<usize>,
     d: &'a Dispatch,
     hit: Vec<bool>,
     gfx: Option<GfxCtx>,
@@ -239,6 +251,30 @@ fn with_code<T>(fe: &Frontend, mem: &mut Memory, f: impl FnOnce(&mut Memory) -> 
     r
 }
 
+/// `s_load` sites the emitter reads from the sampler window (compute ABI 4):
+/// a descriptor fetch whose base user SGPR is a sampler table or the bindless
+/// sampler heap (`spirv.rs` `sampler_fetch`). Graphics stages use the tagged
+/// hybrid base instead, which is not modelled here yet.
+fn sampler_fetch_sites(fe: &Frontend) -> R<HashSet<usize>> {
+    if fe.graphics.is_some() {
+        return Ok(HashSet::new());
+    }
+    let tables = fe
+        .resources
+        .sampler_tables()
+        .map_err(|sgpr| InterpError::Unsupported {
+            offset: 0,
+            what: format!("user SGPR s{sgpr} used as both sampler and resource table"),
+        })?;
+    Ok(fe
+        .resources
+        .fetches
+        .iter()
+        .filter(|f| tables.contains(&f.user_sgpr))
+        .map(|f| f.inst)
+        .collect())
+}
+
 fn run_graphics_wave_inner(
     fe: &Frontend,
     mem: &mut Memory,
@@ -251,10 +287,16 @@ fn run_graphics_wave_inner(
     for u in &fe.resources.uses {
         uses.entry(u.inst).or_default().push(u.clone());
     }
+    // Graphics stages use the tagged hybrid base, which is not modelled yet:
+    // no sampler-window fetches, and the table window stays unbounded.
     let d = Dispatch {
         user_sgprs: [0; 16],
         root_sizes: [0; crate::abi::ROOT_SIZE_SLOTS],
         table_window: g.table_window,
+        table_bytes: 0,
+        sampler_window: 0,
+        sampler_bytes: 0,
+        sampler_heap: vec![],
         groups: [1, 1, 1],
         budget: g.budget,
         ftz32: g.ftz32,
@@ -273,6 +315,7 @@ fn run_graphics_wave_inner(
             .collect(),
         uses,
         window_fetch: fe.resources.fetches.iter().map(|f| f.inst).collect(),
+        sampler_fetch: HashSet::new(),
         d: &d,
         hit: vec![false; fe.insts.len()],
         user: g.user_sgprs.clone(),
@@ -357,8 +400,13 @@ fn run_inner(fe: &Frontend, mem: &mut Memory, imgs: &mut Images, d: &Dispatch) -
     FTZ32.with(|f| f.set(d.ftz32));
     let hw = &fe.accc.hw;
     let ws = hw.wave_size() as usize;
-    let threads = hw.threads[0] as usize;
-    if !threads.is_multiple_of(ws) || hw.threads[1] != 1 || hw.threads[2] != 1 {
+    let dims = [
+        hw.threads[0].max(1) as usize,
+        hw.threads[1].max(1) as usize,
+        hw.threads[2].max(1) as usize,
+    ];
+    let group_threads = dims[0] * dims[1] * dims[2];
+    if group_threads == 0 || group_threads > 1024 {
         return Err(InterpError::Unsupported {
             offset: 0,
             what: "thread layout".into(),
@@ -382,6 +430,7 @@ fn run_inner(fe: &Frontend, mem: &mut Memory, imgs: &mut Images, d: &Dispatch) -
             .collect(),
         uses,
         window_fetch: fe.resources.fetches.iter().map(|f| f.inst).collect(),
+        sampler_fetch: sampler_fetch_sites(fe)?,
         d,
         hit: vec![false; fe.insts.len()],
         gfx: None,
@@ -399,13 +448,15 @@ fn run_inner(fe: &Frontend, mem: &mut Memory, imgs: &mut Images, d: &Dispatch) -
             }
         })
         .max()
-        .unwrap_or(1);
+        .unwrap_or(1)
+        .max(hw.rsrc2.tidig_comp_cnt as usize + 1);
     let mut executed = 0u64;
+    let nwaves = group_threads.div_ceil(ws);
     for gz in 0..d.groups[2] {
         for gy in 0..d.groups[1] {
             for gx in 0..d.groups[0] {
                 ctx.lds.iter_mut().for_each(|x| *x = 0);
-                let mut waves: Vec<Wave> = (0..threads / ws)
+                let mut waves: Vec<Wave> = (0..nwaves)
                     .map(|w| {
                         let mut s = [0u32; 128];
                         for (k, v) in s.iter_mut().enumerate().take(hw.rsrc2.user_sgpr as usize) {
@@ -416,13 +467,32 @@ fn run_inner(fe: &Frontend, mem: &mut Memory, imgs: &mut Images, d: &Dispatch) -
                                 s[*sg as usize] = [gx, gy, gz][axis];
                             }
                         }
-                        s[sreg::EXEC_LO as usize] = u32::MAX;
+                        let active_lanes = (group_threads - w * ws).min(ws);
+                        let mask = if active_lanes >= 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << active_lanes) - 1
+                        };
+                        s[sreg::EXEC_LO as usize] = mask as u32;
                         if ws == 64 {
-                            s[sreg::EXEC_HI as usize] = u32::MAX;
+                            s[sreg::EXEC_HI as usize] = (mask >> 32) as u32;
                         }
                         let mut v = vec![[0u32; 64]; nv];
-                        for (l, x) in v[0].iter_mut().enumerate().take(ws) {
-                            *x = (w * ws + l) as u32;
+                        for l in 0..ws {
+                            let tid = (w * ws + l) as u32;
+                            if hw.rsrc2.tidig_comp_cnt == 0 && dims[1] * dims[2] == 1 {
+                                v[0][l] = tid;
+                            } else {
+                                let (cx, cy) = (dims[0] as u32, dims[1] as u32);
+                                v[0][l] = tid % cx;
+                                let row = tid / cx;
+                                if hw.rsrc2.tidig_comp_cnt >= 1 {
+                                    v[1][l] = row % cy;
+                                }
+                                if hw.rsrc2.tidig_comp_cnt >= 2 {
+                                    v[2][l] = row / cy;
+                                }
+                            }
                         }
                         Wave {
                             s,
@@ -1014,6 +1084,15 @@ impl Ctx<'_> {
             }
             return Ok(());
         }
+        if n == "s_brev_b64" {
+            let (lo, hi) = (sv(self, w, 0, 0), sv(self, w, 0, 1));
+            let Some(d) = sdst(i) else {
+                return unsup(i, "s_brev_b64 dst");
+            };
+            self.wr_s(w, d, hi.reverse_bits());
+            self.wr_s(w, d + 1, lo.reverse_bits());
+            return Ok(());
+        }
         let a = if i.src.is_empty() {
             0
         } else {
@@ -1257,16 +1336,39 @@ impl Ctx<'_> {
         let mut vals = vec![];
         if i.name.starts_with("s_load") {
             let lo = w.s[base as usize];
-            let addr = if self.window_fetch.contains(&k) {
-                self.d
-                    .table_window
-                    .wrapping_add(lo as u64)
-                    .wrapping_add(off as u64)
+            if self.sampler_fetch.contains(&k) {
+                // Sampler window (compute ABI 4): the 32-bit table pointer is
+                // a byte offset into the sampler-heap mirror, bounded in 64-bit
+                // arithmetic to match `spirv.rs` so 32-bit wrap reads 0.
+                let rel = lo as u64 + off as u64;
+                let limit = self.d.sampler_bytes as u64;
+                for d in 0..count as u64 {
+                    let at = rel + 4 * d;
+                    vals.push(if at + 4 <= limit {
+                        self.mem.read32(self.d.sampler_window + at)?
+                    } else {
+                        0
+                    });
+                }
+            } else if self.window_fetch.contains(&k) {
+                // Table window (compute ABI 6): bounded by `PC_TABLE_BYTES`
+                // (0 = unbounded), 0 past the end.
+                let rel = lo as u64 + off as u64;
+                let limit = self.d.table_bytes as u64;
+                for d in 0..count as u64 {
+                    let at = rel + 4 * d;
+                    vals.push(if limit == 0 || at + 4 <= limit {
+                        self.mem.read32(self.d.table_window + at)?
+                    } else {
+                        0
+                    });
+                }
             } else {
-                (lo as u64 | (w.s[base as usize + 1] as u64) << 32).wrapping_add(off as u64)
-            };
-            for d in 0..count as u64 {
-                vals.push(self.mem.read32(addr + 4 * d)?);
+                let addr =
+                    (lo as u64 | (w.s[base as usize + 1] as u64) << 32).wrapping_add(off as u64);
+                for d in 0..count as u64 {
+                    vals.push(self.mem.read32(addr + 4 * d)?);
+                }
             }
         } else {
             let (a, stride, num, _) = self.vsharp(w, base);
@@ -1330,6 +1432,28 @@ impl Ctx<'_> {
                         ^ (off as usize >> 10 & 0x1f)
                 };
                 w.v[d as usize][l] = src[g + sl];
+            }
+            return Ok(());
+        }
+        if n == "ds_bpermute_b32" {
+            let off = (offset1 as u32) << 8 | offset0 as u32;
+            let (Some(Operand::Vreg { idx: d, .. }), Some(&addr_op), Some(&data_op)) =
+                (i.dst.first().copied(), i.src.first(), i.src.get(1))
+            else {
+                return unsup(i, "ds_bpermute operands");
+            };
+            let mut src_data = [0u32; 64];
+            let mut src_addr = [0u32; 64];
+            for l in 0..self.ws {
+                src_addr[l] = self.cval(w, &addr_op, 0, l, false);
+                src_data[l] = self.cval(w, &data_op, 0, l, false);
+            }
+            for l in 0..self.ws {
+                if !self.active(w, l) {
+                    continue;
+                }
+                let sl = ((src_addr[l].wrapping_add(off) >> 2) as usize) & (self.ws - 1);
+                w.v[d as usize][l] = if self.active(w, sl) { src_data[sl] } else { 0 };
             }
             return Ok(());
         }
@@ -1590,8 +1714,19 @@ impl Ctx<'_> {
                 _ => None,
             };
             if let Some((bits, signed)) = small {
-                let x = self.mem.read32(al)? >> sh;
-                let x = if bits == 8 { x & 0xff } else { x & 0xffff };
+                let sz = (bits / 8) as u64;
+                let rel = (lo as u64).wrapping_add(offset as i64 as u64);
+                let in_win = !table_fetch
+                    || self.d.table_bytes == 0
+                    || rel
+                        .checked_add(sz)
+                        .is_some_and(|e| e <= self.d.table_bytes as u64);
+                let x = if in_win {
+                    let x = self.mem.read32(al)? >> sh;
+                    if bits == 8 { x & 0xff } else { x & 0xffff }
+                } else {
+                    0
+                };
                 w.v[vd as usize][l] = match (bits, signed) {
                     (8, true) => x as u8 as i8 as i32 as u32,
                     (16, true) => x as u16 as i16 as i32 as u32,
@@ -1600,7 +1735,19 @@ impl Ctx<'_> {
                 continue;
             }
             for d in 0..(crate::isa::mem_dwords(n) as usize).min(count as usize) {
-                w.v[vd as usize + d][l] = self.mem.read32(a.wrapping_add(4 * d as u64))?;
+                let rel = (lo as u64)
+                    .wrapping_add(offset as i64 as u64)
+                    .wrapping_add(4 * d as u64);
+                let in_win = !table_fetch
+                    || self.d.table_bytes == 0
+                    || rel
+                        .checked_add(4)
+                        .is_some_and(|e| e <= self.d.table_bytes as u64);
+                w.v[vd as usize + d][l] = if in_win {
+                    self.mem.read32(a.wrapping_add(4 * d as u64))?
+                } else {
+                    0
+                };
             }
         }
         Ok(())
@@ -1861,18 +2008,50 @@ impl Ctx<'_> {
         };
         let comps: Vec<usize> = (0..4).filter(|c| dmask >> c & 1 != 0).collect();
         let sampler = if n == "image_sample_lz" {
+            // Same policy as `spirv.rs` `compute_sampler`: an immediate S# is a
+            // static sampler; only a compute S# whose origin is a (dynamic)
+            // descriptor table, while the sampler window is in use, may index
+            // the host's sampler heap. Anything else is unsupported, so it is
+            // never silently sampled with the default sampler.
             let Some(su) = uses.iter().find(|u| u.role == Role::Sampler) else {
                 return unsup(i, "sampler");
             };
-            let Origin::Immediate(words) = &su.origin else {
-                return unsup(i, "sampler origin");
-            };
-            Some(SamplerDesc::decode([
-                words[0], words[1], words[2], words[3],
-            ]))
+            match &su.origin {
+                Origin::Immediate(words) => match words.get(..4) {
+                    Some(w) => Some(SamplerDesc::decode([w[0], w[1], w[2], w[3]])),
+                    None => return unsup(i, "sampler origin"),
+                },
+                Origin::Table { .. } | Origin::DynamicTable { .. }
+                    if self.fe.graphics.is_none() && !self.sampler_fetch.is_empty() =>
+                {
+                    let Some(Operand::Sreg { idx, .. }) = i.src.last().copied() else {
+                        return unsup(i, "sampler operand");
+                    };
+                    let Some(&w0) = w.s.get(idx as usize) else {
+                        return unsup(i, "sampler operand");
+                    };
+                    let slot = w0.min(crate::abi::SAMPLER_HEAP_SLOTS - 1);
+                    Some(
+                        self.d
+                            .sampler_heap
+                            .get(slot as usize)
+                            .copied()
+                            .unwrap_or_else(host_default_sampler),
+                    )
+                }
+                origin => return unsup(i, &format!("non-immediate sampler {origin:?}")),
+            }
         } else {
             None
         };
+        if let Some(s) = sampler
+            && (s.address[0] > 3 || s.address[1] > 3)
+        {
+            return unsup(
+                i,
+                &format!("sampler address mode ({}, {})", s.address[0], s.address[1]),
+            );
+        }
         let img = self
             .imgs
             .by_slot
@@ -1917,8 +2096,29 @@ impl Ctx<'_> {
                 let t = y as usize * img.width as usize + x as usize;
                 if atomic {
                     let old = if inb { img.uint[t] } else { 0 };
+                    let v0 = w.v[vd as usize][l];
+                    let new = match n {
+                        "image_atomic_add" => old.wrapping_add(v0),
+                        "image_atomic_sub" => old.wrapping_sub(v0),
+                        "image_atomic_or" => old | v0,
+                        "image_atomic_and" => old & v0,
+                        "image_atomic_xor" => old ^ v0,
+                        "image_atomic_umin" => old.min(v0),
+                        "image_atomic_umax" => old.max(v0),
+                        "image_atomic_smin" => (old as i32).min(v0 as i32) as u32,
+                        "image_atomic_smax" => (old as i32).max(v0 as i32) as u32,
+                        "image_atomic_swap" => v0,
+                        "image_atomic_cmpswap" => {
+                            if old == w.v[vd as usize + 1][l] {
+                                v0
+                            } else {
+                                old
+                            }
+                        }
+                        _ => return unsup(i, "image atomic"),
+                    };
                     if inb {
-                        img.uint[t] = old.wrapping_add(w.v[vd as usize][l]);
+                        img.uint[t] = new;
                     }
                     if glc {
                         w.v[vd as usize][l] = old;
@@ -1926,18 +2126,21 @@ impl Ctx<'_> {
                     continue;
                 }
                 if store {
-                    if !matches!(dmask, 0x1 | 0x3 | 0x7 | 0xf) {
-                        return unsup(i, "image store dmask");
+                    if dmask == 0 {
+                        return unsup(i, "zero image store dmask");
                     }
-                    let nc = dmask.count_ones() as usize;
                     let mut c = [0.0f32; 4];
-                    for (d, cv) in c.iter_mut().enumerate().take(nc) {
-                        *cv = if d16 {
-                            let v = w.v[vd as usize + d / 2][l];
-                            f16_to_f32((v >> (16 * (d % 2))) as u16)
-                        } else {
-                            f32::from_bits(w.v[vd as usize + d][l])
-                        };
+                    let mut src_idx = 0usize;
+                    for (d, cv) in c.iter_mut().enumerate() {
+                        if (dmask >> d) & 1 != 0 {
+                            *cv = if d16 {
+                                let v = w.v[vd as usize + src_idx / 2][l];
+                                f16_to_f32((v >> (16 * (src_idx % 2))) as u16)
+                            } else {
+                                f32::from_bits(w.v[vd as usize + src_idx][l])
+                            };
+                            src_idx += 1;
+                        }
                     }
                     if inb {
                         img.float[t] = c;
@@ -2694,6 +2897,41 @@ impl Ctx<'_> {
                     };
                     vec![r & 0xffff]
                 }
+                "v_add_nc_u16" | "v_sub_nc_u16" | "v_mul_lo_u16" => {
+                    let (opsel, clamp) = match i.extra {
+                        Extra::Valu { op_sel, clamp, .. } => (op_sel, clamp),
+                        _ => (0, false),
+                    };
+                    let a = (s(0) >> if opsel & 1 != 0 { 16 } else { 0 }) & 0xffff;
+                    let b = (s(1) >> if opsel & 2 != 0 { 16 } else { 0 }) & 0xffff;
+                    let r = match n {
+                        "v_add_nc_u16" => {
+                            if clamp {
+                                (a + b).min(0xffff)
+                            } else {
+                                (a + b) & 0xffff
+                            }
+                        }
+                        "v_sub_nc_u16" => {
+                            if clamp {
+                                a.saturating_sub(b)
+                            } else {
+                                a.wrapping_sub(b) & 0xffff
+                            }
+                        }
+                        _ => a.wrapping_mul(b) & 0xffff,
+                    };
+                    let Operand::Vreg { idx, .. } = i.dst[0] else {
+                        return unsup(i, "u16 dst");
+                    };
+                    let old = w.v[idx as usize][l];
+                    let out = if opsel & 8 != 0 {
+                        (old & 0xffff) | (r << 16)
+                    } else {
+                        (old & 0xffff_0000) | r
+                    };
+                    vec![out]
+                }
                 "v_fmac_f16" => {
                     let Operand::Vreg { idx, .. } = i.dst[0] else {
                         return unsup(i, "fmac_f16");
@@ -2740,6 +2978,7 @@ impl Ctx<'_> {
                 "v_and_b32" => vec![s(0) & s(1)],
                 "v_or_b32" => vec![s(0) | s(1)],
                 "v_xor_b32" => vec![s(0) ^ s(1)],
+                "v_xnor_b32" => vec![!(s(0) ^ s(1))],
                 "v_not_b32" => vec![!s(0)],
                 "v_mul_lo_u32" => vec![s(0).wrapping_mul(s(1))],
                 "v_mul_hi_u32" => vec![((s(0) as u64 * s(1) as u64) >> 32) as u32],
@@ -3209,18 +3448,62 @@ impl Ctx<'_> {
     }
 }
 
-/// Bilinear, normalised-coordinate, clamp-to-edge sample at LOD 0.
+/// Sampler the host binds into unused sampler-heap slots (`vkexec.c`
+/// `g.default_sampler`: point filters, clamp to edge).
+fn host_default_sampler() -> SamplerDesc {
+    SamplerDesc {
+        words: [0; 4],
+        address: [2, 2, 2],
+        mag_linear: false,
+        min_linear: false,
+        mip: 0,
+        force_unnormalized: false,
+    }
+}
+
+/// Wraps one texel coordinate per `SQ_TEX_CLAMP_*` (0 WRAP, 1 MIRROR,
+/// 2 CLAMP_LAST_TEXEL, 3 MIRROR_ONCE_LAST_TEXEL). Border modes 4..=7 are
+/// rejected before calling `sample_bilinear`.
+fn wrap_texel(i: i64, size: u32, mode: u8) -> u32 {
+    let n = size as i64;
+    let w = match mode {
+        // SQ_TEX_WRAP
+        0 => i.rem_euclid(n),
+        // SQ_TEX_MIRROR
+        1 => {
+            let r = i.rem_euclid(2 * n);
+            if r < n { r } else { 2 * n - 1 - r }
+        }
+        // SQ_TEX_CLAMP_LAST_TEXEL
+        2 => i.clamp(0, n - 1),
+        // SQ_TEX_MIRROR_ONCE_LAST_TEXEL
+        3 => {
+            let m = if i >= 0 { i } else { -(1 + i) };
+            m.clamp(0, n - 1)
+        }
+        _ => i.clamp(0, n - 1),
+    };
+    w as u32
+}
+
+/// Bilinear or point sample at LOD 0, honouring `SamplerDesc::address` per
+/// active 2D axis (modes 0..=3) and `SamplerDesc::force_unnormalized`.
 fn sample_bilinear(img: &Image, u: f32, v: f32, s: &SamplerDesc) -> [f32; 4] {
     let (w, h) = (img.width as f32, img.height as f32);
+    let (su, sv) = if s.force_unnormalized {
+        (u, v)
+    } else {
+        (u * w, v * h)
+    };
     let fetch = |x: i64, y: i64| {
-        let x = x.clamp(0, img.width as i64 - 1) as u32;
-        let y = y.clamp(0, img.height as i64 - 1) as u32;
+        let x = wrap_texel(x, img.width, s.address[0]);
+        let y = wrap_texel(y, img.height, s.address[1]);
         img.float[(y * img.width + x) as usize]
     };
     if !s.mag_linear {
-        return fetch((u * w).floor() as i64, (v * h).floor() as i64);
+        return fetch(su.floor() as i64, sv.floor() as i64);
     }
-    let (x, y) = (u * w - 0.5, v * h - 0.5);
+    let (x, y) = (su - 0.5, sv - 0.5);
     let (x0, y0) = (x.floor(), y.floor());
     let (fx, fy) = (x - x0, y - y0);
     let (x0, y0) = (x0 as i64, y0 as i64);
