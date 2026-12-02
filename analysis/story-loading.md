@@ -1524,3 +1524,35 @@ reached 12,960 presents, but its last work summary at 535 s reported zero
 ExecuteIndirect submissions and zero skips. Its earlier signature-creation
 logs only establish which signatures were available. That run does not
 exercise the indirect calls seen in slow1.
+
+### 12.19 Root cause candidate: GPU-driven compute never ran (ExecuteIndirect skipped for RDNA2 PSOs) (2026-12-02, branch t3/fix-xid109-indirect-hang-4)
+
+- **Finding.** `list_execute_indirect` only forwarded to the backend. When the bound PSO was a
+  translated Xbox-native compute PSO (slot 67, list flags `0x3` = `UNTRANSLATED | RDNA2_PSO`),
+  `skip_work` skipped the call as "untranslated PSO". Every story-loading log has these skips:
+  slow1 and ac2 both pass `indirect skips #8192`, and slow1 passes `#32768`. In indpeek3 they are
+  `DISPATCH` (type 2, stride 12, max 1) and `DISPATCH_L2` (type 105, a backend-rejected placeholder
+  signature). So every GPU-sized compute pass (culling, compaction, argument and count builders)
+  was dropped. Consumers then read stale or partial records, such as counters that are never
+  reset or compacted, and argument records left from earlier frames. The hanging draw
+  `5e17e686f0db9f84` is a slot-86 `ExecuteIndirect` draw (a slot-57 one would have been skipped).
+  Its records are in a 174 MB arena, at offsets above 114 MB. That arena is a GPU-written
+  argument pool. This also fits the 12.13-12.17 observations: the culling-family stalls on empty heap-table slots,
+  and a near-zero cutscene scene.
+- **Fix.** `vkexec.c dispatch_common` now records ExecuteIndirect as `vkCmdDispatchIndirect` on the
+  backend argument buffer (`GetVulkanResourceInfo1`). Command `i` reads offset + `i` × stride.
+  When there is a count buffer and one command, the dispatch is wrapped in
+  `VK_EXT_conditional_rendering`, so it runs only when the count is non-zero. The barrier
+  before the dispatch adds `DRAW_INDIRECT` / `INDIRECT_COMMAND_READ`. The Xbox
+  `DISPATCH_L2` signature (`D3D12XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH_L2` = 105) has the same
+  12-byte layout and a direct flags word. The placeholder signature keeps `{type, stride, flags}`,
+  and the call runs unless the flags request `USE_THREAD_DIMENSIONS` (logged UNIMPL).
+  Two cases are still skipped and logged: a count buffer with MaxCommandCount > 1 (no Vulkan
+  dispatch-indirect-count), and thread-dimension L2 dispatches.
+- **Test.** `tests/win/d3d12_indirect_dispatch` uses a synthetic slot-67 PSO in which each lane
+  atomically adds 1. It covers a single command, count 0, count 5 with max 1, two commands at
+  stride 16, and DISPATCH_L2. The old build fails 4 of 5 cases with counter 0, and the new build
+  passes all 5.
+- **Also skipped (separate commit).** ExecuteIndirect with a slot-57 native graphics PSO
+  bound (flags `0x11`) never resolved its backend pipeline. Only direct draws call
+  `native57_prepare_draw`, so every indirect draw and mesh dispatch of those PSOs was skipped.

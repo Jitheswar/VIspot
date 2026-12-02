@@ -2323,6 +2323,11 @@ static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *arg
     static volatile LONG submitted, skipped;
     const BOOL trace = GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0) != 0;
     if ((vs_meta(obj)->flags & LIST_FLAG_RDNA2_PSO) && execute_indirect_rdna2(obj, sig, n, args, off, cnt, coff)) return;
+    /* Slot-57 PSOs resolve their backend pipeline for the bound render
+     * targets at each draw (direct draws: skip_draw_inner). Without this every
+     * indirect draw or mesh dispatch of a native graphics PSO was skipped as
+     * "untranslated PSO". */
+    if (vs_meta(obj)->flags & LIST_FLAG_NATIVE57) native57_prepare_draw(obj);
     BOOL unsupported = !sig || is_placeholder_sig(sig);
     if (!unsupported && vkx_graphics_has_hybrid(obj)) {
         UINT draw_only = 0, size = sizeof draw_only;
