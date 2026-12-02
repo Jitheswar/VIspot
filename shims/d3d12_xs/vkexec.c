@@ -2787,42 +2787,59 @@ int vkx_precompile(int threads) {
     }
     cs_precompile_ctx c = {.t0 = GetTickCount64()};
     const char *dir = corpus_dir();
-    if (dir[0]) {
-        char pat[MAX_PATH + 16];
-        snprintf(pat, sizeof pat, "%s/*.cjob", dir);
-        LONG cap = 0;
-        WIN32_FIND_DATAA fd;
-        HANDLE h = FindFirstFileA(pat, &fd);
-        if (h != INVALID_HANDLE_VALUE) {
-            do {
-                if (c.n_cjob == cap) {
-                    cap = cap ? cap * 2 : 1024;
-                    void *np = c.paths ? HeapReAlloc(GetProcessHeap(), 0, c.paths, (SIZE_T)cap * sizeof *c.paths)
-                                       : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)cap * sizeof *c.paths);
-                    if (!np) break;
-                    c.paths = np;
-                }
-                snprintf(c.paths[c.n_cjob++], sizeof *c.paths, "%s/%s", dir, fd.cFileName);
-            } while (FindNextFileA(h, &fd));
-            FindClose(h);
-        }
+    if (!dir[0]) return -1;
+    char pat[MAX_PATH + 16];
+    snprintf(pat, sizeof pat, "%s/*.cjob", dir);
+    LONG cap = 0;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    DWORD enum_error;
+    if (h != INVALID_HANDLE_VALUE) {
+        enum_error = ERROR_SUCCESS;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (c.n_cjob == cap) {
+                cap = cap ? cap * 2 : 1024;
+                void *np = c.paths ? HeapReAlloc(GetProcessHeap(), 0, c.paths, (SIZE_T)cap * sizeof *c.paths)
+                                   : HeapAlloc(GetProcessHeap(), 0, (SIZE_T)cap * sizeof *c.paths);
+                if (!np) { enum_error = ERROR_NOT_ENOUGH_MEMORY; break; }
+                c.paths = np;
+            }
+            snprintf(c.paths[c.n_cjob++], sizeof *c.paths, "%s/%s", dir, fd.cFileName);
+        } while (FindNextFileA(h, &fd));
+        if (enum_error == ERROR_SUCCESS && GetLastError() != ERROR_NO_MORE_FILES)
+            enum_error = GetLastError();
+        FindClose(h);
+    } else {
+        enum_error = GetLastError();
+        if (enum_error == ERROR_FILE_NOT_FOUND) enum_error = ERROR_SUCCESS;
+    }
+    if (enum_error != ERROR_SUCCESS) {
+        vs_log("vispot precompile (compute): cannot enumerate corpus (Win32 error %lu)", (unsigned long)enum_error);
+        if (c.paths) HeapFree(GetProcessHeap(), 0, c.paths);
+        return -1;
     }
     if (threads < 1) {
         SYSTEM_INFO si;
         GetSystemInfo(&si);
         threads = (int)si.dwNumberOfProcessors;
     }
-    if (threads > 64) threads = 64;
+    if (threads > c.n_cjob) threads = c.n_cjob;
     vs_log("vispot precompile (compute): %ld cjob records, %d workers", (long)c.n_cjob, threads);
-    HANDLE t[64];
+    HANDLE *workers = threads ? HeapAlloc(GetProcessHeap(), 0, (SIZE_T)threads * sizeof *workers) : NULL;
     int nt = 0;
-    for (int i = 0; i < threads; i++)
-        if ((t[nt] = CreateThread(NULL, 0, cs_precompile_worker, &c, 0, NULL))) nt++;
-    if (!nt) cs_precompile_worker(&c);
-    for (int i = 0; i < nt; i++) {
-        WaitForSingleObject(t[i], INFINITE);
-        CloseHandle(t[i]);
+    if (workers) {
+        for (int i = 0; i < threads; i++) {
+            HANDLE worker = CreateThread(NULL, 0, cs_precompile_worker, &c, 0, NULL);
+            if (worker) workers[nt++] = worker;
+        }
     }
+    if (!nt && threads) cs_precompile_worker(&c);
+    for (int i = 0; i < nt; i++) {
+        WaitForSingleObject(workers[i], INFINITE);
+        CloseHandle(workers[i]);
+    }
+    if (workers) HeapFree(GetProcessHeap(), 0, workers);
     cs_precompile_progress(&c, "done");
     if (c.paths) HeapFree(GetProcessHeap(), 0, c.paths);
     return (int)c.failed;

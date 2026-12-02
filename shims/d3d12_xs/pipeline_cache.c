@@ -302,12 +302,13 @@ void pstore_stats(char *buf, size_t n) {
 }
 /* ---- mesh PSO corpus -------------------------------------------------- */
 static char cdir[MAX_PATH + 16];
+static BOOL corpus_recording;
 static INIT_ONCE corpus_once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK corpus_init(INIT_ONCE *o, void *p, void **c) {
     (void)o; (void)p; (void)c;
     char v[MAX_PATH];
     DWORD n = GetEnvironmentVariableA("VISPOT_CORPUS", v, sizeof v);
-    if (n == 1 && v[0] == '0') return TRUE;
+    corpus_recording = n != 1 || v[0] != '0';
     n = GetEnvironmentVariableA("VKD3D_SHADER_CACHE_PATH", v, sizeof v);
     if (!n || n >= sizeof v - 16 || v[0] != '/') return TRUE;
     char d[MAX_PATH + 16];
@@ -321,7 +322,7 @@ const char *corpus_dir(void) {
     return cdir;
 }
 void corpus_put(uint64_t dkey, const void *rec, size_t len) {
-    if (!corpus_dir()[0]) return;
+    if (!corpus_dir()[0] || !corpus_recording) return;
     char path[MAX_PATH + 64];
     snprintf(path, sizeof path, "%s/%016llx.mjob", cdir, (unsigned long long)dkey);
     if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) return;
@@ -330,7 +331,7 @@ void corpus_put(uint64_t dkey, const void *rec, size_t len) {
 }
 
 void corpus_put_cs(uint64_t dkey, const void *rec, size_t len) {
-    if (!corpus_dir()[0]) return;
+    if (!corpus_dir()[0] || !corpus_recording) return;
     char path[MAX_PATH + 64];
     snprintf(path, sizeof path, "%s/%016llx.cjob", cdir, (unsigned long long)dkey);
     if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) return;
