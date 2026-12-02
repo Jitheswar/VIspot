@@ -1613,3 +1613,51 @@ exercise the indirect calls seen in slow1.
   The record writer is most likely among these. A static scan of the producer chain found no
   writer of the args: `9da3e6a3` stores only allocator entries. The next steps are the
   translator coverage work (coverage-3 branch) and a run with `VISPOT_CS_SAMPLER_HEAP=1`.
+
+### 12.20 Integration of coverage-3 and deferred compute; what the `694fe11e` garbage is (2026-12-03, branch t3/fix-xid109-indirect-hang-5)
+
+**Branch.** `t3/fix-xid109-indirect-hang-4` (15ee246) + `origin/t3/int-coverage-3` (12d0b15, emitter
+rev 14, sampler-heap compute on by default) + `origin/t3/defer-compute-pipeline-3` (16d1b41,
+deferred and niced compute compiles, sharded stores). One conflict of substance:
+`list_execute_indirect` now waits for a pending RDNA2 PSO (defer branch), then takes the
+hang-4 dispatch-indirect path. `cargo test --workspace`: 0 failures. `tests/win/run.sh`: 29 of 30;
+`placeholder_probe` exited rc=2 from the launcher on the worktree's freshly created wineprefix
+(its own exits are 0/1); see the run table for the rerun.
+
+**ih2's device loss at frame 12,560 is the same hang.** Its crumb report has one item in flight:
+`694fe11e` indirect, `RUNNING (all earlier work done)`, right after `9da3e6a3`, `1d5ef96d` and
+`e24ef9a8` completed on the same list, on the `[0xFFFF0089 0xFFFF008A 0xFFFF008B]` record (§12.19).
+The vkd3d error -4 lines follow the watchdog's device reset. No second cause.
+
+**The "free-list" values are `694fe11e`'s own append output.** Its epilogue (llvm-mc, gfx1030):
+`v4 = (s15 & 0xffff0000) | v0` with v0 the packed local thread id (x in bits 0-9, y from bit 10),
+replicated to `v[4:7]` and stored with `buffer_store_format_xyzw` at index
+`(alloc << 4 & 0x7fff0) + atomic_add(counter) + lane` (alloc = the `9da3e6a3` allocator entry read
+from table +0x00; counter V# from table +0xa0 rewritten to raw/OOB_SELECT 3 in the shader).
+`0xFFFF00A9, ..AA, ..AB` (ih4) and `0xFFFF0541..43` (ih5, x = 0x141, y = 1) are consecutive
+lanes of such an append. So the argument record was not left unwritten: an append of a
+`694fe11e`-family dispatch landed on top of a later dispatch's argument record in the same
+transient region of the `0xae00000` arena. Candidates: the per-block append counters at
+table +0xa0 are not reset between uses (a dropped reset, so appends overrun their block), or the
+two uses of the region overlap in time (missing cross-queue or cross-frame ordering). The record
+is otherwise `[0 0 0]` (an empty dispatch) in every peek.
+
+**Not producers.** The unimplemented list slots the title calls near the hang are 75
+`SetPixelShaderDepthForceZOrderX`, 101 `DriverHintX` and 142 `OMSetSampleMaskX` (slot names from
+the GDKX `D3D12GraphicsCommandList8_Function_Table`, offset by the two IUnknown-adjacent slots the
+slot map counts). Forwarded slots map correctly. No queue slot is unimplemented.
+
+**Raw tables in descriptor-heap memory.** `VISPOT_CB_PEEK=694fe11e60e62233` shows its root-0 raw
+table at `0x20a8cfb20` holding VIspot view records (`VSDV`), not hardware V#s. `cs_raw_fill`
+already resolves them through `desc_rec_id`/`view_get`; the diagnostic now prints the view's slot
+words (46d95ca).
+
+**Skipped-work crumbs (abe41de).** With `VISPOT_GPU_CRUMBS=1`, every dropped dispatch, DispatchX,
+ExecuteIndirect and draw adds a CPU-only crumb (reason, PSO id or placeholder serial). The hang
+report prints the skipped records between the last three executed ones of the stuck list.
+
+**Crumbs make giant compute compiles cold.** Crumbs change the emitted SPIR-V (loop
+diagnostics), so no precompiled compute-store entry matches. In h5a the title waited 2,542 s in
+104 dispatch waits for cold giant compiles, and every screenshot after 120 s was black (10 KB).
+It passed the ih4/ih5 hang frames (6,361 / 6,454) without a hang or ABSURD record, but too slowly
+to count. Instrumented runs only reach the hang window once the crumb variants are stored.
