@@ -1351,3 +1351,62 @@ buffer access in both is a `TableVsharp` or `vsharp.table_forced_raw`. Any unmap
 those two programs therefore comes from host-side V# content (freed/remapped bindless slot or
 unsized `raw_vsharp`, story-loading.md §12.14), which the parallel delegate is fixing and which
 `VISPOT_ADDR_CHECK=1` will report live.
+
+### 18.1 Access-class fixes, `VISPOT_ADDR_CHECK=1`, and verification (2026-12-02, ABI 9, emitter rev 13)
+
+**Fixes implemented (rebased onto master `f2c68cb` including `9c345c7` submit-time raw tables).**
+1. **`vsharp.root_cbv2` (46 -> 0) and `vsharp.root_srv_uav2` (40 -> 0) — ABI 9, emitter rev 13:**
+   - `crates/vispot-rdna2-capi`: maps 2-dword root SRV/UAV (`kind` `0x100`/`0x103`, `dwords == 2`)
+     to `VR2_BIND_ROOT_CBV` instead of `VR2_BIND_OTHER`, so `vkx_dispatch` supplies the 64-bit
+     root VA rather than treating it as a descriptor table.
+   - `abi.rs` / `vkexec.c`: extends compute push constants (`PC_SIZE` 96 -> 128) with
+     `PC_ROOT_SIZES` (`u32[8]` at bytes `96..128`), where slot `user_sgpr / 2` carries the
+     backing byte size from `mem_backing_bytes(cbv_title[root_param])` (`u / 2` is injective for
+     non-overlapping 2-register spans in `s0..s15`).
+   - `resources.rs` / `spirv.rs` / `interp.rs`: classifies `HwBinding::is_root_va2()` inline V#s
+     with `RootSizeSource::RootSizeSlot` and checks `rel + access_bytes + byte_offset <= size`
+     (skipped when `size == 0` or `u32::MAX`).
+2. **Host-side buffer view & raw V# bounds (`shims/d3d12_xs/vkexec.c`):**
+   - `vkx_view_created`: clamps buffer SRV/UAV V# byte sizes (and typed `NumElements`) to the
+     underlying `ID3D12Resource` `Width - offset` (0 when `offset >= Width`), preventing views
+     whose `NumElements * stride + extra` exceeds their backing resource from overshooting.
+   - `raw_vsharp`: queries `mem_backing_bytes(base)` before falling back to `raw_cpu_of(base, 1)`,
+     matching `translate_any_alias()` lookup precedence.
+3. **Opt-in `VISPOT_ADDR_CHECK=1` out-of-range device-address detector (default OFF, zero masking):**
+   - `spirv.rs`: funnels `psb_load_raw`, `psb_store`, and `psb_atomic_ptr` through a
+     `FunctionControl::DONT_INLINE` helper that binary-searches the host's sorted `[lo, hi)`
+     mapped-GPU-VA table and records `{shader_id, inst_offset, kind, addr}` into a ring before
+     executing the access unchanged.
+   - `memory.c` / `vkexec.c`: maintains a generation-stamped snapshot of live GPU ranges (placed,
+     implicit, committed buffers, heap mirrors, crumbs/diag buffers) and refreshes it on dispatch,
+     draw, and `vkx_list_submit` (covering submit-time raw-table imports from `9c345c7`).
+
+**Post-fix sweep (`examples/access_classes`):** 26,167 programs scanned (195 non-VS `rpf-VS`
+rejected), 3,400,116 accesses, 3,390,328 bounded (`TableVsharp=1,985,660`,
+`TableWindowFetch=1,265,103`, `RootDescriptor=133,275`, `CodeImage=6,290`). Every translatable
+real unbounded class is now **0**; only rejected `image_bvh_intersect_ray` shaders
+(`flat.bvh_traversal=6,378`, `smem.bvh_traversal=2,454`), the byte-size-preserving
+`vsharp.table_forced_raw` (953 across 44 FFX/dump-CS programs), and the single control-flow-joined
+`TableVsharp` in `rpf@0xd48077b` (`vsharp.unknown_other=3`) remain in the table.
+
+**Verification.**
+- `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `shims/build.sh`
+  (`-Werror`): all pass.
+- `cargo test --release --workspace -- --include-ignored`: **112 passed, 0 failed** (including
+  `gpu_root_bound` 2/2, `gpu_addr_check` 1/1, `gpu_differential_hang` 1/1 with 0 `spirv-val`
+  errors / 0 GPU hangs / 0 `VISPOT_ADDR_CHECK` hits across all 21 `.cache/pso-dump/` CS + 10
+  stratified `shaders.rpf` CS [and 50/50 in the extended 30-rpf run], `title_corpus` 6/6,
+  `spirv_emit` 1/1, `gpu_mesh` 16/16, `gpu_graphics` 3/3, `isa_conformance` 1/1).
+- `tests/win/run.sh`: **29/29 passed** (including `d3d12_late_descriptors` and `d3d12_present`).
+- **Title runs (`VISPOT_GPU_CRUMBS=1`, ABI 9 / emitter rev 13):**
+  - `ac1` (cold rev 13 cache, 900 s): warmed `.cache/shaders/` (~250 s compiles during loading,
+    reaching present ~14,871 before cutscene entry; `raw tables at submit`: 15 changed; `XDspActivate`
+    x2), then stalled on `draw86 id 7b3c6d17fa0e01c0 (4, 4029, 0)` with **0 kernel Xids** (title
+    30 s watchdog fired `AV write 0 at game+0x23cf683`).
+  - `ac2` (warm rev 13 cache, 900 s, `grim -T` shots every 60 s): rendered cleanly at 33.3 ms
+    (30 FPS) through Legal Notices (`target/q-ac2_120.png` crisp full-color) and story loading
+    (`180/240/300 s` `#20202c` + spinner), 0 skipped draws/dispatches (`slot57 86,087/0`,
+    `slot86 28,276/0`, `rdna2 8,435/0`), entered the cutscene (`XDspActivate` x2, `raw tables at
+    submit`: 11 changed) with **0 GPU hangs and 0 Xid 109**; ended at ~368 s (frame ~6,800) on the
+    pre-existing §11 CPU-side fault (`AV read 0x78 at game+0x4efca01`, `rcx=0`) under host memory
+    pressure (`sys_avail_mib=638`, `NV_ERR_NO_MEMORY` in `vkd3d_import_host_memory`).
