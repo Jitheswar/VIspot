@@ -846,12 +846,15 @@ void compile_admit(BOOL giant, volatile LONG *priority) {
             ++priority_waiters;
         }
         MEMORYSTATUSEX m = {.dwLength = sizeof m};
+        const uint64_t avail = compile_reserve && GlobalMemoryStatusEx(&m) ? m.ullAvailPhys : 0;
         /* One compile the title waits for always has room: under memory
          * pressure the gate admitted one compile at a time, and the title's
          * first-use compiles queued behind 60-100 s background giants until
-         * presents stopped (run cd1, black from 840 s). */
+         * presents stopped (run cd1, black from 840 s). Further title-waited
+         * compiles may use half the reserve: in dc3cold five command-list
+         * threads each waited on a different cold pipeline, one at a time. */
         BOOL room = !compile_reserve || !compiles_running || (urgent && !urgent_running) ||
-                    (GlobalMemoryStatusEx(&m) && m.ullAvailPhys > compile_reserve);
+                    (urgent && avail > compile_reserve / 2) || avail > compile_reserve;
         /* One giant slot beyond the limit is kept for a pipeline the title
          * waits for, so a first use never queues behind background giants. */
         if (room && (!giant || giants_running < giant_limit + (urgent ? 1 : 0)) && (urgent || !priority_waiters))
