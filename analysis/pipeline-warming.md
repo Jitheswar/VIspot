@@ -189,3 +189,43 @@ These instructions include repeated register loads and stores, integer/float
 reinterpretations, per-lane EXEC selects, and branches for guarded memory
 access. The int3b driver log records 64 slow creates totaling 8,073.7 s
 across title threads. That sum is cumulative compile time.
+
+### cd1 diagnosis and compiler admission
+
+The 120 s capture is black. The first sampled change from black was at 219 s,
+and the 240 s capture shows the startup video. The 360 s capture shows a
+loading spinner, which is still visible in the 720 s capture. At 840 s the
+capture is black again, during the transition out of loading.
+
+Direct compute was already executing and the present count increased by 600
+per 20 seconds between the 107 and 187 s telemetry samples. The two logged
+first-use waits before the first changed capture totaled about 1.7 s, so
+those waits do not explain the entire initial delay. The CPU and memory
+cost of background compilation was concurrent with startup. By 118 s there
+were 2,545 jobs queued and the shared memory gate logged below-reserve
+conditions. The timing alone cannot isolate the initial delay to compilation.
+
+Story loading did stall on compute first use. A 166.5 s wait finished at
+752 s. A 161.4 s wait and several waits on a shared PSO (up to 219.5 s)
+finished between 975 and 1033 s. The last 15.2 presents/s measurement is
+cumulative and includes these gaps. Before the long black interval it was
+22.8 presents/s at frame 11,880. The run ended at its 1,200 s launcher
+deadline (exit 124), with work still being recorded near 1,181 s and no Xid
+reported. The quality report itself failed to generate because the Python
+used by the script lacked NumPy.
+
+Queue promotion by itself could not help jobs already waiting behind the
+memory gate or giant semaphore. The shared compiler admission now grants
+the two resources together and gives promoted compute jobs priority
+without bypassing either limit. Live dispatch can still claim a queued job
+or wait for its published pipeline. Slow-create logs report admission time
+separately from Vulkan create time. The corpus records jobs before enqueue
+so offline replay can warm pipelines that never reached a compiler during
+the capture. A replay reports a failure if Vulkan creates a pipeline but
+leaves no usable cache entry on disk.
+
+Matching shader IDs across the int3b and cd1 logs gives two examples of the
+revision 15 reduction. The 102,976 B shader fell from 984,542 to 530,319
+SPIR-V words (46.1% smaller). The 83,072 B shader fell from 1,479,558 to
+759,311 words (48.7% smaller). cd1 records a 97.1 s create for the first
+shader and no completed create with the second shader's ID.

@@ -9,7 +9,7 @@ use vispot::{resolve_game_dir, verify_pe32plus_x64};
 const USAGE: &str =
     "usage: vispot [check | imports [--missing] | iat [HEXVA...] | precompile [THREADS]]
   check             verify the game executable (default)
-  precompile        compile the recorded mesh PSO corpus into .cache/pipelines/store
+  precompile        warm the recorded RDNA2 compute and mesh PSO corpus in .cache/pipelines
                     (scripts/precompile.sh; THREADS defaults to the logical CPUs)
   imports           list every DLL import of the exe and shipped DLLs
   imports --missing only DLLs provided neither by the game dir nor by Wine

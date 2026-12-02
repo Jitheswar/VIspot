@@ -2100,8 +2100,11 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
     const BOOL giant = spv_bytes > (1u << 20);
     if (giant_out) *giant_out = giant;
     if (hold_title) title_hold_begin();
-    if (heavy) compile_admit(giant, priority);
+    const ULONGLONG admission_start = GetTickCount64();
+    if (heavy && r == VK_SUCCESS) compile_admit(giant, priority);
     ULONGLONG t0 = GetTickCount64();
+    const ULONGLONG admission_ms = t0 - admission_start;
+    const BOOL admitted = heavy && r == VK_SUCCESS;
     uint64_t pcache_h = 0;
     int hit = 0;
     const int stored = use_store && r == VK_SUCCESS && pstore_cs_begin(key, &pcache_h, &hit);
@@ -2116,15 +2119,16 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
             ms = GetTickCount64() - t0;
         }
     }
-    if (heavy) compile_done(giant);
+    if (admitted) compile_done(giant);
     if (hold_title) title_hold_end();
     if (create_ms_out) *create_ms_out = (LONG64)ms;
-    if (!precompile_only && ms >= 1000) {
+    if (!precompile_only && (ms >= 1000 || admission_ms >= 1000)) {
         static volatile LONG slow;
         LONG k = InterlockedIncrement(&slow);
         if (k <= 64 || vs_should_log(k))
-            vs_log("d3d12_xs: RDNA2 compute pipeline #%ld (%016llx) took %.1f s (%zu SPIR-V words, %s)", (long)k,
-                   (unsigned long long)code_id, ms / 1000.0, nw, hit ? "store-stale" : "cold");
+            vs_log("d3d12_xs: RDNA2 compute pipeline #%ld (%016llx) took %.1f s after %.1f s admission (%zu SPIR-V words, %s)",
+                   (long)k, (unsigned long long)code_id, ms / 1000.0, admission_ms / 1000.0, nw,
+                   hit ? "store hit" : "cold");
     }
     if (sm) g.vkDestroyShaderModule(g.vk, sm, NULL);
     vr2.free(m);
@@ -2136,6 +2140,10 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
         }
         if (tmp_dsl) g.vkDestroyDescriptorSetLayout(g.vk, tmp_dsl, NULL);
         if (bindings) { HeapFree(GetProcessHeap(), 0, bindings); p->b = NULL; }
+    }
+    if (precompile_only && r == VK_SUCCESS && !pstore_cs_exists(key)) {
+        snprintf(err_buf, 160, "no usable compute pipeline cache was persisted");
+        return 0;
     }
     if (r != VK_SUCCESS) {
         snprintf(err_buf, 160, "Vulkan pipeline creation failed (%d)", r);
@@ -2700,9 +2708,9 @@ static void cs_precompile_one_cjob(cs_precompile_ctx *c, const char *path) {
         buf = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)size.QuadPart);
     BOOL ok = buf && ReadFile(f, buf, (DWORD)size.QuadPart, &got, NULL) && got == (DWORD)size.QuadPart;
     CloseHandle(f);
-    const cjob_record *r = (const cjob_record *)buf;
+    const cjob_record *r = ok ? (const cjob_record *)buf : NULL;
     const uint64_t pay = r ? (r->is_parts ? (uint64_t)r->hw_len + r->id_len + r->code_len + r->bind_len : r->code_len) : 0;
-    if (!ok || r->magic != CJOB_MAGIC || r->version != 1 || sizeof *r + pay != (uint64_t)got) {
+    if (!ok || r->magic != CJOB_MAGIC || r->version != 1 || r->is_parts > 1 || sizeof *r + pay != (uint64_t)got) {
         if (buf) HeapFree(GetProcessHeap(), 0, buf);
         InterlockedIncrement(&c->failed);
         return;
@@ -2718,7 +2726,11 @@ static void cs_precompile_one_cjob(cs_precompile_ctx *c, const char *path) {
     const size_t clen = r->code_len;
     const int is_parts = (int)r->is_parts;
     HeapFree(GetProcessHeap(), 0, buf);
-    if (rc != VR2_OK) { InterlockedIncrement(&c->untranslated); return; }
+    if (rc != VR2_OK) {
+        InterlockedIncrement(&c->untranslated);
+        vs_log("vispot precompile (compute): cjob %016llx untranslated: %s", (unsigned long long)cid, vr2.last_error());
+        return;
+    }
     vpso tmp = {0};
     char err[160] = "";
     LONG64 cms = 0;
