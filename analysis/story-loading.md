@@ -1560,3 +1560,39 @@ exercise the indirect calls seen in slow1.
   against 98 in ih2. Presents stalled after 240 s and the picture stayed black for the
   rest of the run. The change was reverted. These PSOs first need the pipeline corpus and
   `vispot precompile` (pipeline-warming.md).
+- **Run evidence.**
+  - ih2 (fix on, crumbs and peek): the run went through the old hang window, which was frames
+    6,233-9,600. Neither the `5e17e686f0db9f84` indirect-draw hang nor the hm4
+    `7b3c6d17fa0e01c0` direct-draw hang appeared. The run reached frame 12,560, then hit device
+    lost (vkd3d error -4), and the title watchdog AV'd at `game+0x23cf683`.
+  - hm4 (master, Xid 109 at frame 6,233 on `draw86 7b3c6d17fa0e01c0`) had at least 16,384
+    "untranslated PSO" indirect skips before the hang. It is very likely the same root cause as
+    the `5e17` hang: a consumer of GPU-produced data whose producers never ran.
+- **New hang after the fix.**
+  - The new hang is RDNA2 indirect `694fe11e60e62233` (wave64, 3840 B) reading an argument
+    record that was never written, in the `0xae00000` arena:
+    - ih2: offset `0x2a46000`, `[0xFFFF0089 0xFFFF008A 0xFFFF008B]`, frame 12,560.
+    - ih4: offset `0x2a44580`, `[0xFFFF00A9 ..AA ..AB]`, frame 6,361.
+  - The values follow a free-list pattern (`0xFFFF0000 | (i+1)`): a block was handed out but its
+    arguments were never written. The other sampled `694fe11e` records read `[0 0 0]`, so they
+    are empty dispatches.
+  - The chain on that list, in order, is: `07e8dcfdd420edb4` (1143 groups),
+    `1d5ef96dc60f41ea` (87), `9da3e6a30ead564b` (23; wave64 prefix-sum allocator, one
+    `atomic_add`, stores `(off>>4)|0x80000000` or -1), then the indirect `694fe11e`.
+  - The new `indirect peek: ABSURD record` scan flags dispatch records with a dimension above
+    65535.
+- **Buffer view clamp ruled out.** ih4 ran with `VISPOT_VIEW_CLAMP=0`, which keeps the full SRV
+  range past the resource width, and the same free-list garbage appeared. The 65 clamped views
+  are all SRVs (no UAVs), so the clamp cannot drop producer writes.
+- **Dropped XboxBvhBuilder work (fixed).**
+  - ih4 logged more than 1,024 `UNIMPL {ID3D12GraphicsCommandListX(compute)}[80]` (DispatchX)
+    and `[148]` (AllocateFromCommandAllocatorX) calls from XboxBvhBuilder.dll on compute lists.
+    They start at frame 6,360, and the last batch, `DispatchX(0x31a..0x6a6, 1, 1)`, was
+    recorded just before the frame-6,361 hang.
+  - The unimplemented trace returned `0x80004001` as the allocation pointer, so the builder
+    wrote its per-dispatch constants to a garbage address. All of its BVH dispatches were dropped.
+  - Slot 148 now bump-allocates committed title memory per command allocator. The first GPU use
+    imports it through `mem_translate_va`, and allocator `Reset` rewinds it. Slot 80 runs as
+    Dispatch: its flags are launch and L1 hints, except `USE_THREAD_DIMENSIONS`, which is
+    logged and skipped.
+  - `tests/win/d3d12_indirect_dispatch` adds `dispatch-x` and `allocate-x` cases.
