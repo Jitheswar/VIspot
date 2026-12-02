@@ -53,6 +53,12 @@ run d3d12_backend_va 'PASS d3d12 backend VA' $R "$t/d3d12_backend_va.exe"
 run xcrdapi_pages 'PASS XCRDAPI destination pages' $R "$t/xcrdapi_pages.exe"
 run xapu_opus 'PASS xapu opus' $R "$t/xapu_opus.exe"
 run xdsp 'PASS xdsp' $R "$t/xdsp.exe"
+# Requires a real Wine audio endpoint in the current desktop session.
+if command -v pactl >/dev/null && pactl info >/dev/null 2>&1; then
+  run xaudio2_pcm 'PASS XAudio2 stereo PCM' $R "$t/xaudio2_pcm.exe"
+else
+  echo "SKIP xaudio2_pcm: PulseAudio-compatible server unavailable"
+fi
 run d3d12_frame_events 'PASS D3D12.X frame events' $R "$t/d3d12_present.exe" --timing-only
 if [ -n "${WAYLAND_DISPLAY:-}" ]; then
   run d3d12_present 'PASS D3D12.X PresentX' "$root/scripts/run.sh" --timeout 90 -- "$t/d3d12_present.exe"
