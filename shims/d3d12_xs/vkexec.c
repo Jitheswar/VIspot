@@ -932,6 +932,15 @@ void vkx_view_set_title_va(uint32_t id, uint64_t va) {
 
 uint32_t vkx_buffer_format_bytes(DXGI_FORMAT f) { return fmt_bytes(f); }
 
+static uint64_t res_buffer_width(ID3D12Resource *res) {
+    if (!res) return 0;
+    D3D12_RESOURCE_DESC rd = {0};
+    void **vt = *(void ***)res;
+    void *fn = abi_original(vt, 10);
+    ((D3D12_RESOURCE_DESC *(WINAPI *)(void *, D3D12_RESOURCE_DESC *))(fn ? fn : vt[10]))(res, &rd);
+    return rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? rd.Width : UINT64_MAX;
+}
+
 void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const void *c, uint64_t extra) {
     if (!g.ok) return;
     vview *v = view_get(id, 1);
@@ -953,12 +962,16 @@ void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const
         } else if (d->ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
             UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride
                           : (d->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4 : fmt_bytes(d->Format);
-            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + d->Buffer.FirstElement * stride + extra,
-                          (uint64_t)d->Buffer.NumElements * stride);
+            uint64_t off = d->Buffer.FirstElement * stride + extra;
+            uint64_t width = res_buffer_width(res);
+            uint64_t avail = off < width ? width - off : 0;
+            uint64_t req = (uint64_t)d->Buffer.NumElements * stride;
+            uint64_t size = req < avail ? req : avail;
+            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + off, size);
             v->structured_stride = d->Buffer.StructureByteStride;
-            v->cpu = probe_view_cpu(res, d->Buffer.FirstElement * stride + extra);
+            v->cpu = probe_view_cpu(res, off);
             if (!d->Buffer.StructureByteStride && !(d->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW))
-                encode_typed(v, d->Format, stride, d->Buffer.NumElements);
+                encode_typed(v, d->Format, stride, stride ? (uint32_t)(size / stride) : 0);
         } else {
             classify_gfx_image(v, d->Format);
             UINT swz = d->Shader4ComponentMapping;
@@ -995,12 +1008,16 @@ void vkx_view_created(uint32_t id, int kind, const void *a, const void *b, const
         } else if (d->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
             UINT stride = d->Buffer.StructureByteStride ? d->Buffer.StructureByteStride
                           : (d->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) ? 4 : fmt_bytes(d->Format);
-            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + d->Buffer.FirstElement * stride + extra,
-                          (uint64_t)d->Buffer.NumElements * stride);
+            uint64_t off = d->Buffer.FirstElement * stride + extra;
+            uint64_t width = res_buffer_width(res);
+            uint64_t avail = off < width ? width - off : 0;
+            uint64_t req = (uint64_t)d->Buffer.NumElements * stride;
+            uint64_t size = req < avail ? req : avail;
+            encode_buffer(v, ID3D12Resource_GetGPUVirtualAddress(res) + off, size);
             v->structured_stride = d->Buffer.StructureByteStride;
-            v->cpu = probe_view_cpu(res, d->Buffer.FirstElement * stride + extra);
+            v->cpu = probe_view_cpu(res, off);
             if (!d->Buffer.StructureByteStride && !(d->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW))
-                encode_typed(v, d->Format, stride, d->Buffer.NumElements);
+                encode_typed(v, d->Format, stride, stride ? (uint32_t)(size / stride) : 0);
         } else {
             classify_gfx_image(v, d->Format);
             switch (d->ViewDimension) {
@@ -1260,7 +1277,11 @@ static void raw_vsharp(uint32_t *w) {
      * an unmapped device address, which stalls NVIDIA for good (Xid 109;
      * compute 4e7588021fe867a8 at the first story cutscene). Exact for any
      * view that stays inside its buffer. */
-    uint64_t avail = mem_backing_bytes(raw_cpu_of(base, 1) ? raw_cpu_of(base, 1) : base);
+    uint64_t avail = mem_backing_bytes(base);
+    if (!avail) {
+        uint64_t cpu = raw_cpu_of(base, 1);
+        if (cpu) avail = mem_backing_bytes(cpu);
+    }
     uint32_t stride = (w[1] >> 16) & 0x3fff;
     uint64_t cap = stride ? avail / stride : avail;
     if (avail && cap < w[2]) w[2] = (uint32_t)cap; /* 0: range unknown (backend VA), left as is */
@@ -2886,7 +2907,10 @@ static struct {
 } rs = {.lk = SRWLOCK_INIT};
 void vkx_list_submit(void *list) {
     lstate *s = list_state(list, 0);
-    if (!s || (!s->npend && !s->nprobes)) return;
+    if (!s || (!s->npend && !s->nprobes)) {
+        addr_check_refresh();
+        return;
+    }
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     uint64_t slots = 0, changed = 0, gfx_tables = 0, gfx_changed = 0, unreadable = 0;
@@ -2921,6 +2945,7 @@ void vkx_list_submit(void *list) {
         HeapFree(GetProcessHeap(), 0, s->probes[i]);
     }
     s->nprobes = 0;
+    addr_check_refresh();
     QueryPerformanceCounter(&t1);
     uint64_t dt = (uint64_t)(t1.QuadPart - t0.QuadPart);
     AcquireSRWLockExclusive(&rs.lk);
