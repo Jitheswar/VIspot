@@ -24,10 +24,12 @@ laptop GPU, 13th-gen Intel i5, 15 GB RAM, Series S profile at 1080p):
 | Stage | State |
 |---|---|
 | Boot, intro, menus, legal screens | Working, 30 fps, correct picture |
-| Story loading | Gets through in most runs; an intermittent crash in the game's own code during loading is still being tracked down |
-| First story cutscene | Reached. Two GPU stalls at its start are fixed; the next one is about 20 s further in (a mesh shader, being fixed). Parts of the scene still render dark, because about 1,500 compute shaders are not translated yet |
-| Audio | The cutscene's reverb (Xbox XDsp) runs on the CPU; the game sets it up without crashing |
+| Story loading | Gets through in most runs. An intermittent crash in the game's own code during loading, caused by something VIspot hands it, is being tracked down |
+| First story cutscene | Reached, but the GPU stalls (NVIDIA Xid 109) shortly after it starts, around frame 6,200-6,500. Root cause found: GPU-driven compute work (culling, argument builders) was skipped, so later draws read data that was never written. With the fix in progress, one test run got about 6,000 frames further before failing. Parts of the scene still render dark while shader translation coverage is extended |
+| Audio | Game audio reaches PipeWire as 48 kHz stereo with no underruns over a 15-minute run. Decoding matches a reference decoder sample for sample, at under 0.4% of a CPU core. The cutscene's reverb (Xbox XDsp) runs on the CPU. Sync with video and in-world audio are not checked yet |
+| Memory | Game memory shared with the GPU is mapped in place; the shim's import table now grows on demand (over 6,000 imports seen with no failures). Peak RAM use is still high (about 9 GB plus swap on a 15 GB machine) and is being reduced |
 | Open world | Not seen yet |
+| Frame rate in play | Not measured yet (needs the open world) |
 
 What's being worked on, and the measured results so far, is in
 [`analysis/`](analysis/); start with
@@ -55,7 +57,8 @@ What's being worked on, and the measured results so far, is in
 - Wine 11.20 (Staging), `bwrap` (bubblewrap), the DXVK `dxgi.dll`
 - MinGW-w64 (`x86_64-w64-mingw32-gcc`), the Rust toolchain (edition 2024),
   `meson`/`ninja` for vkd3d-proton
-- Python 3 with `numpy` and `Pillow` (quality reports only)
+- Python 3 with `numpy` and `Pillow` (quality reports only; the system
+  `/usr/bin/python3` is used, or set `VISPOT_PYTHON`)
 - Optional: a Wayland session; Hyprland gets automatic window placement
 - Optional: `vkcube` (vulkan-tools). On NVIDIA + Wayland the launcher runs it
   once per boot for a moment; without it, the first launch after a reboot can
@@ -132,7 +135,12 @@ listed in [`analysis/env-switches.md`](analysis/env-switches.md).
 ```bash
 cargo test                 # translator and Rust unit tests
 tests/win/run.sh           # Windows-side tests under Wine (needs the GPU)
+tests/win/xapu-unit.sh     # audio decoder test only (no GPU, about 10 s)
+tests/bench/heap-ops.sh    # GPU speed on imported vs driver memory
 ```
+
+While a run is going, `scripts/audio-monitor.py --sid <session>` shows the
+game's PipeWire errors, audio levels and per-thread CPU.
 
 The full in-game check plays the game unattended. Scripted button presses get
 it through the menus, and it grades stability, memory, leaks, shaders, frame
@@ -178,7 +186,7 @@ slot numbers, bug causes) helped here; VIspot copies none of their code.
 | Platform | Windows | Linux |
 | How the game runs | Its own loader on Windows with a D3D12 host | Wine, with replacement Xbox system DLLs |
 | Graphics | Direct to the PC's D3D12 driver | Xbox D3D12 calls translated to Vulkan through vkd3d-proton |
-| Game memory seen by the GPU | Copied to GPU buffers; changes found by watching and hashing memory | Mapped in place where the driver allows (host-memory import), so most memory is not copied |
+| Game memory seen by the GPU | Copied to GPU buffers; changes found by watching and hashing memory | Mapped in place where the driver allows (host-memory import), so most memory is not copied. On the Linux NVIDIA driver, GPU access to imported memory measured as fast as driver-allocated memory ([`analysis/uma-driver-heap.md`](analysis/uma-driver-heap.md)) |
 | Xbox GPU shaders | Translated by its own translator | Translated by VIspot's own RDNA2 -> SPIR-V translator |
 | License | GPL-3.0 | MIT / Apache-2.0, clean-room |
 | State | Playable (forks report e.g. ~44 fps at 1080p on an AMD RX 9070 XT) | Not playable yet (see Status) |
