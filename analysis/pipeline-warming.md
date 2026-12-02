@@ -315,3 +315,59 @@ per directory). `pstore_init` moves flat entries from older builds in once, and
 `corpus_collect` walks the shards for `vispot precompile`. A one-time
 migration of 41k files through Wine is slow. `find <dir> -maxdepth 1 -type f`
 with `mv` into `${name:0:2}/` does it from Linux in seconds.
+
+**Formal cold run dc3cold (sharded store, empty compute store and driver
+cache, graphics store kept).**
+- The 32,768 boot graphics PSOs were all store hits at 0.9 ms each. They were
+  done by 12 s, compared with 95 s before sharding.
+- Presents reached 120 by about 15 s and 3,840 by about 165 s, at 18-24/s.
+- The legal screen was up by 120 s (black at 60 s). The loading card ran from
+  180 to 420 s, and the screen was black from 480 s.
+- No Xid.
+
+The black from 480 s has the same mechanism as cd1 (see above), only reached
+earlier. Presents stopped at 8,040 (about 440 s) and did not resume before
+1,200 s. By 951 s, 512 compute jobs were done and 2,194 were still queued.
+Dispatch waits totalled 1,605 s, the longest 103 s. Host memory stayed at
+1-3 GB available against a 3.1 GB reserve, so admission held background
+compiles back.
+
+The stall dump at 460 s shows the title's threads:
+- 01e8 is compiling one pipeline inline.
+- 01ec, 01f0, 01f4 and 01f8 are in `cs_wait_ready`.
+- Two background compute workers and all eight mesh workers are in
+  `compile_admit`.
+
+Under memory pressure only one urgent compile ran at a time. Further urgent
+compiles (ones the title is waiting for) are now admitted while available
+memory stays above half the reserve.
+
+A cold first boot still has to compile about 2,700 compute pipelines. The
+title needs hundreds of them before story loading. Each giant needs about
+3 GB and 60-110 s in the NVIDIA compiler, single-threaded. The precompile
+process measured 6.5 GB RSS with two giants compiling. Warm boots
+(`vispot precompile`) are the fix that lasts. Making giant modules smaller is
+what would make cold boots acceptable.
+
+**Precompile throughput.** The first precompile pass compiled 36 pipelines in
+750 s (42.6 s mean). Its 16 workers queued behind the two giant slots, so the
+cheap majority waited. Pass 1 now defers modules over 1 MiB of SPIR-V, and
+pass 2 compiles them. `precompile.sh` allows three giant compiles offline,
+and memory admission still keeps the reserve.
+
+**What the giant modules are (e15 SPIR-V, 86 of 872 cached modules over
+1 MiB).**
+- Two of the largest (5.2 and 3.3 MB) are int8 ML kernels. 94k of their 245k
+  instructions are `OpBitFieldSExtract`, plus 47k `OpIMul` and 61k `OpIAdd`.
+  Each `v_dot4_i32_i8` is lowered as 8 extracts, 4 multiplies and 4 adds.
+  `OpSDot` with `PackedVectorFormat4x8Bit` (`DotProductInput4x8BitPacked`,
+  required in Vulkan 1.3 as `shaderIntegerDotProduct`) is one instruction
+  plus an add, so these modules would shrink by about 75 %. It needs
+  vkd3d-proton to enable `shaderIntegerDotProduct` on its device. It doesn't
+  today, so this means a vkd3d-proton patch and a rebuild.
+- The usual giant has 115-160k instructions in about 1,160 blocks. Most of it
+  is the register file and EXEC predication: per module about 14k `OpStore`,
+  14k `OpLoad`, 11k `OpSelect` and 12k `OpBitcast`, plus about 750 ballots.
+  No single pattern dominates. Shrinking these means emitter work: skip
+  predication where EXEC is provably full, and promote registers out of
+  Function variables.
