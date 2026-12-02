@@ -1973,8 +1973,8 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
              * with zero CPU corruption crashes and zero sampler-heap Xids. */
             else {
                 char off[4];
-                DWORD m = GetEnvironmentVariableA("VISPOT_CS_SAMPLER_HEAP", off, sizeof off);
-                if (m == 1 && off[0] == '0')
+                DWORD n = GetEnvironmentVariableA("VISPOT_CS_SAMPLER_HEAP", off, sizeof off);
+                if (n == 1 && off[0] == '0')
                     why = "sampler-heap compute disabled (VISPOT_CS_SAMPLER_HEAP=0)";
             }
             continue;

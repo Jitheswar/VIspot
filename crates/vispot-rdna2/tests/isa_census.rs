@@ -206,6 +206,14 @@ const ASYMMETRIC_OK: &[(&str, &str)] = &[
         "image_store_mip",
         "interpreter: table-resolved 2D images only",
     ),
+    (
+        "image_atomic_add",
+        "interpreter: table-resolved 2D images only",
+    ),
+    (
+        "image_atomic_cmpswap",
+        "interpreter: table-resolved 2D images only",
+    ),
 ];
 
 #[test]

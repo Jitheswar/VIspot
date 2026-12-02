@@ -252,17 +252,24 @@ fn with_code<T>(fe: &Frontend, mem: &mut Memory, f: impl FnOnce(&mut Memory) -> 
 /// a descriptor fetch whose base user SGPR is a sampler table or the bindless
 /// sampler heap (`spirv.rs` `sampler_fetch`). Graphics stages use the tagged
 /// hybrid base instead, which is not modelled here yet.
-fn sampler_fetch_sites(fe: &Frontend) -> HashSet<usize> {
+fn sampler_fetch_sites(fe: &Frontend) -> R<HashSet<usize>> {
     if fe.graphics.is_some() {
-        return HashSet::new();
+        return Ok(HashSet::new());
     }
-    let tables = fe.resources.sampler_tables().unwrap_or_default();
-    fe.resources
+    let tables = fe
+        .resources
+        .sampler_tables()
+        .map_err(|sgpr| InterpError::Unsupported {
+            offset: 0,
+            what: format!("user SGPR s{sgpr} used as both sampler and resource table"),
+        })?;
+    Ok(fe
+        .resources
         .fetches
         .iter()
         .filter(|f| tables.contains(&f.user_sgpr))
         .map(|f| f.inst)
-        .collect()
+        .collect())
 }
 
 fn run_graphics_wave_inner(
@@ -419,7 +426,7 @@ fn run_inner(fe: &Frontend, mem: &mut Memory, imgs: &mut Images, d: &Dispatch) -
             .collect(),
         uses,
         window_fetch: fe.resources.fetches.iter().map(|f| f.inst).collect(),
-        sampler_fetch: sampler_fetch_sites(fe),
+        sampler_fetch: sampler_fetch_sites(fe)?,
         d,
         hit: vec![false; fe.insts.len()],
         gfx: None,
@@ -1689,8 +1696,19 @@ impl Ctx<'_> {
                 _ => None,
             };
             if let Some((bits, signed)) = small {
-                let x = self.mem.read32(al)? >> sh;
-                let x = if bits == 8 { x & 0xff } else { x & 0xffff };
+                let sz = (bits / 8) as u64;
+                let rel = (lo as u64).wrapping_add(offset as i64 as u64);
+                let in_win = !table_fetch
+                    || self.d.table_bytes == 0
+                    || rel
+                        .checked_add(sz)
+                        .is_some_and(|e| e <= self.d.table_bytes as u64);
+                let x = if in_win {
+                    let x = self.mem.read32(al)? >> sh;
+                    if bits == 8 { x & 0xff } else { x & 0xffff }
+                } else {
+                    0
+                };
                 w.v[vd as usize][l] = match (bits, signed) {
                     (8, true) => x as u8 as i8 as i32 as u32,
                     (16, true) => x as u16 as i16 as i32 as u32,
@@ -1699,7 +1717,19 @@ impl Ctx<'_> {
                 continue;
             }
             for d in 0..(crate::isa::mem_dwords(n) as usize).min(count as usize) {
-                w.v[vd as usize + d][l] = self.mem.read32(a.wrapping_add(4 * d as u64))?;
+                let rel = (lo as u64)
+                    .wrapping_add(offset as i64 as u64)
+                    .wrapping_add(4 * d as u64);
+                let in_win = !table_fetch
+                    || self.d.table_bytes == 0
+                    || rel
+                        .checked_add(4)
+                        .is_some_and(|e| e <= self.d.table_bytes as u64);
+                w.v[vd as usize + d][l] = if in_win {
+                    self.mem.read32(a.wrapping_add(4 * d as u64))?
+                } else {
+                    0
+                };
             }
         }
         Ok(())
@@ -3438,19 +3468,24 @@ fn wrap_texel(i: i64, size: u32, mode: u8) -> u32 {
     w as u32
 }
 
-/// Bilinear or point, normalised-coordinate sample at LOD 0, honouring
-/// `SamplerDesc::address` per axis (modes 0..=3).
+/// Bilinear or point sample at LOD 0, honouring `SamplerDesc::address` per
+/// active 2D axis (modes 0..=3) and `SamplerDesc::force_unnormalized`.
 fn sample_bilinear(img: &Image, u: f32, v: f32, s: &SamplerDesc) -> [f32; 4] {
     let (w, h) = (img.width as f32, img.height as f32);
+    let (su, sv) = if s.force_unnormalized {
+        (u, v)
+    } else {
+        (u * w, v * h)
+    };
     let fetch = |x: i64, y: i64| {
         let x = wrap_texel(x, img.width, s.address[0]);
         let y = wrap_texel(y, img.height, s.address[1]);
         img.float[(y * img.width + x) as usize]
     };
     if !s.mag_linear {
-        return fetch((u * w).floor() as i64, (v * h).floor() as i64);
+        return fetch(su.floor() as i64, sv.floor() as i64);
     }
-    let (x, y) = (u * w - 0.5, v * h - 0.5);
+    let (x, y) = (su - 0.5, sv - 0.5);
     let (x0, y0) = (x.floor(), y.floor());
     let (fx, fy) = (x - x0, y - y0);
     let (x0, y0) = (x0 as i64, y0 as i64);
