@@ -128,8 +128,10 @@ int main(int argc, char **argv) {
     VkPhysicalDeviceProperties pp;
     vkGetPhysicalDeviceProperties(phys, &pp);
     vkGetPhysicalDeviceMemoryProperties(phys, &mp);
-    printf("GPU %s, timestamp period %.2f ns, %llu MiB buffers, %u draws x %u groups\n", pp.deviceName,
-           pp.limits.timestampPeriod, (unsigned long long)(size >> 20), draws, groups);
+    printf("GPU %s, timestamp period %.2f ns, %llu MiB buffers", pp.deviceName,
+           pp.limits.timestampPeriod, (unsigned long long)(size >> 20));
+    if (!heap_ops) printf(", %u draws x %u groups", draws, groups);
+    putchar('\n');
 
     float prio = 1;
     uint32_t qf = 0, nq = 16;
