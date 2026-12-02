@@ -166,6 +166,7 @@ void pcache_key(uint64_t key[2], const D3D12_SHADER_BYTECODE *stages, unsigned n
  * (VISPOT_PIPELINE_CACHE=1) and when the backend lacks the marker patch. */
 static char sdir[MAX_PATH + 16];
 static LONG stale_ms = 250;
+static LONG cs_stale_ms = 250;
 static volatile LONG s_hits, s_misses, s_stored, s_stale, s_rejected, s_failed;
 static volatile LONG64 s_hit_ms, s_miss_ms, s_bytes;
 static INIT_ONCE pstore_once = INIT_ONCE_STATIC_INIT;
@@ -230,7 +231,8 @@ static void *read_file(const char *path, size_t *len) {
 }
 static int write_atomic(const char *path, const void *data, size_t len) {
     char tmp[MAX_PATH + 112];
-    snprintf(tmp, sizeof tmp, "%s.%lx.tmp", path, (unsigned long)GetCurrentThreadId());
+    snprintf(tmp, sizeof tmp, "%s.%lx.%lx.tmp", path, (unsigned long)GetCurrentProcessId(),
+             (unsigned long)GetCurrentThreadId());
     HANDLE f = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     DWORD w = 0;
     BOOL ok = f != INVALID_HANDLE_VALUE && WriteFile(f, data, (DWORD)len, &w, NULL) && w == (DWORD)len;
@@ -361,7 +363,7 @@ static BOOL CALLBACK pstore_cs_init(INIT_ONCE *o, void *p, void **c) {
         return TRUE;
     }
     char e[16];
-    if ((n = GetEnvironmentVariableA("VISPOT_PSTORE_STALE_MS", e, sizeof e)) && n < sizeof e) stale_ms = atol(e);
+    if ((n = GetEnvironmentVariableA("VISPOT_PSTORE_STALE_MS", e, sizeof e)) && n < sizeof e) cs_stale_ms = atol(e);
     char d[MAX_PATH + 32];
     snprintf(d, sizeof d, "Z:%s/compute-store", v);
     CreateDirectoryA(d, NULL);
@@ -416,7 +418,16 @@ int pstore_cs_exists(const uint64_t key[2]) {
     if (!pstore_cs_enabled()) return 0;
     char path[MAX_PATH + 96];
     cs_spath(key, path, sizeof path);
-    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    /* Vulkan's version-one header contains four 32-bit fields and a 16-byte UUID. */
+    uint8_t header[32];
+    DWORD got = 0;
+    LARGE_INTEGER size;
+    const BOOL ok = GetFileSizeEx(f, &size) && size.QuadPart > (LONGLONG)sizeof header &&
+                    ReadFile(f, header, sizeof header, &got, NULL);
+    CloseHandle(f);
+    return ok && vkx_pipeline_cache_header_valid(header, got);
 }
 
 int pstore_cs_begin(const uint64_t key[2], uint64_t *cache, int *hit) {
@@ -428,7 +439,7 @@ int pstore_cs_begin(const uint64_t key[2], uint64_t *cache, int *hit) {
     size_t len = 0;
     void *data = read_file(path, &len);
     uint64_t c = 0;
-    if (data && vkx_pipeline_cache_create(data, len, &c)) {
+    if (data && len > 32 && vkx_pipeline_cache_create(data, len, &c)) {
         *hit = 1;
     } else if (data) {
         InterlockedIncrement(&cs_rejected);
@@ -443,7 +454,12 @@ void pstore_cs_end(const uint64_t key[2], uint64_t cache, int hit, int ok, ULONG
     if (!cache) return;
     if (!ok) {
         InterlockedIncrement(&cs_failed);
-    } else if (hit && (LONG64)ms < stale_ms) {
+        if (hit) {
+            char path[MAX_PATH + 96];
+            cs_spath(key, path, sizeof path);
+            DeleteFileA(path);
+        }
+    } else if (hit && (LONG64)ms < cs_stale_ms) {
         InterlockedIncrement(&cs_hits);
         InterlockedAdd64(&cs_hit_ms, (LONG64)ms);
     } else {
@@ -454,7 +470,7 @@ void pstore_cs_end(const uint64_t key[2], uint64_t cache, int hit, int ok, ULONG
         void *data = vkx_pipeline_cache_data(cache, &len);
         char path[MAX_PATH + 96];
         cs_spath(key, path, sizeof path);
-        if (data && write_atomic(path, data, len)) {
+        if (data && len > 32 && write_atomic(path, data, len)) {
             LONG k = InterlockedIncrement(&cs_stored);
             InterlockedAdd64(&cs_bytes, (LONG64)len);
             if (vs_should_log(k) || ms >= 10000)

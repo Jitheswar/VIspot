@@ -53,7 +53,6 @@ enum { VR2_BIND_SRV_TABLE, VR2_BIND_UAV_TABLE, VR2_BIND_ROOT_CBV, VR2_BIND_STATI
        VR2_BIND_CBV_TABLE, VR2_BIND_ROOT_VSHARP, VR2_BIND_SAMPLER_TABLE, VR2_BIND_SAMPLER_HEAP,
        VR2_BIND_RESOURCE_HEAP /* ABI 6 */ };
 typedef struct vr2_module vr2_module;
-typedef struct vr2_game_corpus vr2_game_corpus;
 typedef struct {
     uint32_t local_size[3], subgroup_size, wave_size, lanes_per_invocation, lds_bytes, user_sgprs, nbindings,
         nsamplers, from_cache, fourcc[8];
@@ -75,10 +74,6 @@ static struct {
     int (*binding)(const vr2_module *, uint32_t, vr2_binding *);
     uint32_t (*table_bytes)(const vr2_module *, uint32_t);
     void (*free)(vr2_module *);
-    vr2_game_corpus *(*game_compute_open)(const char *);
-    size_t (*game_compute_count)(const vr2_game_corpus *);
-    int (*game_compute_translate)(const vr2_game_corpus *, size_t, int, const char *, uint64_t *, vr2_module **);
-    void (*game_compute_close)(vr2_game_corpus *);
 } vr2;
 
 /* ---- vkd3d-proton interop (interface IDs + vtable order only) ----------- */
@@ -264,9 +259,20 @@ static lstate *list_state(void *list, int create) {
  * uint64_t. The legacy monolithic vkexec.pcache (which grew past 1.4 GiB and
  * still missed giant modules on NVIDIA) is retired in favor of the per-pipeline
  * compute store (<VKD3D_SHADER_CACHE_PATH>/compute-store/<key>.vkpc). */
+int vkx_pipeline_cache_header_valid(const void *data, size_t len) {
+    VkPipelineCacheHeaderVersionOne header;
+    if (len < sizeof header) return 0;
+    memcpy(&header, data, sizeof header);
+    return header.headerSize == sizeof header &&
+           header.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+           header.vendorID == g.drv_id.vendor_id && header.deviceID == g.drv_id.device_id &&
+           !memcmp(header.pipelineCacheUUID, g.drv_id.cache_uuid, sizeof header.pipelineCacheUUID);
+}
+
 int vkx_pipeline_cache_create(const void *data, size_t len, uint64_t *cache) {
     *cache = 0;
     if (!g.vk || !g.vkCreatePipelineCache || !g.vkDestroyPipelineCache || !g.vkGetPipelineCacheData) return 0;
+    if (data && !vkx_pipeline_cache_header_valid(data, len)) return 0;
     VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
                                     .initialDataSize = data ? len : 0, .pInitialData = data};
     VkPipelineCache c = VK_NULL_HANDLE;
@@ -315,10 +321,6 @@ static int load_vr2(void) {
     LOAD(native_compute_desc, "vr2_native_compute_desc") LOAD(table_bytes, "vr2_table_bytes")
 #undef LOAD
     *(void **)&vr2.emitter_revision = (void *)GetProcAddress(m, "vr2_emitter_revision");
-    *(void **)&vr2.game_compute_open = (void *)GetProcAddress(m, "vr2_game_compute_open");
-    *(void **)&vr2.game_compute_count = (void *)GetProcAddress(m, "vr2_game_compute_count");
-    *(void **)&vr2.game_compute_translate = (void *)GetProcAddress(m, "vr2_game_compute_translate");
-    *(void **)&vr2.game_compute_close = (void *)GetProcAddress(m, "vr2_game_compute_close");
     if (vr2.abi_version() != VR2_ABI) {
         vs_log("d3d12_xs: RDNA2 executor: vispot_rdna2.dll translator ABI %u, expected %u", vr2.abi_version(), VR2_ABI);
         return 0;
@@ -1844,13 +1846,12 @@ static VkSampler static_sampler(const uint32_t w[4]) {
 
 /* Set 1 (abi.rs SAMPLER_SET) with the module's static samplers as immutable
  * samplers, and the pipeline layout {g.dsl, that set} (+ the sampler heap
- * set 2 when the module reads one). If out_dsl/out_pool are non-NULL (offline
+ * set 2 when the module reads one). If precompile_dsl is non-NULL (offline
  * precompile), returns them for cleanup. */
 static const char *make_sampler_set(vr2_module *m, uint32_t count, vpso *p, uint32_t **out_words,
-                                    VkDescriptorSetLayout *out_dsl, VkDescriptorPool *out_pool) {
+                                    VkDescriptorSetLayout *precompile_dsl) {
     if (out_words) *out_words = NULL;
-    if (out_dsl) *out_dsl = VK_NULL_HANDLE;
-    if (out_pool) *out_pool = VK_NULL_HANDLE;
+    if (precompile_dsl) *precompile_dsl = VK_NULL_HANDLE;
     if (count > g.max_static_samplers) return "static samplers exceed device limit";
     VkSampler *smp = HeapAlloc(GetProcessHeap(), 0, (size_t)count * sizeof *smp);
     uint32_t *words = HeapAlloc(GetProcessHeap(), 0, (size_t)count * 4 * sizeof *words);
@@ -1879,7 +1880,7 @@ static const char *make_sampler_set(vr2_module *m, uint32_t count, vpso *p, uint
                                               .setLayoutCount = p->sampler_heap ? 3 : 2,
                                               .pSetLayouts = sets, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
             if (g.vkCreatePipelineLayout(g.vk, &pli, NULL, &p->layout) != VK_SUCCESS) err = "sampler pipeline layout";
-            else if (!out_pool) { /* runtime needs a descriptor set; precompile only needs layout */
+            else if (!precompile_dsl) { /* runtime needs a descriptor set; precompile only needs layout */
                 VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_SAMPLER, count};
                 VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1,
                                                  .poolSizeCount = 1, .pPoolSizes = &ps};
@@ -1905,8 +1906,7 @@ static const char *make_sampler_set(vr2_module *m, uint32_t count, vpso *p, uint
     }
     if (out_words) *out_words = words;
     else HeapFree(GetProcessHeap(), 0, words);
-    if (out_dsl) *out_dsl = dsl;
-    if (out_pool) *out_pool = pool;
+    if (precompile_dsl) *precompile_dsl = dsl;
     return NULL;
 }
 
@@ -2026,12 +2026,11 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
     }
     uint32_t *smp_words = NULL;
     VkDescriptorSetLayout tmp_dsl = VK_NULL_HANDLE;
-    VkDescriptorPool tmp_pool = VK_NULL_HANDLE;
     if (!why) {
         p->layout = p->sampler_heap ? g.layout_sh : g.layout;
         if (info.nsamplers) {
             why = make_sampler_set(m, info.nsamplers, p, &smp_words,
-                                   precompile_only ? &tmp_dsl : NULL, precompile_only ? &tmp_pool : NULL);
+                                   precompile_only ? &tmp_dsl : NULL);
         }
     }
     if (why) {
@@ -2095,12 +2094,10 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
         vs_log("d3d12_xs: RDNA2 compute pipeline %016llx: compiling %zu SPIR-V words (%s %zu B, cold)",
                (unsigned long long)code_id, nw, origin, len);
     }
-    /* Admission and giant-compile limits apply only to cold heavy/giant
-     * compiles: a per-pipeline store hit loads a driver binary with minimal
-     * memory and runs freely on every worker. */
+    /* The driver can recompile even when a cache blob is present. */
     const size_t spv_bytes = nw * 4;
-    const BOOL heavy = !warm && spv_bytes >= (256u << 10);
-    const BOOL giant = !warm && spv_bytes > (1u << 20);
+    const BOOL heavy = spv_bytes >= (256u << 10);
+    const BOOL giant = spv_bytes > (1u << 20);
     if (giant_out) *giant_out = giant;
     if (hold_title) title_hold_begin();
     if (heavy) compile_admit();
@@ -2149,7 +2146,7 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
     }
     if (!precompile_only) {
         LONG nt = InterlockedIncrement(&n_translated);
-        if (nt <= 16 || vs_should_log(nt) || ms >= 1000)
+        if (nt <= 16 || vs_should_log(nt) || nw >= 200000 || ms >= 1000)
             vs_log("d3d12_xs: RDNA2 compute PSO #%u id %016llx translated (%s %zu B, %s, %s, %llu ms, local %ux%ux%u, "
                    "wave%u, %u bindings, %u static samplers, %zu SPIR-V words) [placeholders %ld]",
                    p->serial, (unsigned long long)code_id, origin, len, info.from_cache ? "spv hit" : "translated",
@@ -2296,8 +2293,6 @@ static void cs_job_run(cs_job *j, int on_waiter) {
     } else {
         rc = vr2.translate(j->buf, j->code_len, g.ftz32, g.cache_dir[0] ? g.cache_dir : NULL, &m);
     }
-    HeapFree(GetProcessHeap(), 0, j->buf);
-    j->buf = NULL;
     const ULONGLONG t_translated = GetTickCount64();
 
     vpso res = {0};
@@ -2335,6 +2330,8 @@ static void cs_job_run(cs_job *j, int on_waiter) {
         f = n;
     }
     pso_release(j->owner_obj);
+    if (ok) cs_job_record(j);
+    HeapFree(GetProcessHeap(), 0, j->buf);
     cs_jobs_note((LONG64)(t_start - j->queued_at), (LONG64)(t_translated - t_start), create_ms, giant, ok);
     HeapFree(GetProcessHeap(), 0, j);
 }
@@ -2359,6 +2356,7 @@ static DWORD WINAPI cs_worker(void *arg) {
 }
 
 static INIT_ONCE cs_pool_once = INIT_ONCE_STATIC_INIT;
+static int cs_workers;
 static BOOL CALLBACK cs_pool_init(INIT_ONCE *o, void *p, void **c) {
     (void)o; (void)p; (void)c;
     InitializeCriticalSection(&cs_q_lock);
@@ -2370,20 +2368,21 @@ static BOOL CALLBACK cs_pool_init(INIT_ONCE *o, void *p, void **c) {
     if (threads < 1) threads = 1;
     for (int i = 0; i < threads; i++) {
         HANDLE t = CreateThread(NULL, 0, cs_worker, NULL, 0, NULL);
-        if (t) CloseHandle(t);
+        if (t) {
+            cs_workers++;
+            CloseHandle(t);
+        }
     }
-    vs_log("d3d12_xs: %d RDNA2 compute PSO compile workers", threads);
+    vs_log("d3d12_xs: %d RDNA2 compute PSO compile workers", cs_workers);
     return TRUE;
 }
 
 static int cs_async_enabled(void) {
-    static int on = -1;
-    if (on < 0) {
-        char e[8];
-        DWORD n = GetEnvironmentVariableA("VISPOT_CS_ASYNC", e, sizeof e);
-        on = !(n == 1 && e[0] == '0');
-    }
-    return on;
+    char e[8];
+    DWORD n = GetEnvironmentVariableA("VISPOT_CS_ASYNC", e, sizeof e);
+    if (n == 1 && e[0] == '0') return 0;
+    InitOnceExecuteOnce(&cs_pool_once, cs_pool_init, NULL, NULL);
+    return cs_workers != 0;
 }
 
 static void cs_prioritize(vpso *p) {
@@ -2522,7 +2521,6 @@ static void *submit_compute_pso(int is_parts, uint8_t *buf, size_t hw_len, size_
         return o;
     }
 
-    InitOnceExecuteOnce(&cs_pool_once, cs_pool_init, NULL, NULL);
     vpso *p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *p);
     void *o = p ? wrap_vpso(p) : NULL;
     if (!p || !o) {
@@ -2537,31 +2535,6 @@ static void *submit_compute_pso(int is_parts, uint8_t *buf, size_t hw_len, size_
 
     uint64_t dkey[2];
     cs_job_key(dkey, is_parts, buf, total, hw_len, id_len, code_len, bind_len);
-
-    /* Try to join an identical active (queued or compiling) job. */
-    cs_follower *fl = HeapAlloc(GetProcessHeap(), 0, sizeof *fl);
-    int joined = 0;
-    if (fl) {
-        EnterCriticalSection(&cs_q_lock);
-        for (cs_job *a = cs_active[dkey[0] % CS_ACTIVE_BUCKETS]; a; a = a->hnext) {
-            if (a->dkey[0] == dkey[0] && a->dkey[1] == dkey[1]) {
-                pso_addref(o);
-                p->job = a;
-                *fl = (cs_follower){a->followers, p, o};
-                a->followers = fl;
-                joined = 1;
-                break;
-            }
-        }
-        LeaveCriticalSection(&cs_q_lock);
-    }
-    if (joined) {
-        HeapFree(GetProcessHeap(), 0, buf);
-        VS_LOG_ONCE_PER_POW2(cs_joined_cnt, "d3d12_xs: compute PSO request #%ld joined an identical pending job",
-                             cs_joined_cnt);
-        return o;
-    }
-    if (fl) HeapFree(GetProcessHeap(), 0, fl);
 
     cs_job *j = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *j);
     if (!j) {
@@ -2585,17 +2558,31 @@ static void *submit_compute_pso(int is_parts, uint8_t *buf, size_t hw_len, size_
     j->queued = 1;
     p->job = j;
     pso_addref(o); /* the job's reference */
-    cs_job_record(j);
+    cs_follower *follower = HeapAlloc(GetProcessHeap(), 0, sizeof *follower);
 
     EnterCriticalSection(&cs_q_lock);
+    if (follower) {
+        for (cs_job *active = cs_active[dkey[0] % CS_ACTIVE_BUCKETS]; active; active = active->hnext) {
+            if (active->dkey[0] != dkey[0] || active->dkey[1] != dkey[1]) continue;
+            p->job = active;
+            *follower = (cs_follower){active->followers, p, o};
+            active->followers = follower;
+            LeaveCriticalSection(&cs_q_lock);
+            HeapFree(GetProcessHeap(), 0, buf);
+            HeapFree(GetProcessHeap(), 0, j);
+            InterlockedIncrement(&cs_joined_cnt);
+            return o;
+        }
+    }
     j->hnext = cs_active[dkey[0] % CS_ACTIVE_BUCKETS];
     cs_active[dkey[0] % CS_ACTIVE_BUCKETS] = j;
     if (cs_q_tail) cs_q_tail->next = j;
     else cs_q_head = j;
     cs_q_tail = j;
-    LeaveCriticalSection(&cs_q_lock);
     LONG qn = InterlockedIncrement(&cs_q_len);
+    LeaveCriticalSection(&cs_q_lock);
     WakeConditionVariable(&cs_q_cv);
+    if (follower) HeapFree(GetProcessHeap(), 0, follower);
 
     static volatile LONG queued;
     LONG k = InterlockedIncrement(&queued);
@@ -2684,8 +2671,6 @@ void *vkx_create_compute_pso_native(const void *desc) {
 typedef struct {
     char (*paths)[MAX_PATH + 64];
     LONG n_cjob;
-    vr2_game_corpus *game;
-    LONG n_game;
     volatile LONG next, done, present, compiled, failed, untranslated;
     volatile LONG64 compile_ms;
     ULONGLONG t0;
@@ -2694,10 +2679,10 @@ typedef struct {
 static void cs_precompile_progress(cs_precompile_ctx *c, const char *what) {
     char st[256];
     pstore_cs_stats(st, sizeof st);
-    const LONG total = c->n_cjob + c->n_game;
-    vs_log("vispot precompile (compute): %s %ld/%ld (%ld cjob + %ld game) in %.0f s: %ld already stored, "
+    const LONG total = c->n_cjob;
+    vs_log("vispot precompile (compute): %s %ld/%ld in %.0f s: %ld already stored, "
            "%ld compiled (%.0f ms mean), %ld failed, %ld untranslated | %s",
-           what, (long)c->done, (long)total, (long)c->n_cjob, (long)c->n_game,
+           what, (long)c->done, (long)total,
            (GetTickCount64() - c->t0) / 1000.0, (long)c->present, (long)c->compiled,
            c->compiled ? (double)c->compile_ms / c->compiled : 0.0, (long)c->failed, (long)c->untranslated, st);
 }
@@ -2744,31 +2729,12 @@ static void cs_precompile_one_cjob(cs_precompile_ctx *c, const char *path) {
     }
 }
 
-static void cs_precompile_one_game(cs_precompile_ctx *c, LONG idx) {
-    vr2_module *m = NULL;
-    uint64_t cid = 0;
-    int rc = vr2.game_compute_translate(c->game, (size_t)idx, g.ftz32, g.cache_dir[0] ? g.cache_dir : NULL, &cid, &m);
-    if (rc != VR2_OK) { InterlockedIncrement(&c->untranslated); return; }
-    vpso tmp = {0};
-    char err[160] = "";
-    LONG64 cms = 0;
-    int skipped = 0;
-    int cok = compile_module(m, 0, "game-corpus", cid, 0, 1, &tmp, err, &cms, NULL, &skipped);
-    if (skipped) InterlockedIncrement(&c->present);
-    else if (cok) { InterlockedIncrement(&c->compiled); InterlockedAdd64(&c->compile_ms, cms); }
-    else {
-        InterlockedIncrement(&c->failed);
-        vs_log("vispot precompile (compute): game[%ld] %016llx failed: %s", (long)idx, (unsigned long long)cid, err);
-    }
-}
-
 static DWORD WINAPI cs_precompile_worker(void *arg) {
     cs_precompile_ctx *c = arg;
     title_hold_worker();
-    const LONG total = c->n_cjob + c->n_game;
+    const LONG total = c->n_cjob;
     for (LONG i; (i = InterlockedIncrement(&c->next) - 1) < total;) {
-        if (i < c->n_cjob) cs_precompile_one_cjob(c, c->paths[i]);
-        else cs_precompile_one_game(c, i - c->n_cjob);
+        cs_precompile_one_cjob(c, c->paths[i]);
         if (InterlockedIncrement(&c->done) % 128 == 0) cs_precompile_progress(c, "progress");
     }
     return 0;
@@ -2801,31 +2767,23 @@ int vkx_precompile(int threads) {
             FindClose(h);
         }
     }
-    char skip_game[4];
-    DWORD sgn = GetEnvironmentVariableA("VISPOT_PRECOMPILE_GAME_COMPUTE", skip_game, sizeof skip_game);
-    if (!(sgn == 1 && skip_game[0] == '0') && vr2.game_compute_open && vr2.game_compute_count &&
-        vr2.game_compute_translate && vr2.game_compute_close) {
-        c.game = vr2.game_compute_open("G:\\");
-        if (c.game) c.n_game = (LONG)vr2.game_compute_count(c.game);
-    }
     if (threads < 1) {
         SYSTEM_INFO si;
         GetSystemInfo(&si);
         threads = (int)si.dwNumberOfProcessors;
     }
     if (threads > 64) threads = 64;
-    vs_log("vispot precompile (compute): %ld cjob records + %ld game shaders, %d workers", (long)c.n_cjob,
-           (long)c.n_game, threads);
+    vs_log("vispot precompile (compute): %ld cjob records, %d workers", (long)c.n_cjob, threads);
     HANDLE t[64];
     int nt = 0;
     for (int i = 0; i < threads; i++)
         if ((t[nt] = CreateThread(NULL, 0, cs_precompile_worker, &c, 0, NULL))) nt++;
+    if (!nt) cs_precompile_worker(&c);
     for (int i = 0; i < nt; i++) {
         WaitForSingleObject(t[i], INFINITE);
         CloseHandle(t[i]);
     }
     cs_precompile_progress(&c, "done");
-    if (c.game) vr2.game_compute_close(c.game);
     if (c.paths) HeapFree(GetProcessHeap(), 0, c.paths);
     return (int)c.failed;
 }

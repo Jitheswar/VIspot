@@ -127,3 +127,51 @@ Disk: the store holds 8,006 files, 2.1 GB (`.cache/pipelines/store`).
 - (d) Cutting compile cost (graphics pipeline library, pipeline binaries,
   splitting giant modules) is not done. With a warm store, no compile cost
   stays on the critical path.
+
+## Deferred RDNA2 compute PSOs
+
+Coverage-3 exposed a boot-time compilation bottleneck. In int3b, the title
+presented black at 30 FPS through the 1,200 s run. It never issued a dispatch.
+The NVIDIA driver repeatedly compiled large compute modules even with the
+existing monolithic `vkexec.pcache`. The master comparison reported a legal
+screen around 120 s.
+
+The two title compute creation paths (ACCC and native slot 67) copy the
+shader input and queue the translation and Vulkan creation. Requests for
+the same active job share its result. Binding promotes a pending job.
+A dispatch waits for publication of the pipeline, layout, samplers, and
+binding metadata, or compiles its own job if it is still queued. Heavy
+Vulkan compiles use shared host-memory admission and giant compiles use
+the shared semaphore, including candidates loaded from disk because a
+driver can still recompile. Existing D3D12 root state remains on the
+command list and is read at dispatch.
+
+The `ExecuteIndirect` hook also waits for a bound RDNA2 PSO, but vkexec
+still lacks execution of RDNA2 compute indirect signatures. This is an
+open functional gap. Mesh indirect signatures use the backend path.
+
+Compute uses an individual Vulkan cache per pipeline under
+`.cache/pipelines/compute-store/`. Its key includes the translated SPIR-V,
+translator ABI and emitter revision, GPU and driver identity, subgroup
+configuration, and immutable sampler state. It reuses the mesh store's
+atomic writer and Vulkan cache helpers. Compute calls Vulkan directly.
+The mesh path passes its cache to the backend in the existing `VSPC`
+CachedPSO marker. The compute path no longer loads or rewrites
+`vkexec.pcache`. Invalid headers and header-only blobs do not count as
+usable entries. Slow loads refresh the entry and a failed cached creation
+is retried without the rejected blob.
+
+Successful compute jobs record their inputs in the ignored `*.cjob` corpus.
+`VISPOT_PRECOMPILE_ONLY=compute scripts/precompile.sh` replays these records
+on the runtime's Vulkan device. The default replays compute and mesh.
+`VISPOT_CORPUS=0` disables recording. `VISPOT_CS_ASYNC=0` selects
+synchronous creation for comparison, `VISPOT_CS_ASYNC_THREADS` controls
+the worker count, and `VISPOT_CS_PSTORE=0` disables the compute store.
+
+Emitter revision 15 reduces repeated scalar and vector register traffic
+within a native basic block, materializes EXEC-masked vector writes before
+observations, and reuses guarded buffer access helpers. It retains the
+existing range checks and discards only unused pure SPIR-V operations.
+The synthetic 17-add test requires at most four selects and four bitcasts
+across an EXEC update. Before forwarding and delayed materialization, the
+same sequence required at least 17 selects and 34 bitcasts.

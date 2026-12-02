@@ -2702,23 +2702,7 @@ __declspec(dllexport) int WINAPI VispotPrecompileMesh(int threads) {
     return rc;
 }
 
-/* `vispot precompile`: warms RDNA2 compute pipelines (.cjob corpus + game
- * shaders.rpf / FidelityFX) and mesh PSOs (.mjob corpus) on one device. */
-__declspec(dllexport) int WINAPI VispotPrecompileCompute(int threads) {
-    if (!load_backend()) return -1;
-    void *real = NULL;
-    HRESULT hr = p_create_device(NULL, 0xc100 /* D3D_FEATURE_LEVEL_12_1 */, &IID_ID3D12Device, &real);
-    if (FAILED(hr) || !real) {
-        vs_log("vispot precompile (compute): backend D3D12CreateDevice failed %#lx", (unsigned long)hr);
-        return -1;
-    }
-    patch_backend_abi(real);
-    desc_init(real);
-    int rc = vkx_precompile(threads);
-    ID3D12Device_Release((ID3D12Device *)real);
-    return rc;
-}
-
+/* Offline warmer for the recorded compute and mesh corpora. */
 __declspec(dllexport) int WINAPI VispotPrecompileAll(int threads) {
     if (!load_backend()) return -1;
     void *real = NULL;

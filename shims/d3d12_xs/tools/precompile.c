@@ -1,6 +1,6 @@
 /* vispot_precompile.exe (MIT OR Apache-2.0): offline pipeline warming.
- * Loads d3d12_xs.dll and compiles the recorded RDNA2 compute corpus (.cjob +
- * game shaders.rpf / FidelityFX) and mesh PSO corpus (.mjob) into the
+ * Loads d3d12_xs.dll and compiles the recorded RDNA2 compute corpus (.cjob) and
+ * mesh PSO corpus (.mjob) into the
  * per-pipeline stores, so the title's next boot finds pipelines already
  * compiled. Set VISPOT_PRECOMPILE_ONLY=compute|mesh to restrict to one class.
  * Run through scripts/precompile.sh (scripts/run.sh sets up the prefix,
