@@ -3153,6 +3153,41 @@ static int indirect_peek_log(uint32_t s) {
     return 1;
 }
 
+/* Indirect records whose counts no well-formed GPU-driven frame produces
+ * (D3D12: dispatch dimensions <= 65535; draws far beyond any mesh). The
+ * readback is only a diagnostic: the command still runs as recorded. */
+static int indirect_peek_absurd(const indirect_peek_meta *m, const volatile uint32_t *dw) {
+    switch (m->type) {
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
+        return dw[0] > 65535 || dw[1] > 65535 || dw[2] > 65535;
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
+        return (uint64_t)dw[0] * dw[1] > (1ull << 28);
+    default: return 0;
+    }
+}
+/* Scans the completed readbacks of the last 64 Ki crumbs once each and logs
+ * absurd records (first 64, then every power of two). */
+static void indirect_peek_scan(uint32_t head) {
+    static uint32_t *checked;
+    static volatile LONG absurd;
+    if (!cr.ind_map) return;
+    if (!checked && !(checked = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CRUMB_N * sizeof *checked))) return;
+    for (uint32_t s = head > 65536 ? head - 65536 : 1; s < head; s++) {
+        uint32_t k = s & (CRUMB_N - 1);
+        if (checked[k] == s || cr.map[4 * k + 3] != s) continue;
+        checked[k] = s;
+        const indirect_peek_meta *m = &cr.ind_meta[k];
+        if (!indirect_peek_absurd(m, cr.ind_map + (size_t)k * IND_PEEK_WORDS)) continue;
+        LONG n = InterlockedIncrement(&absurd);
+        if (n <= 64 || vs_should_log(n)) {
+            vs_log("indirect peek: ABSURD record #%ld (crumb %u):", (long)n, s);
+            indirect_peek_log(s);
+        }
+    }
+}
+
 /* Logs the loop diagnostic record of compute crumb `s`, if it was filled. */
 static void diag_log(uint32_t s, const char *why) {
     if (!cr.diag) return;
@@ -3202,6 +3237,7 @@ static DWORD WINAPI crumb_watch(void *arg) {
         addr_check_poll();
         uint32_t head = (uint32_t)cr.next;
         uint32_t lo = head > CRUMB_N - 1024 ? head - (CRUMB_N - 1024) : 1;
+        indirect_peek_scan(head);
         if (cr.ind_map && samples < 16) {
             for (uint32_t s = sample_next > lo ? sample_next : lo; s < head && samples < 16; s++) {
                 if (indirect_peek_log(s)) {

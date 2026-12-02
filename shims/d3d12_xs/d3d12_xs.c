@@ -735,6 +735,18 @@ static void WINAPI list_copy_resource(void *obj, ID3D12Resource *dst, ID3D12Reso
     else
         ID3D12GraphicsCommandList_CopyResource(l, dst, src);
 }
+/* Slot 86 = CopyResourceX(dst, src, D3D12XBOX_COPY_FLAGS) (GDKX function
+ * table order: CopyTextureRegionX 85, CopyResourceX 86). The title calls it
+ * in story loading (game+0x4f4b52); it fell through to the unimplemented
+ * trace, so those copies never happened. The flags select copy-engine
+ * behaviour (HTILE/DCC handling) with no Vulkan counterpart. */
+static void WINAPI list_copy_resource_x(void *obj, ID3D12Resource *dst, ID3D12Resource *src, UINT flags) {
+    static volatile LONG n;
+    LONG k = InterlockedIncrement(&n);
+    if (k <= 16 || vs_should_log(k))
+        vs_log("d3d12_xs: CopyResourceX #%ld dst %p <- src %p flags %#x", (long)k, (void *)dst, (void *)src, flags);
+    list_copy_resource(obj, dst, src);
+}
 
 static void WINAPI list_barrier(void *obj, UINT count, const D3D12_RESOURCE_BARRIER *barriers) {
     tex_record_barriers(&vs_meta(obj)->texture_ops, count, barriers);
@@ -810,6 +822,7 @@ static void *wrap_list(void *real, int type) {
         m->slots[72] = (void *)list_write64_bop;
         m->slots[73] = (void *)list_wait32;
         m->slots[85] = (void *)list_copy_texture_region_x;
+        m->slots[86] = (void *)list_copy_resource_x;
         m->slots[74] = (void *)list_wait64;
         m->slots[126] = vs_fwd_table[77]; /* RSSetShadingRate */
         m->slots[129] = (void *)list_dispatch_mesh;
