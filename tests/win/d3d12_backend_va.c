@@ -14,7 +14,9 @@
  *     title VA keeps its meaning; imported on the miss, as since 8b7de9d);
  *  3. a DEFAULT-heap committed buffer (GPU-only scratch) bound as a root CBV
  *     reads its own data, and its title VA is not title memory.
- * The output is a root UAV on another committed DEFAULT buffer. */
+ * It also dispatches from a GPU-written record and count in an unaligned
+ * title placement. Both nonzero resource-relative offsets must include the
+ * alignment shift exactly once. Output is a root UAV on a DEFAULT buffer. */
 #define COBJMACROS
 #include <windows.h>
 #include <d3d12.h>
@@ -31,6 +33,10 @@
 typedef HRESULT (WINAPI *create_device_fn)(void *, const void *, REFIID, void **);
 typedef void *(*valloc_fn)(void *, uint64_t, uint32_t, uint64_t, uint32_t);
 typedef uint64_t (WINAPI *device_address_fn)(void *);
+typedef HRESULT (WINAPI *place_fn)(void *, UINT64, const D3D12_RESOURCE_DESC *, UINT, const D3D12_CLEAR_VALUE *,
+                                    REFIID, void **);
+typedef void (WINAPI *indirect_fn)(void *, ID3D12CommandSignature *, UINT, ID3D12Resource *, UINT64,
+                                  ID3D12Resource *, UINT64);
 typedef HRESULT (WINAPI *compile_fn)(const void *, SIZE_T, const char *, const D3D_SHADER_MACRO *, ID3DInclude *,
                                      const char *, const char *, UINT, UINT, ID3DBlob **, ID3DBlob **);
 typedef HRESULT (WINAPI *serialize_fn)(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob **,
@@ -170,6 +176,26 @@ int main(void) {
     printf("scratch title GPU VA %#llx, output %#llx\n", (unsigned long long)scratch_va, (unsigned long long)out_va);
     REQUIRE(device_address == NULL || !committed_memory(scratch_va));
 
+    /* Put the record and count in one placed buffer, surrounded by zero
+     * commands. A missing or double placement shift lands in zeroed pages. */
+    uint8_t *ind_pages = valloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, 0,
+                                PAGE_READWRITE | 0x2000 /* PAGE_GRAPHICS_READWRITE */);
+    REQUIRE(ind_pages && !((uintptr_t)ind_pages & 0xffff));
+    const D3D12_RESOURCE_DESC ind_desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 0x1000,
+                                          .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
+                                          .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    ID3D12Resource *ind;
+    place_fn place = (place_fn)(*(void ***)dev)[133];
+    CHECK(place(dev, (UINT64)(uintptr_t)(ind_pages + 0x1000), &ind_desc, 0, NULL, &IID_ID3D12Resource, (void **)&ind));
+    const D3D12_INDIRECT_ARGUMENT_DESC argument = {.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+    const D3D12_COMMAND_SIGNATURE_DESC signature = {.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS),
+                                                    .NumArgumentDescs = 1, .pArgumentDescs = &argument};
+    ID3D12CommandSignature *sig;
+    CHECK(ID3D12Device_CreateCommandSignature(dev, &signature, NULL, &IID_ID3D12CommandSignature, (void **)&sig));
+    const uint32_t dispatch[3] = {1, 1, 1};
+    memcpy(sp + 4, dispatch, sizeof dispatch);
+    sp[8] = 1;
+
     CHECK(ID3D12GraphicsCommandList_Close(list));
     CHECK(ID3D12CommandAllocator_Reset(alloc));
     CHECK(ID3D12GraphicsCommandList_Reset(list, alloc, NULL));
@@ -187,11 +213,21 @@ int main(void) {
         xl_cs_uav(list, 1, out_va + 16 * k);
         ID3D12GraphicsCommandList_Dispatch(list, 1, 1, 1);
     }
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, ind, 0x40, src, 16, sizeof dispatch);
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, ind, 0x80, src, 32, sizeof(uint32_t));
+    b.Transition.pResource = ind;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    vs_xl_barrier(list, 1, &b);
+    xl_cs_cbv(list, 0, ring_va + 0x800);
+    xl_cs_uav(list, 1, out_va + 48);
+    ((indirect_fn)(*(void ***)list)[61])(list, sig, 1, ind, 0x40, ind, 0x80);
+
     b.Transition.pResource = out;
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     vs_xl_barrier(list, 1, &b);
-    ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, 0, out, 0, 48);
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, 0, out, 0, 64);
     CHECK(ID3D12GraphicsCommandList_Close(list));
     ID3D12CommandList *lists[] = {(ID3D12CommandList *)list};
     ID3D12CommandQueue_ExecuteCommandLists(q, 1, lists);
@@ -199,14 +235,21 @@ int main(void) {
     HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
     CHECK(ID3D12Fence_SetEventOnCompletion(fence, 1, ev));
     REQUIRE(WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0);
+    /* Confirm the producer independently through the title mapping, so a
+     * shared offset mistake in the copy and dispatch cannot pass the test. */
+    REQUIRE(!memcmp(ind_pages + 0x1040, dispatch, sizeof dispatch));
+    uint32_t actual_count;
+    memcpy(&actual_count, ind_pages + 0x1080, sizeof actual_count);
+    REQUIRE(actual_count == 1);
     uint32_t *got = NULL;
-    const D3D12_RANGE all = {0, 48};
+    const D3D12_RANGE all = {0, 64};
     CHECK(ID3D12Resource_Map(readback, 0, &all, (void **)&got));
-    static const char *what[3] = {"ring CBV (backend buffer, device address = title VA)",
-                                  "colliding title VA CBV (title memory)", "DEFAULT scratch CBV"};
-    const uint32_t *exp[3] = {want, tcb, want_scratch};
+    static const char *what[4] = {"ring CBV (backend buffer, device address = title VA)",
+                                  "colliding title VA CBV (title memory)", "DEFAULT scratch CBV",
+                                  "placed ExecuteIndirect argument and count offsets"};
+    const uint32_t *exp[4] = {want, tcb, want_scratch, want};
     int bad = 0;
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < 4; k++) {
         int ok = !memcmp(got + 4 * k, exp[k], 16);
         printf("%s %s: got %08x %08x %08x %08x want %08x %08x %08x %08x\n", ok ? "ok  " : "FAIL", what[k], got[4 * k],
                got[4 * k + 1], got[4 * k + 2], got[4 * k + 3], exp[k][0], exp[k][1], exp[k][2], exp[k][3]);

@@ -3027,12 +3027,26 @@ typedef struct {
     uint32_t kind, serial, x, y, z, tid;
     LONG64 frame;
 } crumb_meta;
+/* Five dwords for the largest simple command, then one count dword. */
+#define IND_PEEK_WORDS 6u
+typedef struct {
+    uint64_t offset, delta, width, count_offset, count_delta, count_width;
+    uint64_t args_va, count_va;
+    UINT type, stride, words;
+    int count;
+} indirect_peek_meta;
+
 static struct {
     int on;
     ID3D12Resource *res;
     uint64_t va;
     volatile uint32_t *map; /* [4 * slot] = start, [+1] = done, [+2] = prior work done (seq) */
     crumb_meta *meta;
+    ID3D12Resource *ind_res;
+    volatile uint32_t *ind_map;
+    indirect_peek_meta *ind_meta;
+    uint64_t ind_id; /* optional PSO id filter */
+
     volatile LONG next;
     /* abi.rs PC_DIAG: one 512-byte loop diagnostic record per compute
      * crumb (ring of DIAG_N), filled by the first invocation that reaches
@@ -3047,6 +3061,26 @@ static struct {
 #define DIAG_MAGIC 0x47444956u
 #define DIAG_SGPR_DWORD 8u
 static const char *const crumb_kind[] = {"compute", "draw57", "draw86", "mesh", "indirect", "draw"};
+
+static int indirect_peek_log(uint32_t s) {
+    uint32_t k = s & (CRUMB_N - 1);
+    if (!cr.ind_map || cr.map[4 * k + 3] != s) return 0;
+    const indirect_peek_meta *m = &cr.ind_meta[k];
+    const volatile uint32_t *dw = cr.ind_map + (size_t)k * IND_PEEK_WORDS;
+    uint32_t sample[5] = {0};
+    for (UINT i = 0; i < m->words; i++) sample[i] = dw[i];
+    vs_log("indirect peek: #%u id %016llx frame %lld signature type=%u stride=%u "
+           "args va=%#llx off=%#llx shift=%#llx width=%#llx dwords=%u [%u %u %u %u %u]", s,
+           (unsigned long long)cr.meta[k].id, (long long)cr.meta[k].frame, m->type, m->stride,
+           (unsigned long long)m->args_va, (unsigned long long)m->offset,
+           (unsigned long long)m->delta, (unsigned long long)m->width, m->words,
+           sample[0], sample[1], sample[2], sample[3], sample[4]);
+    if (m->count)
+        vs_log("indirect peek: #%u count va=%#llx off=%#llx shift=%#llx width=%#llx value=%u", s,
+               (unsigned long long)m->count_va, (unsigned long long)m->count_offset,
+               (unsigned long long)m->count_delta, (unsigned long long)m->count_width, dw[5]);
+    return 1;
+}
 
 /* Logs the loop diagnostic record of compute crumb `s`, if it was filled. */
 static void diag_log(uint32_t s, const char *why) {
@@ -3089,6 +3123,7 @@ static DWORD WINAPI crumb_watch(void *arg) {
     int secs = n && n < sizeof v ? atoi(v) : 3;
     if (secs <= 0) secs = 3;
     uint32_t oldest_seen = 0, reported = 0, reports = 0;
+    uint32_t sample_next = 1, samples = 0;
     ULONGLONG since = 0;
     for (;;) {
         Sleep(500);
@@ -3096,6 +3131,14 @@ static DWORD WINAPI crumb_watch(void *arg) {
         addr_check_poll();
         uint32_t head = (uint32_t)cr.next;
         uint32_t lo = head > CRUMB_N - 1024 ? head - (CRUMB_N - 1024) : 1;
+        if (cr.ind_map && samples < 16) {
+            for (uint32_t s = sample_next > lo ? sample_next : lo; s < head && samples < 16; s++) {
+                if (indirect_peek_log(s)) {
+                    samples++;
+                    sample_next = s + 1;
+                }
+            }
+        }
         uint32_t oldest = 0;
         for (uint32_t s = lo; s < head; s++) {
             uint32_t k = s & (CRUMB_N - 1);
@@ -3145,6 +3188,7 @@ static DWORD WINAPI crumb_watch(void *arg) {
                    (unsigned long long)id, m->serial, m->x, m->y, m->z, m->tid, (long long)m->frame,
                    cr.map[4 * k + 2] == s ? " RUNNING (all earlier work done)"
                                           : " waiting on earlier work (not this one)");
+            if (m->kind == 4 && (first || logged < 8)) indirect_peek_log(s);
             logged++;
         }
     }
@@ -3177,6 +3221,7 @@ static DWORD WINAPI crumb_timer(void *arg) {
                     vs_log("gpu crumbs: slow %s id %016llx serial %u (%u, %u, %u) in flight %.1f ms frame %lld",
                            crumb_kind[m->kind % 6], (unsigned long long)m->id, m->serial, m->x, m->y, m->z, ms,
                            (long long)m->frame);
+                    if (m->kind == 4) indirect_peek_log(cur);
                 }
                 cur = 0;
             } else {
@@ -3197,7 +3242,9 @@ static DWORD WINAPI crumb_timer(void *arg) {
 
 static void crumbs_init(void) {
     char v[4];
-    if (GetEnvironmentVariableA("VISPOT_GPU_CRUMBS", v, sizeof v) != 1 || v[0] != '1') return;
+    int crumbs = GetEnvironmentVariableA("VISPOT_GPU_CRUMBS", v, sizeof v) == 1 && v[0] == '1';
+    int peek = GetEnvironmentVariableA("VISPOT_INDIRECT_PEEK", v, sizeof v) == 1 && v[0] == '1';
+    if (!crumbs && !peek) return;
     D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_READBACK};
     D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = CRUMB_N * 16ull, .Height = 1,
                               .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
@@ -3224,6 +3271,21 @@ static void crumbs_init(void) {
         memset(dmap, 0, (size_t)rd.Width);
         cr.diag = dmap;
         cr.diag_va = ID3D12Resource_GetGPUVirtualAddress(cr.diag_res);
+    }
+    if (peek) {
+        char id[17];
+        DWORD len = GetEnvironmentVariableA("VISPOT_INDIRECT_PEEK_ID", id, sizeof id);
+        if (len && len < sizeof id) cr.ind_id = strtoull(id, NULL, 16);
+        rd.Width = CRUMB_N * IND_PEEK_WORDS * sizeof(uint32_t);
+        cr.ind_meta = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CRUMB_N * sizeof *cr.ind_meta);
+        void *ind_map = NULL;
+        if (cr.ind_meta &&
+            SUCCEEDED(ID3D12Device_CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                      D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&cr.ind_res)) &&
+            SUCCEEDED(ID3D12Resource_Map(cr.ind_res, 0, NULL, &ind_map)))
+            cr.ind_map = ind_map;
+        vs_log("d3d12_xs: indirect GPU readback %s (PSO filter %#llx)", cr.ind_map ? "on" : "unavailable",
+               (unsigned long long)cr.ind_id);
     }
     HANDLE t = CreateThread(NULL, 0, crumb_watch, NULL, 0, NULL);
     if (t) CloseHandle(t);
@@ -3269,7 +3331,7 @@ uint32_t vkx_crumb_begin(void *list, void *real, uint32_t kind, uint64_t id, uin
     uint32_t s = (uint32_t)InterlockedIncrement(&cr.next) - 1;
     if (!s) s = (uint32_t)InterlockedIncrement(&cr.next) - 1; /* 0 means none */
     uint32_t k = s & (CRUMB_N - 1);
-    cr.map[4 * k] = cr.map[4 * k + 1] = cr.map[4 * k + 2] = 0;
+    cr.map[4 * k] = cr.map[4 * k + 1] = cr.map[4 * k + 2] = cr.map[4 * k + 3] = 0;
     cr.meta[k] = (crumb_meta){id, list, kind, serial, x, y, z, GetCurrentThreadId(), d3d12_present_count};
     /* MARKER_IN: the command processor reached the work (top of pipe; it
      * runs ahead of earlier work still executing). MARKER_OUT here: every
@@ -3281,6 +3343,74 @@ uint32_t vkx_crumb_begin(void *list, void *real, uint32_t kind, uint64_t id, uin
                                             D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT};
     ID3D12GraphicsCommandList2_WriteBufferImmediate((ID3D12GraphicsCommandList2 *)real, 2, p, m);
     return s;
+}
+
+int vkx_indirect_peek_on(void) { return cr.ind_map != NULL; }
+
+static int indirect_peek_range(ID3D12Resource *res, uint64_t off, uint64_t delta, uint64_t *width, UINT bytes) {
+    if (!res || off > UINT64_MAX - delta) return 0;
+    if (!*width) {
+        D3D12_RESOURCE_DESC d;
+        void **vt = *(void ***)res;
+        void *fn = abi_original(vt, 10);
+        ((D3D12_RESOURCE_DESC * (WINAPI *)(void *, D3D12_RESOURCE_DESC *))(fn ? fn : vt[10]))(res, &d);
+        if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || d.Width < delta) return 0;
+        *width = d.Width - delta;
+    }
+    return off <= *width && bytes <= *width - off;
+}
+
+uint64_t WINAPI VispotD3D12DeviceAddress(void *res);
+
+void vkx_crumb_indirect(void *real, uint32_t crumb, UINT type, UINT stride,
+                       ID3D12Resource *args, uint64_t off, uint64_t delta, uint64_t width,
+                       ID3D12Resource *count, uint64_t count_off, uint64_t count_delta, uint64_t count_width) {
+    uint32_t k = crumb & (CRUMB_N - 1);
+    if (cr.ind_id && cr.meta[k].id != cr.ind_id) return;
+    UINT bytes;
+    switch (type) {
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: bytes = sizeof(D3D12_DRAW_ARGUMENTS); break;
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: bytes = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS); break;
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: bytes = sizeof(D3D12_DISPATCH_ARGUMENTS); break;
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH: bytes = sizeof(D3D12_DISPATCH_MESH_ARGUMENTS); break;
+    default: return;
+    }
+    if (!indirect_peek_range(args, off, delta, &width, bytes) ||
+        (count && !indirect_peek_range(count, count_off, count_delta, &count_width, 4))) {
+        vs_log("indirect peek: #%u out-of-range source (args %#llx/%#llx count %#llx/%#llx)", crumb,
+               (unsigned long long)off, (unsigned long long)width,
+               (unsigned long long)count_off, (unsigned long long)count_width);
+        return;
+    }
+    cr.ind_meta[k] = (indirect_peek_meta){
+        .offset = off, .delta = delta, .width = width,
+        .count_offset = count_off, .count_delta = count_delta, .count_width = count_width,
+        .args_va = VispotD3D12DeviceAddress(args) + off + delta,
+        .count_va = count ? VispotD3D12DeviceAddress(count) + count_off + count_delta : 0,
+        .type = type, .stride = stride, .words = bytes / 4, .count = count != NULL,
+    };
+    ID3D12GraphicsCommandList *list = real;
+    uint64_t dst = (uint64_t)k * IND_PEEK_WORDS * sizeof(uint32_t);
+    /* Read the actual backend buffers on the same queue, after producers and
+     * immediately before ExecuteIndirect. Preserve their indirect state. */
+    D3D12_RESOURCE_BARRIER barriers[2] = {
+        {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+         .Transition = {args, 0, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE}},
+        {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+         .Transition = {count, 0, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE}},
+    };
+    UINT nbar = count && count != args ? 2 : 1;
+    ID3D12GraphicsCommandList_ResourceBarrier(list, nbar, barriers);
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, cr.ind_res, dst, args, off + delta, bytes);
+    if (count) ID3D12GraphicsCommandList_CopyBufferRegion(list, cr.ind_res, dst + 20, count, count_off + count_delta, 4);
+    for (UINT i = 0; i < nbar; i++) {
+        barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    }
+    ID3D12GraphicsCommandList_ResourceBarrier(list, nbar, barriers);
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p = {cr.va + 16ull * k + 12, crumb};
+    D3D12_WRITEBUFFERIMMEDIATE_MODE mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+    ID3D12GraphicsCommandList2_WriteBufferImmediate((ID3D12GraphicsCommandList2 *)real, 1, &p, &mode);
 }
 
 void vkx_crumb_end(void *real, uint32_t s) {

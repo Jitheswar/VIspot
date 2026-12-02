@@ -1430,10 +1430,17 @@ static int is_placeholder_sig(void *o) {
 }
 static const GUID draw_only_signature_key = {0x40956b09, 0xce2f, 0x4abd, {0xb9, 0x75, 0xd1, 0x92, 0xc4, 0x54, 0x89, 0xa2}};
 
+static const GUID indirect_signature_key = {0x53c6f5ce, 0x7cc0, 0x4ff9, {0xbc, 0x21, 0x95, 0x63, 0x5c, 0xd3, 0x1c, 0xce}};
+
 static HRESULT WINAPI dev_create_command_signature(void *obj, const D3D12_COMMAND_SIGNATURE_DESC *d, void *rs,
                                                    const GUID *iid, void **out) {
     HRESULT hr = ID3D12Device_CreateCommandSignature((ID3D12Device *)vs_real(obj), d, rs, iid, out);
     if (SUCCEEDED(hr)) {
+        if (vkx_indirect_peek_on() && out && *out && d && d->NumArgumentDescs == 1) {
+            UINT info[2] = {d->pArgumentDescs[0].Type, d->ByteStride};
+            ID3D12CommandSignature_SetPrivateData((ID3D12CommandSignature *)*out, &indirect_signature_key,
+                                                  sizeof info, info);
+        }
         if (out && *out && d && d->NumArgumentDescs == 1 &&
             (d->pArgumentDescs[0].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ||
              d->pArgumentDescs[0].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ||
@@ -2308,8 +2315,15 @@ static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *arg
                !!(vs_meta(obj)->flags & LIST_FLAG_GRAPHICS_PSO));
     uint32_t crumb = draw_crumb(obj, 4, n, kind, 0);
     uint64_t ad = 0, cd = 0; /* placed argument/count buffers: current backing and start shift */
-    args = mem_buffer_backing(args, &ad, NULL);
-    cnt = mem_buffer_backing(cnt, &cd, NULL);
+    uint64_t aw = 0, cw = 0;
+    args = mem_buffer_backing(args, &ad, &aw);
+    cnt = mem_buffer_backing(cnt, &cd, &cw);
+    if (crumb && n && vkx_indirect_peek_on()) {
+        UINT info[2], size = sizeof info;
+        if (SUCCEEDED(ID3D12CommandSignature_GetPrivateData((ID3D12CommandSignature *)sig, &indirect_signature_key,
+                                                           &size, info)))
+            vkx_crumb_indirect(vs_real(obj), crumb, info[0], info[1], args, off, ad, aw, cnt, coff, cd, cw);
+    }
     ID3D12GraphicsCommandList_ExecuteIndirect((ID3D12GraphicsCommandList *)vs_real(obj), sig, n, args, off + ad, cnt,
                                               cnt ? coff + cd : coff);
     vkx_crumb_end(vs_real(obj), crumb);

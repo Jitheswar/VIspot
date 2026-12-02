@@ -79,6 +79,10 @@ void vkx_probe_tables(int on);
 int vkx_crumbs_on(void);
 uint32_t vkx_crumb_begin(void *list, void *real, uint32_t kind, uint64_t id, uint32_t serial, uint32_t x, uint32_t y,
                          uint32_t z);
+int vkx_indirect_peek_on(void);
+void vkx_crumb_indirect(void *real, uint32_t crumb, UINT type, UINT stride,
+                       ID3D12Resource *args, uint64_t off, uint64_t delta, uint64_t width,
+                       ID3D12Resource *count, uint64_t count_off, uint64_t count_delta, uint64_t count_width);
 void vkx_crumb_end(void *real, uint32_t crumb);
 extern void *volatile vkx_probe_aux;
 #endif

@@ -1490,3 +1490,30 @@ Run slow1: master 9c345c7, `VISPOT_GPU_CRUMBS=1 VISPOT_GPU_CRUMBS_SLOW_MS=40`, l
   - To check: log, at hang time, the ExecuteIndirect argument buffer contents (thread-group counts, count
     buffer) for the in-flight items. Their backing is CPU-readable when it is imported title memory.
   - Then find which producer wrote them, and whether that producer was skipped or mistranslated.
+
+### 12.18 ExecuteIndirect GPU readback and placed-buffer offsets (2026-12-02)
+
+The two indirect items in slow1 used different signatures. The breadcrumb tuple is
+`(MaxCommandCount, signature class, 0)`. Class 1 covers draws and class 2 covers mesh
+dispatches. The 510 ms item (`12527e9642d4d991`) was a mesh dispatch. The first in-flight
+item at the hang (`5e17e686f0db9f84`) was a draw. A draw can overrun the GPU watchdog independently of compute-loop records.
+
+The GDKX ExecuteIndirect reference defines both offsets relative to their own resource,
+with the optional count read as a single 32-bit value. The shim adds the alignment shift
+returned by `mem_buffer_backing` once to each offset before forwarding. The backend adds
+its Vulkan placement offset independently. An earlier CPU sample at offset `0x6d6f590`
+was inside a `0xae00000`-byte resource and read mesh arguments `(0, 1, 1)` at record time.
+The old CPU-only probe saw no backing changes in the first 8,192 checked commands in
+indpeek3. That run stalled at frame 6,864 on a direct draw (`7b3c6d17fa0e01c0`) and then hit
+the title watchdog. The GPU can see later changes, including producer writes after
+submission.
+
+`VISPOT_INDIRECT_PEEK=1` now copies the first record of each simple command signature and
+the optional count directly from the backend resources into readback memory. The GPU
+writes a completion marker after the copy. Logs include the PSO, frame, signature type,
+stride, resource-relative offsets, placement shifts, and device addresses. Set
+`VISPOT_INDIRECT_PEEK_ID=<hex PSO id>` to limit the copies. The probe adds barriers and can
+change scheduling. Confirm a fix with an uninstrumented run.
+
+The synthetic Windows backend-VA test also executes a GPU-written dispatch and count
+at separate nonzero offsets in one unaligned title placement and checks the shader output.
