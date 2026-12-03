@@ -32,6 +32,10 @@ cc="${VISPOT_MINGW_CC:-x86_64-w64-mingw32-gcc}"
   -o "$out/d3d12_reclaim.exe" "$root/tests/win/d3d12_reclaim.c" -ldxguid
 "$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" \
   -o "$out/d3d12_late_descriptors.exe" "$root/tests/win/d3d12_late_descriptors.c" -ld3d12 -ldxguid
+"$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" \
+  -o "$out/d3d12_indirect_dispatch.exe" "$root/tests/win/d3d12_indirect_dispatch.c" -ld3d12 -ldxguid
+"$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" \
+  -o "$out/d3d12_memory_wait.exe" "$root/tests/win/d3d12_memory_wait.c" -ld3d12 -ldxguid
 "$cc" -O2 -Wall -Wextra -Werror -o "$out/residency_policy.exe" "$root/tests/win/residency_policy.c"
 "$cc" -O2 -Wall -Wextra -Werror -o "$out/xcrdapi_pages.exe" "$root/shims/xcrdapi/tests/pages.c"
 "$cc" -O2 -Wall -Wextra -Werror -o "$out/xdsp.exe" "$root/tests/win/xdsp.c"
@@ -39,4 +43,4 @@ cc="${VISPOT_MINGW_CC:-x86_64-w64-mingw32-gcc}"
 "$root/third_party/opus/build-opus.sh" >/dev/null
 "$cc" -O2 -Wall -Wextra -Werror -I"$root/target/opus-mingw/include" -o "$out/xapu_opus.exe" "$root/tests/win/xapu_opus.c" \
   "$root/target/opus-mingw/lib/libopus.a"
-echo "built $out/{d3d12_smoke,d3d12_present,d3d12_texture_upload,placeholder_probe,xmem_phys,xmem_amd,xmem_stall_dump,xgameruntime_smoke,gameinput_smoke,xcrdapi_pages,xapu_opus,xdsp,xaudio2_pcm,d3d12_import_placement,d3d12_stale_placement,d3d12_backend_va,d3d12_residency,d3d12_partial_residency,d3d12_reclaim,d3d12_late_descriptors,residency_policy}.exe"
+echo "built $out/{d3d12_smoke,d3d12_present,d3d12_texture_upload,placeholder_probe,xmem_phys,xmem_amd,xmem_stall_dump,xgameruntime_smoke,gameinput_smoke,xcrdapi_pages,xapu_opus,xdsp,xaudio2_pcm,d3d12_import_placement,d3d12_stale_placement,d3d12_backend_va,d3d12_residency,d3d12_partial_residency,d3d12_reclaim,d3d12_late_descriptors,d3d12_indirect_dispatch,d3d12_memory_wait,residency_policy}.exe"

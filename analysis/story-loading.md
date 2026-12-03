@@ -1491,6 +1491,296 @@ Run slow1: master 9c345c7, `VISPOT_GPU_CRUMBS=1 VISPOT_GPU_CRUMBS_SLOW_MS=40`, l
     buffer) for the in-flight items. Their backing is CPU-readable when it is imported title memory.
   - Then find which producer wrote them, and whether that producer was skipped or mistranslated.
 
+### 12.18 ExecuteIndirect GPU readback and placed-buffer offsets (2026-12-02)
+
+The two indirect items in slow1 used different signatures. The breadcrumb tuple is
+`(MaxCommandCount, signature class, 0)`. Class 1 covers draws and class 2 covers mesh
+dispatches. The 510 ms item (`12527e9642d4d991`) was a mesh dispatch. The first in-flight
+item at the hang (`5e17e686f0db9f84`) was a draw. A draw can overrun the GPU watchdog independently of compute-loop records.
+
+The GDKX ExecuteIndirect reference defines both offsets relative to their own resource,
+with the optional count read as a single 32-bit value. The shim adds the alignment shift
+returned by `mem_buffer_backing` once to each offset before forwarding. The backend adds
+its Vulkan placement offset independently. An earlier CPU sample at offset `0x6d6f590`
+was inside a `0xae00000`-byte resource and read mesh arguments `(0, 1, 1)` at record time.
+The old CPU-only probe saw no backing changes in the first 8,192 checked commands in
+indpeek3. That run stalled at frame 6,864 on a direct draw (`7b3c6d17fa0e01c0`) and then hit
+the title watchdog. The GPU can see later changes, including producer writes after
+submission.
+
+`VISPOT_INDIRECT_PEEK=1` now copies the first record of each simple command signature and
+the optional count directly from the backend resources into readback memory. The GPU
+writes a completion marker after the copy. Logs include the PSO, frame, signature type,
+stride, resource-relative offsets, placement shifts, and device addresses. Set
+`VISPOT_INDIRECT_PEEK_ID=<hex PSO id>` to limit the copies. The probe adds barriers and can
+change scheduling. Confirm a fix with an uninstrumented run.
+
+The synthetic Windows backend-VA test also executes a GPU-written dispatch and count
+at separate nonzero offsets in two title placements with different alignment shifts.
+It checks both producer writes through the CPU mappings and checks the shader output.
+
+The archived `q-ih1.log` in the original checkout predates this readback. It
+reached 12,960 presents, but its last work summary at 535 s reported zero
+ExecuteIndirect submissions and zero skips. Its earlier signature-creation
+logs only establish which signatures were available. That run does not
+exercise the indirect calls seen in slow1.
+
+### 12.19 Root cause candidate: GPU-driven compute never ran (ExecuteIndirect skipped for RDNA2 PSOs) (2026-12-02, branch t3/fix-xid109-indirect-hang-4)
+
+- **Finding.** `list_execute_indirect` only forwarded to the backend. When the bound PSO was a
+  translated Xbox-native compute PSO (slot 67, list flags `0x3` = `UNTRANSLATED | RDNA2_PSO`),
+  `skip_work` skipped the call as "untranslated PSO". Every story-loading log has these skips:
+  slow1 and ac2 both pass `indirect skips #8192`, and slow1 passes `#32768`. In indpeek3 they are
+  `DISPATCH` (type 2, stride 12, max 1) and `DISPATCH_L2` (type 105, a backend-rejected placeholder
+  signature). So every GPU-sized compute pass (culling, compaction, argument and count builders)
+  was dropped. Consumers then read stale or partial records, such as counters that are never
+  reset or compacted, and argument records left from earlier frames. The hanging draw
+  `5e17e686f0db9f84` is a slot-86 `ExecuteIndirect` draw (a slot-57 one would have been skipped).
+  Its records are in a 174 MB arena, at offsets above 114 MB. That arena is a GPU-written
+  argument pool. This also fits the 12.13-12.17 observations: the culling-family stalls on empty heap-table slots,
+  and a near-zero cutscene scene.
+- **Fix.** `vkexec.c dispatch_common` now records ExecuteIndirect as `vkCmdDispatchIndirect` on the
+  backend argument buffer (`GetVulkanResourceInfo1`). Command `i` reads offset + `i` × stride.
+  When there is a count buffer and one command, the dispatch is wrapped in
+  `VK_EXT_conditional_rendering`, so it runs only when the count is non-zero. The barrier
+  before the dispatch adds `DRAW_INDIRECT` / `INDIRECT_COMMAND_READ`. The Xbox
+  `DISPATCH_L2` signature (`D3D12XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH_L2` = 105) has the same
+  12-byte layout and a direct flags word. The placeholder signature keeps `{type, stride, flags}`,
+  and the call runs unless the flags request `USE_THREAD_DIMENSIONS` (logged UNIMPL).
+  Two cases are still skipped and logged: a count buffer with MaxCommandCount > 1 (no Vulkan
+  dispatch-indirect-count), and thread-dimension L2 dispatches.
+- **Test.** `tests/win/d3d12_indirect_dispatch` uses a synthetic slot-67 PSO in which each lane
+  atomically adds 1. It covers a single command, count 0, count 5 with max 1, two commands at
+  stride 16, and DISPATCH_L2. The old build fails 4 of 5 cases with counter 0, and the new build
+  passes all 5.
+- **Still skipped (known gap).** ExecuteIndirect with a slot-57 native graphics PSO bound
+  (flags `0x11`) never resolves its backend pipeline. Only direct draws call
+  `native57_prepare_draw`, so indirect draws and mesh dispatches of those PSOs are skipped.
+  Run ih3 resolved them. That queued about 12,700 cold mesh-PSO compiles at story loading,
+  against 98 in ih2. Presents stalled after 240 s and the picture stayed black for the
+  rest of the run. The change was reverted. These PSOs first need the pipeline corpus and
+  `vispot precompile` (pipeline-warming.md).
+- **Run evidence.**
+  - ih2 (fix on, crumbs and peek): the run went through the old hang window, which was frames
+    6,233-9,600. Neither the `5e17e686f0db9f84` indirect-draw hang nor the hm4
+    `7b3c6d17fa0e01c0` direct-draw hang appeared. The run reached frame 12,560, then hit device
+    lost (vkd3d error -4), and the title watchdog AV'd at `game+0x23cf683`.
+  - hm4 (master, Xid 109 at frame 6,233 on `draw86 7b3c6d17fa0e01c0`) had at least 16,384
+    "untranslated PSO" indirect skips before the hang. It is very likely the same root cause as
+    the `5e17` hang: a consumer of GPU-produced data whose producers never ran.
+- **New hang after the fix.**
+  - The new hang is RDNA2 indirect `694fe11e60e62233` (wave64, 3840 B) reading an argument
+    record that was never written, in the `0xae00000` arena:
+    - ih2: offset `0x2a46000`, `[0xFFFF0089 0xFFFF008A 0xFFFF008B]`, frame 12,560.
+    - ih4: offset `0x2a44580`, `[0xFFFF00A9 ..AA ..AB]`, frame 6,361.
+  - The values follow a free-list pattern (`0xFFFF0000 | (i+1)`): a block was handed out but its
+    arguments were never written. The other sampled `694fe11e` records read `[0 0 0]`, so they
+    are empty dispatches.
+  - The chain on that list, in order, is: `07e8dcfdd420edb4` (1143 groups),
+    `1d5ef96dc60f41ea` (87), `9da3e6a30ead564b` (23; wave64 prefix-sum allocator, one
+    `atomic_add`, stores `(off>>4)|0x80000000` or -1), then the indirect `694fe11e`.
+  - The new `indirect peek: ABSURD record` scan flags dispatch records with a dimension above
+    65535.
+- **Buffer view clamp ruled out.** ih4 ran with `VISPOT_VIEW_CLAMP=0`, which keeps the full SRV
+  range past the resource width, and the same free-list garbage appeared. The 65 clamped views
+  are all SRVs (no UAVs), so the clamp cannot drop producer writes.
+- **Dropped XboxBvhBuilder work (fixed).**
+  - ih4 logged more than 1,024 `UNIMPL {ID3D12GraphicsCommandListX(compute)}[80]` (DispatchX)
+    and `[148]` (AllocateFromCommandAllocatorX) calls from XboxBvhBuilder.dll on compute lists.
+    They start at frame 6,360, and the last batch, `DispatchX(0x31a..0x6a6, 1, 1)`, was
+    recorded just before the frame-6,361 hang.
+  - The unimplemented trace returned `0x80004001` as the allocation pointer, so the builder
+    wrote its per-dispatch constants to a garbage address. All of its BVH dispatches were dropped.
+  - Slot 148 now bump-allocates committed title memory per command allocator. The first GPU use
+    imports it through `mem_translate_va`, and allocator `Reset` rewinds it. Slot 80 runs as
+    Dispatch: its flags are launch and L1 hints, except `USE_THREAD_DIMENSIONS`, which is
+    logged and skipped.
+  - `tests/win/d3d12_indirect_dispatch` adds `dispatch-x` and `allocate-x` cases.
+- **ih5 (slots 80/148 implemented).**
+  - Device lost and the watchdog AV hit at frame 6,454, on the same `694fe11e` free-list record.
+    `56d744a4394aeb41` (2,1,1) was in flight on a second list.
+  - Every XboxBvhBuilder `DispatchX` passes `USE_THREAD_DIMENSIONS` (`0x20`, or `0x8020` with
+    W32), and its 53 DXIL compute PSOs stay placeholders on purpose. `dev_create_compute_pso_x`
+    does not compile them, because dxil-spirv rejects some of their instructions (roadmap #9).
+    The BVH passes therefore still do not run. Slot 148 no longer hands out a garbage pointer.
+- **Open lead for the `694fe11e` producer.** The compute work still skipped is:
+  - 1,173 `native: unsupported` translator gaps, mostly non-immediate samplers, some partial
+    waves, and image-store dmask;
+  - 275 sampler-heap compute programs, off by default since bisect bis2/bis3, and enabled by
+    `VISPOT_CS_SAMPLER_HEAP=1`;
+  - the BVH builder.
+
+  The record writer is most likely among these. A static scan of the producer chain found no
+  writer of the args: `9da3e6a3` stores only allocator entries. The next steps are the
+  translator coverage work (coverage-3 branch) and a run with `VISPOT_CS_SAMPLER_HEAP=1`.
+
+### 12.20 Integration of coverage-3 and deferred compute; what the `694fe11e` garbage is (2026-12-03, branch t3/fix-xid109-indirect-hang-5)
+
+**Branch.** `t3/fix-xid109-indirect-hang-4` (15ee246) + `origin/t3/int-coverage-3` (12d0b15, emitter
+rev 14, sampler-heap compute on by default) + `origin/t3/defer-compute-pipeline-3` (16d1b41,
+deferred and niced compute compiles, sharded stores). One conflict of substance:
+`list_execute_indirect` now waits for a pending RDNA2 PSO (defer branch), then takes the
+hang-4 dispatch-indirect path. `cargo test --workspace`: 0 failures. `tests/win/run.sh`: 29 of 30;
+`placeholder_probe` exited rc=2 from the launcher on the worktree's freshly created wineprefix
+(its own exits are 0/1); see the run table for the rerun.
+
+**ih2's device loss at frame 12,560 is the same hang.** Its crumb report has one item in flight:
+`694fe11e` indirect, `RUNNING (all earlier work done)`, right after `9da3e6a3`, `1d5ef96d` and
+`e24ef9a8` completed on the same list, on the `[0xFFFF0089 0xFFFF008A 0xFFFF008B]` record (§12.19).
+The vkd3d error -4 lines follow the watchdog's device reset. No second cause.
+
+**The "free-list" values are `694fe11e`'s own append output.** Its epilogue (llvm-mc, gfx1030):
+`v4 = (s15 & 0xffff0000) | v0` with v0 the packed local thread id (x in bits 0-9, y from bit 10),
+replicated to `v[4:7]` and stored with `buffer_store_format_xyzw` at index
+`(alloc << 4 & 0x7fff0) + atomic_add(counter) + lane` (alloc = the `9da3e6a3` allocator entry read
+from table +0x00; counter V# from table +0xa0 rewritten to raw/OOB_SELECT 3 in the shader).
+`0xFFFF00A9, ..AA, ..AB` (ih4) and `0xFFFF0541..43` (ih5, x = 0x141, y = 1) are consecutive
+lanes of such an append. So the argument record was not left unwritten: an append of a
+`694fe11e`-family dispatch landed on top of a later dispatch's argument record in the same
+transient region of the `0xae00000` arena. Candidates: the per-block append counters at
+table +0xa0 are not reset between uses (a dropped reset, so appends overrun their block), or the
+two uses of the region overlap in time (missing cross-queue or cross-frame ordering). The record
+is otherwise `[0 0 0]` (an empty dispatch) in every peek.
+
+**Not producers.** The unimplemented list slots the title calls near the hang are 75
+`SetPixelShaderDepthForceZOrderX`, 101 `DriverHintX` and 142 `OMSetSampleMaskX` (slot names from
+the GDKX `D3D12GraphicsCommandList8_Function_Table`, offset by the two IUnknown-adjacent slots the
+slot map counts). Forwarded slots map correctly. No queue slot is unimplemented.
+
+**Raw tables in descriptor-heap memory.** `VISPOT_CB_PEEK=694fe11e60e62233` shows its root-0 raw
+table at `0x20a8cfb20` holding VIspot view records (`VSDV`), not hardware V#s. `cs_raw_fill`
+already resolves them through `desc_rec_id`/`view_get`; the diagnostic now prints the view's slot
+words (46d95ca).
+
+**Skipped-work crumbs (abe41de).** With `VISPOT_GPU_CRUMBS=1`, every dropped dispatch, DispatchX,
+ExecuteIndirect and draw adds a CPU-only crumb (reason, PSO id or placeholder serial). The hang
+report prints the skipped records between the last three executed ones of the stuck list.
+
+**Crumbs make giant compute compiles cold.** Crumbs change the emitted SPIR-V (loop
+diagnostics), so no precompiled compute-store entry matches. In h5a the title waited 2,542 s in
+104 dispatch waits for cold giant compiles, and every screenshot after 120 s was black (10 KB).
+It passed the ih4/ih5 hang frames (6,361 / 6,454) without a hang or ABSURD record, but too slowly
+to count. Instrumented runs only reach the hang window once the crumb variants are stored.
+
+### 12.21 Uninstrumented runs after the master merge: no GPU hang; compile walls and host memory (2026-12-03)
+
+Branch `t3/fix-xid109-indirect-hang-5` merged origin/master twice (4776763: host-memory-5 and
+audio; 2de3798: run-queue priorities). The textual merge of `vkexec.c` silently dropped
+`.module = sm` in the compute pipeline create info and the RDNA2 PSO vtable slots; both were
+restored (the PSO now uses master's shared vtable). Synchronous pipeline-store writes use master's
+file-mapped `vkx_pipeline_cache_store`; title threads keep the async writer.
+
+| Run | Store | Reached | End | Xid / device lost |
+|---|---|---|---|---|
+| h5c | cold (926 compute pipelines) | ~4,300 frames in 16 min | stopped by me: 45-58 s inline compiles | none |
+| h5e | warm (2,050, copied from the defer worktree) | ~6,600 frames, 352 s | **AV in the xmem stall dump** | none |
+| h5g | warm + xmem fix | ~6,480 frames | 600 s without presents (stall-stop): serial 44-84 s cold giant compiles | none |
+| h5h | h5g's new entries | ~6,840 frames, 330 s | killed (rc 137): host memory exhausted, NVRM `system_mem.c` OOM, exception inside `vkAllocateMemory` | none |
+| h5i | + 1 h precompile (91 giants) | ~6,840 frames | 600 s without presents: 110+ cold giants queued, 60-68 s each | none |
+| h5k | + 2 h first-use-order precompile, shared stores (27df901) | ~6,840 frames | 600 s without presents: 176 giants queued, cold ones 54-92 s | none |
+
+**xmem stall-dump crash (6c1353b).** A present gap over 8 s makes `stall_monitor` unwind every
+thread from a stack copy. A `vispot_rdna2` frame unwinds from a frame register that held ~0x30,
+and `RtlVirtualUnwind` read address 0x68, so the diagnostic killed the title. The walk now
+rebases the unwind info's frame register into the copy and stops when it is not a stack address.
+h5g hit the same dumps (two at 8 s and 20 s) without a fault.
+
+**What stops runs now.** Not the `694fe11e` hang: none of these runs reported a GPU hang. Around
+frame 6,400-6,900 the story streams in many giant RDNA2 compute shaders (500k+ SPIR-V words) that
+the store does not have. Each compiles cold for 44-84 s and the bound dispatch waits for it
+(ExecuteIndirect must not skip a pending PSO, 12.20). Host memory on this 15.6 GiB machine is the
+second limit: the title's RSS reaches 9-13 GiB and available memory falls to 240-700 MiB while giant
+compiles run, and h5h died from a driver system-memory allocation failure. Next: precompile the
+recorded corpus (`scripts/precompile.sh`) before title runs so the wall disappears, and reduce
+compile-time host memory.
+
+**After 27df901** (defer branch up to 98985f2: giants precompiled last in title first-use order;
+`store`, `compute-store` and `corpus` shared from the main checkout so every worktree's warming
+counts). Every run reaches the same point, about 6,840 frames, where the story asks for ~120-176
+giant compute pipelines at once. Each run stores the giants it reached, and the next run meets
+giants it never reached before, so the wall moves only slowly. A 2 h precompile finished the small
+modules and 105+ giants (77 s mean, three at a time) and still did not cover the burst. Emitter
+revision 16 on `t3/defer-compute-pipeline-3` (3c6e8f1: structured loops, ~1,300 dispatch cases ->
+~50; giant compiles 96 s -> 28 s) addresses the cost itself, but it changes every compute key, so
+adopting it means re-warming the shared store. Until the burst is warm, runs cannot reach frame
+10,000 and the `694fe11e` hang window beyond ~6,900 cannot be tested.
+
+`tests/win` `d3d12_residency_gate` failed once with rc 137 in the 07:52 suite. Rerun alone it
+printed `PASS` both times; one try still exited 137 after 5 s, so this is an exit-time kill, not
+a test failure.
+
+### 12.22 `694fe11e` append counters: no reset is dropped; cross-queue WaitOnMemory released early (2026-12-03, static)
+
+**Who resets the counters.** `694fe11e` appends with `buffer_atomic_add` on table +0xa0, at byte
+offset `item * stride`. The item comes from the low 24 bits of its allocation record, and the
+stride from `s6 & 0x3ffffff`. It then does `buffer_store_format_xyzw` into table +0x80 at
+`(alloc << 4 & 0x7fff0) + old + lane`. When the allocation is -1, it only does the counter add.
+Each counter must therefore start every pass at 0, or the appends run past their 16-entry
+block. The other shaders that touch the arena do not reset it either:
+
+- `9da3e6a3` allocates the blocks. It does an `atomic_add` on table +0 and stores the allocation
+  list at +32, which `694fe11e` reads.
+- `1d5ef96d`, `07e8dcfd` and `e24ef9a8` only append (an atomic, then a store) into their raw table.
+
+So the reset comes from the title's command stream, not a shader. All the candidate paths
+reach the backend unchanged:
+
+- `ClearUnorderedAccessViewUint` resolves the CPU handle from the title record at call time.
+- `CopyBufferRegion` passes through with backing offsets.
+- `Write32/64BitValueBottomOfPipeX` writes to GPU memory in queue order.
+- Translated dispatches record into the same command buffer behind an ALL_COMMANDS barrier.
+
+The compute list has no unimplemented slots. The direct list's unimplemented slots (75, 101
+and 142) cannot write memory. No reset is dropped or reordered within a queue.
+
+**The ordering hole is across queues.** Xbox `WaitOnMemory32/64X` (list slots 73 and 74) was
+checked on the CPU at submit and released after `VISPOT_MEMWAIT_MS` (100 ms). In ih5 the
+first timeout is at ref `0x1939` (frame 6,457), just after the hang at 6,454, and the waited
+word reads 0. Its producer is `Write64BitValueBottomOfPipeX` #1 (flags 0, va `0x4e6fae8`,
+value `0x1939`). Thread `01cc` recorded it before the wait timed out, but the producer list
+was submitted on another queue after the waiting list. h5a times out the same way at
+`0x1afa` (frame 6,906). Each release let a consumer pass run before its producer. In this
+family, the producer is the pass that resets or fills the arena region, so the consumer's
+appends meet stale counters. That matches the append output found on top of argument records
+in 12.20. On the console the wait holds the GPU queue, and nothing is released.
+
+**Fix (fence.c).**
+
+- Every address a list writes with `Write32/64BitValueBottomOfPipeX` (flags 0) gets a backend
+  `ID3D12Fence`. After each submission, the queue signals that fence with the highest value
+  its lists wrote. The signal sits in queue order after those lists.
+- An unmet `>=` or `>` wait becomes `ID3D12CommandQueue::Wait(fence, need)` on the waiting
+  queue. This is D3D12 wait-before-signal, so only that queue stalls. It applies only when
+  `need` is already signalled or an unsubmitted list (one not Reset) will write it, so no
+  queue waits on a value that nothing will signal.
+- Waits that a list in the same batch satisfies keep the CPU check, as does any other
+  comparison, because queue order already covers them and a GPU wait would deadlock.
+- Waits on values no producer is known for also keep the old bounded CPU check.
+- New test `tests/win/d3d12_memory_wait`: a consumer submitted on queue 2 before its producer
+  on queue 1 must not run for 300 ms, then must run once the producer does. It also covers the
+  same-batch and already-met cases. On the previous DLL it fails (`memory wait timed out`, then
+  B = 1 before the producer ran); with the fix it passes, and the full `tests/win` suite passes
+  33/33. A same-batch wait still costs one 100 ms CPU timeout before the batch is submitted
+  (queue order makes it correct), as before. Title validation waits for emitter revision 16
+  (12.21).
+
+**`d3d12_residency_gate` rc 137 at exit (tests/win/run.sh).** Nothing inside the test kills it.
+An `LD_PRELOAD` `kill()` logger showed the sequence:
+
+1. After `main` returns and the last Windows thread ends, the Unix process runs its `atexit`
+   handlers.
+2. The NVIDIA Vulkan ICD loads `libEGL_nvidia`, and its exit handler tears down GPU state.
+   Under Wine that takes about 100 ms, sometimes more than 0.5 s.
+3. If the process is still alive by then, wineserver SIGKILLs it, and the test exits 137
+   after printing PASS.
+
+The test fence waits, the launcher's 90 s timeout and the test code are not involved. A mingw
+program that returns 3 under the same preload delay reports 137 when started directly and 3
+through `start /wait`. Disabling NVIDIA EGL (`__EGL_VENDOR_LIBRARY_FILENAMES`) also breaks the
+Vulkan ICD. The suite therefore runs every test as `start /d . /wait /b /unix`, which returns
+the code the program passed to `ExitProcess`, crash codes included. `/d .` keeps
+`.cache/run` as the working directory, which `xgameruntime` uses to find the repo (7b22838).
+
 ## 13. Host memory and the story-cutscene object fault
 
 ### Fault provenance

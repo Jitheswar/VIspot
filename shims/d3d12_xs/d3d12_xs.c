@@ -131,6 +131,8 @@ typedef struct {
     D3D12_RECT sc0;
     UINT nvp, nsc;
     D3D12_PRIMITIVE_TOPOLOGY topology;
+    void *alloc;         /* wrapped command allocator of the open list (slot 148) */
+    uint32_t ph_serial;  /* bound placeholder PSO serial (GPU crumbs' skipped records) */
 } list_draw_state;
 
 /* Keep shim state after the Xbox-visible command-list body. */
@@ -142,6 +144,9 @@ static void WINAPI list_set_descriptor_heaps(void *, UINT, void *const *);
 static void WINAPI list_draw(void *, UINT, UINT, UINT, UINT);
 static void WINAPI list_draw_indexed(void *, UINT, UINT, UINT, INT, UINT);
 static void WINAPI list_dispatch(void *, UINT, UINT, UINT);
+#define XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH_L2 105 /* d3d12_xs.h: DISPATCH + direct D3D12XBOX_DISPATCH_FLAGS */
+#define XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS 0x20u
+#define XBOX_DISPATCH_FLAG_ENABLE_ORDERED_APPEND 0x8u
 static void WINAPI list_dispatch_mesh(void *, UINT, UINT, UINT);
 #define LIST_FLAG_UNTRANSLATED_PSO 1ull
 #define LIST_FLAG_GRAPHICS_PSO 4ull
@@ -203,9 +208,10 @@ static void WINAPI queue_execute(void *obj, UINT n, void *const *lists) {
     }
     D3D12_COMMAND_QUEUE_DESC desc;
     real->lpVtbl->GetDesc(real, &desc);
-    memwait_before_submit(n, lists); /* Xbox WaitOnMemory (slots 73/74) */
+    memwait_before_submit(real, n, lists); /* Xbox WaitOnMemory (slots 73/74) */
     tex_execute(real, desc.Type, n, unwrapped, journals);
     vkx_track_submission(obj, n, lists);
+    memsig_after_submit(real, n, lists); /* fences for the values those waits read */
     cpuw_submit(real, n, lists); /* GPU-ordered writes into CPU memory (fence.c) */
     if (unwrapped != stack) HeapFree(GetProcessHeap(), 0, unwrapped);
 }
@@ -390,11 +396,74 @@ static HRESULT WINAPI alloc_set_memory_callback(void *a, void *fn, void *ctx) {
         vs_log("d3d12_xs: CommandAllocatorX[9] memory callback %p ctx %p recorded (backend owns command memory)", fn, ctx);
     return S_OK;
 }
+/* AllocateFromCommandAllocatorX memory (list slot 148): per-allocator bump
+ * arena over committed title-visible chunks. On Xbox the returned pointer is
+ * both the CPU write address and the GPU VA (XboxBvhBuilder.dll writes its
+ * per-dispatch constants there and binds the address), so the chunks are
+ * plain committed memory that mem_translate_va imports on first GPU use.
+ * D3D12 resets an allocator only after the GPU finished its lists, so Reset
+ * rewinds the arena; chunks stay mapped (and imported) for reuse. */
+#define CMD_ARENA_CHUNK (2u << 20)
+typedef struct cmd_chunk {
+    struct cmd_chunk *next;
+    uint8_t *base;
+    size_t size;
+} cmd_chunk;
+typedef struct {
+    cmd_chunk *head, *cur; /* cur: chunk being filled (NULL: none yet) */
+    size_t used;           /* bytes used in cur */
+} cmd_arena;
+/* Kept in the wrapper metadata, never in the object body the title may touch. */
+static cmd_arena *alloc_arena(void *a) { return vs_meta(a)->aux; }
+static void *cmd_arena_alloc(cmd_arena *ar, size_t size, size_t align) {
+    if (!align || (align & (align - 1))) align = 16;
+    if (align > 65536) align = 65536;
+    for (cmd_chunk *c = ar->cur ? ar->cur : ar->head; c; c = c->next) {
+        size_t off = c == ar->cur ? (ar->used + align - 1) & ~(align - 1) : 0;
+        if (off <= c->size && size <= c->size - off) {
+            ar->cur = c;
+            ar->used = off + size;
+            return c->base + off;
+        }
+    }
+    size_t bytes = size > CMD_ARENA_CHUNK ? (size + 0xffff) & ~(size_t)0xffff : CMD_ARENA_CHUNK;
+    cmd_chunk *c = HeapAlloc(GetProcessHeap(), 0, sizeof *c);
+    uint8_t *base = c ? VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) : NULL;
+    if (!base) {
+        if (c) HeapFree(GetProcessHeap(), 0, c);
+        vs_log("d3d12_xs: AllocateFromCommandAllocatorX: out of memory for %#zx bytes", size);
+        return NULL;
+    }
+    *c = (cmd_chunk){NULL, base, bytes};
+    if (ar->cur) { c->next = ar->cur->next; ar->cur->next = c; }
+    else { c->next = ar->head; ar->head = c; }
+    ar->cur = c;
+    ar->used = size;
+    static volatile LONG64 total;
+    static volatile LONG chunks;
+    LONG64 t = InterlockedAdd64(&total, (LONG64)bytes);
+    LONG k = InterlockedIncrement(&chunks);
+    if (vs_should_log(k))
+        vs_log("d3d12_xs: AllocateFromCommandAllocatorX chunk #%ld %p+%#zx (%.1f MiB in all)", (long)k, (void *)base,
+               bytes, t / 1048576.0);
+    return base;
+}
+static HRESULT WINAPI alloc_reset(void *a) {
+    void *real = vs_real(a);
+    HRESULT hr = ((HRESULT(WINAPI *)(void *))(*(void ***)real)[8])(real);
+    if (SUCCEEDED(hr)) {
+        cmd_arena *ar = alloc_arena(a);
+        if (ar) { ar->cur = NULL; ar->used = 0; }
+    }
+    return hr;
+}
 static void *wrap_alloc(void *real) {
     void *a = vs_xobj_new("d3d12_xs.dll", "ID3D12CommandAllocatorX", real, 9, 0x1000);
     if (a) {
         vs_meta(a)->user = (void *)&alloc_tag;
+        vs_meta(a)->slots[8] = (void *)alloc_reset;
         vs_meta(a)->slots[9] = (void *)alloc_set_memory_callback;
+        vs_meta(a)->aux = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(cmd_arena));
     }
     return a;
 }
@@ -476,6 +545,7 @@ static HRESULT WINAPI list_reset(void *obj, void *alloc, void *pso) {
     vkx_graphics_reset(obj);
     vkx_list_clear_pipelines(obj, FALSE);
     *draw_state(obj) = (list_draw_state){0};
+    draw_state(obj)->alloc = is_xalloc(alloc) ? alloc : NULL;
     vs_meta(obj)->flags &= ~(LIST_FLAG_GRAPHICS_PSO | LIST_FLAG_NATIVE57 | LIST_FLAG_PRESENT_RT);
     vs_meta(obj)->flags &= ~(LIST_FLAG_RDNA2_PSO | LIST_FLAG_UNTRANSLATED_PSO);
     if (pso) list_set_pso(obj, pso);
@@ -502,6 +572,7 @@ static void xl_once(const char *what, uint64_t a, uint64_t b, uint64_t c, uint64
  * markers the CPU polls. GPU-visible destinations get an ordered desktop
  * WriteBufferImmediate (MARKER_OUT); CPU-only memory is written at record time. */
 static void WINAPI list_write32_bop(void *obj, uint64_t va, UINT value, UINT flush, UINT flags) {
+    memsig_record(obj, va, value); /* a later WaitOnMemory may read it (fence.c) */
     uint64_t gva = mem_translate_va(va);
     if (gva != va) {
         XL_ONCE("Write32BitValueBottomOfPipeX[71] (GPU)", va, value, flush, flags);
@@ -527,6 +598,7 @@ static void WINAPI list_write64_bop(void *obj, uint64_t va, uint64_t value, UINT
         vs_log("d3d12_xs: list Write64BitValueBottomOfPipeX[72] #%ld flags %u (va %#llx, value %#llx, flush %#x)", n,
                flags, (unsigned long long)va, (unsigned long long)value, flush);
     uint64_t v = value;
+    if (!(flags & 3)) memsig_record(obj, va, value); /* values, not timestamps */
     if (flags & 3) {
         LARGE_INTEGER c, f;
         QueryPerformanceCounter(&c);
@@ -742,6 +814,57 @@ static void WINAPI list_copy_resource(void *obj, ID3D12Resource *dst, ID3D12Reso
     else
         ID3D12GraphicsCommandList_CopyResource(l, dst, src);
 }
+/* Slot 86 = CopyResourceX(dst, src, D3D12XBOX_COPY_FLAGS) (GDKX function
+ * table order: CopyTextureRegionX 85, CopyResourceX 86). The title calls it
+ * in story loading (game+0x4f4b52); it fell through to the unimplemented
+ * trace, so those copies never happened. The flags select copy-engine
+ * behaviour (HTILE/DCC handling) with no Vulkan counterpart. */
+static void WINAPI list_copy_resource_x(void *obj, ID3D12Resource *dst, ID3D12Resource *src, UINT flags) {
+    static volatile LONG n;
+    LONG k = InterlockedIncrement(&n);
+    if (k <= 16 || vs_should_log(k))
+        vs_log("d3d12_xs: CopyResourceX #%ld dst %p <- src %p flags %#x", (long)k, (void *)dst, (void *)src, flags);
+    list_copy_resource(obj, dst, src);
+}
+
+/* Slot 148 = AllocateFromCommandAllocatorX(size, alignment) (GDKX
+ * ID3D12GraphicsCommandList8 table). XboxBvhBuilder.dll allocates its
+ * per-dispatch constants here before each DispatchX; the unimplemented trace
+ * returned 0x80004001 as the pointer, so those constants were written to a
+ * garbage address and the BVH dispatches never ran. */
+static void *WINAPI list_allocate_from_allocator_x(void *obj, UINT size, UINT align) {
+    void *a = draw_state(obj)->alloc;
+    void *p = a && alloc_arena(a) ? cmd_arena_alloc(alloc_arena(a), size, align) : NULL;
+    static volatile LONG n;
+    LONG k = InterlockedIncrement(&n);
+    if (!p || k <= 4 || vs_should_log(k))
+        vs_log("d3d12_xs: AllocateFromCommandAllocatorX #%ld (%#x bytes, align %#x, allocator %p) -> %p", (long)k, size,
+               align, a, p);
+    return p;
+}
+
+/* Slot 80 = DispatchX(x, y, z, D3D12XBOX_DISPATCH_FLAGS). Most flags are
+ * wave-launch and L1 cache hints with no Vulkan counterpart; thread-count
+ * dimensions need the bound shader's group size (not supported yet). */
+static void crumb_skip(void *obj, const char *what, UINT x, UINT y, UINT z);
+static void WINAPI list_dispatch_x(void *obj, UINT x, UINT y, UINT z, UINT flags) {
+    static volatile LONG n, thread_dims, ordered;
+    LONG k = InterlockedIncrement(&n);
+    if (k <= 4 || vs_should_log(k))
+        vs_log("d3d12_xs: DispatchX #%ld (%u, %u, %u) flags %#x", (long)k, x, y, z, flags);
+    if (flags & XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS) {
+        LONG t = InterlockedIncrement(&thread_dims);
+        if (vs_should_log(t))
+            vs_log("d3d12_xs: UNIMPL DispatchX USE_THREAD_DIMENSIONS (%u, %u, %u) skipped #%ld", x, y, z, (long)t);
+        crumb_skip(obj, "DispatchX USE_THREAD_DIMENSIONS", x, y, z);
+        return;
+    }
+    if (flags & XBOX_DISPATCH_FLAG_ENABLE_ORDERED_APPEND) {
+        LONG t = InterlockedIncrement(&ordered);
+        if (vs_should_log(t)) vs_log("d3d12_xs: DispatchX ENABLE_ORDERED_APPEND (no GDS ordering) #%ld", (long)t);
+    }
+    list_dispatch(obj, x, y, z);
+}
 
 static void WINAPI list_barrier(void *obj, UINT count, const D3D12_RESOURCE_BARRIER *barriers) {
     tex_record_barriers(&vs_meta(obj)->texture_ops, count, barriers);
@@ -820,6 +943,9 @@ static void *wrap_list(void *real, int type) {
         m->slots[72] = (void *)list_write64_bop;
         m->slots[73] = (void *)list_wait32;
         m->slots[85] = (void *)list_copy_texture_region_x;
+        m->slots[86] = (void *)list_copy_resource_x;
+        m->slots[80] = (void *)list_dispatch_x;
+        m->slots[148] = (void *)list_allocate_from_allocator_x;
         m->slots[74] = (void *)list_wait64;
         m->slots[126] = vs_fwd_table[77]; /* RSSetShadingRate */
         m->slots[129] = (void *)list_dispatch_mesh;
@@ -851,6 +977,7 @@ static HRESULT WINAPI dev_create_list(void *obj, UINT mask, int type, void *allo
     HRESULT hr = ((PFN_CreateList)(*(void ***)real)[12])(real, mask, type, unwrap_alloc(alloc), NULL, iid, &l);
     if (FAILED(hr) || !out) { if (out) *out = NULL; return hr; }
     *out = wrap_list(l, type);
+    if (*out) draw_state(*out)->alloc = is_xalloc(alloc) ? alloc : NULL;
     if (*out && pso) list_set_pso(*out, pso);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
@@ -898,6 +1025,7 @@ static HRESULT WINAPI dev_create_list_x(void *obj, const uint8_t *desc, void *al
         return hr;
     }
     *out = wrap_list(l, (int)type);
+    if (*out) draw_state(*out)->alloc = is_xalloc(alloc) ? alloc : NULL;
     if (*out && pso) list_set_pso(*out, pso);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
@@ -1460,10 +1588,38 @@ static int is_placeholder_sig(void *o) {
 }
 static const GUID draw_only_signature_key = {0x40956b09, 0xce2f, 0x4abd, {0xb9, 0x75, 0xd1, 0x92, 0xc4, 0x54, 0x89, 0xa2}};
 
+/* Single-argument signatures: {argument type, byte stride, DispatchL2 flags}
+ * (backend signatures: private data; placeholders: sig_info). */
+static const GUID indirect_signature_key = {0x53c6f5ce, 0x7cc0, 0x4ff9, {0xbc, 0x21, 0x95, 0x63, 0x5c, 0xd3, 0x1c, 0xce}};
+typedef struct { UINT type, stride, flags; } sig_info;
+static int signature_info(void *sig, sig_info *out) {
+    if (!sig) return 0;
+    if (is_placeholder_sig(sig)) {
+        const sig_info *i = vs_meta(sig)->aux;
+        if (!i) return 0;
+        *out = *i;
+        return 1;
+    }
+    UINT size = sizeof *out;
+    return SUCCEEDED(ID3D12CommandSignature_GetPrivateData((ID3D12CommandSignature *)sig, &indirect_signature_key,
+                                                           &size, out)) && size == sizeof *out;
+}
+
 static HRESULT WINAPI dev_create_command_signature(void *obj, const D3D12_COMMAND_SIGNATURE_DESC *d, void *rs,
                                                    const GUID *iid, void **out) {
     HRESULT hr = ID3D12Device_CreateCommandSignature((ID3D12Device *)vs_real(obj), d, rs, iid, out);
+    sig_info info = {0};
+    if (d && d->NumArgumentDescs == 1 && d->pArgumentDescs) {
+        info.type = d->pArgumentDescs[0].Type;
+        info.stride = d->ByteStride;
+        /* DispatchL2.Flags: the union after Type (d3d12_xs.h D3D12_INDIRECT_ARGUMENT_DESC). */
+        if (info.type == XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH_L2)
+            info.flags = ((const UINT *)&d->pArgumentDescs[0])[1];
+    }
     if (SUCCEEDED(hr)) {
+        if (out && *out && info.stride)
+            ID3D12CommandSignature_SetPrivateData((ID3D12CommandSignature *)*out, &indirect_signature_key,
+                                                  sizeof info, &info);
         if (out && *out && d && d->NumArgumentDescs == 1 &&
             (d->pArgumentDescs[0].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ||
              d->pArgumentDescs[0].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ||
@@ -1487,6 +1643,13 @@ static HRESULT WINAPI dev_create_command_signature(void *obj, const D3D12_COMMAN
     void *p = vs_xobj_new("d3d12_xs.dll", "ID3D12CommandSignatureX(placeholder)", NULL, 0, 0x100);
     if (!p) return E_OUTOFMEMORY;
     vs_meta(p)->user = (void *)placeholder_sig_tag;
+    if (info.stride) { /* e.g. DISPATCH_L2: executable for translated RDNA2 compute PSOs */
+        sig_info *keep = HeapAlloc(GetProcessHeap(), 0, sizeof *keep);
+        if (keep) *keep = info;
+        vs_meta(p)->aux = keep;
+        vs_log("d3d12_xs: placeholder signature %p: type %u stride %u flags %#x", p, info.type, info.stride,
+               info.flags);
+    }
     vs_meta(p)->slots[0] = (void *)ph_qi;
     vs_meta(p)->slots[1] = (void *)ph_addref;
     vs_meta(p)->slots[2] = (void *)ph_release;
@@ -1513,6 +1676,7 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
     state->native_bound = NULL;
     state->native_slot = 0;
     state->native_serial = 0;
+    state->ph_serial = 0;
     state->slot86 = NULL;
     vkx_graphics_set_pso(obj, NULL);
     /* The separate vkexec compute PSOs only run through list_dispatch. */
@@ -1530,6 +1694,7 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
         uint32_t serial = (uint32_t)(vs_meta(pso)->flags >> 8);
         state->native_slot = ns;
         state->native_serial = ns == 57 ? serial : 0;
+        state->ph_serial = serial;
         if (ns == 57) m->flags |= LIST_FLAG_NATIVE57;
         if (ns == 57 || ns == 67) {
             LONG k = InterlockedIncrement(&xnative_binds[ns == 57]);
@@ -1595,6 +1760,29 @@ static int skip_work(void *obj) {
     LONG n = InterlockedIncrement(&skipped_work);
     if (vs_should_log(n)) vs_log("d3d12_xs: skipped %ld draws/dispatches with untranslated pipelines", n);
     return 1;
+}
+/* GPU crumbs: record skipped work (CPU only) so a hang report lists what
+ * VIspot dropped before the stuck item of the same list. */
+static void crumb_skip(void *obj, const char *what, UINT x, UINT y, UINT z) {
+    if (!vkx_crumbs_on()) return;
+    const list_draw_state *st = draw_state(obj);
+    uint64_t f = vs_meta(obj)->flags, id = 0;
+    uint32_t serial = 0;
+    const char *why = what;
+    if (f & LIST_FLAG_RDNA2_PSO) {
+        id = vkx_list_pso_id(obj, &serial);
+        if (!why) why = vkx_last_skip();
+        if (!why) why = "RDNA2 work skipped";
+    } else if (f & LIST_FLAG_GRAPHICS_PSO) {
+        id = st->slot86_id;
+    } else if (f & LIST_FLAG_UNTRANSLATED_PSO) {
+        serial = st->ph_serial;
+        if (!why && st->native_slot == 67 && serial < 4096 && xnative_why[serial][0]) why = xnative_why[serial];
+        if (!why) why = st->native_slot == 57 ? "slot-57 placeholder" : st->native_slot == 67 ? "slot-67 placeholder"
+                                                                                                  : "placeholder PSO";
+        if (st->native_slot == 57) id = ngfx_stable_id(serial);
+    }
+    vkx_crumb_skip(obj, why ? why : "skipped", id, serial, x, y, z);
 }
 static int skip_draw_inner(void *obj);
 static int skip_draw_native(void *obj);
@@ -2114,6 +2302,7 @@ static int skip_draw_inner(void *obj) {
     vkx_probe_tables(0);
     if (!began) {
         LONG n = InterlockedIncrement(&skipped);
+        crumb_skip(obj, (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) ? NULL : "draw: graphics state not ready", 0, 0, 0);
         if (vs_should_log(n) || trace) vs_log("d3d12_xs: direct draws skipped #%ld", n);
         return 1;
     }
@@ -2268,6 +2457,7 @@ static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
         if (rc > 0) InterlockedIncrement(&st[ST_DISP_RDNA2]);
         else if (rc == 0) InterlockedIncrement(&st[ST_DISP_RDNA2_SKIP]);
         else InterlockedIncrement(&st[vkx_list_pso_is_native(obj) ? ST_DISP_PH67 : ST_DISP_PH_OTHER]);
+        if (rc <= 0) crumb_skip(obj, NULL, x, y, z);
         return;
     }
     if (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) xnative_count(obj, 0);
@@ -2276,6 +2466,7 @@ static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
         ID3D12GraphicsCommandList_Dispatch((ID3D12GraphicsCommandList *)vs_real(obj), x, y, z);
     } else {
         InterlockedIncrement(&st[draw_state(obj)->native_slot == 67 ? ST_DISP_PH67 : ST_DISP_PH_OTHER]);
+        crumb_skip(obj, NULL, x, y, z);
     }
 }
 void d3d12_xs_stats(void) {
@@ -2289,6 +2480,35 @@ void d3d12_xs_stats(void) {
            v[ST_DISP_PH67], v[ST_DISP_PH_OTHER], v[ST_IND], v[ST_IND_SKIP], v[ST_IND_MESH],
            v[ST_PENDING_DRAW], v[ST_PENDING_IND], v[ST_PENDING_BIND], vs_uptime_s());
 }
+/* ExecuteIndirect of a dispatch signature on a translated RDNA2 compute PSO
+ * (vkexec.c runs it as vkCmdDispatchIndirect). Returns 0 if `sig` is not a
+ * dispatch signature (the caller's generic path then counts the skip). */
+static int execute_indirect_rdna2(void *obj, void *sig, UINT n, void *args, UINT64 off, void *cnt, UINT64 coff) {
+    sig_info si;
+    if (!signature_info(sig, &si)) return 0;
+    if (si.type != D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH && si.type != XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH_L2) return 0;
+    static volatile LONG thread_dims;
+    if (si.flags & XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS) {
+        /* Arguments are thread counts, not groups: not supported yet. */
+        LONG k = InterlockedIncrement(&thread_dims);
+        if (vs_should_log(k))
+            vs_log("d3d12_xs: UNIMPL ExecuteIndirect DISPATCH_L2 flags %#x (thread dimensions) #%ld: skipped", si.flags, k);
+        InterlockedIncrement(&st[ST_IND_SKIP]);
+        crumb_skip(obj, "ExecuteIndirect DISPATCH_L2 thread dimensions", n, 0, 0);
+        return 1;
+    }
+    uint64_t ad = 0, cd = 0;
+    vkx_indirect ind = {.stride = si.stride, .max_commands = n};
+    ind.args = mem_buffer_backing(args, &ad, NULL);
+    ind.count = cnt ? mem_buffer_backing(cnt, &cd, NULL) : NULL;
+    ind.offset = off + ad;
+    ind.count_offset = cnt ? coff + cd : 0;
+    int rc = vkx_dispatch_indirect(obj, vs_real(obj), &ind);
+    InterlockedIncrement(&st[rc > 0 ? ST_IND : ST_IND_SKIP]);
+    if (rc <= 0) crumb_skip(obj, NULL, n, 0, 0);
+    return 1;
+}
+
 static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *args, UINT64 off, void *cnt, UINT64 coff) {
     static volatile LONG submitted, skipped;
     const BOOL trace = GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0) != 0;
@@ -2296,7 +2516,12 @@ static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *arg
         /* Never skip a pending RDNA2 compute PSO on ExecuteIndirect: wait for
          * deferred compilation to settle before evaluating the call. */
         vkx_list_wait_pso(obj);
+        if (execute_indirect_rdna2(obj, sig, n, args, off, cnt, coff)) return;
     }
+    /* Slot-57 PSOs bound here stay skipped ("untranslated PSO", list flags
+     * 0x11): resolving them (native57_prepare_draw) queues ~12,700 cold mesh
+     * PSO compiles at story loading and stalls presents (run ih3,
+     * story-loading.md 12.19). Needs pipeline warming for those PSOs first. */
     BOOL unsupported = !sig || is_placeholder_sig(sig);
     if (!unsupported && vkx_graphics_has_hybrid(obj)) {
         UINT draw_only = 0, size = sizeof draw_only;
@@ -2314,8 +2539,15 @@ static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *arg
         InterlockedIncrement(&st[ST_IND_SKIP]);
         if (untranslated && (vs_meta(obj)->flags & LIST_FLAG_PENDING_PSO)) InterlockedIncrement(&st[ST_PENDING_IND]);
         LONG k = InterlockedIncrement(&skipped);
-        if (vs_should_log(k) || trace)
-            vs_log("d3d12_xs: indirect skips #%ld (%s)", k, unsupported ? "unsupported signature" : untranslated ? "untranslated PSO" : "hybrid root arguments");
+        crumb_skip(obj, unsupported ? "ExecuteIndirect: unsupported signature"
+                        : untranslated ? NULL : "ExecuteIndirect: hybrid root arguments", n, 0, 0);
+        if (vs_should_log(k) || trace) {
+            sig_info si = {0};
+            signature_info(sig, &si);
+            vs_log("d3d12_xs: indirect skips #%ld (%s; list flags %#llx, argument type %u, max %u)", k,
+                   unsupported ? "unsupported signature" : untranslated ? "untranslated PSO" : "hybrid root arguments",
+                   (unsigned long long)vs_meta(obj)->flags, si.type, n);
+        }
         return;
     }
     UINT kind = 0, ksize = sizeof kind;
@@ -2346,8 +2578,14 @@ static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *arg
                !!(vs_meta(obj)->flags & LIST_FLAG_GRAPHICS_PSO));
     uint32_t crumb = draw_crumb(obj, 4, n, kind, 0);
     uint64_t ad = 0, cd = 0; /* placed argument/count buffers: current backing and start shift */
-    args = mem_buffer_backing(args, &ad, NULL);
-    cnt = mem_buffer_backing(cnt, &cd, NULL);
+    uint64_t aw = 0, cw = 0;
+    args = mem_buffer_backing(args, &ad, &aw);
+    cnt = mem_buffer_backing(cnt, &cd, &cw);
+    if (crumb && n && vkx_indirect_peek_on()) {
+        sig_info si;
+        if (signature_info(sig, &si))
+            vkx_crumb_indirect(vs_real(obj), crumb, si.type, si.stride, args, off, ad, aw, cnt, coff, cd, cw);
+    }
     ID3D12GraphicsCommandList_ExecuteIndirect((ID3D12GraphicsCommandList *)vs_real(obj), sig, n, args, off + ad, cnt,
                                               cnt ? coff + cd : coff);
     vkx_crumb_end(vs_real(obj), crumb);
