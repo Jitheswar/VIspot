@@ -41,7 +41,8 @@ start_iso=$(date '+%Y-%m-%d %H:%M:%S')
   echo "t,pid,rss_kib,pss_kib,pss_anon_kib,pss_file_kib,pss_shmem_kib,swap_kib,locked_kib,swap_pss_kib" > "$out/smaps-rollup.csv"
   tck=$(getconf CLK_TCK)
   while [ $SECONDS -lt $end ]; do
-    v=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1)
+    # A wedged driver query must not stop the host-memory samples.
+    v=$(timeout -k 1 2 nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1)
     elapsed=$(( $(date +%s) - start_epoch ))
     # Use one title PID for every memory column. A fault can briefly leave a
     # second same-name process during Wine's debugger handoff.
@@ -54,7 +55,7 @@ start_iso=$(date '+%Y-%m-%d %H:%M:%S')
         /^VmRSS:/ {r=$2} /^RssAnon:/ {a=$2} /^RssFile:/ {f=$2} /^RssShmem:/ {s=$2}
         END {printf "%d,%d,%d,%d", r/1024, a/1024, f/1024, s/1024}
       ' "/proc/$p/status" 2>/dev/null)
-      awk -v t="$elapsed" -v pid="$p" '
+      timeout -k 1 2 awk -v t="$elapsed" -v pid="$p" '
         { fields[$1] = $2 }
         END { if ("Rss:" in fields)
           printf "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n", t, pid, fields["Rss:"], fields["Pss:"],

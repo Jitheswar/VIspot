@@ -649,7 +649,8 @@ static void mesh_jobs_log(const char *why) {
     pstore_stats(st, sizeof st);
     vs_log("d3d12_xs: mesh jobs (%s) at %.0f s: %ld done, %ld failed, %ld queued, %ld giant | wait mean %.0f max %lld ms"
            " | translate mean %.1f max %lld ms | create mean %.1f max %lld ms, <10ms %ld <100ms %ld <1s %ld <10s %ld"
-           " <30s %ld >=30s %ld | joined %ld | %s", why, vs_uptime_s(), (long)d, (long)mj_failed, (long)mesh_q_len, (long)mj_giant,
+           " <30s %ld >=30s %ld | joined %ld | queued shader bytes %.1f MiB private, %.1f MiB file-backed | %s",
+           why, vs_uptime_s(), (long)d, (long)mj_failed, (long)mesh_q_len, (long)mj_giant,
            d ? (double)mj_wait_ms / d : 0.0, (long long)mj_wait_max, d ? (double)mj_tr_ms / d : 0.0,
            (long long)mj_tr_max, d ? (double)mj_cr_ms / d : 0.0, (long long)mj_cr_max, (long)mj_hist[0],
            (long)mj_hist[1], (long)mj_hist[2], (long)mj_hist[3], (long)mj_hist[4], (long)mj_hist[5], (long)mj_joined,
