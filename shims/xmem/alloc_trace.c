@@ -30,7 +30,7 @@ typedef struct {
     int used;
 } trace_key;
 
-typedef struct { uintptr_t base; uint32_t key; uint32_t pad; uint64_t size; } live_slot;
+typedef struct { uintptr_t base; uint32_t key; uint32_t reservation; uint64_t size; } live_slot;
 
 static alloc_fn real_alloc;
 static free_fn real_free;
@@ -120,6 +120,7 @@ static NTSTATUS WINAPI traced_alloc(HANDLE process, PVOID *addr, ULONG_PTR zero_
             slot->base = base;
             slot->key = k;
             slot->size = bytes;
+            slot->reservation = !!(type & MEM_RESERVE);
             e->live++;
             e->live_bytes += bytes;
         }
@@ -159,14 +160,56 @@ static void describe(void *pc, char *out, size_t cap) {
     }
 }
 
+/* Use the first project or title frame, rather than assigning a guest
+ * allocation to ntdll merely because it implemented the system call. */
+static const char *span_owner(const trace_key *key) {
+    HMODULE title = GetModuleHandleA(NULL);
+    for (int i = 0; i < FRAMES && key->frames[i]; i++) {
+        HMODULE mod;
+        if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, key->frames[i], &mod))
+            continue;
+        if (mod == title) return "guest_title";
+        char path[MAX_PATH];
+        if (!GetModuleFileNameA(mod, path, sizeof path)) continue;
+        const char *name = strrchr(path, '\\');
+        name = name ? name + 1 : path;
+        if (!_stricmp(name, "d3d12core.dll") || !_stricmp(name, "dxgi.dll")) return "guest_vkd3d_dxvk";
+        if (!_stricmp(name, "xmem.dll") || !_stricmp(name, "d3d12_xs.dll") ||
+            !_stricmp(name, "xg_xs.dll") || !_stricmp(name, "vispot_rdna2.dll") ||
+            !_stricmp(name, "XCRDAPI.dll") || !_stricmp(name, "AcpHal.dll") ||
+            !_stricmp(name, "xapu.dll") || !_stricmp(name, "chad.dll") ||
+            !_stricmp(name, "gameinput.dll") || !_stricmp(name, "xgameruntime.dll"))
+            return "guest_shims";
+    }
+    return "guest_unattributed";
+}
+
 static DWORD WINAPI report_thread(void *arg) {
     DWORD secs = (DWORD)(uintptr_t)arg;
     static trace_key snap[KEYS];
+    static live_slot spans[4096];
+    const BOOL map = GetEnvironmentVariableA("VISPOT_SMAPS_OWNERS", NULL, 0) != 0;
     for (unsigned round = 1;; round++) {
         Sleep(secs * 1000);
+        unsigned count = 0, omitted = 0;
         AcquireSRWLockShared(&lock);
         memcpy(snap, keys, sizeof snap);
+        if (map) {
+            for (unsigned i = 0; i < LIVE_SLOTS; ++i) {
+                if (!live[i].base || !live[i].reservation || live[i].size < (1u << 20)) continue;
+                if (count < ARRAYSIZE(spans)) spans[count++] = live[i];
+                else omitted++;
+            }
+        }
         ReleaseSRWLockShared(&lock);
+        if (map) {
+            vs_log("alloc-trace: map begin %u", round);
+            for (unsigned i = 0; i < count; ++i)
+                vs_log("alloc-trace: map %#llx %#llx %s", (unsigned long long)spans[i].base,
+                       (unsigned long long)spans[i].size, span_owner(&snap[spans[i].key]));
+            vs_log("alloc-trace: map end %u omitted %u", round, omitted);
+        }
         uint64_t total = 0;
         for (int i = 0; i < KEYS; i++) total += snap[i].live_bytes;
         vs_log("alloc-trace: round %u, traced live %llu MiB", round, (unsigned long long)(total >> 20));

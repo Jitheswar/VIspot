@@ -844,6 +844,11 @@ static compile_slot compile_slots[COMPILE_SLOTS];
 static _Thread_local int compile_urgent;   /* this thread's admitted compile was urgent */
 static _Thread_local int compile_slot_ix;  /* 1-based slot of this thread's compile, 0 none */
 static volatile LONG64 compile_waits, compile_low_mib = -1, compile_learned;
+/* Native heap trim after heavy compiles (VISPOT_NATIVE_HEAP_TRIM, default on):
+ * runs while MemAvailable is below twice trim_reserve,
+ * VISPOT_COMPILE_RESERVE_PCT (default 20) % of host memory. */
+static BOOL trim_native_heap;
+static uint64_t trim_reserve;
 
 static uint64_t mem_available(void) {
     MEMORYSTATUSEX m = {.dwLength = sizeof m};
@@ -881,6 +886,11 @@ static BOOL CALLBACK compile_init(INIT_ONCE *once, void *arg, void **ctx) {
     if (giant_limit < 1) giant_limit = 1;
     n = GetEnvironmentVariableA("VISPOT_COMPILE_RESERVE_PCT", e, sizeof e);
     compile_gate = !(n == 1 && e[0] == '0');
+    const int pct = n && n < sizeof e ? atoi(e) : 20;
+    MEMORYSTATUSEX m = {.dwLength = sizeof m};
+    if (pct > 0 && GlobalMemoryStatusEx(&m)) trim_reserve = m.ullTotalPhys / 100 * (uint64_t)pct;
+    n = GetEnvironmentVariableA("VISPOT_NATIVE_HEAP_TRIM", e, sizeof e);
+    trim_native_heap = !n || (n == 1 && e[0] == '1');
     n = GetEnvironmentVariableA("VISPOT_COMPILE_FLOOR_MIB", e, sizeof e);
     LONG64 floor_mib = n && n < sizeof e ? _atoi64(e) : 1536;
     compile_floor = (uint64_t)(floor_mib > 0 ? floor_mib : 0) << 20;
@@ -963,7 +973,26 @@ void compile_admit(BOOL giant, size_t bytes, volatile LONG *priority) {
     WakeAllConditionVariable(&compile_changed); /* starts the sampler */
 }
 
+static void trim_after_compile(void) {
+    static volatile LONG64 last_check;
+    LONG64 now = (LONG64)GetTickCount64();
+    LONG64 last = InterlockedCompareExchange64(&last_check, 0, 0);
+    if (now - last < 5000 || InterlockedCompareExchange64(&last_check, now, last) != last) return;
+
+    MEMORYSTATUSEX m = {.dwLength = sizeof m};
+    /* Return free pages before the allocator's retained blocks push the
+     * next compile below the admission reserve. */
+    if (!GlobalMemoryStatusEx(&m) || m.ullAvailPhys / 2 >= trim_reserve) return;
+    HMODULE ux = GetModuleHandleA("vispot_unix.dll");
+    BOOL (WINAPI *trim)(void) = ux ? (void *)GetProcAddress(ux, "VispotUnixTrimHeap") : NULL;
+    if (trim && trim()) {
+        static volatile LONG trims;
+        VS_LOG_ONCE_PER_POW2(trims, "d3d12_xs: released free native allocator pages after compile #%ld", trims);
+    }
+}
+
 void compile_done(BOOL giant) {
+    if (trim_native_heap && trim_reserve) trim_after_compile();
     AcquireSRWLockExclusive(&compile_lock);
     --compiles_running;
     if (giant) --giants_running;

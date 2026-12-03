@@ -76,6 +76,24 @@ start_iso=$(date '+%Y-%m-%d %H:%M:%S')
 ) &
 sampler=$!
 
+# Full smaps walks are more expensive than the rollup. Sample mapping owners
+# separately so a slow attribution pass does not delay the RSS/swap samples.
+owners=
+if [ "${VISPOT_SMAPS_OWNERS:-0}" = 1 ]; then
+  (
+    echo "t,pid,owner,rss_kib,pss_kib,swap_kib,swap_pss_kib"
+    while :; do
+      p=$(pgrep -o -x game_scarlett_m)
+      if [ -n "$p" ]; then
+        elapsed=$(( $(date +%s) - start_epoch ))
+        timeout -k 1 12 /usr/bin/python3 scripts/smaps-owners.py "$p" "$elapsed" "$log" 2>/dev/null
+      fi
+      sleep 20
+    done
+  ) 9>&- > "$out/smaps-owners.csv" &
+  owners=$!
+fi
+
 shots=()
 for ((t = every; t < secs; t += every)); do shots+=("$t"); done
 # The run gets its own session (setsid without fork: pid == sid), so the
@@ -96,7 +114,10 @@ stall=${VISPOT_STALL_STOP:-600}
     [ -f "$live" ] || continue
     size=$(stat -c %s "$live" 2>/dev/null || echo 0)
     [ "$size" -lt "$off" ] && off=0
-    if tail -c +$((off + 1)) "$live" 2>/dev/null | head -c "$((size - off))" | grep -q "PresentX submitted"; then
+    # Consume the whole chunk. With pipefail, grep -q can turn a match into
+    # a failure by closing the pipe while the log reader is still writing.
+    if dd if="$live" iflag=skip_bytes,count_bytes skip="$off" count="$((size - off))" status=none 2>/dev/null |
+        grep -F "PresentX submitted" >/dev/null; then
       seen=1 last=$SECONDS
     fi
     off=$size
@@ -109,6 +130,9 @@ stall=${VISPOT_STALL_STOP:-600}
 ) &
 watchdog=$!
 wait "$run_sid"
+if [ -n "$owners" ]; then
+  kill "$owners" 2>/dev/null; wait "$owners" 2>/dev/null
+fi
 kill "$watchdog" "$sampler" 2>/dev/null; wait "$watchdog" "$sampler" 2>/dev/null
 mv .cache/logs/"q-$name".log "$log" 2>/dev/null || true
 journalctl -k --since "$start_iso" 2>/dev/null | grep -c "NV_ERR_NO_MEMORY" > "$out/nvrm_oom.txt" || echo 0 > "$out/nvrm_oom.txt"

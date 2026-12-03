@@ -1800,15 +1800,14 @@ typedef struct {
 } vpso;
 
 static volatile LONG n_cs_serial;
-static const char pso_tag[] = "rdna2-pso";
+static void *rdna2_pso_slots[VS_XSLOTS];
 static HRESULT WINAPI pso_qi(void *o, const GUID *iid, void **out) { *out = o; InterlockedIncrement(&vs_meta(o)->refs); return S_OK; }
 static ULONG WINAPI pso_addref(void *o) { return (ULONG)InterlockedIncrement(&vs_meta(o)->refs); }
 static ULONG WINAPI pso_release(void *o) { LONG r = InterlockedDecrement(&vs_meta(o)->refs); return r > 0 ? (ULONG)r : 0; }
 
 int vkx_is_pso(void *o) {
-    if (!o) return 0;
-    vs_xmeta *m = vs_meta(o);
-    return *(void ***)o == m->slots && m->user == (void *)pso_tag;
+    /* Backend COM objects have no shim header before their vtable pointer. */
+    return o && *(void ***)o == rdna2_pso_slots;
 }
 
 static _Thread_local char last_reject[160];
@@ -2574,14 +2573,20 @@ static int cs_wait_ready(vpso *p) {
 }
 
 static void *wrap_vpso(vpso *p) {
-    void *o = vs_xobj_new("d3d12_xs.dll", "ID3D12PipelineStateX(rdna2)", NULL, 0, 0x100);
+    /* One shared vtable: vkx_is_pso recognizes these objects by it alone. */
+    static INIT_ONCE rdna2_pso_once = INIT_ONCE_STATIC_INIT;
+    BOOL pending_init = FALSE;
+    if (InitOnceBeginInitialize(&rdna2_pso_once, 0, &pending_init, NULL) && pending_init) {
+        vs_xobj_init_vtable(rdna2_pso_slots, 0);
+        rdna2_pso_slots[0] = (void *)pso_qi;
+        rdna2_pso_slots[1] = (void *)pso_addref;
+        rdna2_pso_slots[2] = (void *)pso_release;
+        InitOnceComplete(&rdna2_pso_once, 0, NULL);
+    }
+    void *o = vs_xobj_new_shared("d3d12_xs.dll", "ID3D12PipelineStateX(rdna2)", NULL, rdna2_pso_slots, 0x100);
     if (!o) return NULL;
     vs_xmeta *xm = vs_meta(o);
-    xm->user = (void *)pso_tag;
     xm->flags = (uint64_t)(uintptr_t)p;
-    xm->slots[0] = (void *)pso_qi;
-    xm->slots[1] = (void *)pso_addref;
-    xm->slots[2] = (void *)pso_release;
     xm->def_ret = S_OK;
     xm->refs = 1;
     return o;

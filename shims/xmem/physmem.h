@@ -20,6 +20,11 @@ int phys_pages_unaliased(const void *va, uint64_t size);
 size_t phys_map_changes(uint64_t *seq, uintptr_t *va, uint64_t *len, size_t cap);
 int phys_contig_run(const void *va, void **chunk_view, uint64_t *chunk_bytes, void **run_va, uint64_t *run_len,
                     uint64_t *run_chunk_off);
+/* Perform a GPU host-pointer import with physical mappings held stable. */
+typedef HRESULT (WINAPI *vispot_xmem_import_callback)(void *context);
+typedef HRESULT (WINAPI *vispot_xmem_import_fn)(const void *base, uint64_t size,
+                                               vispot_xmem_import_callback import, void *context);
+HRESULT phys_import(const void *base, uint64_t size, vispot_xmem_import_callback import, void *context);
 int phys_alias(void *dst, const void *src, uint64_t count);  /* src NULL => unmap */
 /* Stale-placement tracking (VIspot-internal, d3d12_xs). */
 uint64_t phys_map_generation(void);                             /* changes with every map change */
