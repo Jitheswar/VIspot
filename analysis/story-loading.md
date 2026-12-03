@@ -2890,3 +2890,28 @@ diagnostics. The texture ledger reads that span when available and uses the
 D3D12 query as a fallback. The Windows regression checks that shared image
 spans are disjoint and that a regular buffer lives in a separate block.
 The strict test also requires two small images within 4 KiB of each other.
+
+The Windows suite passed all 37 tests (exit 0). The strict run on the
+RTX 3050 observed 1,024 bytes per 8×8 BC1 image, shared memory blocks,
+and disjoint image spans within 4 KiB of each other.
+
+The 600 s quality run used int1g's warm cache snapshot and 256 KiB import
+granularity. It ended early (exit 5, last title sample at 349 s).
+Vulkan reported device loss before the title wrote to null at
+`game+0x23cf683`. The last periodic counter was 3,240 presents. There
+was no Xid in the sampled run window and the report recorded no NVRM OOM.
+Device-wide peak usage was 5,590 MiB of 6,144 MiB.
+
+| Sample | Presents | Small images | Reported small image MiB | Vulkan local MiB | Vulkan system MiB |
+|---|---:|---:|---:|---:|---:|
+| int1g at the same present | 3,240 | 200 | 12 (placement estimate) | 4,266.8 | 1,264.9 |
+| int1g at a similar image count | 6,360 | 22,060 | 1,387 (placement estimate) | 5,161.5 | 2,882.7 |
+| small-pack, last periodic sample | 3,240 | 22,151 | 64 (allocation spans where available) | 5,118.8 | 2,469.1 |
+
+At the same present count the local heap was 852.0 MiB higher with a
+different texture workload. At roughly 22,000 small images it was
+42.7 MiB lower, with a current local budget of 5,462.5 MiB. Neither
+comparison establishes a memory saving. The 1,323 MiB decrease in
+reported small-image bytes corrects the accounting basis. The current
+allocator already packs these images, so changing it to a minimum
+4 KiB stride would increase the memory required for the 1 KiB spans.
