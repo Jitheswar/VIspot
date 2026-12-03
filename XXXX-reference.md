@@ -1,4 +1,4 @@
-# VIctory family: clean-room reference notes
+# XXXXX family: clean-room reference notes
 
 These notes come from reading four GPL-3.0 Windows compatibility layers that
 already run this title. They contain facts only: formats, ABI, slot numbers,
