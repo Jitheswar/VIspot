@@ -2165,3 +2165,11 @@ imported offsets. Those offsets keep their backing while the cached imports
 can still access it. The Windows regression checks direct release, reuse,
 view fragmentation with a pending free, release after the final alias,
 and preservation of GPU-imported offsets. No new title run was needed.
+
+The first priority-zero Windows run passed `xmem_phys` and failed
+`d3d12_backend_va`. Symbolization located the fault in `vkx_is_pso`, which
+read a private header before a backend COM object on the first page of a
+heap region. PSO detection now compares the vtable pointer with the native
+compute wrapper's shared vtable. The complete rerun returned 0 with all 31
+Windows tests passing, including both regressions. No title runs were
+queued or launched.
