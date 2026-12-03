@@ -67,7 +67,13 @@ int main(void) {
     r[0] = 1; CHECK(r[PG] == 0x42 && r[0] == 1, "remap took effect");
     CHECK(map(r, 8, NULL), "unmap 8 pages");
     CHECK(sc(&alias, 1, NULL), "unmap alias");
+    uint64_t unmapped, freed;
+    CHECK(resident(&unmapped), "sample backing after unmap");
     CHECK(fr(n, p), "free pages");
+    CHECK(resident(&freed), "sample backing after physical free");
+    printf("xmem backing bytes: empty %llu, mapped %llu, aliased %llu, unmapped %llu, freed %llu\n",
+           (unsigned long long)empty, (unsigned long long)mapped, (unsigned long long)aliased,
+           (unsigned long long)unmapped, (unsigned long long)freed);
     uint64_t m = 8, q[8];
     CHECK(al(0x280, &m, q) && m == 8, "reallocate");
     CHECK(map(r, 8, q), "map reused pages");
