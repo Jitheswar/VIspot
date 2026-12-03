@@ -2966,8 +2966,8 @@ The later int1g wall and this early loss share more than the final
 exception. In the saved int1g log, at frame 6,378 the crumb snapshot also
 has indirect PSO `694fe11e60e62233` running. Memory wait overrides
 precede the int1g loss at Wine time 117324.364, followed by the same
-watchdog AV. In small-pack the first unfinished wait generation was
-`0xcb5` with progress at `0xcb4`; the guard released two GPU waits after
+watchdog AV. At the final small-pack stall, waits for generation
+`0xcb5` still observed progress at `0xcb4`; the guard released two GPU waits after
 about 2 s and a CPU wait also timed out. At least one worker was still
 inside Vulkan and other submission workers were blocked in vkd3d.
 The pinned backend caps the compute family at four queues and the
