@@ -1872,3 +1872,36 @@ of provably dead allocations that the runtime could act on. The candidate
 calls `malloc_trim(0)` after heavy compiles under host memory pressure and
 only when the native arenas have a material free share. glibc releases
 whole free pages without changing live pipeline state or rendering settings.
+
+#### Back-to-back trim comparison
+
+Both arms used the same instrumented binaries, 256 KiB import granule,
+input script, and initial save, driver, shader and pipeline cache snapshots.
+The original caches were restored after both runs. The sole treatment
+setting was `VISPOT_NATIVE_HEAP_TRIM=0` versus `1`. Both entered the
+cutscene with the same two DSP impulse-response sizes. The first run
+ended on a title access violation at `game+0x4f4276`. The second continued
+past that point and was stopped by the run watchdog during the GPU hang.
+
+| Metric through 546 s, last live baseline sample | Trim off | Trim on | Delta |
+|---|---:|---:|---:|
+| Peak title RSS, smaps rollup (MiB) | 10,068 | 8,848 | −1,220 |
+| Peak title swap, smaps rollup (MiB) | 8,277 | 7,445 | −833 |
+| System swap-out counter increase (4 KiB pages) | 1,827,908 | 1,655,696 | −172,212 |
+
+The longer trim-on run reached a full-run peak of 8,856 MiB RSS and
+7,445 MiB swap and wrote 1,670,730 swap pages through its last sample at
+747 s. The common-window reduction in system swap writes was 673 MiB.
+The kernel counter is system-wide and the runs began with different
+swap occupancy. These measurements describe one matched pair.
+
+The shim now enables trimming by default. `VISPOT_NATIVE_HEAP_TRIM=0`
+disables it. Checks are throttled to one every five seconds, using host
+available memory and the existing compile admission reserve. The Unix
+side calls glibc only when at least one sixteenth of its ordinary arena
+space is free. The test run recorded at least 16 successful releases.
+A native smoke test verified that the trim operation releases free pages
+while preserving a live allocation. The change leaves shader inputs,
+rendering settings, and live allocation contents intact. Both captures
+still had black frames, so full rendering quality and frame pacing remain
+unverified. The title still grows swap during story loading.

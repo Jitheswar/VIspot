@@ -799,7 +799,7 @@ static BOOL CALLBACK compile_policy_init(INIT_ONCE *once, void *param, void **ct
     if (pct > 0 && GlobalMemoryStatusEx(&m))
         compile_reserve = m.ullTotalPhys / 100 * (uint64_t)pct;
     n = GetEnvironmentVariableA("VISPOT_NATIVE_HEAP_TRIM", e, sizeof e);
-    trim_native_heap = n == 1 && e[0] == '1';
+    trim_native_heap = !n || (n == 1 && e[0] == '1');
     return TRUE;
 }
 
