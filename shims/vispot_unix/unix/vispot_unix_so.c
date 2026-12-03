@@ -13,6 +13,7 @@ typedef int NTSTATUS;
 typedef NTSTATUS (*unixlib_entry_t)(void *args);
 struct discard_args { uint64_t addr, len; int32_t result, pad; };
 struct write_args { uint64_t dst, src, len; int32_t result, pad; };
+struct resident_args { uint64_t addr, len, bytes; int32_t result, pad; };
 struct nice_args { int32_t nice, result; };
 
 static NTSTATUS discard_shared(void *p) {
@@ -43,6 +44,26 @@ static NTSTATUS write_force(void *p) {
     return 0;
 }
 
+static NTSTATUS resident_bytes(void *p) {
+    struct resident_args *a = p;
+    unsigned char resident[4096];
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || a->addr % page || a->len % page) {
+        a->result = -EINVAL;
+        return 0;
+    }
+    uint64_t batch = sizeof resident * (uint64_t)page;
+    for (uint64_t off = 0; off < a->len; off += batch) {
+        uint64_t len = a->len - off < batch ? a->len - off : batch;
+        if (mincore((void *)(uintptr_t)(a->addr + off), len, resident)) {
+            a->result = -errno;
+            return 0;
+        }
+        for (size_t i = 0; i < len / page; i++) a->bytes += (resident[i] & 1u) * page;
+    }
+    return 0;
+}
+
 /* Linux nice values are per thread: this lowers only the calling thread's
  * CPU weight. Without RLIMIT_NICE (0 on the owner's host) it cannot be raised
  * again, so it is for dedicated background workers only. */
@@ -55,5 +76,6 @@ static NTSTATUS set_thread_nice(void *p) {
 __attribute__((visibility("default"))) const unixlib_entry_t __wine_unix_call_funcs[] = {
     discard_shared,
     write_force,
+    resident_bytes,
     set_thread_nice,
 };

@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #define CK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { \
     fprintf(stderr, "FAIL %s -> %d (line %d)\n", #x, r_, __LINE__); exit(1); } } while (0)
@@ -65,7 +67,11 @@ static int make(place_t *p, const char *name, VkDeviceSize size, VkMemoryPropert
     }
     uint32_t t = mem_type(bits, want, avoid);
     if (t == UINT32_MAX) { printf("%s: no memory type\n", name); return 0; }
-    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, host ? (void *)&imp : (void *)&fl, size, t};
+    if (host && rq.size > size) {
+        fprintf(stderr, "Import buffer requires more bytes than the host allocation\n");
+        return 0;
+    }
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, host ? (void *)&imp : (void *)&fl, rq.size, t};
     CK(vkAllocateMemory(dev, &ai, NULL, &p->mem));
     CK(vkBindBufferMemory(dev, p->buf, p->mem, 0));
     VkBufferDeviceAddressInfo da = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, p->buf};
@@ -78,9 +84,21 @@ static int make(place_t *p, const char *name, VkDeviceSize size, VkMemoryPropert
     return 1;
 }
 
+static uint64_t dispatch_ticks(VkQueue q, VkCommandBuffer cb, VkQueryPool qp, VkFence fence) {
+    CK(vkEndCommandBuffer(cb));
+    VkSubmitInfo sub = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cb, 0, NULL};
+    CK(vkQueueSubmit(q, 1, &sub, fence));
+    CK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+    CK(vkResetFences(dev, 1, &fence));
+    uint64_t ts[2];
+    CK(vkGetQueryPoolResults(dev, qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT));
+    return ts[1] - ts[0];
+}
+
 int main(int argc, char **argv) {
     const char *spv_path = argc > 1 ? argv[1] : "ring_read.spv";
     VkDeviceSize size = (VkDeviceSize)(argc > 2 ? atoi(argv[2]) : 32) << 20;
+    const int heap_ops = argc > 4 && !strcmp(argv[4], "--heap-ops");
     uint32_t draws = argc > 3 ? (uint32_t)atoi(argv[3]) : 2000, groups = 8, reps_alu = 16;
     FILE *f = fopen(spv_path, "rb");
     if (!f) { fprintf(stderr, "FAIL open %s\n", spv_path); return 1; }
@@ -105,18 +123,25 @@ int main(int argc, char **argv) {
     }
     if (env) pick = atoi(env);
     if (pick < 0 || pick >= (int)n) pick = 0;
+    if (!n) { fprintf(stderr, "No Vulkan physical device\n"); return 1; }
     phys = pds[pick];
     VkPhysicalDeviceProperties pp;
     vkGetPhysicalDeviceProperties(phys, &pp);
     vkGetPhysicalDeviceMemoryProperties(phys, &mp);
-    printf("GPU %s, timestamp period %.2f ns, %llu MiB buffers, %u draws x %u groups\n", pp.deviceName,
-           pp.limits.timestampPeriod, (unsigned long long)(size >> 20), draws, groups);
+    printf("GPU %s, timestamp period %.2f ns, %llu MiB buffers", pp.deviceName,
+           pp.limits.timestampPeriod, (unsigned long long)(size >> 20));
+    if (!heap_ops) printf(", %u draws x %u groups", draws, groups);
+    putchar('\n');
 
     float prio = 1;
     uint32_t qf = 0, nq = 16;
     VkQueueFamilyProperties qfp[16];
     vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qfp);
-    for (uint32_t i = 0; i < nq; i++) if (qfp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qf = i; break; }
+    for (uint32_t i = 0; i < nq; i++) if ((qfp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && qfp[i].timestampValidBits) { qf = i; break; }
+    if (!nq || !qfp[qf].timestampValidBits || !(qfp[qf].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
+        fprintf(stderr, "No compute queue with timestamp support\n");
+        return 1;
+    }
     VkDeviceQueueCreateInfo qi = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, qf, 1, &prio};
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     f12.bufferDeviceAddress = VK_TRUE;
@@ -134,11 +159,36 @@ int main(int argc, char **argv) {
     place_t pl[3] = {0};
     int np = 0;
     if (make(&pl[np], "device", size, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, NULL)) np++;
-    void *host = aligned_alloc(hostp.minImportedHostPointerAlignment, size);
-    memset(host, 0x5a, size);
-    if (make(&pl[np], "import", size, 0, 0, host)) np++;
-    if (make(&pl[np], "rebar", size, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0, NULL))
-        np++;
+    void *host;
+    if (heap_ops) {
+        if (size < (32u << 20)) {
+            fprintf(stderr, "Heap access benchmark requires at least 32 MiB\n");
+            return 1;
+        }
+        /* xmem physical pages are shared memfd mappings. */
+        int fd = memfd_create("vispot-heap-bench", MFD_CLOEXEC);
+        if (fd < 0 || ftruncate(fd, (off_t)size) < 0) { perror("memfd"); return 1; }
+        host = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (host == MAP_FAILED) { perror("mmap"); return 1; }
+        if ((uintptr_t)host % hostp.minImportedHostPointerAlignment) {
+            fprintf(stderr, "memfd mapping does not meet import alignment\n");
+            return 1;
+        }
+        memset(host, 0, size);
+        if (make(&pl[np], "import", size, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, host)) np++;
+        if (make(&pl[np], "cached", size, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL)) np++;
+        if (np != 3) return 1;
+    } else {
+        host = aligned_alloc(hostp.minImportedHostPointerAlignment, size);
+        if (!host) { perror("aligned_alloc"); return 1; }
+        memset(host, 0x5a, size);
+        if (make(&pl[np], "import", size, 0, 0, host)) np++;
+        if (make(&pl[np], "rebar", size, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0, NULL))
+            np++;
+    }
     place_t dst;
     make(&dst, "dst", 1 << 16, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, NULL);
 
@@ -171,6 +221,62 @@ int main(int argc, char **argv) {
     CK(vkCreateFence(dev, &fi, NULL, &fence));
 
     struct { uint64_t src, dst; uint32_t mode, draw, block_vec4, reps; } pc;
+    if (heap_ops) {
+        enum { RUNS = 9, GROUPS = 128, LANES = GROUPS * 64, REPS = 16 };
+        static const struct { uint32_t words, op; const char *name; } cases[] = {
+            {1, 0, "load"}, {256, 0, "load"}, {65536, 0, "load"}, {1u << 23, 0, "load"},
+            {1, 1, "atomic"}, {256, 1, "atomic"}, {65536, 1, "atomic"},
+            {LANES, 2, "store"}, {LANES * REPS, 2, "store"},
+        };
+        uint32_t valid_bits = qfp[qf].timestampValidBits;
+        uint64_t timestamp_mask = UINT64_MAX >> (64 - valid_bits);
+        printf("\nGPU ns/op (median; %u lanes x %u operations per dispatch)\n", LANES, REPS);
+        printf("%-8s %10s %10s %10s %10s %10s\n", "op", "words", "device", "import", "cached", "import/cached");
+        for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+            double samples[3][RUNS];
+            VkDeviceSize bytes = cases[c].words * sizeof(uint32_t);
+            for (int r = -1; r < RUNS; r++) {
+                for (int i = 0; i < 3; i++) {
+                    int k = (i + r + 3) % 3; /* Rotate order; first pass warms each case. */
+                    CK(vkResetCommandBuffer(cb, 0));
+                    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL,
+                                                   VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+                    CK(vkBeginCommandBuffer(cb, &bi));
+                    vkCmdResetQueryPool(cb, qp, 0, 2);
+                    vkCmdFillBuffer(cb, pl[k].buf, 0, bytes, 0);
+                    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+                    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                         0, 1, &mb, 0, NULL, 0, NULL);
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+                    pc.src = pl[k].va;
+                    pc.dst = dst.va;
+                    pc.mode = cases[c].op;
+                    pc.draw = cases[c].words - 1;
+                    pc.block_vec4 = 0;
+                    pc.reps = REPS;
+                    vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+                    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 0);
+                    vkCmdDispatch(cb, GROUPS, 1, 1);
+                    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 1);
+                    uint64_t ticks = dispatch_ticks(q, cb, qp, fence) & timestamp_mask;
+                    if (r >= 0) samples[k][r] = (double)ticks * pp.limits.timestampPeriod / (LANES * REPS);
+                }
+            }
+            for (int k = 0; k < 3; k++)
+                for (int a = 0; a < RUNS; a++)
+                    for (int b = a + 1; b < RUNS; b++)
+                        if (samples[k][b] < samples[k][a]) {
+                            double tmp = samples[k][a];
+                            samples[k][a] = samples[k][b];
+                            samples[k][b] = tmp;
+                        }
+            double device = samples[0][RUNS / 2], imported = samples[1][RUNS / 2], cached = samples[2][RUNS / 2];
+            printf("%-8s %10u %10.4f %10.4f %10.4f %9.2fx\n",
+                   cases[c].name, cases[c].words, device, imported, cached, imported / cached);
+        }
+        return 0;
+    }
     const uint32_t block_vec4 = 16; /* 256-byte constant blocks */
     const uint32_t blocks = (uint32_t)(size / (block_vec4 * 16));
     enum { RUNS = 9 };
@@ -209,14 +315,7 @@ int main(int argc, char **argv) {
                     vkCmdDispatch(cb, (uint32_t)(size / 16 / 64), 1, 1);
                 }
                 vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
-                CK(vkEndCommandBuffer(cb));
-                VkSubmitInfo sub = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cb, 0, NULL};
-                CK(vkQueueSubmit(q, 1, &sub, fence));
-                CK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
-                CK(vkResetFences(dev, 1, &fence));
-                uint64_t ts[2];
-                CK(vkGetQueryPoolResults(dev, qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT));
-                double ms = (double)(ts[1] - ts[0]) * pp.limits.timestampPeriod / 1e6;
+                double ms = (double)dispatch_ticks(q, cb, qp, fence) * pp.limits.timestampPeriod / 1e6;
                 (mode ? t_bulk : t_draw)[r] = ms;
             }
         /* medians */

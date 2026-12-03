@@ -62,34 +62,38 @@ static void path_for(const uint64_t key[2], char *out, size_t n) {
     snprintf(out, n, "%s/%016llx%016llx.bin", dir, (unsigned long long)key[0], (unsigned long long)key[1]);
 }
 
+static void *map_cache_file(const char *path, size_t *len) {
+    *len = 0;
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    LARGE_INTEGER size;
+    void *data = NULL;
+    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < (1ll << 31)) {
+        HANDLE mapping = CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL);
+        if (mapping) {
+            data = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, (SIZE_T)size.QuadPart);
+            CloseHandle(mapping);
+            if (data) *len = (size_t)size.QuadPart;
+        }
+    }
+    CloseHandle(f);
+    return data;
+}
+
 void *pcache_load(const uint64_t key[2], size_t *len) {
     *len = 0;
     if (!dir[0]) return NULL;
     char path[MAX_PATH + 80];
     path_for(key, path, sizeof path);
-    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) {
-        InterlockedIncrement(&misses);
-        return NULL;
-    }
-    LARGE_INTEGER size;
-    void *data = NULL;
-    DWORD got = 0;
-    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < (1ll << 31) &&
-        (data = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)size.QuadPart)) &&
-        ReadFile(f, data, (DWORD)size.QuadPart, &got, NULL) && got == (DWORD)size.QuadPart) {
-        *len = got;
-    } else if (data) {
-        HeapFree(GetProcessHeap(), 0, data);
-        data = NULL;
-    }
-    CloseHandle(f);
+    void *data = map_cache_file(path, len);
     if (data) InterlockedIncrement(&hits);
+    else InterlockedIncrement(&misses);
     return data;
 }
 
 void pcache_free(void *blob) {
-    if (blob) HeapFree(GetProcessHeap(), 0, blob);
+    if (blob) UnmapViewOfFile(blob);
 }
 
 void pcache_reject(const uint64_t key[2], HRESULT hr) {
@@ -243,25 +247,6 @@ int pstore_enabled(void) {
 static void spath(const uint64_t key[2], char *out, size_t n) {
     snprintf(out, n, "%s/%02x/%016llx%016llx.vkpc", sdir, (unsigned)(key[0] >> 56), (unsigned long long)key[0], (unsigned long long)key[1]);
 }
-static void *read_file(const char *path, size_t *len) {
-    *len = 0;
-    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) return NULL;
-    LARGE_INTEGER size;
-    void *data = NULL;
-    DWORD got = 0;
-    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < (1ll << 31) &&
-        (data = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)size.QuadPart)) &&
-        ReadFile(f, data, (DWORD)size.QuadPart, &got, NULL) && got == (DWORD)size.QuadPart) {
-        *len = got;
-    } else if (data) {
-        HeapFree(GetProcessHeap(), 0, data);
-        data = NULL;
-    }
-    CloseHandle(f);
-    return data;
-}
 static int write_atomic(const char *path, const void *data, size_t len) {
     char tmp[MAX_PATH + 112];
     snprintf(tmp, sizeof tmp, "%s.%lx.%lx.tmp", path, (unsigned long)GetCurrentProcessId(),
@@ -364,7 +349,7 @@ int pstore_begin(const uint64_t key[2], pstore_ticket *t) {
     char path[MAX_PATH + 80];
     spath(key, path, sizeof path);
     size_t len = 0;
-    void *data = read_file(path, &len);
+    void *data = map_cache_file(path, &len);
     uint64_t cache = 0;
     if (data && vkx_pipeline_cache_create(data, len, &cache)) {
         t->hit = 1;
@@ -372,7 +357,7 @@ int pstore_begin(const uint64_t key[2], pstore_ticket *t) {
     } else if (data) {
         InterlockedIncrement(&s_rejected); /* driver refused the data: start empty, rewrite */
     }
-    if (data) HeapFree(GetProcessHeap(), 0, data);
+    if (data) UnmapViewOfFile(data);
     if (!cache && !vkx_pipeline_cache_create(NULL, 0, &cache)) return 0;
     t->marker = (pstore_marker){0x43505356u /* "VSPC" */, 1, cache};
     return 1;
@@ -388,13 +373,19 @@ void pstore_end(const uint64_t key[2], pstore_ticket *t, HRESULT hr, ULONGLONG m
         if (t->hit) InterlockedIncrement(&s_stale);
         else InterlockedIncrement(&s_misses);
         InterlockedAdd64(&s_miss_ms, (LONG64)ms);
-        size_t len = 0;
-        void *data = vkx_pipeline_cache_data(t->marker.cache, &len);
         char path[MAX_PATH + 80];
         spath(key, path, sizeof path);
-        if (data && async && store_write_async(path, data, len, ms, t->hit)) data = NULL;
-        else if (data && write_atomic(path, data, len)) store_written(len, ms, t->hit);
-        if (data) HeapFree(GetProcessHeap(), 0, data);
+        if (async) {
+            size_t len = 0;
+            void *data = vkx_pipeline_cache_data(t->marker.cache, &len);
+            if (data && store_write_async(path, data, len, ms, t->hit)) data = NULL;
+            else if (data && write_atomic(path, data, len)) store_written(len, ms, t->hit);
+            if (data) HeapFree(GetProcessHeap(), 0, data);
+        } else {
+            /* Written through a file mapping: no private copy of the blob. */
+            size_t len = vkx_pipeline_cache_store(t->marker.cache, path);
+            if (len) store_written(len, ms, t->hit);
+        }
     }
     vkx_pipeline_cache_destroy(t->marker.cache);
     t->marker.cache = 0;
@@ -428,13 +419,25 @@ const char *corpus_dir(void) {
     InitOnceExecuteOnce(&corpus_once, corpus_init, NULL, NULL);
     return cdir;
 }
-void corpus_put(uint64_t dkey, const void *rec, size_t len) {
-    if (!corpus_dir()[0] || !corpus_recording) return;
+/* Writes the record once (sharded <xx>/<dkey>.mjob, only while recording)
+ * and returns a read-only mapping when the stored shader bytes match. */
+void *corpus_map(uint64_t dkey, const void *rec, size_t len, size_t shader_offset) {
+    if (!corpus_dir()[0]) return NULL;
     char path[MAX_PATH + 64];
     snprintf(path, sizeof path, "%s/%02x/%016llx.mjob", cdir, (unsigned)(dkey >> 56), (unsigned long long)dkey);
-    if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) return;
-    static volatile LONG k;
-    if (write_atomic(path, rec, len)) VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: mesh PSO corpus: recorded #%ld", k);
+    if (corpus_recording && GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+        static volatile LONG k;
+        if (write_atomic(path, rec, len)) VS_LOG_ONCE_PER_POW2(k, "d3d12_xs: mesh PSO corpus: recorded #%ld", k);
+    }
+    size_t mapped_len;
+    void *mapped = map_cache_file(path, &mapped_len);
+    /* The descriptor in an existing record may carry different padding.
+     * Only the shader bytes are consumed through this runtime mapping. */
+    if (mapped && mapped_len == len &&
+        !memcmp((const BYTE *)mapped + shader_offset, (const BYTE *)rec + shader_offset, len - shader_offset))
+        return mapped;
+    pcache_free(mapped);
+    return NULL;
 }
 
 void corpus_put_cs(uint64_t dkey, const void *rec, size_t len) {
@@ -602,14 +605,14 @@ int pstore_cs_begin(const uint64_t key[2], uint64_t *cache, int *hit) {
     char path[MAX_PATH + 96];
     cs_spath(key, path, sizeof path);
     size_t len = 0;
-    void *data = read_file(path, &len);
+    void *data = map_cache_file(path, &len); /* read-only mapping, no private copy */
     uint64_t c = 0;
     if (data && len > 32 && vkx_pipeline_cache_create(data, len, &c)) {
         *hit = 1;
     } else if (data) {
         InterlockedIncrement(&cs_rejected);
     }
-    if (data) HeapFree(GetProcessHeap(), 0, data);
+    if (data) UnmapViewOfFile(data);
     if (!c && !vkx_pipeline_cache_create(NULL, 0, &c)) return 0;
     *cache = c;
     return 1;
@@ -631,18 +634,17 @@ void pstore_cs_end(const uint64_t key[2], uint64_t cache, int hit, int ok, int r
         if (hit) InterlockedIncrement(&cs_stale);
         else InterlockedIncrement(&cs_misses);
         InterlockedAdd64(&cs_miss_ms, (LONG64)ms);
-        size_t len = 0;
-        void *data = vkx_pipeline_cache_data(cache, &len);
         char path[MAX_PATH + 96];
         cs_spath(key, path, sizeof path);
-        if (data && len > 32 && write_atomic(path, data, len)) {
+        /* Written through a file mapping: no private copy of the blob. */
+        size_t len = vkx_pipeline_cache_store(cache, path);
+        if (len) {
             LONG k = InterlockedIncrement(&cs_stored);
             InterlockedAdd64(&cs_bytes, (LONG64)len);
             if (vs_should_log(k) || ms >= 10000)
                 vs_log("d3d12_xs: compute store: stored #%ld (%zu KiB, compiled in %llu ms%s) at %.0f s", (long)k,
                        len >> 10, (unsigned long long)ms, hit ? ", stale" : "", vs_uptime_s());
         }
-        if (data) HeapFree(GetProcessHeap(), 0, data);
     }
     vkx_pipeline_cache_destroy(cache);
 }

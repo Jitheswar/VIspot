@@ -280,6 +280,40 @@ int vkx_pipeline_cache_create(const void *data, size_t len, uint64_t *cache) {
     *cache = (uint64_t)c;
     return 1;
 }
+/* Serialize directly into the temporary file's pages. Publish the file only
+ * after the driver has produced a complete cache blob and the view is gone. */
+size_t vkx_pipeline_cache_store(uint64_t handle, const char *path) {
+    VkPipelineCache cache = (VkPipelineCache)handle;
+    size_t size = 0;
+    if (!cache || g.vkGetPipelineCacheData(g.vk, cache, &size, NULL) != VK_SUCCESS ||
+        !size || size >= (1ull << 31)) return 0;
+    char tmp[1140];
+    snprintf(tmp, sizeof tmp, "%s.%lx.%lx.tmp", path, (unsigned long)GetCurrentProcessId(),
+             (unsigned long)GetCurrentThreadId());
+    HANDLE file = CreateFileA(tmp, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+
+    size_t got = size;
+    BOOL ok = FALSE;
+    HANDLE mapping = CreateFileMappingA(file, NULL, PAGE_READWRITE, 0, (DWORD)size, NULL);
+    if (mapping) {
+        void *data = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, size);
+        if (data) {
+            ok = g.vkGetPipelineCacheData(g.vk, cache, &got, data) == VK_SUCCESS && got > 0 && got <= size;
+            UnmapViewOfFile(data);
+        }
+        CloseHandle(mapping);
+    }
+    if (ok && got != size) {
+        LARGE_INTEGER end = {.QuadPart = (LONGLONG)got};
+        ok = SetFilePointerEx(file, end, NULL, FILE_BEGIN) && SetEndOfFile(file);
+    }
+    CloseHandle(file);
+    if (ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) return got;
+    DeleteFileA(tmp);
+    return 0;
+}
+
 void *vkx_pipeline_cache_data(uint64_t cache, size_t *len) {
     *len = 0;
     size_t n = 0;

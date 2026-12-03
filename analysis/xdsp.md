@@ -1,6 +1,6 @@
 # XDsp (`chad.dll`): the audio convolution / FFT accelerator on the CPU
 
-Status (2026-12-01): implemented in `shims/chad/chad.c`, tested by `tests/win/xdsp.c`
+Status (2026-12-01; XAPU and PipeWire output: [audio.md](audio.md)): implemented in `shims/chad/chad.c`, tested by `tests/win/xdsp.c`
 (`tests/win/run.sh` entry `xdsp`). It replaces the accept-and-do-nothing stub. That stub crashed the
 title at the first story cutscene (story-loading.md §12.5, run hrI).
 
