@@ -137,6 +137,9 @@ pub(super) struct Planner<'c> {
     loops: Vec<Option<LoopInfo>>,
     start: usize,
     reach: Vec<bool>,
+    /// Whether a top-level selection's merge continues in the same case
+    /// (`false`: the case ends at the merge; see `top_level_joins`).
+    join_top: bool,
 }
 
 impl<'c> Planner<'c> {
@@ -192,7 +195,23 @@ impl<'c> Planner<'c> {
             loops: infos,
             start,
             reach: in_reach,
+            join_top: true,
         }
+    }
+
+    /// `false`: a top-level (not loop-nested) planned selection ends its
+    /// case at the merge instead of continuing there. Pixel shaders need
+    /// this on NVIDIA (615.78): with the merge continuing in the same case,
+    /// a later `image_sample_lz` in title PS 9 returned one texel for every
+    /// pixel although its coordinates, descriptors and the SPIR-V (identical
+    /// apart from the case split, spirv-val clean) were unchanged; maximal
+    /// reconvergence, NonUniform handles and disabled pipeline optimization
+    /// did not change it. Compute and mesh stages pass the GPU differential
+    /// suites with joins, and their giant kernels compile ~27% slower
+    /// without them (760243fd: 29.9 s -> 38.0 s), so they keep them.
+    pub fn top_level_joins(mut self, on: bool) -> Self {
+        self.join_top = on;
+        self
     }
 
     /// Mirrors `emit_block`'s choice of next pc.
@@ -486,6 +505,7 @@ impl<'c> Planner<'c> {
                                 .preds
                                 .iter()
                                 .all(|&p| p == cur || region[p]);
+                            let joins_inside = joins_inside && (ctx.nested() || self.join_top);
                             if joins_inside && m != self.start {
                                 if !self.header[m] {
                                     cur = m;
@@ -591,6 +611,17 @@ impl<'c> Planner<'c> {
             natural.len(),
             structured
         );
+        if std::env::var_os("VISPOT_RDNA2_PLAN_STATS").is_some_and(|v| v == "2") {
+            for (b, blk) in self.cfg.blocks.iter().enumerate() {
+                eprintln!(
+                    "  block {b}: {:#x}..{:#x} cond {:?} exits {} succs {:?} preds {:?} ipdom {}",
+                    blk.start, blk.end, blk.cond, blk.exits, blk.succs, blk.preds, self.ipdom[b]
+                );
+            }
+            for (l, seq) in cases {
+                eprintln!("  case {l}: {seq:?}");
+            }
+        }
     }
 }
 

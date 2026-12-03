@@ -8360,7 +8360,10 @@ fn emit_impl<'a>(
         // Cases cover planned regions (spirv_plan) unless the program has
         // mesh barrier phases (then, or if planning fails: one case per block).
         let planned = if phases.is_empty() {
-            plan::Planner::new(&e.fe.cfg, 0, &reach, STRUCTURED_LOOPS).cases()
+            let pixel = e.gfx.as_ref().is_some_and(|g| g.stage == crate::translator::Stage::Pixel);
+            plan::Planner::new(&e.fe.cfg, 0, &reach, STRUCTURED_LOOPS)
+                .top_level_joins(!pixel)
+                .cases()
         } else {
             None
         };

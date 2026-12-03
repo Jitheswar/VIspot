@@ -408,6 +408,32 @@ revision 16).**
     → 29.7 s.
 - The 72 untranslated records are unchanged; all are BVH or other
   unsupported ops.
+- Emitter revision 17 (2026-12-03):
+  - Pixel shaders end a case at each top-level selection merge.
+  - Why: with the merge continuing in the same case, title PS 9
+    (`gpu_graphics` `title_vs_ps_render`) rendered wrong on NVIDIA 615.78.
+    Its `image_sample_lz` at 0x4d4 returned one texel for every pixel
+    (3040 mismatched components).
+  - Register probes showed the sample's coordinates and descriptors were
+    identical to a passing build. The SPIR-V is identical apart from the case
+    split, and spirv-val reports it clean. Changing these did not help:
+    - `MaximallyReconvergesKHR`
+    - `NonUniform` image handles
+    - `DISABLE_OPTIMIZATION`
+    - a broadcast-uniform If condition
+  - Compute and mesh stages pass the GPU differential suites with joins, so
+    they keep them. Without top-level joins, the giants compile ~27 % slower
+    (760243fd 29.9 → 38.0 s, 56ccb7da 33.6 → 42.8 s).
+  - Giant compile times at e17 (loop diagnostic inlined in every
+    structured-loop continue block): 760243fd 29.9 s, 56ccb7da 33.6 s. Without
+    that diagnostic they would be 27.3 s and 29.3 s.
+  - Moving the diagnostic's SGPR dump into one out-of-line SPIR-V function
+    made NVIDIA compiles much slower, so it stays inline:
+
+    | Arguments | 760243fd | 56ccb7da |
+    | --- | --- | --- |
+    | SGPRs by pointer | 65 s | 140 s |
+    | SGPRs by value | 67 s | 137 s |
 - The remaining cost is raw size: about 18 words per RDNA instruction, from
   register `OpLoad`/`OpStore` and EXEC `OpSelect` predication.
 - The int8 `v_dot4` modules would shrink further with `OpSDot`. That needs
