@@ -10,7 +10,9 @@ allocation = re.compile(
     r"XMemVirtualAlloc\([^,]+, (0x[0-9a-f]+), [^\n]+? -> ([0-9A-Fa-f]+) \(err=0\)"
 )
 backing = re.compile(r"xmem: physical backing view ([0-9A-Fa-f]+)")
+guest_span = re.compile(r"alloc-trace: map (0x[0-9a-f]+) (0x[0-9a-f]+) (guest_\w+)")
 arenas, chunk_views = [], set()
+spans, pending = [], []
 try:
     with open(log, errors="replace") as stream:
         for line in stream:
@@ -19,6 +21,13 @@ try:
                 arenas.append((base, base + size))
             if match := backing.search(line):
                 chunk_views.add(int(match[1], 16))
+            if "alloc-trace: map begin " in line:
+                pending = []
+            elif "alloc-trace: map end " in line:
+                spans = pending
+            elif match := guest_span.search(line):
+                base, size = int(match[1], 16), int(match[2], 16)
+                pending.append((base, base + size, match[3]))
 except FileNotFoundError:
     pass
 
@@ -46,6 +55,10 @@ with Path(f"/proc/{pid}/smaps").open() as stream:
                 owner = "wine_shared_sections"
             elif (not path or path.startswith("[anon:")) and any(a <= lo and hi <= b for a, b in arenas):
                 owner = "title_xmem_private_arenas"
+            elif (not path or path.startswith("[anon:")) and (
+                guest := next((owner for a, b, owner in spans if a <= lo and hi <= b), None)
+            ):
+                owner = guest
             elif path == "[heap]":
                 owner = "native_brk_heap_unattributed"
             elif path.startswith("/dev/nvidia"):
