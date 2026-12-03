@@ -1792,8 +1792,10 @@ The retry passed both cutscene DSP activations and then stopped on NVIDIA
 Xid 109 near GPU breadcrumb frame 6,923. Neither hm6 run logged either of
 the two historical access violations before the GPU hang. The retry's peak
 rollup RSS was 9,827 MiB and its peak rollup swap was 7,712 MiB. The quality
-report flagged black captures and skipped work, so post-cutscene rendering
-and visual parity remain unverified.
+report flagged black captures, and the title log recorded work skipped while
+graphics pipelines compiled. The report's stability row does not count this
+Xid-triggered termination. Post-cutscene rendering and visual parity remain
+unverified.
 
 The Rust suite passed 98 tests with 15 ignored. The Windows suite passed
 all 31 tests after initializing the private Wine prefix's console profile.
