@@ -28,7 +28,7 @@ static uint64_t unix_handle;
 static dispatch_fn dispatch;
 static BOOL ready;
 
-enum { UNIX_DISCARD_SHARED, UNIX_WRITE_FORCE, UNIX_RESIDENT_BYTES, UNIX_HEAP_STATS };
+enum { UNIX_DISCARD_SHARED, UNIX_WRITE_FORCE, UNIX_RESIDENT_BYTES, UNIX_HEAP_STATS, UNIX_TRIM_HEAP };
 struct discard_args { uint64_t addr, len; int32_t result, pad; };
 struct write_args { uint64_t dst, src, len; int32_t result, pad; };
 struct resident_args { uint64_t addr, len, bytes; int32_t result, pad; };
@@ -73,8 +73,13 @@ __declspec(dllexport) BOOL WINAPI VispotUnixResidentBytes(const void *addr, SIZE
     return TRUE;
 }
 
-
 /* Native allocator accounting. These virtual bytes overlap the smaps totals. */
 __declspec(dllexport) BOOL WINAPI VispotUnixHeapStats(vispot_unix_heap_stats *stats) {
     return ready && stats && !dispatch(unix_handle, UNIX_HEAP_STATS, stats);
+}
+
+/* Returns an indication that glibc released free pages, not a byte count. */
+__declspec(dllexport) BOOL WINAPI VispotUnixTrimHeap(void) {
+    int trimmed = 0;
+    return ready && !dispatch(unix_handle, UNIX_TRIM_HEAP, &trimmed) && trimmed;
 }

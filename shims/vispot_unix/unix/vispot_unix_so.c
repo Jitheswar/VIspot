@@ -74,9 +74,18 @@ static NTSTATUS heap_stats(void *p) {
     return 0;
 }
 
+static NTSTATUS trim_heap(void *p) {
+    struct mallinfo2 heap = mallinfo2();
+    /* A release is worthwhile only when a material share of our arenas is
+     * free. malloc_trim leaves live and partially occupied pages intact. */
+    *(int *)p = heap.arena && heap.fordblks >= heap.arena / 16 && malloc_trim(0);
+    return 0;
+}
+
 __attribute__((visibility("default"))) const unixlib_entry_t __wine_unix_call_funcs[] = {
     discard_shared,
     write_force,
     resident_bytes,
     heap_stats,
+    trim_heap,
 };
