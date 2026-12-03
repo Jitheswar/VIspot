@@ -1933,7 +1933,7 @@ D3D12_RESOURCE_ALLOCATION_INFO *WINAPI dev_get_alloc_info1(D3D12_RESOURCE_ALLOCA
  * Live backend allocations by kind, for the periodic stats. Each resource or
  * heap carries a token (SetPrivateDataInterface) that vkd3d-proton releases
  * when the object is destroyed, so the counts are exact without release hooks.
- * Use actual allocator spans for committed resources on the pinned backend.
+ * Use actual allocator spans for committed textures on the pinned backend.
  * Other resources and stock backends use the D3D12 placement estimate. */
 static const GUID ledger_id = {0x6b1f3d2a, 0x77c4, 0x4e0b, {0x9a, 0x51, 0x2d, 0x8e, 0x13, 0x6c, 0x40, 0xf7}};
 static volatile LONG64 ledger_bytes[MEM_KINDS], ledger_count[MEM_KINDS];
@@ -1974,14 +1974,16 @@ static void mem_ledger_add_range(void *object, int kind, uint64_t bytes, uint64_
 }
 void mem_ledger_add(void *object, int kind, uint64_t bytes) { mem_ledger_add_range(object, kind, bytes, 0, 0); }
 uint64_t mem_resource_bytes(ID3D12Device *dev, ID3D12Resource *res) {
-    vs_allocation_span span;
-    UINT n = sizeof span;
-    if (SUCCEEDED(ID3D12Resource_GetPrivateData(res, &vs_allocation_span_id, &n, &span)) &&
-        n == sizeof span && span.block && span.size)
-        return span.size;
     D3D12_RESOURCE_DESC d;
     D3D12_RESOURCE_ALLOCATION_INFO info;
+    vs_allocation_span span;
+    UINT n = sizeof span;
+
     res->lpVtbl->GetDesc(res, &d);
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+        SUCCEEDED(ID3D12Resource_GetPrivateData(res, &vs_allocation_span_id, &n, &span)) &&
+        n == sizeof span && span.block && span.size)
+        return span.size;
     dev->lpVtbl->GetResourceAllocationInfo(dev, &info, 0, 1, &d);
     return info.SizeInBytes == UINT64_MAX ? 0 : info.SizeInBytes;
 }
