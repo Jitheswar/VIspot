@@ -511,6 +511,18 @@ impl Gpu {
 
     /// Runs one workgroup of `m` with s[0:1] = input, s[2:3] = output.
     pub fn run(&self, m: &Emitted, input: &[u8]) -> Result<Vec<u8>, String> {
+        self.run_dispatch(m, input, [1, 1, 1], [0; 3])
+    }
+
+    /// Runs `groups` workgroups of `m` with `abi::PC_THREAD_LIMIT` =
+    /// `thread_limit` (ABI 10; `[0; 3]` = an ordinary dispatch).
+    pub fn run_dispatch(
+        &self,
+        m: &Emitted,
+        input: &[u8],
+        groups: [u32; 3],
+        thread_limit: [u32; 3],
+    ) -> Result<Vec<u8>, String> {
         unsafe {
             let d = &self.dev;
             let (ib, im, ia, ip) = self.buffer(input.len());
@@ -639,10 +651,14 @@ impl Gpu {
             let diag = oa + DIAG_AT as u64;
             pc[abi::PC_DIAG as usize..abi::PC_DIAG as usize + 8]
                 .copy_from_slice(&diag.to_le_bytes());
+            for (k, v) in thread_limit.iter().enumerate() {
+                let at = abi::PC_THREAD_LIMIT as usize + 4 * k;
+                pc[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &sets, &[]);
             d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
-            d.cmd_dispatch(cb, 1, 1, 1);
+            d.cmd_dispatch(cb, groups[0], groups[1], groups[2]);
             let mb = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ);

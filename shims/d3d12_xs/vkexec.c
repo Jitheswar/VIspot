@@ -36,14 +36,17 @@
 #define MAX_BINDINGS_CAP 65536u
 
 /* ---- vispot_rdna2.dll C ABI (crates/vispot-rdna2-capi) ------------------ */
-#define VR2_ABI 9u
+#define VR2_ABI 10u
 /* abi.rs ABI 6: compute table-window size at PC_TABLE_BYTES (pc[23]) and the
  * bindless resource-heap SGPR reported as VR2_BIND_RESOURCE_HEAP.
  * abi.rs ABI 4: push constants, compute sampler heap (set 2), sampler window.
  * ABI 5: graphics sampler window in 16-byte slots, graphics sampler-heap
  * records, vr2_table_bytes (raw descriptor-table copy sizes).
- * ABI 9: 2-dword root descriptor backing sizes at PC_ROOT_SIZES (pc[24..32]). */
-#define PC_BYTES 128u
+ * ABI 9: 2-dword root descriptor backing sizes at PC_ROOT_SIZES (pc[24..32]).
+ * ABI 10: thread-count dispatch limits at PC_THREAD_LIMIT (pc[32..35], 0 =
+ * unbounded); vr2_info.group_size is the console group size. */
+#define PC_BYTES 144u
+#define PC_THREAD_LIMIT_WORD 32u
 #define PC_WORDS (PC_BYTES / 4)
 #define SAMPLER_SLOT 16u
 #define SAMPLER_HEAP_SLOTS 2048u
@@ -56,6 +59,7 @@ typedef struct vr2_module vr2_module;
 typedef struct {
     uint32_t local_size[3], subgroup_size, wave_size, lanes_per_invocation, lds_bytes, user_sgprs, nbindings,
         nsamplers, from_cache, fourcc[8];
+    uint32_t group_size[3]; /* ABI 10 */
 } vr2_info;
 typedef struct {
     uint32_t kind, user_sgpr, root_param, reg, table_byte_offset, dimension;
@@ -4291,7 +4295,8 @@ static void cs_probe(const vpso *p, lstate *s, vkx_heap *heap, const uint64_t *r
 static void crumb_diag_pc(uint32_t crumb, uint32_t *pc);
 /* Direct Dispatch (ind == NULL) or ExecuteIndirect of a dispatch signature
  * (ind: the backend argument/count buffers; x = command count, y = z = 0). */
-static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsigned z, const vkx_indirect *ind) {
+static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsigned z, const vkx_indirect *ind,
+                           const uint32_t *threads) {
     lstate *s = list_state(list, 0);
     if (!s || !s->pso) return skip("no translated PSO state", NULL, 0);
     vpso *pm = s->pso;
@@ -4304,6 +4309,24 @@ static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsig
     }
     vpso *p = pm;
     uint32_t pc[PC_WORDS] = {0};
+    if (threads) {
+        /* GDKX D3D12XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS: x/y/z are total
+         * thread counts. The console launches ceil(n / group) groups whose
+         * last group per dimension is partial; the translated program clears
+         * the lanes at or past n from EXEC (abi.rs ABI 10). */
+        const uint32_t *gs = p->info.group_size;
+        if (!gs[0] || !gs[1] || !gs[2]) return skip("thread-count dispatch: PSO without a group size", p, 0);
+        for (int d = 0; d < 3; d++) pc[PC_THREAD_LIMIT_WORD + d] = threads[d];
+        x = (threads[0] + gs[0] - 1) / gs[0];
+        y = (threads[1] + gs[1] - 1) / gs[1];
+        z = (threads[2] + gs[2] - 1) / gs[2];
+        static volatile LONG n_thr;
+        LONG k = InterlockedIncrement(&n_thr);
+        if (vs_should_log(k))
+            vs_log("d3d12_xs: thread-count dispatch #%ld: PSO %016llx (%u, %u, %u) threads -> (%u, %u, %u) groups of "
+                   "(%u, %u, %u)", (long)k, (unsigned long long)p->code_id, threads[0], threads[1], threads[2], x, y,
+                   z, gs[0], gs[1], gs[2]);
+    }
     vkx_heap *heap = NULL;
     /* abi.rs ABI 4: the bound sampler heap behind sampler tables / the bindless sampler heap. */
     vkx_heap *sheap = p->sampler_heap ? s->gfx_heaps[1] : NULL;
@@ -4580,7 +4603,12 @@ static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsig
 }
 
 int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
-    return dispatch_common(list, real, x, y, z, NULL);
+    return dispatch_common(list, real, x, y, z, NULL, NULL);
+}
+
+int vkx_dispatch_threads(void *list, void *real, unsigned x, unsigned y, unsigned z) {
+    const uint32_t threads[3] = {x, y, z};
+    return dispatch_common(list, real, 0, 0, 0, NULL, threads);
 }
 
 int vkx_dispatch_indirect(void *list, void *real, const vkx_indirect *ind) {
@@ -4589,7 +4617,7 @@ int vkx_dispatch_indirect(void *list, void *real, const vkx_indirect *ind) {
         return skip("malformed ExecuteIndirect dispatch signature or offsets", NULL, 0);
     if (ind->count && ind->max_commands > 1)
         return skip("ExecuteIndirect count buffer with MaxCommandCount > 1", NULL, 0);
-    return dispatch_common(list, real, ind->max_commands, 0, 0, ind);
+    return dispatch_common(list, real, ind->max_commands, 0, 0, ind, NULL);
 }
 
 /* ExecuteCommandLists of wrapped list `list` (d3d12_xs.c queue_execute,

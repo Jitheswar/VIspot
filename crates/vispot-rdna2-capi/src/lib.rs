@@ -109,6 +109,9 @@ pub struct Vr2Info {
     pub from_cache: u32,
     /// Container chunk FourCCs, packed (first 8), for logging.
     pub fourcc: [u32; 8],
+    /// Console threadgroup size (ABI 10, `Emitted::group_size`): a
+    /// thread-count dispatch launches `ceil(n / group_size)` groups.
+    pub group_size: [u32; 3],
 }
 
 #[repr(C)]
@@ -226,6 +229,7 @@ pub fn translate_graphics(
         nsamplers: e.samplers.len() as u32,
         from_cache: 0,
         fourcc: [0; 8],
+        group_size: e.group_size,
     };
     Ok(Box::new(Vr2Module {
         emitted: t.emitted,
@@ -475,6 +479,7 @@ fn finish(
         nsamplers: emitted.samplers.len() as u32,
         from_cache,
         fourcc,
+        group_size: emitted.group_size,
     };
     Ok(Box::new(Vr2Module {
         emitted,
@@ -935,6 +940,7 @@ pub unsafe extern "C" fn vr2_translate_vspv_hybrid(
                     nsamplers: e.samplers.len() as u32,
                     from_cache: 0,
                     fourcc: [0; 8],
+                    group_size: e.group_size,
                 };
                 Ok((
                     bytes,

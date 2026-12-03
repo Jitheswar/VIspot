@@ -102,13 +102,26 @@
 //!   and odd `user_sgpr`. Buffer accesses through inline V#s built from those
 //!   address words (`s_mov w2, -1`) are bounded to that size, closing both the
 //!   `vsharp.root_cbv2` and `vsharp.root_srv_uav2` unbounded access classes.
+//! * **Thread-count dispatches** (ABI 10): compute push constants add
+//!   `thread_limit[3]` (`u32` at [`PC_THREAD_LIMIT`], bytes `128..140`, total
+//!   [`PC_SIZE`] = 144). `DispatchX` with
+//!   `D3D12XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS` gives total thread
+//!   counts per dimension (GDKX `D3D12XBOX_DISPATCH_FLAGS`); the console
+//!   launches `ceil(n / group)` groups whose last group per dimension is
+//!   partial. The host dispatches those groups and writes `n` here; each
+//!   compute program clears from EXEC at entry every lane whose global
+//!   thread id (`group id * group size + thread id`) is `>= n` in any
+//!   dimension, so those lanes never execute (as the console never launches
+//!   them), while barriers stay uniform. `0` = unbounded (ordinary dispatches).
+//!   [`crate::spirv::Emitted::group_threads`] (C API `vr2_info.group_threads`)
+//!   reports the console group size the host divides by.
 //! * **Address translation hook**: addresses read from title memory (not from
 //!   user SGPRs or V# words) would still be title VAs. None occur in the
 //!   FidelityFX corpus; the emitter rejects nothing on that basis, but the
 //!   contract reserves push-constant bytes 72..80 for a future
 //!   translation-table BDA (`va_map`, sorted `{title_va, size, device_addr}`).
 
-pub const TRANSLATOR_ABI: u32 = 9;
+pub const TRANSLATOR_ABI: u32 = 10;
 
 /// Device address `s_getpc_b64` reports for byte 0 of a program's code image
 /// (within the 48-bit V# base range, far from any real allocation). Loads
@@ -176,7 +189,11 @@ pub const PC_TABLE_BYTES: u32 = 92;
 /// (`0` or `u32::MAX` = unknown/unbounded).
 pub const PC_ROOT_SIZES: u32 = 96;
 pub const ROOT_SIZE_SLOTS: usize = MAX_USER_SGPRS / 2;
-pub const PC_SIZE: u32 = 128;
+/// Compute thread-count dispatch limits (ABI 10, `u32[3]`): lanes whose
+/// global thread id reaches `thread_limit[d]` in any dimension `d` start with
+/// EXEC clear (`0` = unbounded).
+pub const PC_THREAD_LIMIT: u32 = 128;
+pub const PC_SIZE: u32 = 144;
 /// Sampler-window slot size: the console S# stride the title's ISA uses.
 pub const SAMPLER_SLOT_BYTES: u32 = 16;
 /// Compute sampler heap: set 2 binding 0 `sampler[SAMPLER_HEAP_SLOTS]`

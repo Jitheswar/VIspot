@@ -139,6 +139,7 @@ impl ShaderCache {
         let mut e = Emitted {
             words,
             local_size: [0; 3],
+            group_size: [0; 3],
             subgroup_size: 0,
             wave_size: 0,
             lanes_per_invocation: 0,
@@ -161,6 +162,10 @@ impl ShaderCache {
                 "local" => {
                     let n = nums(v)?;
                     e.local_size = [n[0] as u32, n[1] as u32, n[2] as u32];
+                }
+                "group" => {
+                    let n = nums(v)?;
+                    e.group_size = [*n.first()? as u32, *n.get(1)? as u32, *n.get(2)? as u32];
                 }
                 "subgroup" => e.subgroup_size = v.parse().ok()?,
                 "wave" => e.wave_size = v.parse().ok()?,
@@ -207,11 +212,14 @@ impl ShaderCache {
         let (spv, meta) = self.paths(key);
         let bytes: Vec<u8> = e.words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let mut m = format!(
-            "abi={TRANSLATOR_ABI}\nfnv={:016x}\nlocal={},{},{}\nsubgroup={}\nwave={}\nlanes={}\nlds={}\n",
+            "abi={TRANSLATOR_ABI}\nfnv={:016x}\nlocal={},{},{}\ngroup={},{},{}\nsubgroup={}\nwave={}\nlanes={}\nlds={}\n",
             fnv1a(&e.words),
             e.local_size[0],
             e.local_size[1],
             e.local_size[2],
+            e.group_size[0],
+            e.group_size[1],
+            e.group_size[2],
             e.subgroup_size,
             e.wave_size,
             e.lanes_per_invocation,
@@ -245,6 +253,7 @@ mod tests {
         Emitted {
             words: vec![0x0723_0203, 1, 2, 3],
             local_size: [32, 1, 1],
+            group_size: [64, 1, 1],
             subgroup_size: 32,
             wave_size: 64,
             lanes_per_invocation: 2,

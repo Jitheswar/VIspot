@@ -80,6 +80,10 @@ pub struct Emitted {
     pub words: Vec<u32>,
     /// `LocalSize` in invocations (wave64: half the hardware thread count).
     pub local_size: [u32; 3],
+    /// Console threadgroup size (`COMPUTE_NUM_THREAD_X/Y/Z`, compute and
+    /// mesh; `[0; 3]` for VS/PS): a thread-count dispatch (abi.rs ABI 10)
+    /// launches `ceil(n / group_size)` groups.
+    pub group_size: [u32; 3],
     /// Required subgroup size (always 32).
     pub subgroup_size: u32,
     pub wave_size: u32,
@@ -1376,6 +1380,66 @@ impl<'a> E<'a> {
     fn shuffle(&mut self, v: Word, lane: Word) -> R<Word> {
         let sc = self.u(spirv::Scope::Subgroup as u32);
         self.op(Op::GroupNonUniformShuffle, self.t.u32, &[sc, v, lane])
+    }
+
+    /// Thread-count dispatch (abi.rs ABI 10): clears from EXEC every lane
+    /// whose global thread id (`group id * dims + thread id`) reaches
+    /// `lim[d]` (`0` = unbounded) in any dimension `d`. `wbase` is the
+    /// workgroup thread index of the wave's lane 0. Returns whether the
+    /// whole wave is now inactive.
+    fn mask_thread_limit(
+        &mut self,
+        lim: [Word; 3],
+        wg: Word,
+        wbase: Word,
+        dims: [u32; 3],
+    ) -> R<Word> {
+        let u32t = self.t.u32;
+        let zero = self.u(0);
+        let mut execs = vec![];
+        for h in 0..self.halves {
+            let lane = if h == 0 { self.sid } else { self.lane_hi };
+            let tid = self.bin(Op::IAdd, wbase, lane)?;
+            let cx = self.u(dims[0]);
+            let cy = self.u(dims[1]);
+            let local = [
+                self.bin(Op::UMod, tid, cx)?,
+                {
+                    let row = self.bin(Op::UDiv, tid, cx)?;
+                    self.bin(Op::UMod, row, cy)?
+                },
+                {
+                    let row = self.bin(Op::UDiv, tid, cx)?;
+                    self.bin(Op::UDiv, row, cy)?
+                },
+            ];
+            let mut inside = self.bool_c(true);
+            for d in 0..3 {
+                let g = self
+                    .b
+                    .composite_extract(u32t, None, wg, [d as u32])
+                    .map_err(berr)?;
+                let cd = self.u(dims[d]);
+                let base = self.bin(Op::IMul, g, cd)?;
+                let gid = self.bin(Op::IAdd, base, local[d])?;
+                let below = self.bin(Op::ULessThan, gid, lim[d])?;
+                let unbounded = self.bin(Op::IEqual, lim[d], zero)?;
+                let ok = self.op(Op::LogicalOr, self.t.bool_, &[unbounded, below])?;
+                inside = self.op(Op::LogicalAnd, self.t.bool_, &[inside, ok])?;
+            }
+            let mask = self.ballot(inside)?;
+            let reg = if h == 0 { sreg::EXEC_LO } else { sreg::EXEC_HI };
+            let old = self.ld(self.s[reg as usize])?;
+            let new = self.bin(Op::BitwiseAnd, old, mask)?;
+            self.st(self.s[reg as usize], new)?;
+            execs.push(new);
+        }
+        let any = if execs.len() == 2 {
+            self.bin(Op::BitwiseOr, execs[0], execs[1])?
+        } else {
+            execs[0]
+        };
+        self.bin(Op::IEqual, any, zero)
     }
 
     fn ballot(&mut self, c: Word) -> R<Word> {
@@ -2910,7 +2974,8 @@ impl<'a> E<'a> {
         for (i, st) in seq.steps.iter().enumerate() {
             match st {
                 plan::Step::Block { block, then } => {
-                    let next_is_block = matches!(seq.steps.get(i + 1), Some(plan::Step::Block { .. }));
+                    let next_is_block =
+                        matches!(seq.steps.get(i + 1), Some(plan::Step::Block { .. }));
                     let chained = CHAIN_REGS && *then == plan::Then::Next && next_is_block;
                     let c = self.emit_body(*block, fresh, chained)?;
                     fresh = !chained;
@@ -2918,7 +2983,9 @@ impl<'a> E<'a> {
                     match then {
                         plan::Then::Next => {}
                         plan::Then::If { taken, fall } => {
-                            let c = c.ok_or_else(|| EmitError::Builder("planned if without condition".into()))?;
+                            let c = c.ok_or_else(|| {
+                                EmitError::Builder("planned if without condition".into())
+                            })?;
                             let m = self.label();
                             let tl = if taken.is_some() { self.label() } else { m };
                             let fl = if fall.is_some() { self.label() } else { m };
@@ -2929,7 +2996,13 @@ impl<'a> E<'a> {
                             for (side, l) in [(taken, tl), (fall, fl)] {
                                 if let Some(q) = side {
                                     self.block(l)?;
-                                    self.emit_seq(q, SeqLabels { stop: Some(m), ..lbl })?;
+                                    self.emit_seq(
+                                        q,
+                                        SeqLabels {
+                                            stop: Some(m),
+                                            ..lbl
+                                        },
+                                    )?;
                                 }
                             }
                             self.block(m)?;
@@ -2938,12 +3011,16 @@ impl<'a> E<'a> {
                         plan::Then::Escape { taken, to } => {
                             // `if (c == taken) break/continue;` as a selection
                             // whose merge is the rest of the sequence.
-                            let c = c.ok_or_else(|| EmitError::Builder("planned escape without condition".into()))?;
+                            let c = c.ok_or_else(|| {
+                                EmitError::Builder("planned escape without condition".into())
+                            })?;
                             let target = match to {
                                 plan::Esc::Break => lbl.brk,
                                 plan::Esc::Continue => lbl.cont,
                             }
-                            .ok_or_else(|| EmitError::Builder("planned escape outside a loop".into()))?;
+                            .ok_or_else(|| {
+                                EmitError::Builder("planned escape outside a loop".into())
+                            })?;
                             let (rest, esc) = (self.label(), self.label());
                             let (tl, fl) = if *taken { (esc, rest) } else { (rest, esc) };
                             self.b
@@ -2986,7 +3063,9 @@ impl<'a> E<'a> {
                         let hb = self.u(*header as u32);
                         self.loop_diag(hb)?;
                         let under = self.bin(Op::ULessThan, n, self.trip_lim)?;
-                        self.b.branch_conditional(under, h, m, vec![]).map_err(berr)?;
+                        self.b
+                            .branch_conditional(under, h, m, vec![])
+                            .map_err(berr)?;
                     } else {
                         self.b.branch(h).map_err(berr)?;
                     }
@@ -2997,7 +3076,9 @@ impl<'a> E<'a> {
             }
         }
         let next_of = |s: Option<usize>| s.map_or(EXIT, |x| x as u32);
-        let to = |l: Option<Word>, what: &str| l.ok_or_else(|| EmitError::Builder(format!("planned {what} outside its construct")));
+        let to = |l: Option<Word>, what: &str| {
+            l.ok_or_else(|| EmitError::Builder(format!("planned {what} outside its construct")))
+        };
         match seq.tail {
             plan::Tail::Stop => {
                 let m = to(lbl.stop, "stop")?;
@@ -3020,7 +3101,9 @@ impl<'a> E<'a> {
                 self.st(self.pc, v)
             }
             plan::Tail::PcSel { taken, fall } => {
-                let c = last_c.ok_or_else(|| EmitError::Builder("planned pc select without condition".into()))?;
+                let c = last_c.ok_or_else(|| {
+                    EmitError::Builder("planned pc select without condition".into())
+                })?;
                 let (t, f) = (self.u(next_of(taken)), self.u(next_of(fall)));
                 let v = self.sel(self.t.u32, c, t, f)?;
                 self.st(self.pc, v)
@@ -7711,7 +7794,10 @@ fn emit_impl<'a>(
         let c8 = b.constant_bit32(u32t, abi::ROOT_SIZE_SLOTS as u32);
         let arr8 = b.type_array(u32t, c8);
         b.decorate(arr8, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
-        let st = b.type_struct([arr16, u64t, u64t, u64t, u32t, u32t, arr8]);
+        let c3 = b.constant_bit32(u32t, 3);
+        let arr3 = b.type_array(u32t, c3);
+        b.decorate(arr3, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
+        let st = b.type_struct([arr16, u64t, u64t, u64t, u32t, u32t, arr8, arr3]);
         for (m, off) in [
             (0, abi::PC_USER_SGPRS),
             (1, abi::PC_TABLE_WINDOW),
@@ -7720,6 +7806,7 @@ fn emit_impl<'a>(
             (4, abi::PC_SAMPLER_BYTES),
             (5, abi::PC_TABLE_BYTES),
             (6, abi::PC_ROOT_SIZES),
+            (7, abi::PC_THREAD_LIMIT),
         ] {
             b.member_decorate(st, m, Decoration::Offset, [SOp::LiteralBit32(off)]);
         }
@@ -8190,6 +8277,7 @@ fn emit_impl<'a>(
         }
     }
     let mut diag_addr: Option<Word> = None;
+    let mut thread_limit: Option<[Word; 3]> = None;
     if e.vkd3d.is_none() {
         let c1 = e.u(m_window);
         let pw =
@@ -8225,6 +8313,17 @@ fn emit_impl<'a>(
                     e.root_sizes[slot] = e.b.load(u32t, None, p, None, vec![]).map_err(berr)?;
                 }
             }
+            // abi::PC_THREAD_LIMIT (ABI 10): thread-count dispatch bounds.
+            let m7 = e.u(7);
+            let mut lim = [0; 3];
+            for (d, l) in lim.iter_mut().enumerate() {
+                let cd = e.u(d as u32);
+                let p =
+                    e.b.access_chain(pc_u32, None, pcv, [m7, cd])
+                        .map_err(berr)?;
+                *l = e.b.load(u32t, None, p, None, vec![]).map_err(berr)?;
+            }
+            thread_limit = Some(lim);
         }
     }
     if !e.sampler_fetch.is_empty() {
@@ -8287,6 +8386,7 @@ fn emit_impl<'a>(
             e.st(e.s[*sg as usize], x)?;
         }
     }
+    let mut dead_wave: Option<Word> = None;
     if let Some(g) = &gfx_if
         && mesh
     {
@@ -8360,9 +8460,19 @@ fn emit_impl<'a>(
                 e.st(e.v[h][2], z)?;
             }
         }
+        if let Some(lim) = thread_limit {
+            dead_wave = Some(e.mask_thread_limit(lim, wg, wbase, dims)?);
+        }
     }
     let c0u = e.u(0);
     e.st(e.pc, c0u)?;
+    if let Some(dead) = dead_wave {
+        // A wave whose lanes are all past the limit is never launched by
+        // the console: it starts exited (barriers see it as exited).
+        let ex = e.u(EXIT);
+        let start = e.sel(e.t.u32, dead, ex, c0u)?;
+        e.st(e.pc, start)?;
+    }
     let mut trip_limit = 0;
     if let Some(t) = trips.filter(|_| bi_nwg == 0) {
         e.st(t, c0u)?;
@@ -8438,7 +8548,10 @@ fn emit_impl<'a>(
         // Cases cover planned regions (spirv_plan) unless the program has
         // mesh barrier phases (then, or if planning fails: one case per block).
         let planned = if phases.is_empty() {
-            let pixel = e.gfx.as_ref().is_some_and(|g| g.stage == crate::translator::Stage::Pixel);
+            let pixel = e
+                .gfx
+                .as_ref()
+                .is_some_and(|g| g.stage == crate::translator::Stage::Pixel);
             plan::Planner::new(&e.fe.cfg, 0, &reach, STRUCTURED_LOOPS)
                 .top_level_joins(!pixel)
                 .cases()
@@ -8620,6 +8733,7 @@ fn emit_impl<'a>(
         Emitted {
             words,
             local_size: [local, 1, 1],
+            group_size: if graphics && !mesh { [0; 3] } else { dims },
             subgroup_size: 32,
             wave_size: wave,
             lanes_per_invocation: halves as u32,

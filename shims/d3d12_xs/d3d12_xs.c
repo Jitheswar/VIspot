@@ -852,16 +852,28 @@ static void WINAPI list_dispatch_x(void *obj, UINT x, UINT y, UINT z, UINT flags
     LONG k = InterlockedIncrement(&n);
     if (k <= 4 || vs_should_log(k))
         vs_log("d3d12_xs: DispatchX #%ld (%u, %u, %u) flags %#x", (long)k, x, y, z, flags);
-    if (flags & XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS) {
-        LONG t = InterlockedIncrement(&thread_dims);
-        if (vs_should_log(t))
-            vs_log("d3d12_xs: UNIMPL DispatchX USE_THREAD_DIMENSIONS (%u, %u, %u) skipped #%ld", x, y, z, (long)t);
-        crumb_skip(obj, "DispatchX USE_THREAD_DIMENSIONS", x, y, z);
-        return;
-    }
     if (flags & XBOX_DISPATCH_FLAG_ENABLE_ORDERED_APPEND) {
         LONG t = InterlockedIncrement(&ordered);
         if (vs_should_log(t)) vs_log("d3d12_xs: DispatchX ENABLE_ORDERED_APPEND (no GDS ordering) #%ld", (long)t);
+    }
+    if (flags & XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS) {
+        /* GDKX: x/y/z are total thread counts per dimension. */
+        if (!x || !y || !z) return; /* no thread: the console launches nothing */
+        if (vs_meta(obj)->flags & LIST_FLAG_RDNA2_PSO) {
+            int rc = vkx_dispatch_threads(obj, vs_real(obj), x, y, z);
+            if (rc > 0) InterlockedIncrement(&st[ST_DISP_RDNA2]);
+            else if (rc == 0) InterlockedIncrement(&st[ST_DISP_RDNA2_SKIP]);
+            else InterlockedIncrement(&st[vkx_list_pso_is_native(obj) ? ST_DISP_PH67 : ST_DISP_PH_OTHER]);
+            if (rc <= 0) crumb_skip(obj, NULL, x, y, z);
+            return;
+        }
+        /* Backend (desktop) PSOs have no group size or tail masking here. */
+        LONG t = InterlockedIncrement(&thread_dims);
+        if (vs_should_log(t))
+            vs_log("d3d12_xs: UNIMPL DispatchX USE_THREAD_DIMENSIONS on a non-RDNA2 PSO (%u, %u, %u) skipped #%ld", x,
+                   y, z, (long)t);
+        crumb_skip(obj, "DispatchX USE_THREAD_DIMENSIONS (backend PSO)", x, y, z);
+        return;
     }
     list_dispatch(obj, x, y, z);
 }

@@ -1175,10 +1175,279 @@ fn code_table_embeds_tail_only_when_every_getpc_adds_a_literal() {
         let floor = vispot_rdna2::spirv::code_table_floor(&fe);
         let len = fe.accc.code_section.len() as u64;
         if tail {
-            assert!(floor > 0 && len - floor < 96, "{name}: floor {floor} of {len}");
+            assert!(
+                floor > 0 && len - floor < 96,
+                "{name}: floor {floor} of {len}"
+            );
         } else {
             assert_eq!(floor, 0, "{name}");
         }
         assert_eq!(vispot_rdna2::spirv::code_table_key_tag(&fe), "-ct1");
     }
+}
+
+/// Assembles a whole program (no frame) for `-mcpu=gfx1030`.
+fn assemble_program(mc: &str, objcopy: &str, src: &str, wave64: bool) -> Vec<u8> {
+    let d = tmp_dir();
+    let (s, o, b) = (d.join("p.s"), d.join("p.o"), d.join("p.bin"));
+    std::fs::write(&s, src).unwrap();
+    let attr = if wave64 {
+        "+wavefrontsize64"
+    } else {
+        "+wavefrontsize32"
+    };
+    let r = std::process::Command::new(mc)
+        .args(["-arch=amdgcn", "-mcpu=gfx1030", &format!("-mattr={attr}")])
+        .args(["-filetype=obj", "-o"])
+        .arg(&o)
+        .arg(&s)
+        .output()
+        .unwrap();
+    assert!(
+        r.status.success(),
+        "llvm-mc:\n{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    let r = std::process::Command::new(objcopy)
+        .args(["-O", "binary", "--only-section=.text"])
+        .arg(&o)
+        .arg(&b)
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "objcopy failed");
+    let code = std::fs::read(&b).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    code
+}
+
+/// Host side of `D3D12XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS` (abi.rs ABI
+/// 10): `n` total threads per dimension run as `ceil(n / group)` groups.
+fn thread_groups(n: [u32; 3], group: [u32; 3]) -> [u32; 3] {
+    [0, 1, 2].map(|d| n[d].div_ceil(group[d].max(1)))
+}
+
+/// Thread-count dispatches (GDKX `D3D12XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS`,
+/// abi.rs ABI 10): the host launches `ceil(n / group)` groups and writes `n`
+/// to `PC_THREAD_LIMIT`; exactly the threads with global id `< n` run, as on
+/// the console, whose last group per dimension is partial.
+///  * 1D, group 64: n = 128 (exact multiple), 100 and 1 (non-multiples).
+///  * 2D, group 8x8 (`tidig_comp_cnt` 1): n = (10, 3), (16, 8) and (1, 1).
+///  * 256-thread group with LDS and `s_barrier`, n = 3: waves with no live
+///    lane start exited and the barrier does not hang.
+///  * `thread_limit` 0 (an ordinary dispatch): every lane of every group runs.
+#[test]
+fn thread_count_dispatch_masks_tail_lanes() {
+    let (Some(mc), Some(objcopy)) = (tool("llvm-mc"), tool("llvm-objcopy")) else {
+        eprintln!("SKIP: llvm-mc / llvm-objcopy not found");
+        return;
+    };
+    let gpu = Gpu::new();
+    // s[0:1] input, s[2:3] output, s4 = TGID.x, s5 = TGID.y.
+    let one_d = "
+.text
+  s_lshl_b32 s6, s4, 6
+  v_add_nc_u32 v1, s6, v0
+  v_lshlrev_b32 v2, 2, v1
+  v_add_nc_u32 v3, 0x1000, v1
+  global_store_dword v2, v3, s[2:3]
+  s_endpgm
+";
+    let two_d = "
+.text
+  s_lshl_b32 s6, s4, 3
+  s_lshl_b32 s7, s5, 3
+  v_add_nc_u32 v2, s6, v0
+  v_add_nc_u32 v3, s7, v1
+  v_lshlrev_b32 v4, 4, v3
+  v_add_nc_u32 v4, v4, v2
+  v_lshlrev_b32 v5, 2, v4
+  v_lshlrev_b32 v6, 8, v3
+  v_add_nc_u32 v6, v6, v2
+  v_add_nc_u32 v6, 0x20000, v6
+  global_store_dword v5, v6, s[2:3]
+  s_endpgm
+";
+    let barrier = "
+.text
+  v_lshlrev_b32 v2, 2, v0
+  v_add_nc_u32 v3, 7, v0
+  ds_write_b32 v2, v3
+  s_waitcnt lgkmcnt(0)
+  s_barrier
+  v_xor_b32 v4, 1, v0
+  v_lshlrev_b32 v4, 2, v4
+  ds_read_b32 v5, v4
+  s_waitcnt lgkmcnt(0)
+  global_store_dword v2, v5, s[2:3]
+  s_endpgm
+";
+    struct Case {
+        name: &'static str,
+        src: &'static str,
+        threads: [u32; 3],
+        rsrc2: u32,
+        n: [u32; 3],
+        limit: bool,
+        want: fn([u32; 3], usize) -> u32,
+    }
+    let tgx = 1 << 7;
+    let tgy = 1 << 8;
+    let r1 = (4 << 1) | tgx;
+    let r2 = (4 << 1) | tgx | tgy | (1 << 11);
+    let rb = (4 << 1) | (2 << 15); // 1 KiB LDS
+    let w1: fn([u32; 3], usize) -> u32 = |n, i| {
+        if (i as u32) < n[0] {
+            0x1000 + i as u32
+        } else {
+            0
+        }
+    };
+    let w2: fn([u32; 3], usize) -> u32 = |n, i| {
+        let (x, y) = (i as u32 % 16, i as u32 / 16);
+        if x < n[0] && y < n[1] {
+            0x20000 + (y << 8) + x
+        } else {
+            0
+        }
+    };
+    // Lane i reads lane i ^ 1's LDS word: both must have written it. With
+    // n = 3, lane 2 reads lane 3, which never ran (LDS starts undefined; only
+    // lanes 0 and 1 are checked).
+    let wb: fn([u32; 3], usize) -> u32 = |_, i| match i {
+        0 => 8,
+        1 => 7,
+        2 => u32::MAX,
+        _ => 0,
+    };
+    let cases = [
+        Case {
+            name: "1d exact 128",
+            src: one_d,
+            threads: [64, 1, 1],
+            rsrc2: r1,
+            n: [128, 1, 1],
+            limit: true,
+            want: w1,
+        },
+        Case {
+            name: "1d 100",
+            src: one_d,
+            threads: [64, 1, 1],
+            rsrc2: r1,
+            n: [100, 1, 1],
+            limit: true,
+            want: w1,
+        },
+        Case {
+            name: "1d 1",
+            src: one_d,
+            threads: [64, 1, 1],
+            rsrc2: r1,
+            n: [1, 1, 1],
+            limit: true,
+            want: w1,
+        },
+        Case {
+            name: "1d unbounded",
+            src: one_d,
+            threads: [64, 1, 1],
+            rsrc2: r1,
+            n: [128, 1, 1],
+            limit: false,
+            want: w1,
+        },
+        Case {
+            name: "2d 10x3",
+            src: two_d,
+            threads: [8, 8, 1],
+            rsrc2: r2,
+            n: [10, 3, 1],
+            limit: true,
+            want: w2,
+        },
+        Case {
+            name: "2d exact 16x8",
+            src: two_d,
+            threads: [8, 8, 1],
+            rsrc2: r2,
+            n: [16, 8, 1],
+            limit: true,
+            want: w2,
+        },
+        Case {
+            name: "2d 1x1",
+            src: two_d,
+            threads: [8, 8, 1],
+            rsrc2: r2,
+            n: [1, 1, 1],
+            limit: true,
+            want: w2,
+        },
+        Case {
+            name: "barrier 3 of 256",
+            src: barrier,
+            threads: [256, 1, 1],
+            rsrc2: rb,
+            n: [3, 1, 1],
+            limit: true,
+            want: wb,
+        },
+    ];
+    let mut gpu_runs = 0;
+    for c in &cases {
+        for wave64 in [false, true] {
+            let code = assemble_program(&mc, &objcopy, c.src, wave64);
+            let cp = vispot_rdna2::fssm::ComputeProgram {
+                record: 0,
+                code: &code,
+                wave32: !wave64,
+                user_sgprs: 4,
+                rsrc2: c.rsrc2,
+                threads: c.threads,
+                bindings: [0u8, 2]
+                    .iter()
+                    .map(|&u| vispot_rdna2::accc::HwBinding {
+                        kind: 0x102,
+                        table_dword_offset: 0,
+                        register: u as u32,
+                        dimension: 0,
+                        dwords: 2,
+                        user_sgpr: u,
+                        root_param: u / 2,
+                    })
+                    .collect(),
+            };
+            let fe = vispot_rdna2::translator::title_compute_frontend(&cp).expect("frontend");
+            let m = emit(&fe, EmitOptions::default()).expect("emit");
+            let group = c.threads;
+            assert_eq!(m.group_size, group, "{} group_size", c.name);
+            spirv_val(&m.words).expect("spirv-val");
+            let Some(g) = &gpu else { continue };
+            let groups = thread_groups(c.n, group);
+            let limit = if c.limit { c.n } else { [0; 3] };
+            let out = g
+                .run_dispatch(&m, &[0u8; IN_BYTES], groups, limit)
+                .unwrap_or_else(|e| panic!("{} wave64={wave64}: {e}", c.name));
+            let rd = |i: usize| u32::from_le_bytes(out[4 * i..4 * i + 4].try_into().unwrap());
+            for i in 0..1024 {
+                let want = (c.want)(c.n, i);
+                if want == u32::MAX {
+                    continue;
+                }
+                assert_eq!(rd(i), want, "{} wave64={wave64} word {i}", c.name);
+            }
+            gpu_runs += 1;
+        }
+    }
+    eprintln!("thread-count dispatch: {gpu_runs} GPU runs checked");
+}
+
+#[test]
+fn thread_groups_round_up() {
+    assert_eq!(thread_groups([128, 1, 1], [64, 1, 1]), [2, 1, 1]);
+    assert_eq!(thread_groups([100, 1, 1], [64, 1, 1]), [2, 1, 1]);
+    assert_eq!(thread_groups([1, 1, 1], [64, 1, 1]), [1, 1, 1]);
+    assert_eq!(thread_groups([10, 3, 1], [8, 8, 1]), [2, 1, 1]);
+    assert_eq!(thread_groups([16, 9, 2], [8, 8, 1]), [2, 2, 2]);
+    assert_eq!(thread_groups([0, 1, 1], [64, 1, 1]), [0, 1, 1]);
 }

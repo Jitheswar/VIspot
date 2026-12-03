@@ -18,6 +18,12 @@
  *               hint flags only, so it dispatches like Dispatch. Until
  *               2026-12-02 slot 80 was unimplemented and XboxBvhBuilder.dll's
  *               dispatches were dropped.
+ *   threads-*   DispatchX with D3D12XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS:
+ *               the counts are total threads (GDKX), so exactly that many
+ *               lanes run: ceil(n / 64) groups with the tail lanes masked
+ *               (abi.rs ABI 10). 64 (exact), 100 and 1 (partial groups),
+ *               70x3 (2D) and 0 (nothing). Until 2026-12-04 these were
+ *               skipped (story-loading 12.28).
  *
  * It also checks list slot 148 AllocateFromCommandAllocatorX: aligned,
  * writable title memory (the unimplemented trace had returned 0x80004001 as
@@ -119,6 +125,8 @@ static ID3D12CommandSignature *signature(UINT type, UINT stride) {
     return SUCCEEDED(ID3D12Device_CreateCommandSignature(dev, &d, NULL, &IID_ID3D12CommandSignature, (void **)&s)) ? s : NULL;
 }
 
+/* DispatchX arguments of a run_case without a signature. */
+static UINT dx_x = 3, dx_y = 2, dx_z = 1, dx_flags = 0x8000 | 0x40;
 /* Zeroes the counter, runs one ExecuteIndirect, returns the counter. */
 static int run_case(const char *name, ID3D12CommandSignature *sig, UINT max, UINT64 off, ID3D12Resource *count,
                     UINT64 coff, uint32_t want) {
@@ -135,8 +143,8 @@ static int run_case(const char *name, ID3D12CommandSignature *sig, UINT max, UIN
     ID3D12GraphicsCommandList_SetPipelineState(list, pso);
     if (sig)
         ((PFN_ExecuteIndirect)(*(void ***)list)[61])(list, sig, max, args, off, count, coff);
-    else /* DispatchX(3, 2, 1, D3D12XBOX_DISPATCH_FLAG_W32 | ENABLE_OUT_OF_ORDER) */
-        ((PFN_DispatchX)(*(void ***)list)[80])(list, 3, 2, 1, 0x8000 | 0x40);
+    else /* default DispatchX(3, 2, 1, D3D12XBOX_DISPATCH_FLAG_W32 | ENABLE_OUT_OF_ORDER) */
+        ((PFN_DispatchX)(*(void ***)list)[80])(list, dx_x, dx_y, dx_z, dx_flags);
     b = transition(counter, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);
     ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, 0, counter, 0, BYTES);
@@ -224,6 +232,14 @@ int main(void) {
     fail |= run_case("two", s16, 2, 0x40, NULL, 0, 3 * LANES);
     fail |= run_case("dispatch-l2", l2, 1, 0x50, NULL, 0, 2 * LANES);
     fail |= run_case("dispatch-x", NULL, 0, 0, NULL, 0, 6 * LANES);
+    static const struct { const char *name; UINT x, y, z; uint32_t want; } thr[] = {
+        {"threads-64", 64, 1, 1, 64}, {"threads-100", 100, 1, 1, 100}, {"threads-1", 1, 1, 1, 1},
+        {"threads-2d", 70, 3, 1, 210}, {"threads-0", 0, 1, 1, 0}};
+    dx_flags = 0x20 | 0x8000; /* USE_THREAD_DIMENSIONS | W32 */
+    for (unsigned i = 0; i < sizeof thr / sizeof *thr; i++) {
+        dx_x = thr[i].x, dx_y = thr[i].y, dx_z = thr[i].z;
+        fail |= run_case(thr[i].name, NULL, 0, 0, NULL, 0, thr[i].want);
+    }
     if (fail) return 1;
 
     /* AllocateFromCommandAllocatorX on an open list. */

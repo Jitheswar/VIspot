@@ -3,7 +3,7 @@
  * Runs native RDNA2 (ACCC/FSPX) compute shaders translated by vispot-rdna2
  * (vispot_rdna2.dll, C ABI in crates/vispot-rdna2-capi) inside vkd3d-proton
  * command lists, through vkd3d-proton's DXVK interop interfaces. Binding
- * contract: crates/vispot-rdna2/src/abi.rs (TRANSLATOR_ABI 8). Design and
+ * contract: crates/vispot-rdna2/src/abi.rs (TRANSLATOR_ABI 10). Design and
  * state interplay: analysis/rdna2-translator.md ("In-title execution").
  */
 #ifndef D3D12_XS_VKEXEC_H
@@ -88,6 +88,10 @@ uint64_t vkx_list_pso_id(void *list, uint32_t *serial);
  * pending, then records into the backend list. Returns 1 if executed, 0 if
  * skipped (missing binding/heap), -1 if deferred translation/compile failed. */
 int vkx_dispatch(void *list, void *real_list, unsigned x, unsigned y, unsigned z);
+/* DispatchX with D3D12XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS: x/y/z are
+ * total thread counts (GDKX). Runs ceil(n / group size) groups with the lanes
+ * at or past n masked (abi.rs ABI 10 PC_THREAD_LIMIT). Returns as vkx_dispatch. */
+int vkx_dispatch_threads(void *list, void *real_list, unsigned x, unsigned y, unsigned z);
 /* ExecuteIndirect with a single-argument dispatch signature on a translated
  * RDNA2 compute PSO. `args`/`count` are backend resources; the offsets are
  * already relative to them (placement shifts applied). */
