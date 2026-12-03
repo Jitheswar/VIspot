@@ -1662,6 +1662,36 @@ diagnostics), so no precompiled compute-store entry matches. In h5a the title wa
 It passed the ih4/ih5 hang frames (6,361 / 6,454) without a hang or ABSURD record, but too slowly
 to count. Instrumented runs only reach the hang window once the crumb variants are stored.
 
+### 12.21 Uninstrumented runs after the master merge: no GPU hang; compile walls and host memory (2026-12-03)
+
+Branch `t3/fix-xid109-indirect-hang-5` merged origin/master twice (4776763: host-memory-5 and
+audio; 2de3798: run-queue priorities). The textual merge of `vkexec.c` silently dropped
+`.module = sm` in the compute pipeline create info and the RDNA2 PSO vtable slots; both were
+restored (the PSO now uses master's shared vtable). Synchronous pipeline-store writes use master's
+file-mapped `vkx_pipeline_cache_store`; title threads keep the async writer.
+
+| Run | Store | Reached | End | Xid / device lost |
+|---|---|---|---|---|
+| h5c | cold (926 compute pipelines) | ~4,300 frames in 16 min | stopped by me: 45-58 s inline compiles | none |
+| h5e | warm (2,050, copied from the defer worktree) | ~6,600 frames, 352 s | **AV in the xmem stall dump** | none |
+| h5g | warm + xmem fix | ~6,480 frames | 600 s without presents (stall-stop): serial 44-84 s cold giant compiles | none |
+| h5h | h5g's new entries | ~6,840 frames, 330 s | killed (rc 137): host memory exhausted, NVRM `system_mem.c` OOM, exception inside `vkAllocateMemory` | none |
+
+**xmem stall-dump crash (6c1353b).** A present gap over 8 s makes `stall_monitor` unwind every
+thread from a stack copy. A `vispot_rdna2` frame unwinds from a frame register that held ~0x30,
+and `RtlVirtualUnwind` read address 0x68, so the diagnostic killed the title. The walk now
+rebases the unwind info's frame register into the copy and stops when it is not a stack address.
+h5g hit the same dumps (two at 8 s and 20 s) without a fault.
+
+**What stops runs now.** Not the `694fe11e` hang: none of these runs reported a GPU hang. Around
+frame 6,400-6,900 the story streams in many giant RDNA2 compute shaders (500k+ SPIR-V words) that
+the store does not have. Each compiles cold for 44-84 s and the bound dispatch waits for it
+(ExecuteIndirect must not skip a pending PSO, 12.20). Host memory on this 15.6 GiB machine is the
+second limit: the title's RSS reaches 9-13 GiB and available memory falls to 240-700 MiB while giant
+compiles run, and h5h died from a driver system-memory allocation failure. Next: precompile the
+recorded corpus (`scripts/precompile.sh`) before title runs so the wall disappears, and reduce
+compile-time host memory.
+
 ## 13. Host memory and the story-cutscene object fault
 
 ### Fault provenance
