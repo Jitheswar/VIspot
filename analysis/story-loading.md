@@ -1723,3 +1723,107 @@ backend in these measurements lacked the graphics cache-store marker.
 
 `cargo test --offline` passed 98 tests (15 ignored). The full Windows
 suite passed 30/30, including the explicit import-growth teardown.
+
+### Host-memory-6 fault provenance
+
+REA confirmed that the instruction at `game+0x75970e` reads slot 1
+of a vtable. Its caller uses the worker's TLS flags to select an index
+in a title-managed object table. The slot returned the object at
+`0x211d18f0`. Its first qword was `0x1ff00ff01ff0004`. The resulting
+noncanonical read address explains Wine's `0xffffffffffffffff` exception
+address. The title populates this manager at `game+0x35ddb10` with two
+objects constructed by `game+0x557b5f0`. That constructor writes the
+title-image vtable as the first field before allocating and initializing
+the objects' working buffers. The expected vtable comes from title code.
+
+The older `game+0x4efca01` fault reached the same kind of virtual call
+through a different table and had a zero vtable pointer. Both objects
+occupied the private Onion allocation. Each historical log shows a
+GPU-writable implicit D3D12 buffer whose range covered the faulting object.
+
+| Run | Object VA | Implicit buffer base and size | VA that triggered lookup |
+|---|---:|---:|---:|
+| hm5-ledger | `0x211d18f0` | `0x20e00000` + 4 MiB | `0x211e4000` |
+| ac2 | `0x21b10760` | `0x21a00000` + 2 MiB | `0x21b1de80` |
+
+GDKX documents the recorded `0x22004` allocation protection as CPU
+read/write and coherent GPU read/write. The implicit resource therefore
+gives the GPU a path to both object addresses. The historical logs do
+not attribute a write to either object or establish that the table entries
+pointed to the intended objects at the time of the faults. A shared fault
+cause remains unconfirmed.
+
+### Host-memory-6 validation
+
+Deferred mesh jobs now use read-only corpus mappings when their shader bytes
+match the request. The job keeps the current pipeline descriptor and falls
+back to a private copy if it cannot validate a mapping. The queue also
+captures the values it logs before publishing a job to workers. At 193 s
+in hm6-retry, the queue held 11,704 jobs with 117.9 MiB of file-backed shader
+inputs and 0.0 MiB of private shader inputs at the logged precision.
+
+Both host-memory-6 title runs used the 256 KiB import override and warm cache
+snapshots. The first run reached the cutscene and later stopped on Xid 109,
+but its memory sampler stopped after 53 s. The retry bounded the external
+sampling probes and captured samples through cutscene entry.
+
+| MiB, near cutscene entry | hm5-ledger (392 s) | hm5-memory (392 s) | hm6-retry (393 s) |
+|---|---:|---:|---:|
+| Title RSS, smaps rollup | 9,066 | 7,787 | 9,525 |
+| Title PSS, smaps rollup | 6,885 | 5,698 | 7,470 |
+| Title swap, smaps rollup | 5,097 | 4,216 | 5,030 |
+
+Hm6-retry reported 0 MiB process swap at 196 s and 5,030 MiB at 393 s.
+System swap used rose from 1,210 to 5,882 MiB over the same interval. The
+runs differ in compiler progress and cache contents, so the process totals
+do not isolate the queue change. The queue telemetry confirms the private
+copy reduction, while process RSS and swap exceed the hm5-memory sample.
+The no-swap-growth target remains open.
+
+Near cutscene entry the device ledger recorded about 2.4 GiB of CPU-source
+texture images on the device and about 4 GiB of resident xmem backing.
+Staging rose and fell over the run. Those figures do not establish that
+the title's CPU pages can be dropped or that staging leaked. A later
+mapping sample attributed most proportional swap to unnamed pages, with
+another 661 MiB attributed to the brk heap. The unnamed pages include
+title, Wine and driver allocations.
+
+The retry passed both cutscene DSP activations and then stopped on NVIDIA
+Xid 109 near GPU breadcrumb frame 6,923. Neither hm6 run logged either of
+the two historical access violations before the GPU hang. The retry's peak
+rollup RSS was 9,827 MiB and its peak rollup swap was 7,712 MiB. The quality
+report flagged black captures, and the title log recorded work skipped while
+graphics pipelines compiled. The report's stability row does not count this
+Xid-triggered termination. Post-cutscene rendering and visual parity remain
+unverified.
+
+The Rust suite passed 98 tests with 15 ignored. The Windows suite passed
+all 31 tests after initializing the private Wine prefix's console profile.
+
+### Host-memory-6 cutscene A/B after the GPU queue merge
+
+Both runs used `56834aa`, the same 256 KiB import granule, and the same
+initial worktree pipeline and save snapshots. The first run disabled the
+corpus with `VISPOT_CORPUS=0`; the second enabled it. The driver and
+shader caches were shared and could warm between runs. At 3,072 completed
+mesh jobs, mean backend creation time was 106.0 ms in the first run
+and 1.8 ms in the second, so elapsed time and end-to-end memory differ
+for reasons beyond the queue backing.
+
+| Metric | Private-copy baseline | File-backed |
+|---|---:|---:|
+| Queued shader bytes at 2,048 completed jobs | 117.9 MiB private | 117.9 MiB file-backed |
+| Peak title RSS, smaps rollup | 9,594 MiB at 544 s | 9,659 MiB at 719 s |
+| Peak title swap, smaps rollup | 5,962 MiB at 338 s | 5,761 MiB at 436 s |
+| Peak title RSS in the first 549 s | 9,594 MiB | 9,138 MiB |
+| GPU breadcrumb frame near Xid 109 | 6,987 | 7,113 |
+
+Both runs reached the cutscene DSP activations. Neither log contains
+`game+0x75970e`, `game+0x4efca01`, or another logged access violation.
+Both terminated with status 143 after Xid 109 and had black captures.
+The memory samples verify that the queue moved its input bytes out of
+private memory. They do not establish an end-to-end peak RSS improvement,
+and the no-swap-growth target still fails.
+
+The complete Windows suite ran on the merged branch and returned status
+0 with 31 passes.

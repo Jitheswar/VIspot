@@ -605,10 +605,9 @@ typedef struct mesh_job {
     gfx_hybrid hybrid;
     pso_ready_fn ready;
     void *ctx;
-    /* Deferred translation: copies of the native MS and PS programs (one
-     * block; g.VS/g.PS point into it until the worker translates them). */
-    void *native;
-    BOOL native_ps;
+    /* The native programs point into an owned corpus record until translation. */
+    void *record;
+    BOOL record_mapped, native_ps;
     uint32_t rt_uint, rt_sint;
     ULONGLONG queued_at; /* GetTickCount64 */
     /* Identical requests while this job is queued or compiling join it
@@ -621,7 +620,7 @@ typedef struct mesh_job {
         void *ctx;
     } *followers;
 } mesh_job;
-/* Corpus record (pipeline_cache.c corpus_put): header, then the native MS
+/* Corpus record (pipeline_cache.c corpus_map): header, then the native MS
  * and PS programs. desc has every pointer and padding byte zeroed. */
 typedef struct {
     uint32_t magic, version; /* "VSMJ", 1 */
@@ -629,7 +628,6 @@ typedef struct {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc;
 } mjob_record;
 #define MJOB_MAGIC 0x4a4d5356u
-static void mesh_job_record(const mesh_job *j);
 #define MESH_ACTIVE_BUCKETS 4096
 static mesh_job *mesh_active[MESH_ACTIVE_BUCKETS]; /* queued or compiling, under mesh_q_lock */
 static volatile LONG mj_joined;
@@ -644,16 +642,20 @@ static void max64(volatile LONG64 *m, LONG64 v) {
         if (InterlockedCompareExchange64(m, v, o) == o) break;
 }
 static volatile LONG mesh_q_len;
+static volatile LONG64 mesh_q_native_bytes[2]; /* private, file-backed */
 static void mesh_jobs_log(const char *why) {
     LONG d = mj_done;
     char st[256];
     pstore_stats(st, sizeof st);
     vs_log("d3d12_xs: mesh jobs (%s) at %.0f s: %ld done, %ld failed, %ld queued, %ld giant | wait mean %.0f max %lld ms"
            " | translate mean %.1f max %lld ms | create mean %.1f max %lld ms, <10ms %ld <100ms %ld <1s %ld <10s %ld"
-           " <30s %ld >=30s %ld | joined %ld | %s", why, vs_uptime_s(), (long)d, (long)mj_failed, (long)mesh_q_len, (long)mj_giant,
+           " <30s %ld >=30s %ld | joined %ld | queued shader bytes %.1f MiB private, %.1f MiB file-backed | %s",
+           why, vs_uptime_s(), (long)d, (long)mj_failed, (long)mesh_q_len, (long)mj_giant,
            d ? (double)mj_wait_ms / d : 0.0, (long long)mj_wait_max, d ? (double)mj_tr_ms / d : 0.0,
            (long long)mj_tr_max, d ? (double)mj_cr_ms / d : 0.0, (long long)mj_cr_max, (long)mj_hist[0],
-           (long)mj_hist[1], (long)mj_hist[2], (long)mj_hist[3], (long)mj_hist[4], (long)mj_hist[5], (long)mj_joined, st);
+           (long)mj_hist[1], (long)mj_hist[2], (long)mj_hist[3], (long)mj_hist[4], (long)mj_hist[5], (long)mj_joined,
+           InterlockedCompareExchange64(&mesh_q_native_bytes[0], 0, 0) / 1048576.0,
+           InterlockedCompareExchange64(&mesh_q_native_bytes[1], 0, 0) / 1048576.0, st);
 }
 static void mesh_jobs_note(LONG64 wait, LONG64 tr, LONG64 cr, BOOL giant, BOOL ok) {
     if (!ok) InterlockedIncrement(&mj_failed);
@@ -688,8 +690,10 @@ static DWORD WINAPI mesh_worker(void *arg) {
         mesh_job *j = mesh_q_head;
         mesh_q_head = j->next;
         if (!mesh_q_head) mesh_q_tail = NULL;
-        LeaveCriticalSection(&mesh_q_lock);
+        InterlockedAdd64(&mesh_q_native_bytes[j->record_mapped],
+                         -(LONG64)(j->g.VS.BytecodeLength + j->g.PS.BytecodeLength));
         InterlockedDecrement(&mesh_q_len);
+        LeaveCriticalSection(&mesh_q_lock);
         mesh_job_run(j);
     }
     return 0;
@@ -712,6 +716,7 @@ static BOOL CALLBACK mesh_pool_init(INIT_ONCE *o, void *p, void **c) {
 static INIT_ONCE mesh_pool_once = INIT_ONCE_STATIC_INIT;
 static void mesh_job_queue(mesh_job *j) {
     InitOnceExecuteOnce(&mesh_pool_once, mesh_pool_init, NULL, NULL);
+    const size_t ms_bytes = j->g.VS.BytecodeLength, ps_bytes = j->g.PS.BytecodeLength;
     j->next = NULL;
     j->queued_at = GetTickCount64();
     EnterCriticalSection(&mesh_q_lock);
@@ -720,14 +725,15 @@ static void mesh_job_queue(mesh_job *j) {
     if (mesh_q_tail) mesh_q_tail->next = j;
     else mesh_q_head = j;
     mesh_q_tail = j;
-    LeaveCriticalSection(&mesh_q_lock);
+    InterlockedAdd64(&mesh_q_native_bytes[j->record_mapped], (LONG64)(ms_bytes + ps_bytes));
     LONG n = InterlockedIncrement(&mesh_q_len);
+    LeaveCriticalSection(&mesh_q_lock);
     WakeConditionVariable(&mesh_q_cv);
     static volatile LONG queued;
     LONG k = InterlockedIncrement(&queued);
     if (vs_should_log(k))
         vs_log("d3d12_xs: mesh PSO #%ld deferred to the compile workers (native MS %zu B, PS %zu B; %ld queued)",
-               (long)k, (size_t)j->g.VS.BytecodeLength, (size_t)j->g.PS.BytecodeLength, (long)n);
+               (long)k, ms_bytes, ps_bytes, (long)n);
 }
 /* The backend compiler's memory grows with the module: each giant (> 1 MiB of
  * translated stages) compile held hundreds of MiB of native heap. Eight in
@@ -828,15 +834,16 @@ static void mesh_job_run(mesh_job *j) {
     const ULONGLONG t_start = GetTickCount64();
     ID3D12PipelineState *pso = NULL;
     InitOnceExecuteOnce(&giant_once, giant_init, NULL, NULL);
-    if (j->native) {
+    if (j->record) {
         /* Translated stages are several times larger than the native
          * programs and thousands of jobs queue during story loading, so
          * translation happens here, right before the backend compile. */
         const char *why = "translation";
         HRESULT hr = translate_stages(j->device, &j->g, j->native_ps, TRUE, TRUE, j->rt_uint, j->rt_sint,
                                       j->bytecode, j->size, &j->hybrid, &why);
-        HeapFree(GetProcessHeap(), 0, j->native);
-        j->native = NULL;
+        if (j->record_mapped) pcache_free(j->record);
+        else HeapFree(GetProcessHeap(), 0, j->record);
+        j->record = NULL;
         if (FAILED(hr)) {
             static volatile LONG failed;
             VS_LOG_ONCE_PER_POW2(failed, "d3d12_xs: async mesh PSO not translated #%ld: %s (%#lx)", failed,
@@ -917,11 +924,12 @@ static void mesh_job_finish(mesh_job *j, ID3D12PipelineState *pso) {
     j->ready(j->ctx, pso);
     HeapFree(GetProcessHeap(), 0, j);
 }
-static void mesh_job_record(const mesh_job *j) {
+static BOOL mesh_job_record(mesh_job *j) {
     const size_t vs = j->g.VS.BytecodeLength, ps = j->native_ps ? j->g.PS.BytecodeLength : 0;
+    if (vs > UINT32_MAX || ps > UINT32_MAX || vs > SIZE_MAX - sizeof(mjob_record) - ps) return FALSE;
     const size_t len = sizeof(mjob_record) + vs + ps;
     mjob_record *r = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, len);
-    if (!r) return;
+    if (!r) return FALSE;
     r->magic = MJOB_MAGIC;
     r->version = 1;
     r->vs_len = (uint32_t)vs;
@@ -946,8 +954,17 @@ static void mesh_job_record(const mesh_job *j) {
     r->desc.Flags = g->Flags;
     memcpy(r + 1, g->VS.pShaderBytecode, vs);
     if (ps) memcpy((char *)(r + 1) + vs, g->PS.pShaderBytecode, ps);
-    corpus_put(j->dkey, r, len);
-    HeapFree(GetProcessHeap(), 0, r);
+    mjob_record *mapped = corpus_map(j->dkey, r, len, sizeof *r);
+    if (mapped) {
+        HeapFree(GetProcessHeap(), 0, r);
+        r = mapped;
+    }
+    j->record = r;
+    j->record_mapped = mapped != NULL;
+    const BYTE *native = (const BYTE *)(r + 1);
+    j->g.VS = (D3D12_SHADER_BYTECODE){native, vs};
+    j->g.PS = (D3D12_SHADER_BYTECODE){ps ? native + vs : NULL, ps};
+    return TRUE;
 }
 /* Joins an identical queued or compiling job; returns 1 if joined. */
 static int mesh_job_join(uint64_t dkey, pso_ready_fn ready, void *ctx) {
@@ -1173,7 +1190,6 @@ static HRESULT create_graphics(ID3D12Device *device, const xbox_gfx_pso *p, ID3D
             *why = "hybrid translator unavailable";
             return E_NOTIMPL;
         }
-        size_t vs_len = g.VS.BytecodeLength, ps_len = native_ps ? g.PS.BytecodeLength : 0;
         D3D12_GRAPHICS_PIPELINE_STATE_DESC kd = g;
         kd.pRootSignature = NULL;
         kd.InputLayout = (D3D12_INPUT_LAYOUT_DESC){0};
@@ -1185,30 +1201,26 @@ static HRESULT create_graphics(ID3D12Device *device, const xbox_gfx_pso *p, ID3D
             return S_FALSE;
         }
         mesh_job *j = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *j);
-        BYTE *native = j ? HeapAlloc(GetProcessHeap(), 0, vs_len + ps_len) : NULL;
-        if (!native) {
-            if (j) HeapFree(GetProcessHeap(), 0, j);
+        if (!j) {
             *why = "deferred mesh job allocation";
             return E_OUTOFMEMORY;
         }
-        memcpy(native, g.VS.pShaderBytecode, vs_len);
-        if (ps_len) memcpy(native + vs_len, g.PS.pShaderBytecode, ps_len);
         j->device = device;
-        j->g = g;
-        j->g.pRootSignature = NULL; /* replaced by the synthesized hybrid root */
-        j->g.VS = (D3D12_SHADER_BYTECODE){native, vs_len};
-        j->g.PS = (D3D12_SHADER_BYTECODE){ps_len ? native + vs_len : NULL, ps_len};
-        j->g.InputLayout = (D3D12_INPUT_LAYOUT_DESC){0}; /* mesh: no vertex input */
-        j->native = native;
+        j->g = kd;
         j->native_ps = native_ps;
         j->rt_uint = rt_uint;
         j->rt_sint = rt_sint;
         j->ready = ready;
         j->ctx = ctx;
         j->dkey = dkey;
+        /* Persist the input at request time and keep queued bytes file-backed
+         * when possible. A missing or stale corpus entry falls back to RAM. */
+        if (!mesh_job_record(j)) {
+            HeapFree(GetProcessHeap(), 0, j);
+            *why = "deferred mesh shader allocation";
+            return E_OUTOFMEMORY;
+        }
         ID3D12Device_AddRef(device);
-        /* Recorded at request time: runs end with thousands still queued. */
-        mesh_job_record(j);
         mesh_job_queue(j);
         *out = NULL;
         *why = "deferred";

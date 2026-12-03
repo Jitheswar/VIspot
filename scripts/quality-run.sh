@@ -37,11 +37,12 @@ start_iso=$(date '+%Y-%m-%d %H:%M:%S')
 # Resource sampler (bounded by the run's duration).
 (
   end=$((SECONDS + secs + 120))
-  echo "t,vram_mib,game_rss_mib,game_cpu_s,rss_anon_mib,rss_file_mib,rss_shmem_mib,sys_avail_mib" > "$out/mem.csv"
-  echo "t,pid,rss_kib,pss_kib,pss_anon_kib,pss_file_kib,pss_shmem_kib,swap_kib,locked_kib" > "$out/smaps-rollup.csv"
+  echo "t,vram_mib,game_rss_mib,game_cpu_s,rss_anon_mib,rss_file_mib,rss_shmem_mib,sys_avail_mib,sys_swap_used_mib,sys_pswpout_pages" > "$out/mem.csv"
+  echo "t,pid,rss_kib,pss_kib,pss_anon_kib,pss_file_kib,pss_shmem_kib,swap_kib,locked_kib,swap_pss_kib" > "$out/smaps-rollup.csv"
   tck=$(getconf CLK_TCK)
   while [ $SECONDS -lt $end ]; do
-    v=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1)
+    # A wedged driver query must not stop the host-memory samples.
+    v=$(timeout -k 1 2 nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1)
     elapsed=$(( $(date +%s) - start_epoch ))
     # Use one title PID for every memory column. A fault can briefly leave a
     # second same-name process during Wine's debugger handoff.
@@ -54,16 +55,22 @@ start_iso=$(date '+%Y-%m-%d %H:%M:%S')
         /^VmRSS:/ {r=$2} /^RssAnon:/ {a=$2} /^RssFile:/ {f=$2} /^RssShmem:/ {s=$2}
         END {printf "%d,%d,%d,%d", r/1024, a/1024, f/1024, s/1024}
       ' "/proc/$p/status" 2>/dev/null)
-      awk -v t="$elapsed" -v pid="$p" '
+      timeout -k 1 2 awk -v t="$elapsed" -v pid="$p" '
         { fields[$1] = $2 }
         END { if ("Rss:" in fields)
-          printf "%d,%d,%d,%d,%d,%d,%d,%d,%d\n", t, pid, fields["Rss:"], fields["Pss:"],
-            fields["Pss_Anon:"], fields["Pss_File:"], fields["Pss_Shmem:"], fields["Swap:"], fields["Locked:"] }
+          printf "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n", t, pid, fields["Rss:"], fields["Pss:"],
+            fields["Pss_Anon:"], fields["Pss_File:"], fields["Pss_Shmem:"], fields["Swap:"], fields["Locked:"], fields["SwapPss:"] }
       ' "/proc/$p/smaps_rollup" 2>/dev/null >> "$out/smaps-rollup.csv"
     fi
     IFS=, read -r r a f s <<< "${sample:-0,0,0,0}"
-    avail=$(awk '/^MemAvailable/ {print int($2/1024)}' /proc/meminfo)
-    echo "$elapsed,${v:-0},${r:-0},$((${cpu:-0} / tck)),${a:-0},${f:-0},${s:-0},${avail:-0}" >> "$out/mem.csv"
+    host=$(awk '
+      /^MemAvailable:/ {available = $2}
+      /^SwapTotal:/ {total = $2}
+      /^SwapFree:/ {free = $2}
+      /^pswpout / {written = $2}
+      END {printf "%d,%d,%.0f", available / 1024, (total - free) / 1024, written + 0}
+    ' /proc/meminfo /proc/vmstat)
+    echo "$elapsed,${v:-0},${r:-0},$((${cpu:-0} / tck)),${a:-0},${f:-0},${s:-0},${host:-0,0,0}" >> "$out/mem.csv"
     sleep 5
   done
 ) &
