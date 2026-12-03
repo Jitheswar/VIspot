@@ -76,8 +76,9 @@ typedef struct placed_texture {
 typedef struct staging {
     struct staging *next;
     placed_texture *texture;
-    ID3D12Resource *buffer;
+    ID3D12Resource *buffer; /* the staging ring's buffer (not owned) when ring_seq != 0 */
     uint64_t bytes;
+    uint64_t ring_seq;      /* staging ring allocation (story-loading 12.26), 0: own buffer */
     UINT count;
     struct upload_subresource {
         UINT index, rows;
@@ -93,6 +94,7 @@ typedef struct upload_batch {
     ID3D12CommandAllocator *allocator;
     ID3D12GraphicsCommandList *list;
     ID3D12Fence *fence;
+    UINT64 value; /* fence value this batch signals (pooled fences count up) */
     BOOL signaled;
     staging *stages;
 } upload_batch;
@@ -113,6 +115,196 @@ static vs_texture_io *storage_writes;
 static BYTE *snapshot;
 static SIZE_T snapshot_size;
 static volatile LONG64 staging_live, staging_peak;
+
+/* ---- persistent staging ring (story-loading 12.26) -----------------------
+ * Texture uploads used to create one UPLOAD committed buffer per staged
+ * texture, plus a fence, allocator and list per batch, on the title's submit
+ * thread. Under host pressure one such driver allocation blocked for > 20 s
+ * and the title's watchdog fired (int1d, int1g). Now staging comes from one
+ * persistently mapped UPLOAD buffer used as a FIFO ring: an allocation is
+ * freed when the batch that copies from it completes (its fence), batch
+ * objects are pooled, and a full ring makes the pass submit what it staged
+ * and wait for the oldest batch instead of allocating. The ring starts at
+ * VISPOT_TEX_RING_MIB (default: local heap budget / 64, at least 32 MiB) and
+ * only grows while empty, up to budget / 16; a stage larger than that uses
+ * its own buffer as before. */
+#define RING_ALIGN 512 /* D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT */
+static void free_heap(void *ptr);
+typedef struct { uint64_t seq, off, size; ID3D12Fence *fence; UINT64 value; int state; } ring_ent;
+enum { RING_STAGED, RING_SUBMITTED, RING_DONE };
+static SRWLOCK ring_lock = SRWLOCK_INIT;
+static struct {
+    ID3D12Device *device;
+    ID3D12Resource *buffer;
+    BYTE *map;
+    uint64_t size, head, cap_bytes, want;
+    ring_ent *ents;
+    size_t first, count, cap; /* FIFO of live allocations, oldest at ents[first] */
+    uint64_t next_seq;
+    ID3D12Resource *garbage; /* a replaced buffer, released outside upload_lock */
+    uint64_t allocs, waits, flushes, own_buffers, grows;
+    LONG64 wait_ms, wait_max_ms;
+} ring;
+
+static ring_ent *ring_at(size_t i) { return &ring.ents[(ring.first + i) % ring.cap]; }
+static ring_ent *ring_find(uint64_t seq) {
+    for (size_t i = 0; i < ring.count; i++)
+        if (ring_at(i)->seq == seq) return ring_at(i);
+    return NULL;
+}
+/* Caller holds ring_lock. Frees completed allocations from the oldest. */
+static void ring_retire_locked(void) {
+    while (ring.count) {
+        ring_ent *e = ring_at(0);
+        if (e->state == RING_SUBMITTED && e->fence && ID3D12Fence_GetCompletedValue(e->fence) >= e->value)
+            e->state = RING_DONE;
+        if (e->state != RING_DONE) break;
+        ring.first = (ring.first + 1) % ring.cap;
+        ring.count--;
+    }
+    if (!ring.count) ring.head = 0;
+}
+static uint64_t ring_budget(void) {
+    uint64_t demand = 0, budget = 0;
+    return mem_device_demand(&demand, &budget) && budget ? budget : (uint64_t)1 << 32;
+}
+/* Caller holds upload_lock. 1: [*off, +n) of ring.buffer reserved (seq in
+ * *seq); 0: full (submit, wait, retry); -1: use an own buffer. */
+static int ring_alloc(ID3D12Device *dev, uint64_t n, uint64_t *off, uint64_t *seq) {
+    n = (n + RING_ALIGN - 1) & ~(uint64_t)(RING_ALIGN - 1);
+    AcquireSRWLockExclusive(&ring_lock);
+    ring_retire_locked();
+    int rc = -1;
+    if (!ring.cap_bytes) {
+        const uint64_t budget = ring_budget();
+        char v[16];
+        DWORD k = GetEnvironmentVariableA("VISPOT_TEX_RING_MIB", v, sizeof v);
+        const BOOL fixed = k && k < sizeof v && atoi(v) > 0; /* an explicit size never grows */
+        uint64_t start = fixed ? (uint64_t)atoi(v) << 20 : budget / 64;
+        if (!fixed && start < (32u << 20)) start = 32u << 20;
+        ring.cap_bytes = fixed ? start : budget / 16 > start ? budget / 16 : start;
+        ring.want = start;
+    }
+    if (ring.device && ring.device != dev) goto out; /* one device */
+    if (n > ring.cap_bytes) { ring.own_buffers++; goto out; }
+    if (n > ring.size && ring.count) {
+        /* Larger than the ring: grow once it drains; this one uses its own buffer. */
+        if (n > ring.want) ring.want = n;
+        ring.own_buffers++;
+        goto out;
+    }
+    if (!ring.count && (n > ring.size || ring.want > ring.size)) {
+        uint64_t size = ring.want > n ? ring.want : n;
+        uint64_t p2 = 1u << 20;
+        while (p2 < size) p2 <<= 1;
+        if (p2 > ring.cap_bytes) p2 = (ring.cap_bytes + RING_ALIGN - 1) & ~(uint64_t)(RING_ALIGN - 1);
+        D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_UPLOAD};
+        D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = p2, .Height = 1,
+            .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        ID3D12Resource *buf = NULL;
+        BYTE *map = NULL;
+        D3D12_RANGE none = {0, 0};
+        if (FAILED(ID3D12Device_CreateCommittedResource(dev, &heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&buf)) ||
+            FAILED(ID3D12Resource_Map(buf, 0, &none, (void **)&map))) {
+            if (buf) ID3D12Resource_Release(buf);
+            ring.want = ring.size; /* keep the ring we have */
+            if (n > ring.size) { ring.own_buffers++; goto out; }
+        } else {
+            mem_ledger_add(buf, MEM_STAGING, p2);
+            if (ring.buffer) { /* idle: no live allocation; released after upload_lock */
+                if (ring.garbage) ID3D12Resource_Release(ring.garbage);
+                ring.garbage = ring.buffer;
+            }
+            ring.buffer = buf, ring.map = map, ring.size = p2, ring.head = 0, ring.device = dev;
+            ring.want = p2;
+            ring.grows++;
+            vs_log("d3d12_xs: texture staging ring %.0f MiB (cap %.0f MiB)", p2 / 1048576.0, ring.cap_bytes / 1048576.0);
+        }
+    }
+    uint64_t at = UINT64_MAX;
+    if (!ring.count) at = 0;
+    else {
+        /* Live bytes run from the oldest allocation to head, possibly wrapped. */
+        const uint64_t tail = ring_at(0)->off;
+        const BOOL wrapped = ring_at(ring.count - 1)->off < tail;
+        if (!wrapped) {
+            if (ring.head + n <= ring.size) at = ring.head;
+            else if (n <= tail) at = 0;
+        } else if (ring.head + n <= tail) at = ring.head;
+    }
+    if (at == UINT64_MAX) { rc = 0; goto out; }
+    if (ring.count == ring.cap) {
+        size_t cap = ring.cap ? ring.cap * 2 : 256;
+        ring_ent *e = HeapAlloc(GetProcessHeap(), 0, cap * sizeof *e);
+        if (!e) { ring.own_buffers++; goto out; }
+        for (size_t i = 0; i < ring.count; i++) e[i] = *ring_at(i);
+        free_heap(ring.ents);
+        ring.ents = e, ring.cap = cap, ring.first = 0;
+    }
+    *seq = ++ring.next_seq;
+    *ring_at(ring.count) = (ring_ent){*seq, at, n, NULL, 0, RING_STAGED};
+    ring.count++;
+    ring.head = at + n;
+    *off = at;
+    ring.allocs++;
+    rc = 1;
+out:
+    ReleaseSRWLockExclusive(&ring_lock);
+    return rc;
+}
+static void ring_submitted(uint64_t seq, ID3D12Fence *fence, UINT64 value) {
+    AcquireSRWLockExclusive(&ring_lock);
+    ring_ent *e = ring_find(seq);
+    if (e && e->state == RING_STAGED) e->fence = fence, e->value = value, e->state = RING_SUBMITTED;
+    ReleaseSRWLockExclusive(&ring_lock);
+}
+static void ring_free(uint64_t seq) {
+    AcquireSRWLockExclusive(&ring_lock);
+    ring_ent *e = ring_find(seq);
+    if (e) e->state = RING_DONE, e->fence = NULL;
+    ring_retire_locked();
+    ReleaseSRWLockExclusive(&ring_lock);
+}
+/* Waits (CPU) for the oldest submitted allocation's batch. 1 if space was freed. */
+static int ring_wait_oldest(void) {
+    AcquireSRWLockExclusive(&ring_lock);
+    ring_retire_locked();
+    ring_ent *e = ring.count ? ring_at(0) : NULL;
+    ID3D12Fence *f = e && e->state == RING_SUBMITTED ? e->fence : NULL;
+    const UINT64 v = f ? e->value : 0;
+    if (f) ID3D12Fence_AddRef(f);
+    ReleaseSRWLockExclusive(&ring_lock);
+    if (!f) return 0;
+    const ULONGLONG t0 = GetTickCount64();
+    static HANDLE ev;
+    if (!ev) ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (ID3D12Fence_GetCompletedValue(f) < v && ev && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(f, v, ev)))
+        WaitForSingleObject(ev, 10000);
+    ID3D12Fence_Release(f);
+    const LONG64 ms = (LONG64)(GetTickCount64() - t0);
+    AcquireSRWLockExclusive(&ring_lock);
+    ring.waits++;
+    if (ring.want < ring.cap_bytes) ring.want = ring.size * 2; /* grows once it drains */
+    ring.wait_ms += ms;
+    if (ms > ring.wait_max_ms) ring.wait_max_ms = ms;
+    const size_t before = ring.count;
+    ring_retire_locked();
+    const int freed = ring.count < before;
+    ReleaseSRWLockExclusive(&ring_lock);
+    return freed;
+}
+static BOOL ring_full_hit; /* stage_texture found the ring full (upload_lock) */
+/* Test hook: ring size, allocations, full waits, early submits, own buffers, grows, pooled batches reused. */
+__declspec(dllexport) void WINAPI VispotTextureRingStats(UINT64 out[7]);
+/* After upload_lock: release a replaced ring buffer (it had no live allocation). */
+static void ring_drop_garbage(void) {
+    AcquireSRWLockExclusive(&ring_lock);
+    ID3D12Resource *g = ring.garbage;
+    ring.garbage = NULL;
+    ReleaseSRWLockExclusive(&ring_lock);
+    if (g) ID3D12Resource_Release(g);
+}
 static uint64_t images, uploads, subresources, bytes, submissions, read_bytes, upload_ticks, max_ticks;
 static uint64_t detile_ticks, detile_reported; /* time inside xg_xs detile (all, last report) */
 static const GUID tracking_id = {0x84996913, 0x12ab, 0x4eb9, {0x83, 0x30, 0x60, 0x1d, 0xf4, 0xa9, 0x83, 0x96}};
@@ -1520,22 +1712,39 @@ static staging *stage_texture(placed_texture *t) {
     t->initial = FALSE;
     if (!stage) return NULL;
     if (!stage->count) { free_heap(stage); return NULL; }
-    D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_UPLOAD};
-    D3D12_RESOURCE_DESC buffer = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = total,
-        .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
-        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-    HRESULT hr = ID3D12Device_CreateCommittedResource(t->device, &heap, D3D12_HEAP_FLAG_NONE, &buffer,
-            D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&stage->buffer);
-    if (SUCCEEDED(hr)) mem_ledger_add(stage->buffer, MEM_STAGING, total);
     BYTE *map = NULL;
-    D3D12_RANGE read = {0, 0};
-    if (SUCCEEDED(hr)) hr = ID3D12Resource_Map(stage->buffer, 0, &read, (void **)&map);
+    HRESULT hr = S_OK;
+    uint64_t ring_off = 0;
+    const int rr = ring_alloc(t->device, total, &ring_off, &stage->ring_seq);
+    if (rr == 0) {
+        /* Full: the caller submits what it staged, waits and retries. */
+        ring_full_hit = TRUE;
+        free_heap(stage);
+        return NULL;
+    }
+    if (rr > 0) {
+        stage->buffer = ring.buffer;
+        map = ring.map + ring_off;
+        for (UINT i = 0; i < stage->count; ++i) stage->sub[i].footprint.Offset += ring_off;
+    } else {
+        D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_UPLOAD};
+        D3D12_RESOURCE_DESC buffer = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = total,
+            .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        hr = ID3D12Device_CreateCommittedResource(t->device, &heap, D3D12_HEAP_FLAG_NONE, &buffer,
+                D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&stage->buffer);
+        if (SUCCEEDED(hr)) mem_ledger_add(stage->buffer, MEM_STAGING, total);
+        D3D12_RANGE read = {0, 0};
+        if (SUCCEEDED(hr)) hr = ID3D12Resource_Map(stage->buffer, 0, &read, (void **)&map);
+    }
+    /* Footprint offsets below are relative to the stage; map points at it. */
+    const uint64_t base = rr > 0 ? ring_off : 0;
     if (SUCCEEDED(hr)) {
         UINT filled = 0;
         for (UINT i = 0; i < stage->count; ++i) {
             struct upload_subresource *job = &stage->sub[i];
             texture_subresource *sub = &t->sub[job->index];
-            UINT64 offset = job->footprint.Offset;
+            UINT64 offset = job->footprint.Offset - base;
             SIZE_T pitch = job->footprint.Footprint.RowPitch;
             LARGE_INTEGER detile_start, detile_end;
             QueryPerformanceCounter(&detile_start);
@@ -1563,7 +1772,7 @@ static staging *stage_texture(placed_texture *t) {
             }
         }
         stage->count = filled;
-        ID3D12Resource_Unmap(stage->buffer, 0, NULL);
+        if (!stage->ring_seq) ID3D12Resource_Unmap(stage->buffer, 0, NULL);
         if (filled) {
             stage->bytes = total;
             LONG64 live = InterlockedAdd64(&staging_live, (LONG64)total);
@@ -1576,7 +1785,8 @@ static staging *stage_texture(placed_texture *t) {
         static volatile LONG failures;
         VS_LOG_ONCE_PER_POW2(failures, "d3d12_xs: texture staging allocation/map failed %#lx", (unsigned long)hr);
     }
-    if (stage->buffer) ID3D12Resource_Release(stage->buffer);
+    if (stage->ring_seq) ring_free(stage->ring_seq);
+    else if (stage->buffer) ID3D12Resource_Release(stage->buffer);
     free_heap(stage);
     return NULL;
 }
@@ -1589,6 +1799,14 @@ static void transition(ID3D12GraphicsCommandList *list, ID3D12Resource *res, UIN
     ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
 }
 
+/* Completed batches' fence, allocator and list, reused instead of created on
+ * the submit thread (story-loading 12.26). */
+#define BATCH_POOL_MAX 16
+static SRWLOCK pool_lock = SRWLOCK_INIT;
+static upload_batch *batch_pool;
+static UINT batch_pool_n;
+static uint64_t batch_pool_hits, batch_pool_misses;
+
 static HRESULT record_upload(upload_batch *batch, ID3D12Device *dev, upload_batch *previous) {
     batch->device = dev;
     (void)previous;
@@ -1597,14 +1815,40 @@ static HRESULT record_upload(upload_batch *batch, ID3D12Device *dev, upload_batc
     if (FAILED(hr)) return hr;
     batch->queue = upload_queue;
     ID3D12CommandQueue_AddRef(batch->queue);
-    hr = ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&batch->fence);
-    if (FAILED(hr)) return hr;
-    hr = ID3D12Device_CreateCommandAllocator(dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
-            &IID_ID3D12CommandAllocator, (void **)&batch->allocator);
-    if (FAILED(hr)) return hr;
-    hr = ID3D12Device_CreateCommandList(dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, batch->allocator, NULL,
-                                      &IID_ID3D12GraphicsCommandList, (void **)&batch->list);
-    if (FAILED(hr)) return hr;
+    upload_batch *pooled = NULL;
+    AcquireSRWLockExclusive(&pool_lock);
+    for (upload_batch **link = &batch_pool; *link; link = &(*link)->next)
+        if ((*link)->device == dev) {
+            pooled = *link;
+            *link = pooled->next;
+            batch_pool_n--;
+            break;
+        }
+    if (pooled) batch_pool_hits++;
+    else batch_pool_misses++;
+    ReleaseSRWLockExclusive(&pool_lock);
+    if (pooled && SUCCEEDED(ID3D12CommandAllocator_Reset(pooled->allocator)) &&
+        SUCCEEDED(ID3D12GraphicsCommandList_Reset(pooled->list, pooled->allocator, NULL))) {
+        batch->fence = pooled->fence, batch->allocator = pooled->allocator, batch->list = pooled->list;
+        batch->value = pooled->value + 1;
+        free_heap(pooled);
+    } else {
+        if (pooled) {
+            ID3D12GraphicsCommandList_Release(pooled->list);
+            ID3D12CommandAllocator_Release(pooled->allocator);
+            ID3D12Fence_Release(pooled->fence);
+            free_heap(pooled);
+        }
+        batch->value = 1;
+        hr = ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&batch->fence);
+        if (FAILED(hr)) return hr;
+        hr = ID3D12Device_CreateCommandAllocator(dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12CommandAllocator, (void **)&batch->allocator);
+        if (FAILED(hr)) return hr;
+        hr = ID3D12Device_CreateCommandList(dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, batch->allocator, NULL,
+                                          &IID_ID3D12GraphicsCommandList, (void **)&batch->list);
+        if (FAILED(hr)) return hr;
+    }
     for (staging *stage = batch->stages; stage; stage = stage->next) {
         ID3D12Resource *image = stage->texture->image;
         for (UINT i = 0; i < stage->count; ++i) {
@@ -1627,7 +1871,8 @@ static void release_stages(staging *stages) {
         staging *stage = stages;
         stages = stage->next;
         InterlockedAdd64(&staging_live, -(LONG64)stage->bytes);
-        ID3D12Resource_Release(stage->buffer);
+        if (stage->ring_seq) ring_free(stage->ring_seq);
+        else ID3D12Resource_Release(stage->buffer);
         mem_release_staged_texture(stage->texture->image);
         free_heap(stage);
     }
@@ -1637,11 +1882,25 @@ static void release_batches(upload_batch *batches) {
     while (batches) {
         upload_batch *batch = batches;
         batches = batch->next;
+        if (batch->queue) ID3D12CommandQueue_Release(batch->queue);
+        release_stages(batch->stages);
+        /* A completed, closed batch returns its objects to the pool. */
+        if (batch->signaled && batch->list && batch->allocator && batch->fence &&
+            ID3D12Fence_GetCompletedValue(batch->fence) >= batch->value) {
+            AcquireSRWLockExclusive(&pool_lock);
+            const BOOL keep = batch_pool_n < BATCH_POOL_MAX;
+            if (keep) {
+                batch->stages = NULL, batch->queue = NULL;
+                batch->next = batch_pool;
+                batch_pool = batch;
+                batch_pool_n++;
+            }
+            ReleaseSRWLockExclusive(&pool_lock);
+            if (keep) continue;
+        }
         if (batch->list) ID3D12GraphicsCommandList_Release(batch->list);
         if (batch->allocator) ID3D12CommandAllocator_Release(batch->allocator);
         if (batch->fence) ID3D12Fence_Release(batch->fence);
-        if (batch->queue) ID3D12CommandQueue_Release(batch->queue);
-        release_stages(batch->stages);
         free_heap(batch);
     }
 }
@@ -1652,7 +1911,7 @@ static upload_batch *collect_batches(void) {
     upload_batch **link = &pending;
     while (*link) {
         upload_batch *old = *link;
-        if (ID3D12Fence_GetCompletedValue(old->fence) < 1) {
+        if (ID3D12Fence_GetCompletedValue(old->fence) < old->value) {
             link = &old->next;
             continue;
         }
@@ -1668,6 +1927,7 @@ void tex_collect(void) {
     upload_batch *retired = collect_batches();
     tex_unlock();
     release_batches(retired);
+    ring_drop_garbage();
 }
 
 /* Caller holds upload_lock. On success, the newest fence on the device's
@@ -1689,7 +1949,7 @@ static upload_batch *submit_upload(ID3D12Device *dev, upload_batch *prior, stagi
 
     ID3D12CommandList *upload = (ID3D12CommandList *)batch->list;
     ID3D12CommandQueue_ExecuteCommandLists(batch->queue, 1, &upload);
-    hr = ID3D12CommandQueue_Signal(batch->queue, batch->fence, 1);
+    hr = ID3D12CommandQueue_Signal(batch->queue, batch->fence, batch->value);
     /* Keep resources alive if a removed device rejects its signal. */
     batch->next = pending;
     pending = batch;
@@ -1698,6 +1958,8 @@ static upload_batch *submit_upload(ID3D12Device *dev, upload_batch *prior, stagi
         return prior;
     }
     batch->signaled = TRUE;
+    for (staging *s = batch->stages; s; s = s->next)
+        if (s->ring_seq) ring_submitted(s->ring_seq, batch->fence, batch->value);
     for (staging *s = batch->stages; s; s = s->next) {
         if (!s->texture->uploaded) {
             ++images;
@@ -2854,7 +3116,20 @@ void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT c
                         if (watch_hit(t->watch, t->va + t->sub[i].offset, t->sub[i].size)) t->sub[i].dirty = TRUE;
                 continue;
             }
+            ring_full_hit = FALSE;
             staging *stage = stage_texture(t);
+            for (int tries = 0; !stage && ring_full_hit && tries < 4; tries++) {
+                /* Staging ring full: submit what this pass staged, wait for
+                 * the oldest batch, retry (never a driver allocation here). */
+                ring_full_hit = FALSE;
+                if (stages) {
+                    wait = submit_upload(dev, wait, &stages, &retired);
+                    if (upload_queue && bind_fence) ID3D12CommandQueue_Signal(upload_queue, bind_fence, ++bind_value);
+                    ring.flushes++;
+                }
+                if (!ring_wait_oldest() && !stages) break;
+                stage = stage_texture(t);
+            }
             if (!stage) continue;
             if (t->gpu_target) {
                 /* A CPU snapshot overwriting a GPU-rendered target (black-UI suspect). */
@@ -2889,8 +3164,8 @@ void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT c
         }
         /* Independent upload queue: a title queue may already be blocked on
          * a different title queue. Neither can block the upload copy. */
-        if (wait && ID3D12Fence_GetCompletedValue(wait->fence) < 1) {
-            HRESULT hr = ID3D12CommandQueue_Wait(queue, wait->fence, 1);
+        if (wait && ID3D12Fence_GetCompletedValue(wait->fence) < wait->value) {
+            HRESULT hr = ID3D12CommandQueue_Wait(queue, wait->fence, wait->value);
             if (FAILED(hr))
                 VS_LOG_ONCE_PER_POW2(failures, "d3d12_xs: title queue texture upload wait failed %#lx", (unsigned long)hr);
         }
@@ -2934,6 +3209,7 @@ void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT c
     tex_unlock();
     release_batches(retired);
     release_stages(stages);
+    ring_drop_garbage();
     if (rz_nlater) rz_release_later();
 }
 
@@ -3164,8 +3440,12 @@ static void report_bindable(void) {
             HeapFree(GetProcessHeap(), 0, v);
         }
     }
-    vs_log("d3d12_xs: texture staging live %.0f MiB (peak %.0f MiB)", staging_live / 1048576.0,
-           staging_peak / 1048576.0);
+    vs_log("d3d12_xs: texture staging live %.0f MiB (peak %.0f MiB); ring %.0f MiB, %llu allocations, %llu full waits "
+           "(%lld ms, max %lld), %llu early submits, %llu own buffers, %llu grows; batch pool %llu reused, %llu created",
+           staging_live / 1048576.0, staging_peak / 1048576.0, ring.size / 1048576.0, (unsigned long long)ring.allocs,
+           (unsigned long long)ring.waits, (long long)ring.wait_ms, (long long)ring.wait_max_ms,
+           (unsigned long long)ring.flushes, (unsigned long long)ring.own_buffers, (unsigned long long)ring.grows,
+           (unsigned long long)batch_pool_hits, (unsigned long long)batch_pool_misses);
     if (tex_residency_on()) {
         tex_lock();
         uint64_t reserved = 0, reserved_tiles = 0, pinned = 0, pool_tiles = 0;
@@ -3260,4 +3540,12 @@ void tex_report(void) {
                1000.0 * detile_ticks / frequency.QuadPart);
     detile_reported = detile_ticks;
     tex_unlock();
+}
+
+__declspec(dllexport) void WINAPI VispotTextureRingStats(UINT64 out[7]) {
+    AcquireSRWLockExclusive(&ring_lock);
+    out[0] = ring.size, out[1] = ring.allocs, out[2] = ring.waits, out[3] = ring.flushes;
+    out[4] = ring.own_buffers, out[5] = ring.grows;
+    ReleaseSRWLockExclusive(&ring_lock);
+    out[6] = batch_pool_hits;
 }
