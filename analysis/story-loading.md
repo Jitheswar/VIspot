@@ -1981,6 +1981,68 @@ Neither run had an Xid. Neither beat e17warm (11,400 presents), so the pass bar 
   average and at most 65 ms for giants. It needs the native code kept or re-read from the corpus,
   and destruction fenced against in-flight submissions (`pso_submission`).
 
+### 12.25 Pipeline LRU, texture provenance and the 6,400-present wall (2026-12-03, 5746ced, bce5398)
+
+**Pipeline LRU (5746ced).**
+- How it works:
+  - Owners count recorded-list and in-flight-submission uses. Followers bind through their owner.
+  - Once a second, while the local heap is within budget/8 of its budget, a sweeper destroys
+    unused pipelines that have been idle for at least 5 s, oldest first. It stops when the
+    resident estimate fits budget/16.
+  - The next dispatch re-creates the pipeline under a per-owner lock, from its corpus record
+    and the warm store, against the owner's existing layout and sampler set.
+- tests/win `d3d12_compute_lru` covers three cases: a recorded pipeline is not evicted; an
+  in-flight one is not evicted; a completed one is evicted, then re-created and dispatched.
+  36/36 pass.
+- In int1g it evicted 2,152 pipelines (1,021 MiB by the blob proxy) and kept about 345 MiB
+  resident. It re-created 545, with no failures, at a mean of 53 ms and a max of 344 ms. That
+  is slower than headless (0.5 / 65 ms) because of host contention.
+- Peak VRAM fell from 5,857 to 5,632 MiB, and the run had no NVRM OOM.
+
+**CPU-sourced texture provenance** (bce5398, last int1g sample: textures, MiB):
+
+| Class | Textures | Title VA | Distinct physical | Backend |
+|---|---:|---:|---:|---:|
+| never uploaded | 6,793 | 6,672 | 830 | 6,789 (reserved, mostly unbound) |
+| unchanged since upload | 22,409 | 1,117 | 620 | 2,245 |
+| changed by storage only | 1,350 | 169 | 51 | 201 |
+| changed by CPU | 6,862 | 104 | 51 | 500 |
+| GPU-written | 1 | 1 | 1 | 1 |
+
+- Host source pages the CPU never rewrote after upload total about 670 MiB (620 unchanged plus
+  51 changed by storage only).
+- That is the ceiling for any source dedup. Title-memory reclaim (texture-residency.md,
+  `VISPOT_TEX_RECLAIM=1`) already implements it exactly: write-protect every alias, discard,
+  restore on touch. It freed 45-79 MiB at about 3.9 ms per present (alignment, overlap and
+  import rejects). It is not worth a new implementation.
+- The duplicated owner is device-side: 22,060 images under 16 KiB take 1,387 MiB of backend
+  memory, about 64 KiB each, which is allocation padding.
+- Packing small textures at 4 KiB granularity, an idea from Darner (GPL-3.0, read as a
+  reference only; it reports "about 800 MB less"), would return about 1 GiB of device memory.
+  That is the largest remaining lever on our side.
+
+**The wall.** Every integration-1 run ends at 6,240-6,600 presents (about 400 s):
+
+| Run | Presents |
+|---|---:|
+| int1 | 6,240 |
+| int1b | 6,480 |
+| int1c | 6,480 |
+| int1d | 6,360 |
+| int1e | 6,360 |
+| int1f | 6,600 |
+| int1g | 6,360 |
+
+- int1g did not thrash: swap held at about 5 GiB, with 0.6-1.9 GiB available.
+- At the end, the render thread 0154 spent more than 20 s inside the NVIDIA driver:
+  `queue_execute` -> `tex_execute` -> `stage_texture` (texture_upload.c:1529) ->
+  `CreateCommittedResource` (UPLOAD staging buffer) -> vkd3d -> winevulkan. The title watchdog
+  then fired (`game+0x23cf683`).
+- int1d ended the same way. A staging-buffer allocation that blocks in the driver for that long
+  at the story-loading upload burst is the next thing to bisect against e17warm (11,400
+  presents). Candidates: the vkd3d heap-admission patch (sysmem fallback for UPLOAD heaps), and
+  per-batch staging allocation instead of a reused ring.
+
 ## 13. Host memory and the story-cutscene object fault
 
 ### Fault provenance
