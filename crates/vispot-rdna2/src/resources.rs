@@ -470,6 +470,19 @@ fn read_slot(st: &State, o: &Operand) -> Slot {
     }
 }
 
+/// A slot copied into a register or spill lane by instruction `inst`: a
+/// source without an identity of its own (`exec_lo`, `m0`, a constant) gets
+/// one at the copy, so a later XOR swap through the copy still cancels (the
+/// S# of 974803cae3b6270a goes through `s_mov_b32 s73, exec_lo` then
+/// `s84 = s73` before an `s[76:77]`/`s[84:85]` XOR swap).
+fn copied(v: Slot, inst: usize, word: u8) -> Slot {
+    if v.id == DefId::None {
+        Slot::fresh(v.val, DefId::Inst(inst as u32, word))
+    } else {
+        v
+    }
+}
+
 /// Constant 64-bit widening matching `spirv.rs` / `interp.rs` `cval`:
 /// inline integers sign-extend to 64 bits; float/literal constants zero-extend.
 fn const_u64_words(o: &Operand) -> Option<[u32; 2]> {
@@ -780,14 +793,17 @@ fn transfer(
     match (i.enc, i.name) {
         (Encoding::Sop1, "s_mov_b32") => {
             let v = match i.src[0] {
-                Operand::Sreg { .. } => read_slot(st, &i.src[0]),
+                Operand::Sreg { .. } => copied(read_slot(st, &i.src[0]), k, 0),
                 _ => Slot::fresh(src(0), DefId::Inst(k as u32, 0)),
             };
             write_slots(st, &i.dst[0], &[v], k);
         }
         (Encoding::Sop1, "s_mov_b64") => {
             let v = match i.src[0] {
-                Operand::Sreg { .. } => read_slots_2(st, &i.src[0]),
+                Operand::Sreg { .. } => {
+                    let [lo, hi] = read_slots_2(st, &i.src[0]);
+                    [copied(lo, k, 0), copied(hi, k, 1)]
+                }
                 _ => match const_u64_words(&i.src[0]) {
                     Some([lo, hi]) => [
                         Slot::fresh(Sv::Const(lo), DefId::Inst(k as u32, 0)),
@@ -848,7 +864,7 @@ fn transfer(
         (Encoding::Vop3, "v_writelane_b32") => {
             if let (Operand::Vreg { idx, .. }, Some(lane)) = (i.dst[0], i.src[1].const_u32()) {
                 let v = match i.src[0] {
-                    Operand::Sreg { .. } => read_slot(st, &i.src[0]),
+                    Operand::Sreg { .. } => copied(read_slot(st, &i.src[0]), k, 0),
                     _ => Slot::fresh(src(0), DefId::Inst(k as u32, 0)),
                 };
                 st.v.remove(&idx);
@@ -1726,6 +1742,78 @@ mod tests {
             }
         );
         assert_eq!(fe2.resources.sampler_tables(), Ok(BTreeSet::from([11])));
+    }
+
+    #[test]
+    fn xor_swap_through_an_exec_copy_keeps_the_table_sampler() {
+        // The S# s[24:27] (s11 sampler table + 0x20) is XOR-swapped into
+        // s[28:29] against copies of exec_lo and m0, as in the title's
+        // 974803cae3b6270a (`s_mov_b32 s73, exec_lo`, then `s84 = s73` and an
+        // `s[76:77]`/`s[84:85]` swap). Copies of registers the analysis does
+        // not track must carry an identity of their own, or the swap does not
+        // cancel and the sampler origin is lost (`non-immediate sampler
+        // Unknown`).
+        //   s_mov_b32 s22, s4 ; s_mov_b32 s23, 0 ; s_load_dwordx8 s[12:19], s[22:23], null
+        //   s_mov_b32 s30, s11 ; s_mov_b32 s31, 0 ; s_load_dwordx4 s[24:27], s[30:31], 0x20
+        //   s_mov_b32 s40, exec_lo ; s_mov_b32 s28, s40 ; s_mov_b32 s29, m0
+        //   s_xor_b64 s[24:25], s[24:25], s[28:29] ; s_xor_b64 s[28:29], s[24:25], s[28:29]
+        //   s_xor_b64 s[24:25], s[24:25], s[28:29] (swap) ; s_mov_b64 s[30:31], s[26:27]
+        //   image_sample_lz v[4:7], v[1:2], s[12:19], s[28:31] ; global_store_dwordx4
+        let words: [u32; 26] = [
+            0xbe96_0304,
+            0xbe97_0380,
+            0xf40c_030b,
+            0xfa00_0000,
+            0xbe9e_030b,
+            0xbe9f_0380,
+            0xf408_060f,
+            0xfa00_0020,
+            0xbea8_037e,
+            0xbe9c_0328,
+            0xbe9d_037c,
+            0x8998_1c18,
+            0x899c_1c18,
+            0x8998_1c18,
+            0xbe9e_041a,
+            0x7e02_02ff,
+            0x3f19_999a,
+            0x7e04_02f0,
+            0xbf8c_c07f,
+            0xf09c_0f08,
+            0x00e3_0401,
+            0x7e06_0280,
+            0xbf8c_3f70,
+            0xdc78_8000,
+            0x0002_0403,
+            0xbf81_0000,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let insts = decode_all(&code, false).unwrap();
+        assert_eq!(insts[6].to_llvm(), "s_mov_b32 s40, exec_lo");
+        assert_eq!(insts[9].to_llvm(), "s_xor_b64 s[24:25], s[24:25], s[28:29]");
+        let cs = crate::fssm::ComputeProgram {
+            record: 0,
+            code: &code,
+            wave32: true,
+            user_sgprs: 12,
+            rsrc2: 0x998,
+            threads: [32, 1, 1],
+            bindings: vec![],
+        };
+        let fe = crate::translator::title_compute_frontend(&cs).unwrap();
+        let samp = fe
+            .resources
+            .uses
+            .iter()
+            .find(|u| u.role == Role::Sampler)
+            .unwrap();
+        assert_eq!(
+            samp.origin,
+            Origin::Table {
+                user_sgpr: 11,
+                byte_offset: 0x20,
+            }
+        );
     }
 
     #[test]
