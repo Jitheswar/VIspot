@@ -655,6 +655,7 @@ typedef struct mesh_job {
     BOOL record_mapped, native_ps;
     uint32_t rt_uint, rt_sint;
     ULONGLONG queued_at; /* GetTickCount64 */
+    volatile LONG priority; /* the title waits for it: urgent host-memory admission */
     /* Identical requests while this job is queued or compiling join it
      * (dkey: native programs + desktop state) instead of compiling again. */
     uint64_t dkey;
@@ -785,16 +786,53 @@ static void mesh_job_queue(mesh_job *j) {
  * parallel pushed the 15 GB host into NVRM out-of-memory during story
  * loading, so at most VISPOT_MESH_GIANT_COMPILES (default 2) run at once;
  * ordinary pipelines are not limited. */
-/* Moves a still-queued job to the front of the queue: the title has bound
- * its pending pipeline, so draws wait on it. ctx is compared, never read. */
+static BOOL mesh_job_matches(const mesh_job *j, const void *ctx) {
+    if (j->ctx == ctx) return TRUE;
+    for (const struct mesh_follower *f = j->followers; f; f = f->next)
+        if (f->ctx == ctx) return TRUE;
+    return FALSE;
+}
+/* The title has bound the pending pipeline of `ctx` and waits for it. A job
+ * still queued is unlinked and compiled on the calling thread (like a
+ * compute dispatch that steals its queued job); one already compiling is
+ * marked urgent for host-memory admission. ctx is compared, never read.
+ * Returns TRUE if the job ran here (its ready callback has been called). */
+BOOL pso_stream_run_now(void *ctx) {
+    InitOnceExecuteOnce(&mesh_pool_once, mesh_pool_init, NULL, NULL);
+    mesh_job *stolen = NULL;
+    EnterCriticalSection(&mesh_q_lock);
+    for (mesh_job *prev = NULL, *j = mesh_q_head; j; prev = j, j = j->next) {
+        if (!mesh_job_matches(j, ctx)) continue;
+        if (prev) prev->next = j->next;
+        else mesh_q_head = j->next;
+        if (mesh_q_tail == j) mesh_q_tail = prev;
+        j->next = NULL;
+        InterlockedAdd64(&mesh_q_native_bytes[j->record_mapped],
+                         -(LONG64)(j->g.VS.BytecodeLength + j->g.PS.BytecodeLength));
+        InterlockedDecrement(&mesh_q_len);
+        stolen = j;
+        break;
+    }
+    if (!stolen)
+        for (int b = 0; b < MESH_ACTIVE_BUCKETS; b++)
+            for (mesh_job *j = mesh_active[b]; j; j = j->hnext)
+                if (mesh_job_matches(j, ctx)) InterlockedExchange(&j->priority, 1);
+    LeaveCriticalSection(&mesh_q_lock);
+    if (stolen) {
+        InterlockedExchange(&stolen->priority, 1);
+        static volatile LONG n;
+        VS_LOG_ONCE_PER_POW2(n, "d3d12_xs: bound pending mesh PSO compiled on the waiting thread #%ld", n);
+        mesh_job_run(stolen);
+    }
+    return stolen != NULL;
+}
 void pso_stream_prioritize(void *ctx) {
     InitOnceExecuteOnce(&mesh_pool_once, mesh_pool_init, NULL, NULL);
     BOOL moved = FALSE;
     EnterCriticalSection(&mesh_q_lock);
     for (mesh_job *prev = NULL, *j = mesh_q_head; j; prev = j, j = j->next) {
-        BOOL match = j->ctx == ctx;
-        for (struct mesh_follower *f = j->followers; f && !match; f = f->next) match = f->ctx == ctx;
-        if (!match) continue;
+        if (!mesh_job_matches(j, ctx)) continue;
+        InterlockedExchange(&j->priority, 1);
         if (prev) {
             prev->next = j->next;
             if (mesh_q_tail == j) mesh_q_tail = prev;
@@ -1009,7 +1047,11 @@ void compile_done(BOOL giant) {
 }
 
 static void mesh_job_finish(mesh_job *j, ID3D12PipelineState *pso);
+/* Why the job finishing on this thread failed, for its ready callbacks. */
+static _Thread_local char mesh_fail_why[160];
+const char *pso_stream_failure(void) { return mesh_fail_why[0] ? mesh_fail_why : "unknown"; }
 static void mesh_job_run(mesh_job *j) {
+    mesh_fail_why[0] = 0;
     const ULONGLONG t_start = GetTickCount64();
     ID3D12PipelineState *pso = NULL;
     if (j->record) {
@@ -1026,6 +1068,8 @@ static void mesh_job_run(mesh_job *j) {
             static volatile LONG failed;
             VS_LOG_ONCE_PER_POW2(failed, "d3d12_xs: async mesh PSO not translated #%ld: %s (%#lx)", failed,
                                  why ? why : "?", (unsigned long)hr);
+            snprintf(mesh_fail_why, sizeof mesh_fail_why, "not translated: %s (%#lx)", why ? why : "?",
+                     (unsigned long)hr);
             ID3D12Device_Release(j->device);
             mesh_jobs_note((LONG64)(t_start - j->queued_at), (LONG64)(GetTickCount64() - t_start), 0, FALSE, FALSE);
             mesh_job_finish(j, NULL);
@@ -1047,7 +1091,7 @@ static void mesh_job_run(mesh_job *j) {
     }
     const BOOL heavy = bytes >= pstore_min_bytes() && !warm;
     BOOL giant = heavy && bytes > (1u << 20);
-    if (heavy) compile_admit(giant, bytes, NULL);
+    if (heavy) compile_admit(giant, bytes, &j->priority);
     const ULONGLONG t_create = GetTickCount64();
     int slot = mesh_begin(&j->g.VS, &j->g.PS);
     HRESULT hr = create_cached(j->device, &j->g, TRUE, &pso);
@@ -1067,7 +1111,11 @@ static void mesh_job_run(mesh_job *j) {
     }
     static volatile LONG done, failed;
     if (pso) VS_LOG_ONCE_PER_POW2(done, "d3d12_xs: async mesh PSO #%ld ready (MS %zu B, PS %zu B)", done, j->size[0], j->size[1]);
-    else VS_LOG_ONCE_PER_POW2(failed, "d3d12_xs: async mesh PSO failed #%ld: %#lx", failed, (unsigned long)hr);
+    else {
+        VS_LOG_ONCE_PER_POW2(failed, "d3d12_xs: async mesh PSO failed #%ld: %#lx", failed, (unsigned long)hr);
+        snprintf(mesh_fail_why, sizeof mesh_fail_why, "backend create failed (%#lx, MS %zu B, PS %zu B)",
+                 (unsigned long)hr, j->size[0], j->size[1]);
+    }
     if (j->hybrid.root) ID3D12RootSignature_Release(j->hybrid.root);
     free_vspv(j->bytecode[0], j->size[0]);
     free_vspv(j->bytecode[1], j->size[1]);

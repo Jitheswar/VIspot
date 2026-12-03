@@ -1398,20 +1398,98 @@ typedef struct {
     void *wrapper;
     ID3D12PipelineState *pso;
     volatile LONG arrivals;
+    char why[160]; /* failure reason (pso NULL) */
 } pending_pso;
 /* aux of a pending wrapper whose deferred job failed (not translated): its
  * work is skipped as untranslated, not as still compiling. */
 #define PENDING_FAILED ((void *)1)
+/* Threads waiting for a pending wrapper to settle (attach or failure). */
+static SRWLOCK pending_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE pending_cv = CONDITION_VARIABLE_INIT;
 static void pending_attach(pending_pso *p) {
     if (p->pso) InterlockedExchangePointer(&vs_meta(p->wrapper)->real, p->pso);
-    else InterlockedExchangePointer(&vs_meta(p->wrapper)->aux, PENDING_FAILED);
+    else {
+        static volatile LONG failed;
+        LONG k = InterlockedIncrement(&failed);
+        vs_log("d3d12_xs: FAILED deferred graphics PSO %016llx (#%ld): %s; its draws will be skipped",
+               (unsigned long long)vs_meta(p->wrapper)->flags, (long)k, p->why[0] ? p->why : "unknown");
+        InterlockedExchangePointer(&vs_meta(p->wrapper)->aux, PENDING_FAILED);
+    }
+    AcquireSRWLockExclusive(&pending_lock);
+    ReleaseSRWLockExclusive(&pending_lock);
+    WakeAllConditionVariable(&pending_cv);
     gfx_pso_release(p->wrapper);
     HeapFree(GetProcessHeap(), 0, p);
 }
 static void pending_ready(void *ctx, ID3D12PipelineState *pso) {
     pending_pso *p = ctx;
     p->pso = pso;
+    if (!pso) snprintf(p->why, sizeof p->why, "%s", pso_stream_failure());
     if (InterlockedIncrement(&p->arrivals) == 2) pending_attach(p);
+}
+/* 1: the backend PSO is attached; -1: its job failed; 0: still compiling. */
+static int pending_state(void *pso) {
+    if (InterlockedCompareExchangePointer(&vs_meta(pso)->real, NULL, NULL)) return 1;
+    return InterlockedCompareExchangePointer(&vs_meta(pso)->aux, NULL, NULL) == PENDING_FAILED ? -1 : 0;
+}
+/* Bound on a draw's wait for a still-compiling graphics PSO:
+ * VISPOT_GFX_PSO_WAIT_MS (default 300,000; giant backend compiles take up to
+ * ~100 s). Only a compile that never finishes reaches it. */
+static DWORD gfx_pso_wait_limit(void) {
+    static volatile LONG v = -1;
+    LONG r = v;
+    if (r < 0) {
+        char e[16];
+        DWORD n = GetEnvironmentVariableA("VISPOT_GFX_PSO_WAIT_MS", e, sizeof e);
+        long x = n && n < sizeof e ? strtol(e, NULL, 10) : 0;
+        r = x > 0 ? (LONG)x : 300000;
+        InterlockedExchange(&v, r);
+    }
+    return (DWORD)r;
+}
+/* The title bound a graphics PSO whose backend compile is deferred: its draws
+ * must not be skipped, so the bind waits for the compile (as a dispatch does
+ * for a compute PSO). A job still queued is compiled here; the title watchdog
+ * is held meanwhile. Returns pending_state() after the wait (0: timed out). */
+static volatile LONG gfx_pso_waits;
+static volatile LONG64 gfx_pso_wait_ms, gfx_pso_wait_max;
+static int pending_wait(void *pso, void *job) {
+    int st = pending_state(pso);
+    if (st) return st;
+    const ULONGLONG t0 = GetTickCount64();
+    const DWORD limit = gfx_pso_wait_limit();
+    const uint64_t id = vs_meta(pso)->flags;
+    title_hold_begin();
+    BOOL ran = job && pso_stream_run_now(job);
+    ULONGLONG next_note = 10000;
+    AcquireSRWLockShared(&pending_lock);
+    while (!(st = pending_state(pso))) {
+        const ULONGLONG el = GetTickCount64() - t0;
+        if (el >= limit) break;
+        if (el >= next_note) {
+            vs_log("d3d12_xs: draw still waiting %llu s for graphics PSO %016llx (bound %lu s)",
+                   (unsigned long long)(el / 1000), (unsigned long long)id, (unsigned long)(limit / 1000));
+            next_note += 10000;
+        }
+        DWORD slice = (DWORD)(limit - el < 1000 ? limit - el : 1000);
+        SleepConditionVariableSRW(&pending_cv, &pending_lock, slice, CONDITION_VARIABLE_LOCKMODE_SHARED);
+    }
+    ReleaseSRWLockShared(&pending_lock);
+    title_hold_end();
+    const LONG64 ms = (LONG64)(GetTickCount64() - t0);
+    LONG w = InterlockedIncrement(&gfx_pso_waits);
+    InterlockedAdd64(&gfx_pso_wait_ms, ms);
+    for (LONG64 o = gfx_pso_wait_max; ms > o; o = gfx_pso_wait_max)
+        if (InterlockedCompareExchange64(&gfx_pso_wait_max, ms, o) == o) break;
+    if (!st)
+        vs_log("d3d12_xs: TIMEOUT: graphics PSO %016llx still compiling after %lld ms (VISPOT_GFX_PSO_WAIT_MS): "
+               "this bind's work is skipped", (unsigned long long)id, (long long)ms);
+    else if (ms >= 100 || vs_should_log(w))
+        vs_log("d3d12_xs: draw waited %lld ms for graphics PSO %016llx (%s, %s) at %.0f s [waits %ld, mean %.0f, "
+               "max %lld ms]", (long long)ms, (unsigned long long)id, ran ? "compiled inline" : "worker",
+               st > 0 ? "ready" : "failed", vs_uptime_s(), (long)w, (double)gfx_pso_wait_ms / w,
+               (long long)gfx_pso_wait_max);
+    return st;
 }
 
 /* Hash the shader bytes and decoded state, excluding call-scoped pointers.
@@ -1487,6 +1565,69 @@ static HRESULT cached_graphics(ID3D12Device *dev, const xbox_gfx_pso *x, uint64_
     return hr;
 }
 
+/* Test hook (tests/win/d3d12_pending_pso.c): VISPOT_TEST_DEFER_GFX_MS=<ms>
+ * builds slot-86 PSOs as plain desktop pipelines from their portable stages
+ * and hands them to the pending wrapper <ms> later from another thread, as a
+ * deferred backend compile would; VISPOT_TEST_DEFER_GFX_FAIL=1 hands over a
+ * failure instead. Exercises the bind-time wait without a native mesh
+ * compile. Unset (always, outside the test), it costs one cached check. */
+typedef struct {
+    pending_pso *p;
+    ID3D12PipelineState *pso;
+    DWORD ms;
+} test_defer;
+static DWORD WINAPI test_defer_thread(void *arg) {
+    test_defer *t = arg;
+    Sleep(t->ms);
+    pending_pso *p = t->p;
+    p->pso = t->pso;
+    if (!p->pso) snprintf(p->why, sizeof p->why, "VISPOT_TEST_DEFER_GFX_FAIL");
+    HeapFree(GetProcessHeap(), 0, t);
+    if (InterlockedIncrement(&p->arrivals) == 2) pending_attach(p);
+    return 0;
+}
+static DWORD test_defer_ms(void) {
+    static volatile LONG v = -1;
+    LONG r = v;
+    if (r < 0) {
+        char e[16];
+        DWORD n = GetEnvironmentVariableA("VISPOT_TEST_DEFER_GFX_MS", e, sizeof e);
+        long x = n && n < sizeof e ? strtol(e, NULL, 10) : 0;
+        r = x > 0 ? (LONG)x : 0;
+        InterlockedExchange(&v, r);
+    }
+    return (DWORD)r;
+}
+static HRESULT test_defer_create(ID3D12Device *dev, const xbox_gfx_pso *x, pending_pso *pending, DWORD ms,
+                                 const char **reason) {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC g;
+    pso_stream_to_desktop(x, &g);
+    ID3D12PipelineState *pso = NULL;
+    HRESULT hr = ID3D12Device_CreateGraphicsPipelineState(dev, &g, &IID_ID3D12PipelineState, (void **)&pso);
+    if (FAILED(hr)) {
+        *reason = "VISPOT_TEST_DEFER_GFX_MS: desktop create failed";
+        return hr;
+    }
+    if (GetEnvironmentVariableA("VISPOT_TEST_DEFER_GFX_FAIL", NULL, 0)) {
+        ID3D12PipelineState_Release(pso);
+        pso = NULL;
+    }
+    test_defer *t = HeapAlloc(GetProcessHeap(), 0, sizeof *t);
+    if (!t) {
+        if (pso) ID3D12PipelineState_Release(pso);
+        return E_OUTOFMEMORY;
+    }
+    *t = (test_defer){pending, pso, ms};
+    HANDLE th = CreateThread(NULL, 0, test_defer_thread, t, 0, NULL);
+    if (!th) {
+        if (pso) ID3D12PipelineState_Release(pso);
+        HeapFree(GetProcessHeap(), 0, t);
+        return E_OUTOFMEMORY;
+    }
+    CloseHandle(th);
+    return S_FALSE;
+}
+
 /* VISPOT_PSO_DUMP=<id>[,<id>...] (diagnostics): writes the native stages of
  * slot-86 PSOs with those run-stable shader ids (the id DispatchMesh logs) to
  * .cache/pso-dump/<id>-<stage>.bin for offline translation. Small samples only. */
@@ -1554,7 +1695,10 @@ static HRESULT WINAPI dev_create_pso_stream_x(void *obj, const D3D12_PIPELINE_ST
         ID3D12PipelineState *pso = NULL;
         pending_pso *pending = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *pending);
         if (!pending) return E_OUTOFMEMORY;
-        hr = cached_graphics(vs_real(obj), &x, generation ? stream : 0, &pso, &reason, failure, &cache_hit, pending);
+        const DWORD defer_ms = test_defer_ms();
+        hr = defer_ms ? test_defer_create(vs_real(obj), &x, pending, defer_ms, &reason)
+                      : cached_graphics(vs_real(obj), &x, generation ? stream : 0, &pso, &reason, failure,
+                                        &cache_hit, pending);
         if (trace && cache_hit) vs_log("d3d12_xs: slot 86 stream cache hit %016llx", (unsigned long long)stream);
         if (hr == S_FALSE) {
             /* Deferred backend compile: a pending wrapper now, attached later. */
@@ -1838,29 +1982,38 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
         return;
     }
     if (is_graphics_pso(pso) && !vs_real(pso)) {
-        /* Backend compile still running on a worker: skip its work, and
-         * compile it next if it is still queued (first bind only). */
-        m->flags |= LIST_FLAG_UNTRANSLATED_PSO;
-        state->native_slot = PH_KIND_MESH;
-        if (vs_meta(pso)->aux == PENDING_FAILED) {
+        /* Backend compile deferred to a worker: wait for it (compiling it
+         * here if still queued). Only a failed compile, or one past the
+         * wait bound, skips its work. */
+        int ready = pending_state(pso);
+        void *job = NULL;
+        if (!ready) {
+            job = InterlockedCompareExchangePointer(&vs_meta(pso)->aux, NULL, NULL);
+            if (job != PENDING_FAILED) job = InterlockedCompareExchangePointer(&vs_meta(pso)->aux, NULL, job);
+            else job = NULL;
+            ready = pending_wait(pso, job);
+        }
+        if (ready <= 0) {
+            m->flags |= LIST_FLAG_UNTRANSLATED_PSO;
+            state->native_slot = PH_KIND_MESH;
+        }
+        if (ready < 0) {
             static volatile LONG failed_binds;
-            VS_LOG_ONCE_PER_POW2(failed_binds, "d3d12_xs: untranslated deferred graphics PSO bound #%ld: work skipped",
-                                 failed_binds);
+            LONG k = InterlockedIncrement(&failed_binds);
+            if (vs_should_log(k))
+                vs_log("d3d12_xs: FAILED deferred graphics PSO %016llx bound #%ld: work skipped",
+                       (unsigned long long)vs_meta(pso)->flags, (long)k);
             return;
         }
-        void *job = InterlockedExchangePointer(&vs_meta(pso)->aux, NULL);
-        if (job == PENDING_FAILED) { /* failed in between: keep the mark */
-            InterlockedExchangePointer(&vs_meta(pso)->aux, PENDING_FAILED);
+        if (!ready) {
+            m->flags |= LIST_FLAG_PENDING_PSO;
+            LONG pb = InterlockedIncrement(&st[ST_PENDING_BIND]);
+            if (vs_should_log(pb))
+                vs_log("d3d12_xs: graphics PSO %016llx still compiling past the wait bound at bind #%ld at %.0f s: "
+                       "work skipped (so far %ld draws, %ld indirect)", (unsigned long long)vs_meta(pso)->flags,
+                       (long)pb, vs_uptime_s(), (long)st[ST_PENDING_DRAW], (long)st[ST_PENDING_IND]);
             return;
         }
-        if (job) pso_stream_prioritize(job);
-        m->flags |= LIST_FLAG_PENDING_PSO;
-        LONG pb = InterlockedIncrement(&st[ST_PENDING_BIND]);
-        if (vs_should_log(pb))
-            vs_log("d3d12_xs: graphics PSO still compiling at bind #%ld (%s) at %.0f s: work skipped (so far %ld "
-                   "draws, %ld indirect)", (long)pb, job ? "first bind" : "rebind", vs_uptime_s(),
-                   (long)st[ST_PENDING_DRAW], (long)st[ST_PENDING_IND]);
-        return;
     }
     m->flags &= ~LIST_FLAG_UNTRANSLATED_PSO;
     if (is_graphics_pso(pso)) {

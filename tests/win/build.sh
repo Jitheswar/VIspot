@@ -19,6 +19,8 @@ cc="${VISPOT_MINGW_CC:-x86_64-w64-mingw32-gcc}"
   -o "$out/d3d12_raw_uav.exe" "$root/tests/win/d3d12_raw_uav.c" -ldxguid
 "$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" \
   -o "$out/d3d12_staging_ring.exe" "$root/tests/win/d3d12_staging_ring.c" -ldxguid
+"$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" \
+  -o "$out/d3d12_pending_pso.exe" "$root/tests/win/d3d12_pending_pso.c" -ldxguid
 "$cc" -O2 -Wall -Wextra -Werror -o "$out/gameinput_smoke.exe" "$root/tests/win/gameinput_smoke.c"
 "$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" \
   -o "$out/d3d12_import_placement.exe" "$root/tests/win/d3d12_import_placement.c" -ldxguid

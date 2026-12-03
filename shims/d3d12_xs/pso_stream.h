@@ -48,6 +48,11 @@ typedef void (*pso_ready_fn)(void *ctx, ID3D12PipelineState *pso);
 /* Moves the queued job created with `ctx` to the front of the compile queue
  * (no-op if it already started; ctx is only compared). */
 void pso_stream_prioritize(void *ctx);
+/* The title waits for the job of `ctx`: compiles it on the calling thread if
+ * still queued (TRUE: its ready callback has run), else marks it urgent. */
+BOOL pso_stream_run_now(void *ctx);
+/* Inside a ready callback: why the job failed (thread-local). */
+const char *pso_stream_failure(void);
 HRESULT pso_stream_create_graphics_async(ID3D12Device *device, const xbox_gfx_pso *p, ID3D12PipelineState **out,
                                         const char **why, pso_ready_fn ready, void *ctx);
 /* ABI v1 graphics data plus two mirror lengths and optional VISPOT_ADDR_CHECK
