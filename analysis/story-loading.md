@@ -2868,3 +2868,47 @@ The system wrote another 2,065,515 swap pages. The longest logged native
 compute first-use wait was 297 ms, and some pipeline creation moved into
 the story phase. The final ledger had an approximately 415 MiB serialized
 compute footprint, zero retained compute pipelines, and 5 MiB of staging.
+
+### 12.26 The wall is a GPU hang at the first ExecuteIndirect scene, not staging (2026-12-04, 696e39b, 76313cb)
+
+**Staging ring (696e39b).** Texture staging now comes from one persistently mapped UPLOAD ring.
+- An allocation is reused only after the fence of the batch that copied from it completes.
+- A full ring submits what the pass staged, waits for the oldest batch and retries. A texture that still does not fit stays dirty for the next submission.
+- Upload batches reuse their fence, allocator and list.
+- Size: local budget / 64 (at least 32 MiB). It grows only when empty after full waits, up to budget / 16. `VISPOT_TEX_RING_MIB` fixes the size.
+- The new test `d3d12_staging_ring` wraps a fixed 1 MiB ring under fences with 3 MiB per pass. It checks every texel and the ring stats.
+
+The ring removes driver allocations from the submit thread. It does not move the wall, because the staging stall was a symptom.
+
+**What the wall is.** Every wall run (int1c, int1d, int1f, int1g, int1h-upl0, int1j) has the same sequence:
+1. The title's first RDNA2 `ExecuteIndirect` executes right after the last present.
+2. The first flags-0 `Write64BitValueBottomOfPipeX` handshake starts.
+3. WaitOnMemory waits on that frame value go unmet. The 2 s guard releases them.
+4. GPU crumbs report 3–4 dispatches `RUNNING (all earlier work done)` for more than 3 s. Single-workgroup dispatches among them can only be spinning. The set is always drawn from `694fe11e` (indirect), `9da3e6a3`, `c44a01d3`, `2ba58489`, `56d744a4` and `15610435`.
+5. Every CPU-side stall is a wait on that GPU work:
+   - the staging `CreateCommittedResource` (int1g);
+   - the upload queue's `ExecuteCommandLists` in `vkd3d_memory_transfer_queue_wait_semaphore` (int1h);
+   - `CreateCommandList` (int1d).
+6. The title's watchdog writes NULL at `game+0x23cf683`. This is also the signature of the small-tex-pack device loss.
+
+| Run | Setting | Presents | Hang frame |
+|---|---|---|---|
+| int1h-upl0 | `VISPOT_UPLOAD_ADMISSION=0` (sysmem admission off for UPLOAD/READBACK) | 6,360 | 6,377 |
+| int1j | 696e39b ring + green-video-1 + 76313cb queues | 4,440 | 4,512 |
+
+The UPLOAD admission A/B changes nothing.
+
+**Shared VkQueues ruled out (76313cb kept).** Upstream vkd3d-proton caps each queue family at 4 VkQueues. The memory-transfer (clear) queue therefore shared a compute VkQueue with the title's 4th compute queue, and every queue waits on those clears. 76313cb allows up to 16 queues per family and keeps internal queues off title VkQueues. It also logs `VIspot: queue map`.
+
+In int1j the clears are on compute queue 0 of 7, the title's four compute queues on 1–4, sparse binding on transfer queue 0 and the title copy queue on transfer queue 1. Nothing is shared, yet the same dispatches hang at frame 4,512. Independent queues match the console, so the patch stays, but it is not the fix.
+
+**The open lead.** In int1j the unmet waits are on `0x4e6f980`–`0x4e6f9d8`, `0x4e6fa68` and `0x4e6fa78`, all `>= 0x11a3`. No list ever writes those addresses: fence 0, signalled 0, memory 0. The tracked writes of `0x11a3` go to `0x4e6fae8`, `af8` and `b18`. The producer of the waited values is not a BottomOfPipe write. It is most likely a shader store, possibly by one of the dispatches that then spin. That would be a cycle the guard cannot break.
+
+In int1h, `0x4e6f988` and `0x4e6f998` were already at `0x18ec`, one short of the `0x18ed` they waited for. That points to the same unseen producer.
+
+Next:
+- Find which pass writes `0x4e6f9xx`, using the crumb UAV ranges or REA on the caller of `Write64BitValueBottomOfPipeX`.
+- Implement `ID3D12DeviceX[71]`, which is UNIMPL and first called at this scene.
+- Account for the compute `ID3D12GraphicsCommandListX[29]` forwarded at the same time.
+
+**Screens (int1j).** The 60 s intro shows the video, not green. The 120 s shot is already the dark loading panel, so this run did not capture the legal page. int1h, before the merge, had the full photosensitivity text at 120 s.
