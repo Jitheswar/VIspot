@@ -1905,3 +1905,53 @@ while preserving a live allocation. The change leaves shader inputs,
 rendering settings, and live allocation contents intact. Both captures
 still had black frames, so full rendering quality and frame pacing remain
 unverified. The title still grows swap during story loading.
+
+### Host-memory-8 anonymous mappings and physical-page lifetime
+
+The `hm8-owners` pilot tagged anonymous Linux `mmap` and `mmap64` calls of
+at least 64 KiB inside Wine. The tag identifies the library that called
+`mmap`, so a Wine tag can include requests from Windows code. Direct system
+calls and allocations made inside glibc can bypass this instrumentation.
+At the 410 s sample, the highest RSS of the full mapping samples, the
+breakdown was as follows. Values are MiB.
+
+| Mapping or immediate owner | RSS | PSS | Swap |
+|---|---:|---:|---:|
+| xmem physical memfd sections | 4,507.7 | 2,767.3 | 2,620.9 |
+| Native brk heap | 2,564.4 | 2,564.4 | 671.8 |
+| Anonymous mmap from Wine | 937.8 | 937.8 | 1,612.8 |
+| NVIDIA device mappings | 362.1 | 362.1 | 0.0 |
+| Title private xmem arenas | 266.8 | 266.8 | 245.3 |
+| Untagged anonymous mappings | 188.1 | 188.1 | 1,974.7 |
+| Anonymous mmap from NVIDIA | 0.0 | 0.0 | 0.7 |
+| Other mappings | 111.7 | 97.7 | 24.6 |
+
+The rollup peaked at 9,194 MiB RSS at 417 s and 8,678 MiB swap at 355 s.
+The run reached both cutscene DSP activations. It logged no
+`XMemFreePhysicalPages` call or deferred physical free. We ended the
+instrumented pilot after the cutscene samples and stopped its session
+before the standard freeze watchdog deadline. The table describes this
+run and cannot identify the ultimate owners of the tagged Wine mappings.
+
+#### xmem alias and free audit
+
+The RSS and PSS difference is alias accounting. Linux charges the full
+resident page to each mapping for RSS and divides it among mappings for
+PSS. The xmem test populated eight 64 KiB pages, added a second virtual
+alias, removed both mappings, then freed all eight physical pages. The
+independent `mincore` resident-byte counter was 0 before touching the pages
+and 524,288 at every subsequent measurement. The extra alias created no
+additional backing, while the physical release left the backing resident.
+The title pilot reported up to 3,299.9 MiB of resident physical backing
+for 4,712 MiB of live physical-page allocations. `mincore` and the smaps
+sample differ in time and account for different views of the backing.
+
+`phys_free_pages` returns an unmapped page to the free pool. `note_unmapped`
+returns it when the last alias disappears if a free was pending. Both paths
+keep the memfd offsets resident or swapped. Page reuse clears previously
+used contents. Removing a virtual mapping alone must preserve the data
+while the guest owns the physical page. The separate texture-reclaim path
+can discard selected offsets through `MADV_REMOVE` after its own ownership
+checks. Host-pointer GPU imports can outlive a guest CPU mapping, so any
+physical-free reclamation needs to account for those import lifetimes. A
+free-path change would release no pages in the measured cutscene workload.
