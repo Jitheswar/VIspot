@@ -114,7 +114,10 @@ stall=${VISPOT_STALL_STOP:-600}
     [ -f "$live" ] || continue
     size=$(stat -c %s "$live" 2>/dev/null || echo 0)
     [ "$size" -lt "$off" ] && off=0
-    if tail -c +$((off + 1)) "$live" 2>/dev/null | head -c "$((size - off))" | grep -q "PresentX submitted"; then
+    # Consume the whole chunk. With pipefail, grep -q can turn a match into
+    # a failure by closing the pipe while the log reader is still writing.
+    if dd if="$live" iflag=skip_bytes,count_bytes skip="$off" count="$((size - off))" status=none 2>/dev/null |
+        grep -F "PresentX submitted" >/dev/null; then
       seen=1 last=$SECONDS
     fi
     off=$size
