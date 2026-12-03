@@ -1955,20 +1955,25 @@ const char *vkx_last_reject(void) { return last_reject; }
 uint32_t vkx_pso_serial(void *o) { return vkx_is_pso(o) ? ((const vpso *)(uintptr_t)vs_meta(o)->flags)->serial : 0; }
 uint64_t vkx_pso_code_id(void *o) { return vkx_is_pso(o) ? ((const vpso *)(uintptr_t)vs_meta(o)->flags)->code_id : 0; }
 
-/* Rejections other than "not ACCC" (e.g. real DXIL) are always logged. */
-static void *reject(const char *why, size_t len, const vr2_info *info, int common) {
+/* Rejections are logged with the shader's code id (FNV-1a of the code
+ * bytes, 0 = unknown): every one that names its shader (each is created
+ * once), and "not ACCC" ones without an id once per power of two. */
+static void *reject_id(const char *why, size_t len, const vr2_info *info, int common, uint64_t id) {
     snprintf(last_reject, sizeof last_reject, "%s", why);
     LONG k = InterlockedIncrement(&n_placeholder);
     static volatile LONG seen;
-    if (!common || vs_should_log(InterlockedIncrement(&seen)) || k <= 8) {
+    if (!common || id || vs_should_log(InterlockedIncrement(&seen)) || k <= 8) {
         char cc[48] = "";
         if (info)
             for (int i = 0, o = 0; i < 8 && info->fourcc[i] && o < 40; i++)
                 o += snprintf(cc + o, sizeof cc - o, "%.4s,", (const char *)&info->fourcc[i]);
-        vs_log("d3d12_xs: RDNA2 compute PSO not translated (cs %zu B%s%s): %s [placeholders %ld, translated %ld]", len,
-               cc[0] ? ", chunks " : "", cc, why, k, (long)n_translated);
+        vs_log("d3d12_xs: RDNA2 compute PSO %016llx not translated (cs %zu B%s%s): %s [placeholders %ld, translated "
+               "%ld]", (unsigned long long)id, len, cc[0] ? ", chunks " : "", cc, why, k, (long)n_translated);
     }
     return NULL;
+}
+static void *reject(const char *why, size_t len, const vr2_info *info, int common) {
+    return reject_id(why, len, info, common, 0);
 }
 
 /* Static sampler from an immediate S# (RDNA2 SQ_IMG_SAMP words), shared
@@ -2585,11 +2590,11 @@ static void cs_job_run(cs_job *j, int on_waiter) {
         snprintf(err, sizeof err, "%s%s: %s", j->is_parts ? "native: " : "",
                  rc == VR2_NOT_ACCC ? "not ACCC" : rc == VR2_PARSE_ERROR ? "parse error" : "unsupported",
                  vr2.last_error());
-        reject(err, j->code_len, NULL, rc == VR2_NOT_ACCC);
+        reject_id(err, j->code_len, NULL, rc == VR2_NOT_ACCC, j->code_id);
     } else {
         ok = compile_module(m, j->code_len, origin, j->code_id, on_waiter, &j->priority, 0, &res, err, &create_ms, &giant, NULL);
         if (!ok) {
-            reject(err, j->code_len, &res.info, 0);
+            reject_id(err, j->code_len, &res.info, 0, j->code_id);
             if (res.pipe) g.vkDestroyPipeline(g.vk, res.pipe, NULL);
             if (res.sampler_pool) g.vkDestroyDescriptorPool(g.vk, res.sampler_pool, NULL);
             if (res.layout && res.layout != g.layout && res.layout != g.layout_sh)
@@ -2873,7 +2878,7 @@ static void *submit_compute_pso(int is_parts, uint8_t *buf, size_t hw_len, size_
             snprintf(why, sizeof why, "%s%s: %s", is_parts ? "native: " : "",
                      rc == VR2_NOT_ACCC ? "not ACCC" : rc == VR2_PARSE_ERROR ? "parse error" : "unsupported",
                      vr2.last_error());
-            return reject(why, code_len, NULL, rc == VR2_NOT_ACCC);
+            return reject_id(why, code_len, NULL, rc == VR2_NOT_ACCC, code_id);
         }
         vpso *p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *p);
         if (!p) { vr2.free(m); return reject("out of memory", code_len, NULL, 0); }
@@ -2885,7 +2890,7 @@ static void *submit_compute_pso(int is_parts, uint8_t *buf, size_t hw_len, size_
         if (!compile_module(m, code_len, origin, code_id, 1, &priority, 0, p, err, NULL, NULL, NULL)) {
             vr2_info info = p->info;
             destroy_pso(p);
-            return reject(err, code_len, &info, 0);
+            return reject_id(err, code_len, &info, 0, code_id);
         }
         p->state = CS_STATE_READY;
         void *o = wrap_vpso(p);
@@ -2975,7 +2980,7 @@ void *vkx_create_compute_pso(const void *code, size_t len) {
         snprintf(why, sizeof why, "%s: %s",
                  rc == VR2_NOT_ACCC ? "not ACCC" : rc == VR2_PARSE_ERROR ? "parse error" : "unsupported",
                  vr2.last_error());
-        return reject(why, len, NULL, rc == VR2_NOT_ACCC);
+        return reject_id(why, len, NULL, rc == VR2_NOT_ACCC, code_fnv(code, len));
     }
     uint8_t *copy = HeapAlloc(GetProcessHeap(), 0, len);
     if (!copy) return reject("out of memory", len, NULL, 0);
