@@ -2868,3 +2868,25 @@ The system wrote another 2,065,515 swap pages. The longest logged native
 compute first-use wait was 297 ms, and some pipeline creation moved into
 the story phase. The final ledger had an approximately 415 MiB serialized
 compute footprint, zero retained compute pipelines, and 5 MiB of staging.
+
+### Small committed image allocation accounting
+
+The 1,387 MiB figure for 22,060 small images in int1g came from
+GetResourceAllocationInfo, which reports D3D12 placement requirements.
+Committed textures take a different path in the pinned backend. It queries
+the created Vulkan image's requirements and suballocates eligible images
+in chunks. Image offsets and sizes respect bufferImageGranularity as well
+as the image's Vulkan alignment. Ordinary buffer allocations use different
+chunk usage, and committed buffers retain their VA mapping requirements.
+
+A standalone query on the RTX 3050 found 1,024-byte buffer-image granularity
+and 1,024-byte image alignment for representative small optimal RGBA8 and
+BC1 textures. The backend's packed spans can therefore be smaller than
+4 KiB on this machine. On the Intel adapter the same query found 64 KiB
+alignment for the RGBA8 samples, which the allocator must honor.
+
+The backend now exposes a committed allocation's block, offset, and size for
+diagnostics. The texture ledger reads that span when available and uses the
+D3D12 query as a fallback. The Windows regression checks that shared image
+spans are disjoint and that a regular buffer lives in a separate block.
+The strict test also requires two small images within 4 KiB of each other.
