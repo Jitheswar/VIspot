@@ -315,13 +315,15 @@ int phys_alloc_pages(uint64_t *count, uint64_t *pfns) {
 typedef int (WINAPI *discard_fn)(void *, SIZE_T);
 static discard_fn unix_discard;
 static discard_fn discard_shared(void);
+/* VISPOT_XMEM_PUNCH=0 keeps the backing of freed pages (no hole punch). */
+static BOOL punch_freed = TRUE;
 
 /* Caller holds lock and has observed zero guest aliases. The chunk view is
  * shared and permanent. MADV_REMOVE punches its file offset with KEEP_SIZE. */
 static void release_page(chunk_t *c, uint32_t i) {
     uint32_t word = i / 64;
     uint64_t bit = 1ull << (i % 64);
-    if (!(c->imported[word] & bit) && (c->dirty[word] & bit) && !(c->guard[word] & bit)) {
+    if (punch_freed && !(c->imported[word] & bit) && (c->dirty[word] & bit) && !(c->guard[word] & bit)) {
         discard_fn discard = unix_discard;
         if (discard) {
             int err = discard(c->view + (uint64_t)i * PG, (SIZE_T)PG);
@@ -1030,6 +1032,10 @@ static void init_unix_memory(void) {
             unix_discard = (void *)GetProcAddress(m, "VispotUnixDiscardShared");
             unix_resident = (void *)GetProcAddress(m, "VispotUnixResidentBytes");
         }
+        char v[4];
+        DWORD n = GetEnvironmentVariableA("VISPOT_XMEM_PUNCH", v, sizeof v);
+        punch_freed = !(n == 1 && v[0] == '0');
+        if (!punch_freed) vs_log("xmem: VISPOT_XMEM_PUNCH=0: freed physical pages keep their backing");
         InitOnceComplete(&once, 0, NULL);
     }
 }

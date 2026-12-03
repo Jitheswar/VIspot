@@ -13,6 +13,9 @@ fi
 if ! "$rustup_bin" target list --installed --toolchain stable | grep -qx x86_64-pc-windows-gnu; then
   "$rustup_bin" target add --toolchain stable x86_64-pc-windows-gnu
 fi
+# Line tables only: crash addresses in vispot_rdna2.dll resolve with addr2line
+# (no codegen change; the DLL grows, nothing is loaded at run time).
+export CARGO_PROFILE_RELEASE_DEBUG="${CARGO_PROFILE_RELEASE_DEBUG:-line-tables-only}"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${VISPOT_MINGW_CC:-x86_64-w64-mingw32-gcc}"
 "$rustup_bin" run stable cargo build --quiet --release --locked \
   --manifest-path "$root/crates/vispot-rdna2-capi/Cargo.toml" \
