@@ -2580,11 +2580,16 @@ static int vkx_heap_budget(VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget, Vk
 
 /* A warm cache hit still creates a driver object. Stop speculative creation
  * when the local heap has reached the same reserve as the backend allocator.
- * Sample outside the queue lock so promotions and first use keep their path. */
+ * Sample outside the queue lock so promotions and first use keep their path.
+ * The pause starts at the allocator's own reserve (budget/16), but with the
+ * sysmem fallback the allocator keeps the heap there, so a pause that ends only
+ * below that line never ended (int1c, story-loading 12.23-12.24). It now ends
+ * below budget/8 (hysteresis), and while it lasts one job per
+ * CS_BG_TRICKLE_MS still runs (about 0.6 MiB of pipeline memory each), so
+ * queued warming finishes instead of becoming urgent compiles on first use. */
+#define CS_BG_TRICKLE_MS 500
 static int cs_background_has_room(void) {
-    /* VISPOT_CS_BACKGROUND_BUDGET=0: never pause. With the sysmem fallback the
-     * local heap sits at its budget, so the pause can last the whole run (int1c,
-     * story-loading 12.23). */
+    /* VISPOT_CS_BACKGROUND_BUDGET=0: never pause. */
     static int gate = -1;
     if (gate < 0) {
         char v[4];
@@ -2592,30 +2597,43 @@ static int cs_background_has_room(void) {
     }
     if (!gate) return 1;
     static SRWLOCK lock = SRWLOCK_INIT;
-    static ULONGLONG next_sample;
+    static ULONGLONG next_sample, paused_at, last_trickle;
+    static LONG trickled;
     static int room = 1;
     AcquireSRWLockExclusive(&lock);
     const ULONGLONG now = GetTickCount64();
     if (now >= next_sample) {
         VkPhysicalDeviceMemoryBudgetPropertiesEXT budget;
         VkPhysicalDeviceMemoryProperties2 props;
-        int permitted = 1;
+        int high = 0, low = 1;
         if (vkx_heap_budget(&budget, &props)) {
             for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; ++i) {
                 VkMemoryHeapFlags flags = props.memoryProperties.memoryHeaps[i].flags;
                 VkDeviceSize limit = budget.heapBudget[i];
-                if ((flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && limit && budget.heapUsage[i] >= limit - limit / 16) {
-                    permitted = 0;
-                    break;
-                }
+                if (!(flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) || !limit) continue;
+                if (budget.heapUsage[i] >= limit - limit / 16) high = 1;
+                if (budget.heapUsage[i] >= limit - limit / 8) low = 0;
             }
         }
-        if (permitted != room)
-            vs_log("d3d12_xs: background compute creation %s by local heap budget", permitted ? "resumed" : "paused");
+        const int permitted = room ? !high : low;
+        if (permitted != room) {
+            if (permitted)
+                vs_log("d3d12_xs: background compute creation resumed by local heap budget after %llu ms (%ld trickled)",
+                       (unsigned long long)(now - paused_at), trickled);
+            else
+                vs_log("d3d12_xs: background compute creation paused by local heap budget");
+            paused_at = now;
+            trickled = 0;
+        }
         room = permitted;
         next_sample = now + 100;
     }
-    const int permitted = room;
+    int permitted = room;
+    if (!permitted && now - last_trickle >= CS_BG_TRICKLE_MS) {
+        last_trickle = now;
+        trickled++;
+        permitted = 1;
+    }
     ReleaseSRWLockExclusive(&lock);
     return permitted;
 }
@@ -2991,10 +3009,12 @@ static void cs_precompile_progress(cs_precompile_ctx *c, const char *what) {
            c->compiled ? (double)c->compile_ms / c->compiled : 0.0, (long)c->failed, (long)c->untranslated, st);
 }
 
-static void cs_precompile_one_cjob(cs_precompile_ctx *c, LONG idx) {
-    const char *path = c->paths[idx];
+/* Reads a .cjob record and translates it. 1 = *m ready, 0 = unreadable
+ * record, -1 = untranslated (logged). */
+static int cjob_load(const char *path, vr2_module **m, uint64_t *cid, size_t *clen, int *is_parts) {
+    *m = NULL;
     HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) { InterlockedIncrement(&c->failed); return; }
+    if (f == INVALID_HANDLE_VALUE) return 0;
     LARGE_INTEGER size;
     BYTE *buf = NULL;
     DWORD got = 0;
@@ -3006,25 +3026,33 @@ static void cs_precompile_one_cjob(cs_precompile_ctx *c, LONG idx) {
     const uint64_t pay = r ? (r->is_parts ? (uint64_t)r->hw_len + r->id_len + r->code_len + r->bind_len : r->code_len) : 0;
     if (!ok || r->magic != CJOB_MAGIC || r->version != 1 || r->is_parts > 1 || sizeof *r + pay != (uint64_t)got) {
         if (buf) HeapFree(GetProcessHeap(), 0, buf);
-        InterlockedIncrement(&c->failed);
-        return;
+        return 0;
     }
     const BYTE *p = buf + sizeof *r;
-    vr2_module *m = NULL;
     int rc = r->is_parts
         ? vr2.translate_parts(p, r->hw_len, p + r->hw_len, r->id_len, p + r->hw_len + r->id_len, r->code_len,
                               p + r->hw_len + r->id_len + r->code_len, r->bind_len, g.ftz32,
-                              g.cache_dir[0] ? g.cache_dir : NULL, &m)
-        : vr2.translate(p, r->code_len, g.ftz32, g.cache_dir[0] ? g.cache_dir : NULL, &m);
-    const uint64_t cid = r->is_parts ? code_fnv(p + r->hw_len + r->id_len, r->code_len) : code_fnv(p, r->code_len);
-    const size_t clen = r->code_len;
-    const int is_parts = (int)r->is_parts;
+                              g.cache_dir[0] ? g.cache_dir : NULL, m)
+        : vr2.translate(p, r->code_len, g.ftz32, g.cache_dir[0] ? g.cache_dir : NULL, m);
+    *cid = r->is_parts ? code_fnv(p + r->hw_len + r->id_len, r->code_len) : code_fnv(p, r->code_len);
+    *clen = r->code_len;
+    *is_parts = (int)r->is_parts;
     HeapFree(GetProcessHeap(), 0, buf);
     if (rc != VR2_OK) {
-        InterlockedIncrement(&c->untranslated);
-        vs_log("vispot precompile (compute): cjob %016llx untranslated: %s", (unsigned long long)cid, vr2.last_error());
-        return;
+        vs_log("vispot precompile (compute): cjob %016llx untranslated: %s", (unsigned long long)*cid, vr2.last_error());
+        return -1;
     }
+    return 1;
+}
+
+static void cs_precompile_one_cjob(cs_precompile_ctx *c, LONG idx) {
+    vr2_module *m = NULL;
+    uint64_t cid = 0;
+    size_t clen = 0;
+    int is_parts = 0;
+    const int lr = cjob_load(c->paths[idx], &m, &cid, &clen, &is_parts);
+    if (lr == 0) { InterlockedIncrement(&c->failed); return; }
+    if (lr < 0) { InterlockedIncrement(&c->untranslated); return; }
     vpso tmp = {0};
     char err[160] = "";
     LONG64 cms = 0;
@@ -3149,6 +3177,106 @@ int vkx_precompile(int threads) {
     cs_precompile_progress(&c, "done");
     if (c.paths) HeapFree(GetProcessHeap(), 0, c.paths);
     return (int)c.failed;
+}
+
+/* Headless pipeline memory probe (vispot_precompile.exe probe N keep): creates
+ * up to N compute pipelines that are warm in the store, holding them (keep 1)
+ * or destroying each right after creation (keep 0), and logs local heap usage
+ * with a Unix timestamp at milestones, pausing so an external nvidia-smi
+ * sampler sees each level (story-loading 12.24). Also measures the cost of
+ * creating a pipeline from its warm VkPipelineCache blob. */
+static double unix_now(void) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER u = {.LowPart = ft.dwLowDateTime, .HighPart = ft.dwHighDateTime};
+    return (double)(u.QuadPart - 116444736000000000ull) / 1e7;
+}
+static void probe_mark(const char *what, LONG n, LONG giants, uint64_t est_bytes, LONG64 ms_sum, LONG64 ms_max,
+                       LONG64 gms_sum, LONG64 gms_max) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget;
+    VkPhysicalDeviceMemoryProperties2 props;
+    double used = 0, bud = 0;
+    if (vkx_heap_budget(&budget, &props))
+        for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; i++)
+            if (props.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                used += budget.heapUsage[i] / 1048576.0;
+                bud += budget.heapBudget[i] / 1048576.0;
+            }
+    vs_log("pipeline probe: %s t=%.3f pipelines %ld (giants %ld) local heap usage %.1f MiB budget %.1f MiB, "
+           "blob estimate %.1f MiB, create from warm cache mean %.1f ms max %lld ms, giants mean %.1f ms max %lld ms",
+           what, unix_now(), (long)n, (long)giants, used, bud, est_bytes / 1048576.0,
+           n - giants ? (double)(ms_sum - gms_sum) / (n - giants) : 0.0, (long long)ms_max,
+           giants ? (double)gms_sum / giants : 0.0, (long long)gms_max);
+}
+int vkx_pipeline_probe(int limit, int keep) {
+    if (!g.ok || !pstore_cs_enabled()) return -1;
+    char (*paths)[MAX_PATH + 64] = NULL;
+    LONG n = 0;
+    if (corpus_collect(".cjob", &paths, &n) != ERROR_SUCCESS) return -1;
+    vpso **held = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)(n ? n : 1) * sizeof *held);
+    LONG nh = 0, giants = 0, cold = 0;
+    LONG64 ms_sum = 0, ms_max = 0, gms_sum = 0, gms_max = 0;
+    uint64_t est = 0;
+    volatile LONG prio = 0;
+    LONG next_mark = 25;
+    char vb[4];
+    const int verbose = GetEnvironmentVariableA("VISPOT_PROBE_VERBOSE", vb, sizeof vb) == 1 && vb[0] == '1';
+    static char ids[4096];
+    DWORD idn = GetEnvironmentVariableA("VISPOT_PROBE_IDS", ids, sizeof ids);
+    if (!idn || idn >= sizeof ids) ids[0] = 0;
+    probe_mark("start", 0, 0, 0, 0, 0, 0, 0);
+    Sleep(3000);
+    for (LONG i = 0; i < n && nh < limit && held; i++) {
+        vr2_module *m = NULL;
+        uint64_t cid = 0;
+        size_t clen = 0;
+        int parts = 0;
+        if (cjob_load(paths[i], &m, &cid, &clen, &parts) != 1) continue;
+        if (ids[0]) {
+            char hex[20];
+            snprintf(hex, sizeof hex, "%016llx", (unsigned long long)cid);
+            if (!strstr(ids, hex)) { vr2.free(m); continue; }
+        }
+        vpso probe = {0};
+        char err[160] = "";
+        int skipped = 0;
+        /* Warm check only: precompile mode 1 skips a stored pipeline without compiling. */
+        compile_module(m, clen, "probe", cid, 0, NULL, 2, &probe, err, NULL, NULL, &skipped);
+        if (skipped != 1) { cold++; continue; }
+        if (cjob_load(paths[i], &m, &cid, &clen, &parts) != 1) continue;
+        vpso *p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *p);
+        LONG64 cms = 0;
+        BOOL giant = FALSE;
+        if (!p || !compile_module(m, clen, "probe", cid, 0, &prio, 0, p, err, &cms, &giant, NULL)) {
+            if (p) HeapFree(GetProcessHeap(), 0, p);
+            continue;
+        }
+        ms_sum += cms;
+        if (cms > ms_max) ms_max = cms;
+        if (giant) { giants++; gms_sum += cms; if (cms > gms_max) gms_max = cms; }
+        est += p->driver_bytes;
+        if (verbose)
+            vs_log("pipeline probe: created %ld %016llx t=%.3f %lld ms%s", (long)nh, (unsigned long long)cid,
+                   unix_now(), (long long)cms, giant ? " giant" : "");
+        if (!keep && p->pipe) { g.vkDestroyPipeline(g.vk, p->pipe, NULL); p->pipe = VK_NULL_HANDLE; }
+        held[nh++] = p;
+        if (ids[0]) Sleep(2500); /* attribute nvidia-smi steps to single pipelines */
+        if (nh == next_mark) {
+            probe_mark(keep ? "held" : "created+destroyed", nh, giants, est, ms_sum, ms_max, gms_sum, gms_max);
+            next_mark *= 2;
+            Sleep(3000);
+        }
+    }
+    probe_mark(keep ? "held (final)" : "created+destroyed (final)", nh, giants, est, ms_sum, ms_max, gms_sum, gms_max);
+    vs_log("pipeline probe: %ld cold records skipped", (long)cold);
+    Sleep(5000);
+    for (LONG i = 0; i < nh; i++)
+        if (held[i]->pipe) { g.vkDestroyPipeline(g.vk, held[i]->pipe, NULL); held[i]->pipe = VK_NULL_HANDLE; }
+    probe_mark("all destroyed", nh, giants, est, ms_sum, ms_max, gms_sum, gms_max);
+    Sleep(4000);
+    if (held) HeapFree(GetProcessHeap(), 0, held);
+    if (paths) HeapFree(GetProcessHeap(), 0, paths);
+    return 0;
 }
 
 /* ---- command lists --------------------------------------------------------- */

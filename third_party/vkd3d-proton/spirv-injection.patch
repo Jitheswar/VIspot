@@ -482,3 +482,71 @@ index 1945f15..f4178b7 100644
                  type_flags != optional_flags)
          {
              if (vkd3d_memory_info_type_mask_covers_multiple_memory_heaps(&device->memory_properties, type_mask))
+
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -968,9 +968,45 @@
+     return !!(heap_mask & (heap_mask - 1u));
+ }
+ 
++/* VIspot: system memory taken by the GPU (the sysmem fallback included) is
++ * pinned, so past MemAvailable it pushes the title into swap (int1d: 11.5 GiB
++ * swapped, story-loading 12.24). Keep MemAvailable above a reserve:
++ * VISPOT_SYSMEM_RESERVE_MIB, default an eighth of physical memory. */
++static bool vkd3d_host_memory_has_room(VkDeviceSize size)
++{
++#ifdef _WIN32
++    static VkDeviceSize reserve = ~(VkDeviceSize)0;
++    static bool warned;
++    MEMORYSTATUSEX m;
++    char env[16];
++
++    m.dwLength = sizeof(m);
++    if (!GlobalMemoryStatusEx(&m))
++        return true;
++    if (reserve == ~(VkDeviceSize)0)
++        reserve = vkd3d_get_env_var("VISPOT_SYSMEM_RESERVE_MIB", env, sizeof(env))
++                ? (VkDeviceSize)strtoull(env, NULL, 10) << 20 : m.ullTotalPhys / 8u;
++    if (m.ullAvailPhys >= reserve && size <= m.ullAvailPhys - reserve)
++        return true;
++    if (!warned)
++    {
++        warned = true;
++        WARN("Host memory: declining %"PRIu64" bytes of system memory, %"PRIu64" MiB available, reserve %"PRIu64" MiB.\n",
++                size, (uint64_t)(m.ullAvailPhys >> 20), reserve >> 20);
++    }
++    return false;
++#else
++    (void)size;
++    return true;
++#endif
++}
++
+ /* Leave room for allocations made internally by the driver, which are not
+  * serialized by the D3D12 allocator. Use the current per-process heap budget,
+- * rather than the hardware heap size or DXGI's combined segment view. */
++ * rather than the hardware heap size or DXGI's combined segment view.
++ * VIspot: system-memory heaps also need host room (above); when the host has
++ * none, a device-local allocation may use the driver reserve (budget/16)
++ * instead of spilling into memory the host cannot give. */
+ static bool vkd3d_memory_heap_has_room(struct d3d12_device *device,
+         uint32_t type, VkDeviceSize size)
+ {
+@@ -983,10 +1019,15 @@
+     VK_CALL(vkGetPhysicalDeviceMemoryProperties2(device->vk_physical_device, &props));
+     limit = budget.heapBudget[heap];
+     used = budget.heapUsage[heap];
++    if (!(device->memory_properties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
++    {
++        if (!vkd3d_host_memory_has_room(size))
++            return false;
++    }
++    else if (limit && vkd3d_host_memory_has_room(size))
++        limit -= limit / 16;
+     if (!limit)
+         return true;
+-    if (device->memory_properties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+-        limit -= limit / 16;
+     if (used <= limit && size <= limit - used)
+         return true;
+     TRACE("Heap %u: declining %"PRIu64" bytes with %"PRIu64" used, %"PRIu64" budget.\n",

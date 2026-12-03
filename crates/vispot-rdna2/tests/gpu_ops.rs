@@ -240,6 +240,65 @@ fn cases() -> Vec<Case> {
             ..Default::default()
         },
         Case {
+            // Every s_getpc_b64 adds a literal: only the image tail from
+            // .Ltab is embedded (`spirv::code_table_floor`, story-loading 12.24).
+            name: "s_getpc_b64 code table tail",
+            body: "
+  v_mov_b32 v15, 0
+  v_mov_b32 v16, 0
+  s_getpc_b64 s[30:31]
+.Lpc:
+  s_add_u32 s30, s30, .Ltab-.Lpc
+  s_addc_u32 s31, s31, 0
+  s_load_dwordx4 s[32:35], s[30:31], 0x4
+  s_mov_b32 s40, s30
+  s_and_b32 s41, s31, 0xffff
+  s_mov_b32 s42, 32
+  s_mov_b32 s43, 0x30000000
+  v_and_b32 v20, 7, v1
+  v_lshlrev_b32 v20, 2, v20
+  buffer_load_dword v12, v20, s[40:43], 0 offen
+  global_load_dword v13, v20, s[30:31] offset:4
+  v_mov_b32 v21, 40
+  buffer_load_dword v14, v21, s[40:43], 0 offen
+  s_waitcnt vmcnt(0) lgkmcnt(0)
+  v_mov_b32 v10, s32
+  v_mov_b32 v11, s35
+  s_branch .Lend
+.Ltab:
+  .long 0x11111111, 0x22222222, 0x33333333, 0x44444444
+  .long 0x55555555, 0x66666666, 0x77777777, 0x88888888
+.Lend:",
+            check: Check::Exact,
+            reference: Some(|lv, _, _| {
+                let t = [
+                    0x11111111u32,
+                    0x22222222,
+                    0x33333333,
+                    0x44444444,
+                    0x55555555,
+                    0x66666666,
+                    0x77777777,
+                    0x88888888,
+                ];
+                each(lv, |_, v| {
+                    let k = (v[0] & 7) as usize;
+                    [
+                        Some(t[1]),
+                        Some(t[4]),
+                        Some(t[k]),
+                        t.get(k + 1).copied(),
+                        Some(0),
+                        Some(0),
+                        Some(0),
+                        Some(v[7]),
+                    ]
+                })
+            }),
+            lds: false,
+            ..Default::default()
+        },
+        Case {
             name: "v_permlane16/x16 full exec",
             body: "
   v_permlane16_b32 v10, v1, s16, s17
@@ -1092,5 +1151,34 @@ fn multi_wave_partial_group_matches_interpreter() {
                 "wave64={wave64} CPU vs GPU mismatch"
             );
         }
+    }
+}
+
+/// The code-table tail case embeds only [.Ltab, end) (32 bytes plus the
+/// frame epilogue), the long-branch case (s_sub_u32 after s_getpc_b64) the
+/// whole image.
+#[test]
+fn code_table_embeds_tail_only_when_every_getpc_adds_a_literal() {
+    let (Some(mc), Some(objcopy)) = (tool("llvm-mc"), tool("llvm-objcopy")) else {
+        eprintln!("SKIP: llvm-mc / llvm-objcopy not available");
+        return;
+    };
+    let all = cases();
+    for (name, tail) in [
+        ("s_getpc_b64 code table tail", true),
+        ("s_getpc_b64 code tables + long branch", false),
+    ] {
+        let case = all.iter().find(|c| c.name == name).expect("case");
+        let code = assemble(&mc, &objcopy, case.body, false);
+        let cp = program(&code, false, false);
+        let fe = vispot_rdna2::translator::title_compute_frontend(&cp).expect("frontend");
+        let floor = vispot_rdna2::spirv::code_table_floor(&fe);
+        let len = fe.accc.code_section.len() as u64;
+        if tail {
+            assert!(floor > 0 && len - floor < 96, "{name}: floor {floor} of {len}");
+        } else {
+            assert_eq!(floor, 0, "{name}");
+        }
+        assert_eq!(vispot_rdna2::spirv::code_table_key_tag(&fe), "-ct1");
     }
 }

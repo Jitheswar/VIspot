@@ -371,18 +371,21 @@ fn translate_graphics(
         link_tag = format!("-l{h:016x}");
         p.interface.link = Some(osg);
     }
+    // Built on cache hits too: the host metadata below comes from the
+    // resource analysis.
+    let fe = graphics_frontend(&p)?;
     let cache = cache_dir.and_then(|d| crate::cache::ShaderCache::open(d).ok());
-    let key = p
-        .hash
-        .map(|h| crate::cache::ShaderCache::key(&h, opts) + "-gfx2" + &link_tag);
+    let key = p.hash.map(|h| {
+        crate::cache::ShaderCache::key(&h, opts)
+            + "-gfx2"
+            + &link_tag
+            + crate::spirv::code_table_key_tag(&fe)
+    });
     let hit = match (&cache, &key) {
         (Some(c), Some(k)) => c.get(k),
         _ => None,
     };
     let mut bindings = p.bindings.clone();
-    // Built on cache hits too: the host metadata below comes from the
-    // resource analysis.
-    let fe = graphics_frontend(&p)?;
     let (emitted, relocations) = match hit {
         Some(e) => (e, vec![]),
         None => {
@@ -608,9 +611,10 @@ impl ShaderTranslator for Rdna2Translator {
         reflection: &ShaderMetadata,
     ) -> Result<TranslatedSpirv, ShaderError> {
         let container = Container::parse(blob)?;
-        let key = reflection
-            .hash
-            .map(|h| crate::cache::ShaderCache::key(&h, self.opts));
+        let fe = frontend(&container)?;
+        let key = reflection.hash.map(|h| {
+            crate::cache::ShaderCache::key(&h, self.opts) + crate::spirv::code_table_key_tag(&fe)
+        });
         let cache = self
             .cache_dir
             .as_ref()
@@ -620,7 +624,6 @@ impl ShaderTranslator for Rdna2Translator {
         {
             return Ok(hit);
         }
-        let fe = frontend(&container)?;
         let out = crate::spirv::emit(&fe, self.opts).map_err(ShaderError::Emit)?;
         if let (Some(c), Some(k)) = (&cache, &key) {
             // A failed cache write is not a translation failure.

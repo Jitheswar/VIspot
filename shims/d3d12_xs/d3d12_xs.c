@@ -2971,6 +2971,19 @@ __declspec(dllexport) int WINAPI VispotPrecompileMesh(int threads) {
 }
 
 /* Offline warmer for the recorded compute and mesh corpora. */
+/* Headless pipeline memory probe (story-loading 12.24); see vkx_pipeline_probe. */
+__declspec(dllexport) int WINAPI VispotPipelineProbe(int limit, int keep) {
+    if (!load_backend()) return -1;
+    void *real = NULL;
+    HRESULT hr = p_create_device(NULL, 0xc100 /* D3D_FEATURE_LEVEL_12_1 */, &IID_ID3D12Device, &real);
+    if (FAILED(hr) || !real) return -1;
+    patch_backend_abi(real);
+    desc_init(real);
+    int rc = vkx_pipeline_probe(limit, keep);
+    ID3D12Device_Release((ID3D12Device *)real);
+    return rc;
+}
+
 __declspec(dllexport) int WINAPI VispotPrecompileAll(int threads) {
     if (!load_backend()) return -1;
     void *real = NULL;

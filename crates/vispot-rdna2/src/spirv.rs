@@ -332,8 +332,9 @@ struct E<'a> {
     /// Byte offset of instruction offset 0 within the embedded code image.
     code_pc0: u32,
     /// Code image for code-relative loads (`s_getpc_b64` programs):
-    /// (Private u32 array variable, pointer-to-element type, bytes).
-    code_table: Option<(Vec<Word>, Word, u64)>,
+    /// (Private u32 array variables, pointer-to-element type, image bytes,
+    /// first embedded byte, see [`code_table_floor`]).
+    code_table: Option<(Vec<Word>, Word, u64, u64)>,
     /// `abi::buf_format_word` for every 7-bit V# `FORMAT` (Private u32[128],
     /// pointer-to-element type): run-time formats of `buffer_*_format_*`.
     fmt_table: Option<(Word, Word)>,
@@ -374,6 +375,73 @@ struct E<'a> {
 
 /// Words per code-image constant array (SPIR-V instructions hold < 65,536 words).
 const CODE_CHUNK_WORDS: usize = 60_000;
+
+/// Byte offset in the code image from which a `s_getpc_b64` program can read
+/// its embedded constants: the lowest `pc + literal` of the
+/// `s_getpc_b64 s[n:n+1]` ... `s_add_u32 sn, sn, literal` pairs, when every
+/// `s_getpc_b64` has one (no branch, and nothing reading or writing the pair
+/// in between); 0 (the whole image) otherwise.
+///
+/// The image is per-invocation `Private` memory: NVIDIA backs it with local
+/// memory sized for every resident thread, allocated at pipeline creation and
+/// never returned. Embedding a title compute shader's whole 83,072-byte image
+/// (its tables are the last 328 bytes) took 2.47 GiB of VRAM outside
+/// `VK_EXT_memory_budget` heap usage (story-loading 12.24).
+pub fn code_table_floor(fe: &Frontend<'_>) -> u64 {
+    let len = 4 * (fe.accc.code_section.len() as u64 / 4);
+    let touches = |o: &Operand, r: u8| match o.as_sgpr_range() {
+        Some((i, n)) => i < r + 2 && r < i + n,
+        None => false,
+    };
+    let mut floor = u64::MAX;
+    for (k, i) in fe.insts.iter().enumerate() {
+        if i.name != "s_getpc_b64" {
+            continue;
+        }
+        let Some((r, 2)) = i.dst.first().and_then(|d| d.as_sgpr_range()) else {
+            return 0;
+        };
+        let pc = fe.accc.program_start as u64 + i.offset as u64 + 4;
+        let mut target = None;
+        for n in fe.insts.iter().skip(k + 1).take(16) {
+            if n.name == "s_add_u32"
+                && n.dst == [Operand::sgpr(r)]
+                && n.src.first() == Some(&Operand::sgpr(r))
+            {
+                target = match n.src.get(1) {
+                    Some(&Operand::Literal(v)) => Some(pc + v as u64),
+                    Some(&Operand::Int(v)) if v >= 0 => Some(pc + v as u64),
+                    _ => None,
+                };
+                break;
+            }
+            let flow = n.name.starts_with("s_branch")
+                || n.name.starts_with("s_cbranch")
+                || n.name.starts_with("s_setpc")
+                || n.name.starts_with("s_swappc")
+                || n.name == "s_endpgm";
+            if flow || n.src.iter().chain(&n.dst).any(|o| touches(o, r)) {
+                return 0;
+            }
+        }
+        match target {
+            Some(t) if t + 4 <= len => floor = floor.min(t & !3),
+            _ => return 0,
+        }
+    }
+    if floor == u64::MAX { 0 } else { floor }
+}
+
+/// SPIR-V cache key suffix for programs that embed a code image (the
+/// embedded range changed without an [`crate::cache::EMITTER_REVISION`] bump,
+/// which would make every cached module and stored pipeline cold).
+pub fn code_table_key_tag(fe: &Frontend<'_>) -> &'static str {
+    if fe.insts.iter().any(|i| i.name == "s_getpc_b64") {
+        "-ct1"
+    } else {
+        ""
+    }
+}
 
 /// Workgroup barriers that become dispatch phase boundaries (see the
 /// dispatch loops in `emit_impl`), in program order. From the current phase
@@ -1534,7 +1602,7 @@ impl<'a> E<'a> {
 
     // -------------------------------------------------------------- memory
     fn psb_load(&mut self, addr: Word) -> R<Word> {
-        let Some((vars, elem, len)) = self.code_table.clone() else {
+        let Some((vars, elem, len, floor)) = self.code_table.clone() else {
             return self.psb_load_raw(addr);
         };
         // Code-relative address: read the embedded code image.
@@ -1549,9 +1617,17 @@ impl<'a> E<'a> {
             |e| {
                 let r = e.op(Op::UConvert, e.t.u32, &[rel])?;
                 let lim = e.u(len.saturating_sub(3) as u32);
-                let inside = e.bin(Op::ULessThan, r, lim)?;
+                let mut inside = e.bin(Op::ULessThan, r, lim)?;
                 let last = e.u(len.saturating_sub(4) as u32);
-                let r = e.ext(e.t.u32, GLOp::UMin, &[r, last])?;
+                let mut r = e.ext(e.t.u32, GLOp::UMin, &[r, last])?;
+                if floor > 0 {
+                    // Only [floor, len) is embedded; below it reads 0.
+                    let f = e.u(floor as u32);
+                    let above = e.bin(Op::UGreaterThanEqual, r, f)?;
+                    inside = e.bin(Op::LogicalAnd, inside, above)?;
+                    let rf = e.ext(e.t.u32, GLOp::UMax, &[r, f])?;
+                    r = e.bin(Op::ISub, rf, f)?;
+                }
                 let c2 = e.u(2);
                 let k = e.bin(Op::ShiftRightLogical, r, c2)?;
                 let w = e.code_word(&vars, elem, k)?;
@@ -7858,7 +7934,8 @@ fn emit_impl<'a>(
     // the module carries the code image as a Private array that loads in
     // [CODE_VA_BASE, +len) read instead of memory.
     let code_table = if fe.insts.iter().any(|i| i.name == "s_getpc_b64") {
-        let bytes = fe.accc.code_section;
+        let floor = code_table_floor(fe);
+        let bytes = &fe.accc.code_section[floor as usize..];
         let mut cache: HashMap<u32, Word> = HashMap::new();
         let words: Vec<Word> = bytes
             .as_chunks::<4>()
@@ -7892,7 +7969,8 @@ fn emit_impl<'a>(
             ));
             vars.push(var);
         }
-        Some((vars, elem, 4 * (bytes.len() as u64 / 4)))
+        let len = 4 * (fe.accc.code_section.len() as u64 / 4);
+        Some((vars, elem, len, floor))
     } else {
         None
     };
@@ -8450,7 +8528,7 @@ fn emit_impl<'a>(
         padded_threads / if wave64 { 2 } else { 1 }
     };
     let mut iface = vec![pcv, bi_sid];
-    if let Some((vars, _, _)) = &e.code_table {
+    if let Some((vars, _, _, _)) = &e.code_table {
         iface.extend(vars.iter().copied());
     }
     if let Some((var, _)) = e.fmt_table {

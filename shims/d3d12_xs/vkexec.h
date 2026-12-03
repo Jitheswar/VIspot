@@ -99,6 +99,7 @@ int vkx_dispatch_indirect(void *list, void *real_list, const vkx_indirect *ind);
 /* Offline precompile of recorded compute corpus (.cjob) + game compute shaders
  * into the per-pipeline compute store. Returns number of failures, or -1. */
 int vkx_precompile(int threads);
+int vkx_pipeline_probe(int limit, int keep);
 /* Installs root-argument recorders (compute slots 31 SetComputeRootDescriptorTable,
  * 37 SetComputeRootConstantBufferView) into a wrapped list's vtable; they
  * record and forward to the backend. */

@@ -397,7 +397,8 @@ fn finish(
         ..Default::default()
     };
     let cache = cache_dir.and_then(|d| ShaderCache::open(d).ok());
-    let key = hash.map(|h| ShaderCache::key(&h, opts));
+    let tag = vispot_rdna2::spirv::code_table_key_tag(&fe);
+    let key = hash.map(|h| ShaderCache::key(&h, opts) + tag);
     let mut from_cache = 0;
     let emitted = match (&cache, &key) {
         (Some(c), Some(k)) if c.get(k).is_some() => {
