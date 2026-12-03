@@ -606,3 +606,36 @@ index 1945f15..f4178b7 100644
      if (vr != VK_SUCCESS)
          return E_OUTOFMEMORY;
  
+
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -1003,6 +1003,16 @@
+ #endif
+ }
+ 
++static bool vkd3d_upload_admission(void)
++{
++    static int on = -1;
++    char env[8];
++
++    if (on < 0)
++        on = !(vkd3d_get_env_var("VISPOT_UPLOAD_ADMISSION", env, sizeof(env)) && env[0] == '0');
++    return on;
++}
++
+ /* Leave room for allocations made internally by the driver, which are not
+  * serialized by the D3D12 allocator. Use the current per-process heap budget,
+  * rather than the hardware heap size or DXGI's combined segment view.
+@@ -1132,6 +1142,12 @@
+         bool check_heap = device->vk_info.EXT_memory_budget &&
+                 device->device_info.properties2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+         allocate_info.memoryTypeIndex = candidate_type_index;
++        /* VIspot A/B (story-loading 12.26): VISPOT_UPLOAD_ADMISSION=0 leaves
++         * host-visible system-memory requests (UPLOAD/READBACK) to the driver,
++         * as stock vkd3d-proton does. */
++        if (check_heap && !(type_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
++                (type_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !vkd3d_upload_admission())
++            check_heap = false;
+ 
+         /* Budgets only apply to PCI-e BAR */
+         rebar_budget = !!(memory_info->rebar_budget_mask & (1u << candidate_type_index));
