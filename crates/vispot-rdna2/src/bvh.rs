@@ -152,7 +152,11 @@ pub fn box_bounds(node: &[u32], fp32: bool, c: usize) -> ([f32; 3], [f32; 3]) {
         let h = |k: usize| {
             let i = 6 * c + k;
             let w = node[4 + i / 2];
-            crate::interp::f16_to_f32(if i % 2 == 0 { w as u16 } else { (w >> 16) as u16 })
+            crate::interp::f16_to_f32(if i.is_multiple_of(2) {
+                w as u16
+            } else {
+                (w >> 16) as u16
+            })
         };
         ([h(0), h(1), h(2)], [h(3), h(4), h(5)])
     }
@@ -308,7 +312,10 @@ mod tests {
         let r = ray([0.0; 3], [1.0, 0.0, 0.0], 8.0);
         assert_eq!(box_node(&d, &r, &node, true), [12, 10, u32::MAX, u32::MAX]);
         let unsorted = Desc { sort: false, ..d };
-        assert_eq!(box_node(&unsorted, &r, &node, true), [10, u32::MAX, 12, u32::MAX]);
+        assert_eq!(
+            box_node(&unsorted, &r, &node, true),
+            [10, u32::MAX, 12, u32::MAX]
+        );
         // Inside a box: entry distance 0.
         let r = ray([1.5, 0.0, 0.0], [1.0, 0.0, 0.0], 8.0);
         assert_eq!(box_node(&d, &r, &node, true)[0], 12);
@@ -382,7 +389,10 @@ mod tests {
         let d = Desc::decode([0, 0x8000_0000, 3, 0x8900_0000]);
         let r = ray([0.0; 3], [1.0, 0.0, 0.0], 1.0);
         assert_eq!(intersect(&d, (4 << 3) | 5, &r, |_| Some(0)), [u32::MAX; 4]);
-        assert_eq!(intersect(&d, (1 << 3) | 6, &r, |_| Some(0)), [MISS_T, ONE, 0, 0]);
+        assert_eq!(
+            intersect(&d, (1 << 3) | 6, &r, |_| Some(0)),
+            [MISS_T, ONE, 0, 0]
+        );
         assert_eq!(intersect(&d, 1 << 3, &r, |_| None), [MISS_T, ONE, 0, 0]);
     }
 }

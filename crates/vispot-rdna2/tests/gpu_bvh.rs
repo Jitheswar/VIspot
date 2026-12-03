@@ -120,7 +120,11 @@ fn nodes(r: &mut Rng2) -> Vec<u32> {
     let mut n = vec![0u32; NODES * 16 + 16];
     let bx = |r: &mut Rng2| {
         let lo = [r.f(-2.0, 1.0), r.f(-2.0, 1.0), r.f(-2.0, 1.0)];
-        let hi = [lo[0] + r.f(0.1, 2.0), lo[1] + r.f(0.1, 2.0), lo[2] + r.f(0.1, 2.0)];
+        let hi = [
+            lo[0] + r.f(0.1, 2.0),
+            lo[1] + r.f(0.1, 2.0),
+            lo[2] + r.f(0.1, 2.0),
+        ];
         [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]
     };
     for s in FP32_SLOTS.step_by(2) {
@@ -138,9 +142,9 @@ fn nodes(r: &mut Rng2) -> Vec<u32> {
         for c in 0..4 {
             d[c] = r.next();
             let b = bx(r);
-            for k in 0..6 {
+            for (k, x) in b.iter().enumerate() {
                 let h = 6 * c + k;
-                d[4 + h / 2] |= f16(b[k]) << (16 * (h % 2));
+                d[4 + h / 2] |= f16(*x) << (16 * (h % 2));
             }
         }
     }
@@ -166,12 +170,16 @@ fn lane(r: &mut Rng2, nodes: &[u32]) -> [u32; 16] {
     };
     let o = [r.f(-1.0, 1.0), r.f(-1.0, 1.0), r.f(-1.0, 1.0)];
     let mut d = [r.f(-1.0, 1.0), r.f(-1.0, 1.0), r.f(-1.0, 1.0)];
-    if ty < 4 && r.next() % 2 == 0 {
+    if ty < 4 && r.next().is_multiple_of(2) {
         // Aim at the centroid of the selected triangle.
         let node = &nodes[slot * 16..slot * 16 + 16];
         let vs = bvh::TRI_VERTS[ty as usize];
         for (a, x) in d.iter_mut().enumerate() {
-            let c: f32 = vs.iter().map(|&v| f32::from_bits(node[3 * v + a])).sum::<f32>() / 3.0;
+            let c: f32 = vs
+                .iter()
+                .map(|&v| f32::from_bits(node[3 * v + a]))
+                .sum::<f32>()
+                / 3.0;
             *x = c - o[a];
         }
     }
@@ -180,7 +188,11 @@ fn lane(r: &mut Rng2, nodes: &[u32]) -> [u32; 16] {
             *x = 0.05f32.copysign(*x);
         }
     }
-    let extent = if r.next() % 4 == 0 { r.f(0.1, 1.0) } else { r.f(1.0, 10.0) };
+    let extent = if r.next().is_multiple_of(4) {
+        r.f(0.1, 1.0)
+    } else {
+        r.f(1.0, 10.0)
+    };
     let mut b = [0u32; 16];
     b[0] = (slot as u32) << 3 | ty;
     b[1] = extent.to_bits();
@@ -206,10 +218,19 @@ fn bvh_intersect_ray_three_ways() {
     eprintln!("GPU: {}", gpu.as_ref().map_or("none", |g| g.name.as_str()));
     // T# word1: grow ULPs 62:55, sort 63; word3: mode bit 120, type 8.
     let descs: [(&str, [u32; 4]); 5] = [
-        ("title (sort, mode 1)", [0, 0x8000_0000, 0xffff_ffff, 0x8900_03ff]),
+        (
+            "title (sort, mode 1)",
+            [0, 0x8000_0000, 0xffff_ffff, 0x8900_03ff],
+        ),
         ("unsorted, mode 0", [0, 0, 0xffff_ffff, 0x8800_03ff]),
-        ("grow 8 ulps, sort, mode 0", [0, 0x8400_0000, 0xffff_ffff, 0x8800_03ff]),
-        ("grow 255 ulps, unsorted, mode 1", [0, 0x7f80_0000, 0xffff_ffff, 0x8900_03ff]),
+        (
+            "grow 8 ulps, sort, mode 0",
+            [0, 0x8400_0000, 0xffff_ffff, 0x8800_03ff],
+        ),
+        (
+            "grow 255 ulps, unsorted, mode 1",
+            [0, 0x7f80_0000, 0xffff_ffff, 0x8900_03ff],
+        ),
         // last_node = 20: the triangle slots (24..32) of the relative form
         // miss; every absolute index is past it.
         ("last node 20", [0, 0x8000_0000, 20, 0x8900_0000]),
@@ -226,14 +247,18 @@ fn bvh_intersect_ray_three_ways() {
             spirv_val(&m.words).expect("spirv-val");
             for (dname, desc) in descs {
                 for seed in SEEDS {
-                    let tag = format!("bvh{} wave{ws} {dname} seed {seed:x}", if wide { "64" } else { "" });
+                    let tag = format!(
+                        "bvh{} wave{ws} {dname} seed {seed:x}",
+                        if wide { "64" } else { "" }
+                    );
                     let mut r = Rng2(seed | 1);
                     let nd = nodes(&mut r);
                     let lanes: Vec<[u32; 16]> = (0..ws).map(|_| lane(&mut r, &nd)).collect();
                     let exec = (r.next() as u64 | (r.next() as u64) << 32) | 1;
                     let exec = if seed == SEEDS[0] { u64::MAX } else { exec };
                     let mut input = vec![0u8; NODES_AT + 4 * nd.len()];
-                    let mut put = |at: usize, x: u32| input[at..at + 4].copy_from_slice(&x.to_le_bytes());
+                    let mut put =
+                        |at: usize, x: u32| input[at..at + 4].copy_from_slice(&x.to_le_bytes());
                     for (l, b) in lanes.iter().enumerate() {
                         for (k, x) in b.iter().enumerate() {
                             put(l * LANE_BYTES + 4 * k, *x);
@@ -268,7 +293,11 @@ fn bvh_intersect_ray_three_ways() {
                             if exec >> l & 1 == 1 {
                                 let slot = (b[0] >> 3) as u64;
                                 let ty = (b[0] & 7) as u64;
-                                let ptr = if wide { (AREA + 64 * slot) >> 3 | ty } else { slot << 3 | ty };
+                                let ptr = if wide {
+                                    (AREA + 64 * slot) >> 3 | ty
+                                } else {
+                                    slot << 3 | ty
+                                };
                                 let f = |k: usize| f32::from_bits(b[k]);
                                 let ray = bvh::Ray {
                                     extent: f(1),

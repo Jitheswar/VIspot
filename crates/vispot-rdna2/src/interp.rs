@@ -1962,7 +1962,9 @@ impl Ctx<'_> {
         let mut regs = vec![];
         for o in &i.src[..i.src.len() - 1] {
             match *o {
-                Operand::Vreg { idx, count } => regs.extend((0..count as u32).map(|c| idx as u32 + c)),
+                Operand::Vreg { idx, count } => {
+                    regs.extend((0..count as u32).map(|c| idx as u32 + c))
+                }
                 _ => return unsup(i, "BVH address"),
             }
         }

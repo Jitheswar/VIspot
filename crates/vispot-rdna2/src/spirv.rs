@@ -5413,8 +5413,8 @@ impl<'a> E<'a> {
         }
         let p = if wide { 2 } else { 1 };
         let mut f = vec![];
-        for r in p..p + 10 {
-            f.push(self.bc_f(v[r])?);
+        for &x in &v[p..p + 10] {
+            f.push(self.bc_f(x)?);
         }
         let extent = f[0];
         let (o, d, inv) = ([f[1], f[2], f[3]], [f[4], f[5], f[6]], [f[7], f[8], f[9]]);
@@ -5445,7 +5445,8 @@ impl<'a> E<'a> {
         let mode1 = self.nz(m1)?;
         // Node pointer: type, index, address.
         let zero = self.u(0);
-        let ptr = if wide { self.u64_of(v[0], v[1])? } else { self.u64_of(v[0], zero)? };
+        let hi = if wide { v[1] } else { zero };
+        let ptr = self.u64_of(v[0], hi)?;
         let c7 = self.u(7);
         let ty = self.bin(Op::BitwiseAnd, v[0], c7)?;
         let s3 = self.c(u64t, 3);
