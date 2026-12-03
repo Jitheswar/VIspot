@@ -219,10 +219,24 @@ void cpuw_record(void *list, uint64_t va, uint64_t value, int size) {
  * WaitOnMemory32/64(va, comparison, reference): the queue does not run later
  * work in the list until *va <comparison> reference holds (D3D12 comparison
  * codes: 1 never, 2 <, 3 ==, 4 <=, 5 >, 6 !=, 7 >=, 8 always). Recorded per
- * list and checked on the CPU just before the submission reaches the backend
- * (stricter than mid-list, never weaker). Bounded by VISPOT_MEMWAIT_MS
- * (default 100): a wait that cannot be met in time is logged and released so a
- * value produced later in the same submission cannot deadlock the title. */
+ * list and applied before the submission reaches the backend (stricter than
+ * mid-list, never weaker).
+ *
+ * Cross-queue progress counters become GPU waits. From story frame ~6,450 the
+ * title signals passes with Write64BitValueBottomOfPipeX(va, frame) on one
+ * queue and makes another queue's list WaitOnMemory64X(va >= frame), often
+ * submitting the waiting list first (ih5: value 0 at the wait, the producer
+ * recorded but not yet submitted). A CPU check at submit can never see that
+ * value, and releasing it after a timeout ran the consumer before its producer
+ * (analysis/story-loading.md 12.22). Each address a list writes a value to
+ * gets a backend fence: after a submission, the fence is signalled with every
+ * new higher value its lists wrote (queue order puts the Signal after them),
+ * and an unmet >= / > wait on such an address becomes ID3D12CommandQueue::Wait
+ * on it (wait-before-signal stalls only that queue). Waits whose value no
+ * signal covers and no unsubmitted list writes, other comparisons and waits a
+ * list in the same batch satisfies
+ * keep the CPU check, bounded by VISPOT_MEMWAIT_MS (default 100) so a value
+ * produced later in the same submission cannot deadlock the title. */
 #define WAITS_PER_LIST 32
 typedef struct { uint64_t va, ref; int size, cmp; } mem_wait;
 typedef struct { void *list; UINT n; mem_wait w[WAITS_PER_LIST]; } list_waits;
@@ -241,6 +255,114 @@ void memwait_record(void *list, uint64_t va, int cmp, uint64_t ref, int size) {
     AcquireSRWLockExclusive(&waitlock);
     list_waits *l = wait_slot(list, 1);
     if (l && l->n < WAITS_PER_LIST) l->w[l->n++] = (mem_wait){va, ref, size, cmp};
+    ReleaseSRWLockExclusive(&waitlock);
+}
+
+/* Values the list writes with Write32/64BitValueBottomOfPipeX (flags 0). */
+#define SIGS_PER_LIST 64
+#define MAX_SIG_ADDRS 512
+typedef struct { uint64_t va, value; } mem_sig;
+typedef struct { void *list; UINT n; mem_sig s[SIGS_PER_LIST]; } list_sigs;
+typedef struct {
+    uint64_t va;
+    ID3D12Fence *f;      /* backend fence; its value is the highest value signalled */
+    uint64_t signalled;  /* highest value a Signal was queued for */
+} sig_addr;
+static list_sigs lsig[MAX_LISTS];
+static unsigned nlsig;
+static sig_addr saddr[MAX_SIG_ADDRS];
+static unsigned nsaddr;
+
+static list_sigs *sig_slot(void *list, int create) {
+    for (unsigned i = 0; i < nlsig; i++) if (lsig[i].list == list) return &lsig[i];
+    if (!create || nlsig >= MAX_LISTS) return NULL;
+    lsig[nlsig] = (list_sigs){.list = list};
+    return &lsig[nlsig++];
+}
+static sig_addr *addr_slot(uint64_t va, int create) {
+    for (unsigned i = 0; i < nsaddr; i++) if (saddr[i].va == va) return &saddr[i];
+    if (!create || nsaddr >= MAX_SIG_ADDRS) return NULL;
+    saddr[nsaddr] = (sig_addr){.va = va};
+    return &saddr[nsaddr++];
+}
+
+void memsig_record(void *list, uint64_t va, uint64_t value) {
+    AcquireSRWLockExclusive(&waitlock);
+    list_sigs *l = sig_slot(list, 1);
+    if (l && l->n < SIGS_PER_LIST) l->s[l->n++] = (mem_sig){va, value};
+    addr_slot(va, 1);
+    ReleaseSRWLockExclusive(&waitlock);
+}
+
+/* Caller holds waitlock. The fence is created on first use, on `q`'s device. */
+static ID3D12Fence *addr_fence(sig_addr *a, ID3D12CommandQueue *q) {
+    if (a->f) return a->f;
+    ID3D12Device *dev = NULL;
+    if (FAILED(ID3D12CommandQueue_GetDevice(q, &IID_ID3D12Device, (void **)&dev))) return NULL;
+    if (FAILED(ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&a->f))) a->f = NULL;
+    ID3D12Device_Release(dev);
+    return a->f;
+}
+
+/* A list in this batch writes a value that satisfies the wait: queue order
+ * already provides it (and a GPU wait before the batch would deadlock). */
+static int batch_writes(UINT n, void *const *lists, uint64_t va, uint64_t need) {
+    for (UINT i = 0; i < n; i++) {
+        list_sigs *l = sig_slot(lists[i], 0);
+        for (UINT k = 0; l && k < l->n; k++)
+            if (l->s[k].va == va && l->s[k].value >= need) return 1;
+    }
+    return 0;
+}
+
+/* A recorded list not yet submitted (nor Reset) writes a value >= need to va. */
+static int pending_writes(uint64_t va, uint64_t need) {
+    for (unsigned i = 0; i < nlsig; i++)
+        for (UINT k = 0; k < lsig[i].n; k++)
+            if (lsig[i].s[k].va == va && lsig[i].s[k].value >= need) return 1;
+    return 0;
+}
+
+/* Queue a GPU wait for `w` on backend queue `q` when a recorded list write
+ * produces its value: one already signalled, or one a recorded list that is not
+ * yet submitted writes (a list Reset unsubmitted drops its writes, so no wait
+ * is left on a value nothing will signal). 0 = not applicable (CPU check).
+ * Caller holds waitlock. */
+static int gpu_wait(ID3D12CommandQueue *q, UINT n, void *const *lists, const mem_wait *w) {
+    if (!q || (w->cmp != 7 && w->cmp != 5)) return 0;
+    uint64_t ref = w->size == 8 ? w->ref : (uint32_t)w->ref;
+    uint64_t need = w->cmp == 7 ? ref : ref + 1;
+    if (need < ref) return 0; /* ref + 1 overflowed */
+    sig_addr *a = addr_slot(w->va, 0);
+    if (!a || batch_writes(n, lists, w->va, need)) return 0;
+    if (a->signalled < need && !pending_writes(w->va, need)) return 0;
+    ID3D12Fence *f = addr_fence(a, q);
+    if (!f) return 0;
+    ID3D12CommandQueue_Wait(q, f, need);
+    return 1;
+}
+
+/* After a submission on backend queue `q`: signal each written address's
+ * fence with its new highest value. Queue order puts the Signal after the
+ * lists, so it completes when they do. */
+void memsig_after_submit(void *queue, UINT n, void *const *lists) {
+    ID3D12CommandQueue *q = queue;
+    AcquireSRWLockExclusive(&waitlock);
+    for (UINT i = 0; i < n; i++) {
+        list_sigs *l = sig_slot(lists[i], 0);
+        for (UINT k = 0; l && k < l->n; k++) {
+            sig_addr *a = addr_slot(l->s[k].va, 1);
+            if (!a || l->s[k].value <= a->signalled) continue;
+            ID3D12Fence *f = addr_fence(a, q);
+            if (!f) continue;
+            uint64_t v = l->s[k].value;
+            for (UINT j = k + 1; j < l->n; j++) /* the highest value this list writes there */
+                if (l->s[j].va == a->va && l->s[j].value > v) v = l->s[j].value;
+            ID3D12CommandQueue_Signal(q, f, v);
+            a->signalled = v;
+        }
+        if (l) l->n = 0; /* a list is re-recorded after Reset */
+    }
     ReleaseSRWLockExclusive(&waitlock);
 }
 
@@ -264,14 +386,14 @@ static int wait_met(const mem_wait *w) {
 }
 
 /* Before the backend submission of `lists`: honour their recorded waits. */
-void memwait_before_submit(UINT n, void *const *lists) {
+void memwait_before_submit(void *queue, UINT n, void *const *lists) {
     static int limit_ms = -1;
     if (limit_ms < 0) {
         char v[12];
         DWORD k = GetEnvironmentVariableA("VISPOT_MEMWAIT_MS", v, sizeof v);
         limit_ms = k && k < sizeof v ? atoi(v) : 100;
     }
-    static volatile LONG met, waited, timeouts;
+    static volatile LONG met, waited, timeouts, gpu;
     for (UINT i = 0; i < n; i++) {
         mem_wait w[WAITS_PER_LIST];
         UINT c = 0;
@@ -281,6 +403,19 @@ void memwait_before_submit(UINT n, void *const *lists) {
         ReleaseSRWLockExclusive(&waitlock);
         for (UINT k = 0; k < c; k++) {
             if (wait_met(&w[k])) { VS_LOG_ONCE_PER_POW2(met, "d3d12_xs: memory waits met at submit #%ld", met); continue; }
+            AcquireSRWLockExclusive(&waitlock);
+            int queued = gpu_wait(queue, n, lists, &w[k]);
+            ReleaseSRWLockExclusive(&waitlock);
+            if (queued) {
+                LONG g = InterlockedIncrement(&gpu);
+                if (vs_should_log(g))
+                    vs_log("d3d12_xs: memory wait #%ld on the GPU: [%#llx] %s cmp %d ref %#llx (now %#llx)", g,
+                           (unsigned long long)w[k].va, w[k].size == 8 ? "u64" : "u32", w[k].cmp,
+                           (unsigned long long)w[k].ref,
+                           (unsigned long long)(w[k].size == 8 ? *(volatile uint64_t *)(uintptr_t)w[k].va
+                                                               : *(volatile uint32_t *)(uintptr_t)w[k].va));
+                continue;
+            }
             ULONGLONG end = GetTickCount64() + (ULONGLONG)limit_ms;
             while (!wait_met(&w[k]) && GetTickCount64() < end) SwitchToThread();
             if (wait_met(&w[k])) {
@@ -302,6 +437,8 @@ void cpuw_reset(void *list) {
     AcquireSRWLockExclusive(&waitlock);
     list_waits *lw2 = wait_slot(list, 0);
     if (lw2) lw2->n = 0;
+    list_sigs *ls = sig_slot(list, 0);
+    if (ls) ls->n = 0;
     ReleaseSRWLockExclusive(&waitlock);
     AcquireSRWLockExclusive(&wlock);
     list_writes *l = list_slot(list, 0);

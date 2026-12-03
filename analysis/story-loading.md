@@ -1709,6 +1709,78 @@ adopting it means re-warming the shared store. Until the burst is warm, runs can
 printed `PASS` both times; one try still exited 137 after 5 s, so this is an exit-time kill, not
 a test failure.
 
+### 12.22 `694fe11e` append counters: no reset is dropped; cross-queue WaitOnMemory released early (2026-12-03, static)
+
+**Who resets the counters.** `694fe11e` appends with `buffer_atomic_add` on table +0xa0, at byte
+offset `item * stride`. The item comes from the low 24 bits of its allocation record, and the
+stride from `s6 & 0x3ffffff`. It then does `buffer_store_format_xyzw` into table +0x80 at
+`(alloc << 4 & 0x7fff0) + old + lane`. When the allocation is -1, it only does the counter add.
+Each counter must therefore start every pass at 0, or the appends run past their 16-entry
+block. The other shaders that touch the arena do not reset it either:
+
+- `9da3e6a3` allocates the blocks. It does an `atomic_add` on table +0 and stores the allocation
+  list at +32, which `694fe11e` reads.
+- `1d5ef96d`, `07e8dcfd` and `e24ef9a8` only append (an atomic, then a store) into their raw table.
+
+So the reset comes from the title's command stream, not a shader. All the candidate paths
+reach the backend unchanged:
+
+- `ClearUnorderedAccessViewUint` resolves the CPU handle from the title record at call time.
+- `CopyBufferRegion` passes through with backing offsets.
+- `Write32/64BitValueBottomOfPipeX` writes to GPU memory in queue order.
+- Translated dispatches record into the same command buffer behind an ALL_COMMANDS barrier.
+
+The compute list has no unimplemented slots. The direct list's unimplemented slots (75, 101
+and 142) cannot write memory. No reset is dropped or reordered within a queue.
+
+**The ordering hole is across queues.** Xbox `WaitOnMemory32/64X` (list slots 73 and 74) was
+checked on the CPU at submit and released after `VISPOT_MEMWAIT_MS` (100 ms). In ih5 the
+first timeout is at ref `0x1939` (frame 6,457), just after the hang at 6,454, and the waited
+word reads 0. Its producer is `Write64BitValueBottomOfPipeX` #1 (flags 0, va `0x4e6fae8`,
+value `0x1939`). Thread `01cc` recorded it before the wait timed out, but the producer list
+was submitted on another queue after the waiting list. h5a times out the same way at
+`0x1afa` (frame 6,906). Each release let a consumer pass run before its producer. In this
+family, the producer is the pass that resets or fills the arena region, so the consumer's
+appends meet stale counters. That matches the append output found on top of argument records
+in 12.20. On the console the wait holds the GPU queue, and nothing is released.
+
+**Fix (fence.c).**
+
+- Every address a list writes with `Write32/64BitValueBottomOfPipeX` (flags 0) gets a backend
+  `ID3D12Fence`. After each submission, the queue signals that fence with the highest value
+  its lists wrote. The signal sits in queue order after those lists.
+- An unmet `>=` or `>` wait becomes `ID3D12CommandQueue::Wait(fence, need)` on the waiting
+  queue. This is D3D12 wait-before-signal, so only that queue stalls. It applies only when
+  `need` is already signalled or an unsubmitted list (one not Reset) will write it, so no
+  queue waits on a value that nothing will signal.
+- Waits that a list in the same batch satisfies keep the CPU check, as does any other
+  comparison, because queue order already covers them and a GPU wait would deadlock.
+- Waits on values no producer is known for also keep the old bounded CPU check.
+- New test `tests/win/d3d12_memory_wait`: a consumer submitted on queue 2 before its producer
+  on queue 1 must not run for 300 ms, then must run once the producer does. It also covers the
+  same-batch and already-met cases. On the previous DLL it fails (`memory wait timed out`, then
+  B = 1 before the producer ran); with the fix it passes, and the full `tests/win` suite passes
+  33/33. A same-batch wait still costs one 100 ms CPU timeout before the batch is submitted
+  (queue order makes it correct), as before. Title validation waits for emitter revision 16
+  (12.21).
+
+**`d3d12_residency_gate` rc 137 at exit (tests/win/run.sh).** Nothing inside the test kills it.
+An `LD_PRELOAD` `kill()` logger showed the sequence:
+
+1. After `main` returns and the last Windows thread ends, the Unix process runs its `atexit`
+   handlers.
+2. The NVIDIA Vulkan ICD loads `libEGL_nvidia`, and its exit handler tears down GPU state.
+   Under Wine that takes about 100 ms, sometimes more than 0.5 s.
+3. If the process is still alive by then, wineserver SIGKILLs it, and the test exits 137
+   after printing PASS.
+
+The test fence waits, the launcher's 90 s timeout and the test code are not involved. A mingw
+program that returns 3 under the same preload delay reports 137 when started directly and 3
+through `start /wait`. Disabling NVIDIA EGL (`__EGL_VENDOR_LIBRARY_FILENAMES`) also breaks the
+Vulkan ICD. The suite therefore runs every test as `start /d . /wait /b /unix`, which returns
+the code the program passed to `ExitProcess`, crash codes included. `/d .` keeps
+`.cache/run` as the working directory, which `xgameruntime` uses to find the repo (7b22838).
+
 ## 13. Host memory and the story-cutscene object fault
 
 ### Fault provenance

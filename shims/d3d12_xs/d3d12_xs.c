@@ -208,8 +208,9 @@ static void WINAPI queue_execute(void *obj, UINT n, void *const *lists) {
     }
     D3D12_COMMAND_QUEUE_DESC desc;
     real->lpVtbl->GetDesc(real, &desc);
-    memwait_before_submit(n, lists); /* Xbox WaitOnMemory (slots 73/74) */
+    memwait_before_submit(real, n, lists); /* Xbox WaitOnMemory (slots 73/74) */
     tex_execute(real, desc.Type, n, unwrapped, journals);
+    memsig_after_submit(real, n, lists); /* fences for the values those waits read */
     cpuw_submit(real, n, lists); /* GPU-ordered writes into CPU memory (fence.c) */
     if (unwrapped != stack) HeapFree(GetProcessHeap(), 0, unwrapped);
 }
@@ -564,6 +565,7 @@ static void xl_once(const char *what, uint64_t a, uint64_t b, uint64_t c, uint64
  * markers the CPU polls. GPU-visible destinations get an ordered desktop
  * WriteBufferImmediate (MARKER_OUT); CPU-only memory is written at record time. */
 static void WINAPI list_write32_bop(void *obj, uint64_t va, UINT value, UINT flush, UINT flags) {
+    memsig_record(obj, va, value); /* a later WaitOnMemory may read it (fence.c) */
     uint64_t gva = mem_translate_va(va);
     if (gva != va) {
         XL_ONCE("Write32BitValueBottomOfPipeX[71] (GPU)", va, value, flush, flags);
@@ -589,6 +591,7 @@ static void WINAPI list_write64_bop(void *obj, uint64_t va, uint64_t value, UINT
         vs_log("d3d12_xs: list Write64BitValueBottomOfPipeX[72] #%ld flags %u (va %#llx, value %#llx, flush %#x)", n,
                flags, (unsigned long long)va, (unsigned long long)value, flush);
     uint64_t v = value;
+    if (!(flags & 3)) memsig_record(obj, va, value); /* values, not timestamps */
     if (flags & 3) {
         LARGE_INTEGER c, f;
         QueryPerformanceCounter(&c);
