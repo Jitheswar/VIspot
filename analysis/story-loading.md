@@ -2912,3 +2912,29 @@ Next:
 - Account for the compute `ID3D12GraphicsCommandListX[29]` forwarded at the same time.
 
 **Screens (int1j).** The 60 s intro shows the video, not green. The 120 s shot is already the dark loading panel, so this run did not capture the legal page. int1h, before the merge, had the full photosensitivity text at 120 s.
+
+### 12.27 Raw UAVs and Xbox queries fixed: the compute hang is gone; skipped producers remain (2026-12-04, 454387b)
+
+**Identified from the GDKX `d3d12_xs.h` function tables.** The same order already gives device slots 48, 61, 62, 70, 73, 74 and 81, and list slot = table index + 9.
+- Device slot 71 is `CreatePlacedRawUnorderedAccessViewX`. It was E_NOTIMPL, so every raw UAV the title creates at the wall scene kept a stale descriptor. Now implemented the same way as slot 70.
+- List slots 28–30 are `BeginQuery`/`EndQuery`/`ResolveQueryData`. They had been forwarded as desktop 28–30, so the title's `EndQuery` (occlusion, type 0, at the scene) set its query heap as the compute root signature. They now dispatch on a query-heap first argument.
+- List slot 75 is `SetPixelShaderDepthForceZOrderX` and slot 101 is `DriverHintX`. Both are hints.
+
+`d3d12_raw_uav` fails on the previous DLL (the stores never land) and passes now. `tests/win` 39/39.
+
+**int1k (454387b, 600 s, crumbs).**
+- The raw UAVs are typed and structured buffers in the transient ring (`0xf42b…`). None cover `0x4e6f9xx`.
+- The compute hang family (`694fe11e`, `9da3e6a3`, `c44a01d3`) is gone.
+- The waited counters now advance (`0x199b` → `0x199e`) but lag behind their waits.
+- At frame 6,555, `draw86 7b3c6d17fa0e01c0 (4, 4029, 0)` stays RUNNING with all earlier work done, then the watchdog fires at `game+0x23cf683` (6,480 presents).
+
+This draw hang is the known one from hm4, ac1 and indpeek3: a consumer of GPU-produced data whose producers never ran. At the same scene, int1k skipped:
+- 7× `DispatchX` with `USE_THREAD_DIMENSIONS` (whole dispatch skipped);
+- mesh ExecuteIndirect on PSOs still compiling (`argument type 10`);
+- draws on deferred graphics PSOs (`untranslated deferred graphics PSO bound: work skipped`).
+
+**int1l (same build, `VISPOT_PSO_DUMP`).** Hung at frame 1,554 on `draw86 c55a15fddb341335 (30, 1, 1)`, before any raw UAV or query call, so neither fix is involved. Six compute PSOs fail translation in every run and their work is skipped.
+
+**Next: stop skipping producers.**
+- `USE_THREAD_DIMENSIONS`: GDKX defines the counts as total threads. The hardware launches `ceil(n / group)` groups with the tail lanes of the last group off. This needs a per-dispatch thread limit in the shader's initial EXEC. The compute push-constant block is full at 128 bytes, so it is a translator ABI change that changes every compute key.
+- Deferred graphics and mesh PSOs: wait for the compile, as compute dispatches and ExecuteIndirect already do (12.20), instead of skipping.
