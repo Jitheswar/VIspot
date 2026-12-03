@@ -240,7 +240,7 @@ void cpuw_record(void *list, uint64_t va, uint64_t value, int size) {
  * keep the CPU check, bounded by VISPOT_MEMWAIT_MS (default 100) so a value
  * produced later in the same submission cannot deadlock the title. */
 #define WAITS_PER_LIST 32
-typedef struct { uint64_t va, ref; int size, cmp; } mem_wait;
+typedef struct { uint64_t va, ref; int size, cmp; UINT sigs_before; } mem_wait; /* sigs_before: list writes recorded before it */
 typedef struct { void *list; UINT n; mem_wait w[WAITS_PER_LIST]; } list_waits;
 static list_waits lwait[MAX_LISTS];
 static unsigned nlwait;
@@ -253,10 +253,11 @@ static list_waits *wait_slot(void *list, int create) {
     return &lwait[nlwait++];
 }
 
+static UINT sigs_recorded(void *list);
 void memwait_record(void *list, uint64_t va, int cmp, uint64_t ref, int size) {
     AcquireSRWLockExclusive(&waitlock);
     list_waits *l = wait_slot(list, 1);
-    if (l && l->n < WAITS_PER_LIST) l->w[l->n++] = (mem_wait){va, ref, size, cmp};
+    if (l && l->n < WAITS_PER_LIST) l->w[l->n++] = (mem_wait){va, ref, size, cmp, sigs_recorded(list)};
     ReleaseSRWLockExclusive(&waitlock);
 }
 
@@ -280,6 +281,10 @@ static list_sigs *sig_slot(void *list, int create) {
     if (!create || nlsig >= MAX_LISTS) return NULL;
     lsig[nlsig] = (list_sigs){.list = list};
     return &lsig[nlsig++];
+}
+static UINT sigs_recorded(void *list) {
+    list_sigs *l = sig_slot(list, 0);
+    return l ? l->n : 0;
 }
 static sig_addr *addr_slot(uint64_t va, int create) {
     for (unsigned i = 0; i < nsaddr; i++) if (saddr[i].va == va) return &saddr[i];
@@ -325,13 +330,29 @@ static int pending_writes(uint64_t va, uint64_t need) {
     return 0;
 }
 
-/* Queue a GPU wait for `w` on backend queue `q` when a recorded list write
- * produces its value: one already signalled, or one a recorded list that is not
- * yet submitted writes (a list Reset unsubmitted drops its writes, so no wait
- * is left on a value nothing will signal). 0 = not applicable (CPU check).
- * Caller holds waitlock. */
-static int gpu_wait(ID3D12CommandQueue *q, UINT n, void *const *lists, const mem_wait *w) {
-    if (!q || (w->cmp != 7 && w->cmp != 5)) return 0;
+/* Outstanding GPU waits, released from the CPU if their value never comes
+ * (memwait_guard). */
+#define MAX_GPU_WAITS 256
+typedef struct { sig_addr *a; uint64_t need; ULONGLONG t0; } gpu_waiting;
+static gpu_waiting gwait[MAX_GPU_WAITS];
+static unsigned ngwait;
+static void memwait_guard_start(void);
+
+/* Queue a GPU wait for `w` (list `i` of the batch) on backend queue `q` when a
+ * recorded list write produces its value: one already signalled, or one a
+ * recorded list that is not yet submitted writes (a list Reset unsubmitted
+ * drops its writes, so no wait is left on a value nothing will signal).
+ *
+ * The wait goes before the whole batch, but on the console it blocks only the
+ * commands after it. A value this batch writes before the wait (earlier lists,
+ * or earlier in the same list) can be what the producer side waits for: run
+ * int1b deadlocked five queues that way at ref 0x1965 (analysis 12.23). Such
+ * waits keep the CPU check. 0 = not applicable (CPU check). Caller holds
+ * waitlock. */
+static int gpu_wait(ID3D12CommandQueue *q, UINT i, UINT n, void *const *lists, const mem_wait *w) {
+    if (!q || (w->cmp != 7 && w->cmp != 5) || w->sigs_before) return 0;
+    for (UINT j = 0; j < i; j++)
+        if (sigs_recorded(lists[j])) return 0;
     uint64_t ref = w->size == 8 ? w->ref : (uint32_t)w->ref;
     uint64_t need = w->cmp == 7 ? ref : ref + 1;
     if (need < ref) return 0; /* ref + 1 overflowed */
@@ -339,9 +360,52 @@ static int gpu_wait(ID3D12CommandQueue *q, UINT n, void *const *lists, const mem
     if (!a || batch_writes(n, lists, w->va, need)) return 0;
     if (a->signalled < need && !pending_writes(w->va, need)) return 0;
     ID3D12Fence *f = addr_fence(a, q);
-    if (!f) return 0;
+    if (!f || ngwait >= MAX_GPU_WAITS) return 0;
     ID3D12CommandQueue_Wait(q, f, need);
+    gwait[ngwait++] = (gpu_waiting){a, need, GetTickCount64()};
+    memwait_guard_start();
     return 1;
+}
+
+/* A GPU wait whose value has not arrived after VISPOT_MEMWAIT_GPU_MS (default
+ * 2000) is released by signalling its fence from the CPU, and logged. Waits
+ * the title's own ordering satisfies complete in a frame; this only bounds a
+ * dependency the translation cannot see, so the title never deadlocks. */
+static DWORD WINAPI memwait_guard(void *arg) {
+    const ULONGLONG limit = (ULONGLONG)(uintptr_t)arg;
+    static volatile LONG released;
+    for (;;) {
+        Sleep(50);
+        AcquireSRWLockExclusive(&waitlock);
+        const ULONGLONG now = GetTickCount64();
+        for (unsigned k = 0; k < ngwait;) {
+            gpu_waiting *g = &gwait[k];
+            uint64_t done = ID3D12Fence_GetCompletedValue(g->a->f);
+            if (done >= g->need && done != UINT64_MAX) { gwait[k] = gwait[--ngwait]; continue; }
+            if (now - g->t0 < limit) { k++; continue; }
+            LONG r = InterlockedIncrement(&released);
+            if (r <= 32 || vs_should_log(r))
+                vs_log("d3d12_xs: GPU memory wait released after %llu ms #%ld: [%#llx] need %#llx, fence %#llx, "
+                       "signalled %#llx, memory %#llx", (unsigned long long)(now - g->t0), (long)r,
+                       (unsigned long long)g->a->va, (unsigned long long)g->need, (unsigned long long)done,
+                       (unsigned long long)g->a->signalled,
+                       (unsigned long long)*(volatile uint64_t *)(uintptr_t)g->a->va);
+            if (g->need > g->a->signalled) g->a->signalled = g->need; /* no lower GPU signal rewinds it */
+            ID3D12Fence_Signal(g->a->f, g->need);
+            gwait[k] = gwait[--ngwait];
+        }
+        ReleaseSRWLockExclusive(&waitlock);
+    }
+    return 0;
+}
+static void memwait_guard_start(void) {
+    static LONG started;
+    if (InterlockedExchange(&started, 1)) return;
+    char v[12];
+    DWORD k = GetEnvironmentVariableA("VISPOT_MEMWAIT_GPU_MS", v, sizeof v);
+    int ms = k && k < sizeof v ? atoi(v) : 2000;
+    HANDLE t = CreateThread(NULL, 0, memwait_guard, (void *)(uintptr_t)(ms > 0 ? ms : 2000), 0, NULL);
+    if (t) CloseHandle(t);
 }
 
 /* After a submission on backend queue `q`: signal each written address's
@@ -406,16 +470,18 @@ void memwait_before_submit(void *queue, UINT n, void *const *lists) {
         for (UINT k = 0; k < c; k++) {
             if (wait_met(&w[k])) { VS_LOG_ONCE_PER_POW2(met, "d3d12_xs: memory waits met at submit #%ld", met); continue; }
             AcquireSRWLockExclusive(&waitlock);
-            int queued = gpu_wait(queue, n, lists, &w[k]);
+            int queued = gpu_wait(queue, i, n, lists, &w[k]);
             ReleaseSRWLockExclusive(&waitlock);
             if (queued) {
                 LONG g = InterlockedIncrement(&gpu);
                 if (vs_should_log(g))
-                    vs_log("d3d12_xs: memory wait #%ld on the GPU: [%#llx] %s cmp %d ref %#llx (now %#llx)", g,
+                    vs_log("d3d12_xs: memory wait #%ld on the GPU: [%#llx] %s cmp %d ref %#llx (now %#llx), list %u/%u",
+                           g,
                            (unsigned long long)w[k].va, w[k].size == 8 ? "u64" : "u32", w[k].cmp,
                            (unsigned long long)w[k].ref,
                            (unsigned long long)(w[k].size == 8 ? *(volatile uint64_t *)(uintptr_t)w[k].va
-                                                               : *(volatile uint32_t *)(uintptr_t)w[k].va));
+                                                               : *(volatile uint32_t *)(uintptr_t)w[k].va),
+                           i + 1, n);
                 continue;
             }
             ULONGLONG end = GetTickCount64() + (ULONGLONG)limit_ms;
@@ -425,11 +491,13 @@ void memwait_before_submit(void *queue, UINT n, void *const *lists) {
             } else {
                 LONG t = InterlockedIncrement(&timeouts);
                 if (vs_should_log(t))
-                    vs_log("d3d12_xs: memory wait timed out #%ld: [%#llx] %s cmp %d ref %#llx (now %#llx)", t,
+                    vs_log("d3d12_xs: memory wait timed out #%ld: [%#llx] %s cmp %d ref %#llx (now %#llx), list %u/%u, "
+                           "%u writes before it", t,
                            (unsigned long long)w[k].va, w[k].size == 8 ? "u64" : "u32", w[k].cmp,
                            (unsigned long long)w[k].ref,
                            (unsigned long long)(w[k].size == 8 ? *(volatile uint64_t *)(uintptr_t)w[k].va
-                                                               : *(volatile uint32_t *)(uintptr_t)w[k].va));
+                                                               : *(volatile uint32_t *)(uintptr_t)w[k].va),
+                           i + 1, n, w[k].sigs_before);
             }
         }
     }

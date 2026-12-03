@@ -1781,6 +1781,58 @@ Vulkan ICD. The suite therefore runs every test as `start /d . /wait /b /unix`, 
 the code the program passed to `ExitProcess`, crash codes included. `/d .` keeps
 `.cache/run` as the working directory, which `xgameruntime` uses to find the repo (7b22838).
 
+### 12.23 integration-1: GPU memory waits deadlocked five queues; crumb readback crash (2026-12-03)
+
+Branch `t3/integration-1` merges master 20a0bcc, `t3/host-memory-6` 3367b78 (heap-budget
+admission with sysmem fallback, fenced compute pipeline release) and this branch (f709214). The
+defer branch 0f090d9 adds no new content. vkd3d-proton was rebuilt with the 3367b78 patch. Both
+runs were 1,800 s warm quality runs with `VISPOT_GPU_CRUMBS=1`, as systemd user units, with
+DWARF in `d3d12_xs.dll` and `vispot_rdna2.dll`.
+
+| Run | Reached | End | Xid | NVRM OOM | Peak VRAM / RSS / swap (MiB) |
+|---|---|---|---|---|---|
+| int1 | ~6,240 presents, 370 s | AV in `d3d12core` `CopyBufferRegion` from `vkx_crumb_indirect` | none | 0 | 5,857 / 11,795 / 5,208 |
+| int1b | 6,480 presents, ~400 s | presents stop; title watchdog writes to NULL at `game+0x23cf683` after ~40 s | none | 0 (one `NV_ERR_NO_MEMORY` check at the end) | 5,857 / 11,395 / 8,136 |
+
+**int1: crumbs without the indirect readback.** `vkx_crumb_indirect` copies ExecuteIndirect
+arguments into the readback buffer that only `VISPOT_INDIRECT_PEEK=1` creates. The direct
+ExecuteIndirect path checked for it; the RDNA2 dispatch path (12.19) did not. Fixed in c0a816b.
+`d3d12_indirect_dispatch` now also runs with crumbs on: rc 5 before the fix, PASS after.
+
+**int1b: the WaitOnMemory GPU waits (12.22) deadlocked.** Every wait before frame 0x1965 was
+already met at submit. The first two unmet waits, `[0x4e6fae8]` and `[0x4e6faf8]` >= 0x1965,
+became backend queue waits, and no present followed. In the stall dumps, five vkd3d-proton
+submission workers sit in `d3d12_command_queue_submission_worker_main` +0xa9d: the
+wait-before-signal loop on a fence's pending value. The title's watchdog thread (0130, sleeping
+in `hook_sleep`) then crashed the title on purpose at `game+0x23cf683`. The same address is
+recorded after the device loss in section 13.
+
+The cause is where the wait sits. On the console, a `WaitOnMemory` blocks only the commands after
+it in its list. d3d12_xs puts it before the whole `ExecuteCommandLists` batch. If the list, or an
+earlier list in the batch, writes a progress value with `Write32/64BitValueBottomOfPipeX` before
+the wait, and the producer's queue waits for that value, both queues block forever. The title's
+pass handshake has this shape, and a CPU check with a timeout only ever hid it.
+
+**Fix.**
+
+- A wait becomes a GPU wait only when nothing earlier in its batch writes a value: no earlier
+  list in the batch, and no write recorded earlier in the same list. Any other wait keeps the
+  bounded CPU check. Those waits are still released early, as before 12.22, but they never
+  deadlock.
+- A guard thread signals the fence from the CPU and logs it when a GPU wait is still unmet after
+  `VISPOT_MEMWAIT_GPU_MS` (2,000 ms). This bounds any dependency the translation cannot see, such
+  as a producer recorded but never submitted.
+- The wait and timeout logs now give the list index in the batch and the number of writes
+  recorded before the wait.
+- `d3d12_memory_wait` adds two cases:
+  - `handshake`: the previous DLL never drained the queues; the fix drains them in 113 ms.
+  - `guard`: an unsubmitted producer's wait is released after about 2 s.
+
+**Memory.** The VRAM budget fell from 5,707 MiB to 3,198 MiB during the run, and usage sat at the
+budget. The sysmem fallback then put 3.5-4.2 GiB in the system heap. Host available memory was
+0.6-1.1 GiB with 7-8 GiB of swap in use. Two host-memory imports failed with `E_OUTOFMEMORY` and
+fell back to tight ranges. No NVRM OOM was logged, so VRAM is no longer the limit; host memory is.
+
 ## 13. Host memory and the story-cutscene object fault
 
 ### Fault provenance

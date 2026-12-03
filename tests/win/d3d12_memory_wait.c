@@ -17,6 +17,14 @@
  *                B2 = 1] on one queue: the producer is earlier in the batch, so
  *                queue order satisfies the wait and nothing deadlocks.
  *   met          a wait whose value is already in memory does not block.
+ *   handshake    queue 2 runs [write B = 1, wait A >= 1, write D = 1], queue 1
+ *                [wait B >= 1, write A = 1]. On the console the waits sit
+ *                mid-list; a wait placed before queue 2's whole list would
+ *                deadlock both queues (run int1b, 12.23). Both must drain in
+ *                well under the guard's release time.
+ *   guard        a wait whose producer list is recorded but never submitted
+ *                is released by the CPU guard (VISPOT_MEMWAIT_GPU_MS, 2 s)
+ *                instead of blocking its queue forever.
  *
  * A and B are plain CPU memory, so the writes land when their lists complete
  * (fence.c cpuw_*), as for the title's CPU-polled progress words. */
@@ -88,6 +96,7 @@ int main(void) {
     volatile uint64_t *mem = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!mem) FAILF("VirtualAlloc");
     volatile uint64_t *a = &mem[0], *b = &mem[8], *a2 = &mem[16], *b2 = &mem[24], *b3 = &mem[32];
+    volatile uint64_t *ha = &mem[40], *hb = &mem[48], *hd = &mem[56], *ga = &mem[64], *gb = &mem[72];
 
     /* cross-queue: the producer is recorded first and submitted last. */
     ID3D12CommandAllocator *pa, *ca;
@@ -133,6 +142,45 @@ int main(void) {
     if (drain(q2, 10000)) return 1;
     if (!settle(b3, 1)) FAILF("met: B3 = %llu", (unsigned long long)*b3);
     printf("ok   met          wait already satisfied (B3 = 1)\n");
+
+    /* handshake: each queue waits for a value the other writes earlier in its list. */
+    ID3D12CommandAllocator *hca, *hpa;
+    ID3D12GraphicsCommandList *hc, *hp;
+    if (new_list(&hca, &hc) || new_list(&hpa, &hp)) return 1;
+    write64(hc, hb, 1);
+    wait64(hc, ha, 1);
+    write64(hc, hd, 1);
+    CHECK(ID3D12GraphicsCommandList_Close(hc));
+    wait64(hp, hb, 1);
+    write64(hp, ha, 1);
+    CHECK(ID3D12GraphicsCommandList_Close(hp));
+    ULONGLONG t0 = GetTickCount64();
+    ID3D12CommandQueue_ExecuteCommandLists(q2, 1, (ID3D12CommandList **)&hc);
+    ID3D12CommandQueue_ExecuteCommandLists(q1, 1, (ID3D12CommandList **)&hp);
+    if (drain(q1, 10000) || drain(q2, 10000)) return 1;
+    ULONGLONG hms = GetTickCount64() - t0;
+    if (!settle(ha, 1) || !settle(hb, 1) || !settle(hd, 1))
+        FAILF("handshake: A = %llu, B = %llu, D = %llu", (unsigned long long)*ha, (unsigned long long)*hb,
+              (unsigned long long)*hd);
+    if (hms > 1500) FAILF("handshake: queues deadlocked until the guard released them (%llu ms)", hms);
+    printf("ok   handshake    both queues drained in %llu ms (no deadlock)\n", hms);
+
+    /* guard: the producer is recorded and never submitted. */
+    ID3D12CommandAllocator *gpa, *gca;
+    ID3D12GraphicsCommandList *gp, *gc;
+    if (new_list(&gpa, &gp) || new_list(&gca, &gc)) return 1;
+    write64(gp, ga, 9);
+    CHECK(ID3D12GraphicsCommandList_Close(gp));
+    wait64(gc, ga, 9);
+    write64(gc, gb, 1);
+    CHECK(ID3D12GraphicsCommandList_Close(gc));
+    t0 = GetTickCount64();
+    ID3D12CommandQueue_ExecuteCommandLists(q2, 1, (ID3D12CommandList **)&gc);
+    if (drain(q2, 10000)) return 1;
+    ULONGLONG gms = GetTickCount64() - t0;
+    if (!settle(gb, 1)) FAILF("guard: B = %llu", (unsigned long long)*gb);
+    if (gms < 1000) FAILF("guard: consumer ran after %llu ms without its producer (expected a GPU wait)", gms);
+    printf("ok   guard        unsubmitted producer: wait released after %llu ms\n", gms);
     printf("PASS d3d12 memory wait: WaitOnMemory orders a list after another queue's producer\n");
     return 0;
 }
