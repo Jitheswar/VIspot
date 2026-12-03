@@ -787,22 +787,29 @@ static HRESULT translate_stages(ID3D12Device *device, D3D12_GRAPHICS_PIPELINE_ST
  * (default 20) % of host memory; 0 disables. */
 static volatile LONG compiles_running;
 static volatile LONG64 compile_waits;
+static INIT_ONCE compile_policy_once = INIT_ONCE_STATIC_INIT;
+static uint64_t compile_reserve;
+static BOOL trim_native_heap;
+
+static BOOL CALLBACK compile_policy_init(INIT_ONCE *once, void *param, void **ctx) {
+    char e[8];
+    DWORD n = GetEnvironmentVariableA("VISPOT_COMPILE_RESERVE_PCT", e, sizeof e);
+    int pct = n && n < sizeof e ? atoi(e) : 20;
+    MEMORYSTATUSEX m = {.dwLength = sizeof m};
+    if (pct > 0 && GlobalMemoryStatusEx(&m))
+        compile_reserve = m.ullTotalPhys / 100 * (uint64_t)pct;
+    n = GetEnvironmentVariableA("VISPOT_NATIVE_HEAP_TRIM", e, sizeof e);
+    trim_native_heap = !n || (n == 1 && e[0] == '1');
+    return TRUE;
+}
+
 void compile_admit(void) {
-    static int pct = -1;
-    static uint64_t reserve;
-    if (pct < 0) {
-        char e[8];
-        DWORD n = GetEnvironmentVariableA("VISPOT_COMPILE_RESERVE_PCT", e, sizeof e);
-        int v = n && n < sizeof e ? atoi(e) : 20;
-        MEMORYSTATUSEX m = {.dwLength = sizeof m};
-        if (GlobalMemoryStatusEx(&m)) reserve = m.ullTotalPhys / 100 * (uint64_t)(v > 0 ? v : 0);
-        pct = v;
-    }
+    InitOnceExecuteOnce(&compile_policy_once, compile_policy_init, NULL, NULL);
     BOOL waited = FALSE;
     for (;;) {
         LONG c = compiles_running;
         MEMORYSTATUSEX m = {.dwLength = sizeof m};
-        BOOL room = !pct || !reserve || c == 0 || (GlobalMemoryStatusEx(&m) && m.ullAvailPhys > reserve);
+        BOOL room = !compile_reserve || c == 0 || (GlobalMemoryStatusEx(&m) && m.ullAvailPhys > compile_reserve);
         if (room) {
             if (InterlockedCompareExchange(&compiles_running, c + 1, c) == c) break;
             continue;
@@ -812,12 +819,33 @@ void compile_admit(void) {
             LONG64 k = InterlockedIncrement64(&compile_waits);
             if (vs_should_log((LONG)k))
                 vs_log("d3d12_xs: compile #%lld waits for host memory (%.0f MiB available, reserve %.0f MiB, %ld "
-                       "compiling)", (long long)k, m.ullAvailPhys / 1048576.0, reserve / 1048576.0, (long)c);
+                       "compiling)", (long long)k, m.ullAvailPhys / 1048576.0, compile_reserve / 1048576.0, (long)c);
         }
         Sleep(20);
     }
 }
-void compile_done(void) { InterlockedDecrement(&compiles_running); }
+static void trim_after_compile(void) {
+    static volatile LONG64 last_check;
+    LONG64 now = (LONG64)GetTickCount64();
+    LONG64 last = InterlockedCompareExchange64(&last_check, 0, 0);
+    if (now - last < 5000 || InterlockedCompareExchange64(&last_check, now, last) != last) return;
+
+    MEMORYSTATUSEX m = {.dwLength = sizeof m};
+    /* Return free pages before the allocator's retained blocks push the
+     * next compile below the admission reserve. */
+    if (!GlobalMemoryStatusEx(&m) || m.ullAvailPhys / 2 >= compile_reserve) return;
+    HMODULE ux = GetModuleHandleA("vispot_unix.dll");
+    BOOL (WINAPI *trim)(void) = ux ? (void *)GetProcAddress(ux, "VispotUnixTrimHeap") : NULL;
+    if (trim && trim()) {
+        static volatile LONG trims;
+        VS_LOG_ONCE_PER_POW2(trims, "d3d12_xs: released free native allocator pages after compile #%ld", trims);
+    }
+}
+
+void compile_done(void) {
+    if (trim_native_heap && compile_reserve) trim_after_compile();
+    InterlockedDecrement(&compiles_running);
+}
 /* Giant-compile slots shared with the RDNA2 compute executor (vkexec.c),
  * whose 0.8-1.5 M-word compute modules hold as much compiler heap as giant
  * mesh pipelines (run cov3: ~12 at once took the host to 86 MiB free). */

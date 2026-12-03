@@ -1827,3 +1827,81 @@ and the no-swap-growth target still fails.
 
 The complete Windows suite ran on the merged branch and returned status
 0 with 31 passes.
+
+### Host-memory-7 mapping attribution
+
+The instrumented pilot reached the cutscene and sampled the title's Linux
+mappings every 20 seconds. xmem logged the base of each physical backing
+view. The sampler matched those bases to memfd device/inode pairs and counted
+all mappings of each identified backing file. It classified private title
+arenas from successful xmem virtual allocation ranges in the same run.
+Unlabelled anonymous mappings and the native brk heap remain shared between
+contributors at this level of attribution.
+
+The 492 s sample had the highest RSS among the full mapping samples and was
+within 2 s of the rollup RSS peak. Values are MiB.
+
+| Mapping or owner | RSS | PSS | Swap |
+|---|---:|---:|---:|
+| xmem physical memfd sections | 5,376.8 | 3,445.4 | 1,167.3 |
+| Unlabelled anonymous mappings | 2,005.0 | 2,005.0 | 2,899.0 |
+| Native brk heap | 672.5 | 672.5 | 705.1 |
+| NVIDIA device mappings | 405.0 | 405.0 | 0.0 |
+| Title private xmem arenas | 300.9 | 300.9 | 245.5 |
+| vkd3d and NVIDIA library images | 26.3 | 26.2 | 6.5 |
+| Other mappings | 14.6 | 7.7 | 7.4 |
+| Wine images | 5.3 | 4.3 | 1.5 |
+| Other Wine shared sections | 1.1 | 0.5 | 0.8 |
+| File-backed pipeline and shader stores | 0.9 | 0.9 | 0.0 |
+| **Total** | **8,808.5** | **6,868.5** | **5,033.2** |
+
+RSS counts resident aliases separately. The xmem backing ledger measures
+resident physical backing independently with mincore and must not be added
+to RSS or PSS. The device ledger showed up to 22 MiB of live texture staging
+at its periodic reports, with several samples at zero. That staging is a
+subset of device allocations and is not an additional row in the smaps
+table. Wine and NVIDIA library-image rows measure the mappings of those
+images only. Their heap allocations can appear in the two unattributed rows.
+Similarly, a mapped cache file and a driver allocation created from the
+file are different objects.
+
+The pilot measured up to 852.7 MiB of free blocks retained by glibc arenas.
+This is allocator capacity, which overlaps the mappings above and is not
+all necessarily resident or releasable. It was the largest observed class
+of provably dead allocations that the runtime could act on. The candidate
+calls `malloc_trim(0)` after heavy compiles under host memory pressure and
+only when the native arenas have a material free share. glibc releases
+whole free pages without changing live pipeline state or rendering settings.
+
+#### Back-to-back trim comparison
+
+Both arms used the same instrumented binaries, 256 KiB import granule,
+input script, and initial save, driver, shader and pipeline cache snapshots.
+The original caches were restored after both runs. The sole treatment
+setting was `VISPOT_NATIVE_HEAP_TRIM=0` versus `1`. Both entered the
+cutscene with the same two DSP impulse-response sizes. The first run
+ended on a title access violation at `game+0x4f4276`. The second continued
+past that point and was stopped by the run watchdog during the GPU hang.
+
+| Metric through 546 s, last live baseline sample | Trim off | Trim on | Delta |
+|---|---:|---:|---:|
+| Peak title RSS, smaps rollup (MiB) | 10,068 | 8,848 | −1,220 |
+| Peak title swap, smaps rollup (MiB) | 8,277 | 7,445 | −833 |
+| System swap-out counter increase (4 KiB pages) | 1,827,908 | 1,655,696 | −172,212 |
+
+The longer trim-on run reached a full-run peak of 8,856 MiB RSS and
+7,445 MiB swap and wrote 1,670,730 swap pages through its last sample at
+747 s. The common-window reduction in system swap writes was 673 MiB.
+The kernel counter is system-wide and the runs began with different
+swap occupancy. These measurements describe one matched pair.
+
+The shim now enables trimming by default. `VISPOT_NATIVE_HEAP_TRIM=0`
+disables it. Checks are throttled to one every five seconds, using host
+available memory and the existing compile admission reserve. The Unix
+side calls glibc only when at least one sixteenth of its ordinary arena
+space is free. The test run recorded at least 16 successful releases.
+A native smoke test verified that the trim operation releases free pages
+while preserving a live allocation. The change leaves shader inputs,
+rendering settings, and live allocation contents intact. Both captures
+still had black frames, so full rendering quality and frame pacing remain
+unverified. The title still grows swap during story loading.
