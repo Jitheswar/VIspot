@@ -37,6 +37,7 @@ run xmem_amd_fast 'PASS xmem amd' env VISPOT_AMD_FAST=1 $R "$t/xmem_amd.exe"
 run xmem_stall_dump 'PASS xmem stall dump' $R "$t/xmem_stall_dump.exe"
 run d3d12_smoke 'PASS d3d12 smoke' $R "$t/d3d12_smoke.exe"
 run d3d12_smoke_xbox 'PASS title-ABI' $R "$t/d3d12_smoke.exe" --xbox
+run d3d12_small_pack 'PASS d3d12 small packing' $R "$t/d3d12_small_pack.exe"
 # Next-submission upload semantics; the default rescan rotation (8) would defer it.
 run d3d12_texture_upload 'PASS D3D12.X tiled BC3 upload' env VISPOT_TEX_SCAN_PERIOD=1 $R "$t/d3d12_texture_upload.exe"
 run residency_policy 'PASS residency policy' $R "$t/residency_policy.exe"

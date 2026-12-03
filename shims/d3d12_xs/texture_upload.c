@@ -948,10 +948,7 @@ BOOL tex_register(ID3D12Device *dev, ID3D12Resource *res, uint64_t va, const D3D
     }
     t->device = dev;
     t->image = res;
-    {
-        D3D12_RESOURCE_ALLOCATION_INFO info = ID3D12Device_GetResourceAllocationInfo(dev, 0, 1, &backend);
-        t->gpu_bytes = info.SizeInBytes == UINT64_MAX ? 0 : info.SizeInBytes;
-    }
+    if (!reserved) t->gpu_bytes = mem_resource_bytes(dev, res);
     t->computer = computer;
     t->va = va;
     t->size = size;

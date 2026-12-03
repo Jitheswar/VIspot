@@ -639,3 +639,41 @@ index 1945f15..f4178b7 100644
  
          /* Budgets only apply to PCI-e BAR */
          rebar_budget = !!(memory_info->rebar_budget_mask & (1u << candidate_type_index));
+diff --git i/libs/vkd3d/resource.c w/libs/vkd3d/resource.c
+index 25754b7..9fd5b32 100644
+--- i/libs/vkd3d/resource.c
++++ w/libs/vkd3d/resource.c
+@@ -2458,4 +2458,33 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_GetPrivateData(d3d12_resource_if
+     TRACE("iface %p, guid %s, data_size %p, data %p.\n", iface, debugstr_guid(guid), data_size, data);
+
++    /* VIspot committed allocation span: block identifier, offset and bytes.
++     * Keep the D3D12 placement query independent of allocator accounting. */
++    {
++        static const GUID allocation_guid = {0x900cccd6, 0xb06d, 0x4e53,
++                {0xac, 0x3d, 0xf4, 0x84, 0xb7, 0xdc, 0x89, 0x31}};
++        if (IsEqualGUID(guid, &allocation_guid) && (resource->flags & VKD3D_RESOURCE_COMMITTED) &&
++                !(resource->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY))
++        {
++            const struct vkd3d_memory_allocation *memory = &resource->mem;
++            uint64_t span[3];
++
++            if (!data_size)
++                return E_INVALIDARG;
++            if (data && *data_size < sizeof(span))
++            {
++                *data_size = sizeof(span);
++                return DXGI_ERROR_MORE_DATA;
++            }
++
++            span[0] = (uint64_t)memory->device_allocation.vk_memory;
++            span[1] = memory->offset;
++            span[2] = memory->chunk ? memory->resource.size : memory->device_allocation.size;
++            *data_size = sizeof(span);
++            if (data)
++                memcpy(data, span, sizeof(span));
++            return S_OK;
++        }
++    }
++
+     return vkd3d_get_private_data(&resource->private_store, guid, data_size, data);
+ }
