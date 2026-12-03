@@ -2207,3 +2207,41 @@ backend PSO probe in the placeholder classifier. Both placeholder and
 backend graphics wrappers now use their shared vtables for type checks.
 The final priority-zero Windows suite returned 0 with 32 passes, including
 `d3d12_compute_lifetime` and `d3d12_backend_va`. No title run was launched.
+
+### Host-memory-11 device heap admission
+
+The rev 17 warm baseline reached 11,400 presents. At the last ledger sample,
+DXGI reported 3,158 MiB local usage against a 3,166 MiB budget, while
+NVIDIA's device-wide sampler reported about 5,850 MiB. System segment
+usage was 3,933 MiB. The trace ended in the NVIDIA allocation call during
+texture placement, with six NVRM out-of-memory events and 628 MiB host
+MemAvailable at 669 s.
+
+| Owner in the last baseline ledger | MiB |
+|---|---:|
+| Title render targets | 1,267 |
+| Title depth/stencil | 472 |
+| Title UAVs | 343 |
+| Committed CPU-sourced texture copies | 1,908 |
+| Other title committed | 152 |
+| Sparse texture tile pool | 64 |
+| Upload/readback and live staging | 1 + 2 |
+| Imported host ranges, tracked separately | 1,651 |
+
+The first six rows are device-local resource demand, including spill.
+The 1,230 MiB remainder estimated by the ledger covers unclassified
+backend and driver demand and can include pipeline objects, metadata and
+allocation padding. It is not a measured PSO total. Imported host bytes
+are accounted for separately in the system segment estimate. The baseline
+did not sample raw Vulkan heaps or identify the heap of each resource.
+
+The pinned backend now checks Vulkan heapUsage and heapBudget before explicit
+allocation on discrete GPUs. The allocator serializes queries with allocations
+on the device and reserves one sixteenth of the local heap budget for driver
+work. Its system-memory fallback keeps the resource's compatible type mask,
+format, and usage. Resource placement returns OOM directly when compatible
+allocation paths fail instead of retrying with reduced resource flags.
+Periodic telemetry reports raw Vulkan heaps alongside the existing owner
+ledger. Rev 17's deferred compute and backend store are integrated with the
+pipeline lifetime fix, including shared ownership of the single Vulkan
+pipeline when several wrappers join one deferred job.
