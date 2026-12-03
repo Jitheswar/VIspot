@@ -1799,3 +1799,31 @@ unverified.
 
 The Rust suite passed 98 tests with 15 ignored. The Windows suite passed
 all 31 tests after initializing the private Wine prefix's console profile.
+
+### Host-memory-6 cutscene A/B after the GPU queue merge
+
+Both runs used `56834aa`, the same 256 KiB import granule, and the same
+initial worktree pipeline and save snapshots. The first run disabled the
+corpus with `VISPOT_CORPUS=0`; the second enabled it. The driver and
+shader caches were shared and could warm between runs. At 3,072 completed
+mesh jobs, mean backend creation time was 106.0 ms in the first run
+and 1.8 ms in the second, so elapsed time and end-to-end memory differ
+for reasons beyond the queue backing.
+
+| Metric | Private-copy baseline | File-backed |
+|---|---:|---:|
+| Queued shader bytes at 2,048 completed jobs | 117.9 MiB private | 117.9 MiB file-backed |
+| Peak title RSS, smaps rollup | 9,594 MiB at 544 s | 9,659 MiB at 719 s |
+| Peak title swap, smaps rollup | 5,962 MiB at 338 s | 5,761 MiB at 436 s |
+| Peak title RSS in the first 549 s | 9,594 MiB | 9,138 MiB |
+| GPU breadcrumb frame near Xid 109 | 6,987 | 7,113 |
+
+Both runs reached the cutscene DSP activations. Neither log contains
+`game+0x75970e`, `game+0x4efca01`, or another logged access violation.
+Both terminated with status 143 after Xid 109 and had black captures.
+The memory samples verify that the queue moved its input bytes out of
+private memory. They do not establish an end-to-end peak RSS improvement,
+and the no-swap-growth target still fails.
+
+The complete Windows suite ran on the merged branch and returned status
+0 with 31 passes.
