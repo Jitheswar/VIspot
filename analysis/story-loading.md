@@ -1905,3 +1905,187 @@ while preserving a live allocation. The change leaves shader inputs,
 rendering settings, and live allocation contents intact. Both captures
 still had black frames, so full rendering quality and frame pacing remain
 unverified. The title still grows swap during story loading.
+
+### Host-memory-8 anonymous mappings and physical-page lifetime
+
+The `hm8-owners` pilot tagged anonymous Linux `mmap` and `mmap64` calls of
+at least 64 KiB inside Wine. The tag identifies the library that called
+`mmap`, so a Wine tag can include requests from Windows code. Direct system
+calls and allocations made inside glibc can bypass this instrumentation.
+At the 410 s sample, the highest RSS of the full mapping samples, the
+breakdown was as follows. Values are MiB.
+
+| Mapping or immediate owner | RSS | PSS | Swap |
+|---|---:|---:|---:|
+| xmem physical memfd sections | 4,507.7 | 2,767.3 | 2,620.9 |
+| Native brk heap | 2,564.4 | 2,564.4 | 671.8 |
+| Anonymous mmap from Wine | 937.8 | 937.8 | 1,612.8 |
+| NVIDIA device mappings | 362.1 | 362.1 | 0.0 |
+| Title private xmem arenas | 266.8 | 266.8 | 245.3 |
+| Untagged anonymous mappings | 188.1 | 188.1 | 1,974.7 |
+| Anonymous mmap from NVIDIA | 0.0 | 0.0 | 0.7 |
+| Other mappings | 111.7 | 97.7 | 24.6 |
+
+The rollup peaked at 9,194 MiB RSS at 417 s and 8,678 MiB swap at 355 s.
+The run reached both cutscene DSP activations. It logged no
+`XMemFreePhysicalPages` call or deferred physical free. We ended the
+instrumented pilot after the cutscene samples and stopped its session
+before the standard freeze watchdog deadline. The table describes this
+run and cannot identify the ultimate owners of the tagged Wine mappings.
+
+#### xmem alias and free audit
+
+The RSS and PSS difference is alias accounting. Linux charges the full
+resident page to each mapping for RSS and divides it among mappings for
+PSS. The xmem test populated eight 64 KiB pages, added a second virtual
+alias, removed both mappings, then freed all eight physical pages. The
+independent `mincore` resident-byte counter was 0 before touching the pages
+and 524,288 at every subsequent measurement. The extra alias created no
+additional backing, while the physical release left the backing resident.
+The title pilot reported up to 3,299.9 MiB of resident physical backing
+for 4,712 MiB of live physical-page allocations. `mincore` and the smaps
+sample differ in time and account for different views of the backing.
+
+`phys_free_pages` returns an unmapped page to the free pool. `note_unmapped`
+returns it when the last alias disappears if a free was pending. Both paths
+keep the memfd offsets resident or swapped. Page reuse clears previously
+used contents. Removing a virtual mapping alone must preserve the data
+while the guest owns the physical page. `XMemFreeDefault` releases ordinary
+private allocations through the CRT or `VirtualFree(MEM_RELEASE)`. It does
+not release physical-page backing. The separate texture-reclaim path
+can discard selected offsets through `MADV_REMOVE` after its own ownership
+checks. Host-pointer GPU imports can outlive a guest CPU mapping, so any
+physical-free reclamation needs to account for those import lifetimes. A
+free-path change would release no pages in the measured cutscene workload.
+
+#### Guest stack attribution and APU heap
+
+`hm8-guest-owners` combined the Linux tags with the Wine guest allocation
+tracer. For each sampled live reservation of at least 1 MiB, the tracer
+recorded the first title, shim or vkd3d/DXVK frame. The sampler attributed
+resident and swapped bytes when an anonymous mapping fit inside a tracked
+reservation. Explicit xmem arenas took precedence. The bounded snapshots
+reported zero omitted ranges. Small reservations, anonymous mappings that
+Wine coalesced across reservation boundaries, and native allocator internals
+can still appear in the unattributed rows.
+
+The guest-traced run reached both cutscene DSP activations. At 431 s, the
+highest RSS of its full mapping samples, the breakdown was as follows.
+Values are MiB.
+
+| Owner or mapping | RSS | PSS | Swap |
+|---|---:|---:|---:|
+| xmem physical memfd sections | 4,442.4 | 2,650.0 | 2,801.7 |
+| Untagged anonymous mappings | 3,492.5 | 3,492.5 | 2,043.2 |
+| Anonymous mmap from Wine, guest owner unresolved | 1,232.1 | 1,232.1 | 1,036.7 |
+| NVIDIA device mappings | 362.1 | 362.1 | 0.0 |
+| Title private xmem arenas | 286.8 | 286.8 | 246.6 |
+| Native brk heap | 148.9 | 148.9 | 584.9 |
+| Reservations traced to VIspot shims | 66.1 | 66.1 | 173.5 |
+| Reservations traced to vkd3d/DXVK | 33.8 | 33.8 | 50.3 |
+| Anonymous mmap from NVIDIA | 0.0 | 0.0 | 0.7 |
+| Other mappings | 119.7 | 104.7 | 32.9 |
+
+The tracer recorded two direct title reservations of 1.125 and 1.5625 MiB.
+Neither backed a separately attributable mapping at 431 s. Title requests
+via xmem accounted for an additional 286.8 MiB RSS and 246.6 MiB swap.
+The rollup peaked at 10,184 MiB RSS and 7,138 MiB swap. The system wrote
+1,567,481 swap pages from the first sample through 443 s. The run logged no
+physical-page frees and was stopped after the cutscene samples.
+
+The guest stack identified AcpHal's 255 MiB cached heap and XApu's 93 MiB
+stream reservation. The XApu mapping had only 8 KiB resident when checked.
+AcpHal allocated a 251.6 MiB contiguous block at startup and zeroed its
+entire contents, even though Wine's fresh committed pages already supplied
+zero bytes. By the 428 s sample, the APU heap had only 8.7 MiB present and
+243.0 MiB swapped. Those values came from pagemap for its exact address
+range. The largest source of demonstrably avoidable backing identified by
+this run was the eager initialization of that heap. The fix explicitly
+clears only previously allocated bytes and preserves the returned contents
+on mixed fresh and reused ranges.
+
+The APU initialization experiment did not reduce the title's backing. The
+same pipeline, shader, driver and save snapshots were restored for each arm.
+Both arms faulted 251.6 MiB of the cached heap into RAM by the first
+stable heap sample, even when the shim skipped its own eager zeroing. The
+caller touches the block independently. The two arms had no title swap in
+the common 86 s window, and peak RSS was 5,380 MiB with eager zeroing and
+5,371 MiB with demand zero. The difference is small relative to run variation.
+The candidate passed a focused test covering fresh memory, dirty reuse,
+and neighboring live allocations. It was reverted because it did not solve
+the observed RAM problem.
+
+The eager run's watchdog falsely reported a freeze despite logged presents.
+Under `pipefail`, the previous `grep -q` pipeline produced status 141 when
+the log reader received SIGPIPE after a successful match. The corrected
+watchdog reads the complete byte range and returned status zero on the
+same log. We stopped the other arm once its exact APU backing matched the
+first arm. These runs establish the startup heap result. Neither is a
+cutscene comparison of the APU change.
+
+#### Native allocator retention and fixed-threshold comparison
+
+The second probe intercepted glibc's public `malloc`, `calloc`, `realloc`
+and `free` calls and counted live blocks of at least 64 KiB by immediate
+caller. Build it with `gcc -shared -fPIC -O2 -DVISPOT_TRACE_NATIVE_ALLOCATIONS`
+using `shims/vispot_unix/unix/mmap_owners.c`, link `-ldl -pthread`, and pass
+its absolute path as `VISPOT_MMAP_OWNERS`. The flag adds live-allocation
+accounting to the anonymous mmap tags. These counters measure usable
+allocation bytes. They overlap with the smaps categories and leave private
+allocator entry points and small blocks outside the probe's coverage.
+
+| Peak measured allocator capacity (MiB) | glibc adaptive | Fixed 128 KiB |
+|---|---:|---:|
+| Live large allocations called directly by NVIDIA libraries | 4,477.4 | 4,481.8 |
+| Live large allocations called directly by Wine libraries | 8.2 | 8.2 |
+| Live large allocations from other callers | 0.1 | 0.1 |
+| Free bytes inside glibc arenas | 2,541.9 | 171.9 |
+| Live glibc direct mmap allocations | 124.3 | 4,310.3 |
+
+The large live native allocation owner was NVIDIA. The two runs had nearly
+the same maximum tracked live NVIDIA bytes, while the fixed threshold
+moved large blocks out of arena storage. Freeing an individually mapped
+block returns its pages to the kernel immediately, even when neighboring
+blocks remain live. In a synthetic process with 128 freed 1 MiB blocks
+separated by live allocations, post-free RSS was 137,052 KiB with the
+adaptive policy and 6,000 KiB with the fixed threshold. The free-arena
+figures describe capacity, including nonresident bytes.
+
+The runs used matching binaries and initial copies of the pipeline,
+shader, driver and save caches. Both used the 256 KiB import granule,
+native and guest allocation probes, and the same scripted input. The
+allocator policy was the only treatment. Both reached the same two
+cutscene DSP activations, for 145,408 and 165,888 floats. Neither run
+logged a physical-page free through `XMemFreePhysicalPages`.
+
+| Metric through the common 509 s window | glibc adaptive | Fixed 128 KiB | Delta |
+|---|---:|---:|---:|
+| Peak title RSS, smaps rollup (MiB) | 10,273.7 | 9,634.5 | −639.2 |
+| Peak title swap, smaps rollup (MiB) | 7,577.8 | 6,508.3 | −1,069.5 |
+| System swap-out increase (4 KiB pages) | 1,396,971 | 1,509,956 | +112,985 |
+
+The adaptive run continued to 539 s with the same peaks and swap-out
+count. The fixed threshold removed 2,370 MiB of peak free-arena capacity,
+while the kernel recorded about 441 MiB more swap writes across the system.
+The runs started at 1,106 and 1,148 MiB of system swap occupancy,
+respectively. The allocator change reduced peak title footprint and did
+not meet the no-swap-growth target.
+
+Run the title with `VISPOT_MALLOC_MMAP_THRESHOLD=131072` to select the
+measured policy. The launcher sets glibc's threshold inside the Wine
+sandbox only. The adaptive policy remains the default because the fixed
+threshold increased system swap writes in this pair.
+
+The freeze watchdog ended both runs after 210 seconds without present
+progress. The last periodic present counters were 6,480 and 6,840. Neither
+run logged `game+0x75970e` or `game+0x4efca01`, and the kernel logged no Xid
+during the pair. The reported present interval medians were 33.36 and
+33.34 ms, and the worst intervals were 461.58 and 260.05 ms. The baseline
+had two black captures after the first picture, and the fixed-threshold
+run had zero. A single pair with both runs ending at a stall leaves
+post-cutscene rendering and frame pacing unverified.
+
+`cargo test` returned 0 with 98 passes and 15 ignored tests. The complete
+Windows suite returned 0 with 31 passes under both the adaptive policy
+and the launcher override. The test process environment confirmed that
+Wine received `MALLOC_MMAP_THRESHOLD_=131072` under the override.
