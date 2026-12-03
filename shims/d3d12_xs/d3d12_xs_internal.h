@@ -87,6 +87,7 @@ void WINAPI dev_get_copyable_footprints(void *obj, const D3D12_RESOURCE_DESC *de
 /* texture_upload.c residency (see residency.h) */
 int tex_residency_on(void);
 uint64_t tex_reserved_min(void);
+BOOL tex_video_plane_desc(const D3D12_RESOURCE_DESC *desc); /* committed, never reserved */
 uint32_t tex_slot_ref(void *res);
 void tex_slot_unref(uint32_t serial);
 /* descriptors.c */

@@ -186,6 +186,21 @@ int tex_residency_on(void) {
     if (on < 0) on = env_int("VISPOT_TEX_RESIDENCY", 1) != 0;
     return on;
 }
+/* A Bink-style video plane: a CPU-written single-subresource R8 2D texture,
+ * rewritten every frame. memory.c gives it a committed image, never a
+ * reserved one: a reserved plane whose tile pool the VRAM admission gate
+ * refuses stays unbacked and samples zero, and zero Y/U/V renders as solid
+ * green (G = 135). With a warm pipeline store the driver's pipeline memory
+ * takes about 2.5 GiB of the VRAM budget during the intro, so the gate
+ * refused every pool and the whole intro video was green. */
+BOOL tex_video_plane_desc(const D3D12_RESOURCE_DESC *desc) {
+    return desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc->MipLevels == 1 &&
+           desc->DepthOrArraySize == 1 &&
+           (desc->Format == DXGI_FORMAT_R8_UNORM || desc->Format == DXGI_FORMAT_R8_TYPELESS) &&
+           !(desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+                            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
+}
+
 /* Smallest backend allocation that gets a reserved image (tiles round up). */
 uint64_t tex_reserved_min(void) {
     static int64_t v = -1;
@@ -964,8 +979,7 @@ BOOL tex_register(ID3D12Device *dev, ID3D12Resource *res, uint64_t va, const D3D
      * of 3); a plane picked up late shows an older frame or mixes Y/U/V from
      * different frames (intro flashes and colour fringing). These are always
      * rescanned at submission, outside the rescan rotation. */
-    t->video_plane = t->scan_unwatched && count == 1 && desc->MipLevels == 1 &&
-                     (desc->Format == DXGI_FORMAT_R8_UNORM || desc->Format == DXGI_FORMAT_R8_TYPELESS);
+    t->video_plane = t->scan_unwatched && count == 1 && tex_video_plane_desc(desc);
     if (reserved) {
         UINT tiles = 0, nsub = count;
         D3D12_PACKED_MIP_INFO packed = {0};

@@ -46,9 +46,12 @@ run d3d12_residency 'PASS d3d12 residency \(lazy' env VISPOT_TEX_SCAN_PERIOD=1 V
 # Per-unit residency: page changes in private memory are found by the re-check every submission.
 run d3d12_partial_residency 'PASS d3d12 partial residency' env VISPOT_TEX_SCAN_PERIOD=1 VISPOT_TEX_RECHECK_EVERY=1 \
   $R "$t/d3d12_partial_residency.exe"
-# Video planes (Bink): zero-unbacked units written by plain CPU stores are backed
-# by the next submission, with the default re-check stagger (256) in force.
+# Video planes (Bink): committed images; plain CPU stores reach the GPU by the next
+# submission, with the default re-check stagger (256) in force, and also when the
+# VRAM admission gate refuses every tile pool (the green intro with a warm store).
 run d3d12_video_plane_residency 'PASS d3d12 video plane residency' $R "$t/d3d12_partial_residency.exe" --video-plane
+run d3d12_video_plane_gate 'PASS d3d12 video plane residency \(committed plane under' env VISPOT_TEX_VRAM_GATE_PCT=1 \
+  $R "$t/d3d12_partial_residency.exe" --video-plane
 # Admission gate: at 1% of the budget no tile pool may be created.
 run d3d12_residency_gate 'PASS d3d12 residency gate' env VISPOT_TEX_RECHECK_EVERY=1 VISPOT_TEX_VRAM_GATE_PCT=1 \
   $R "$t/d3d12_partial_residency.exe"
