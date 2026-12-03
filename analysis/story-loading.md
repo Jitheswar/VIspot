@@ -1950,7 +1950,9 @@ sample differ in time and account for different views of the backing.
 returns it when the last alias disappears if a free was pending. Both paths
 keep the memfd offsets resident or swapped. Page reuse clears previously
 used contents. Removing a virtual mapping alone must preserve the data
-while the guest owns the physical page. The separate texture-reclaim path
+while the guest owns the physical page. `XMemFreeDefault` releases ordinary
+private allocations through the CRT or `VirtualFree(MEM_RELEASE)`. It does
+not release physical-page backing. The separate texture-reclaim path
 can discard selected offsets through `MADV_REMOVE` after its own ownership
 checks. Host-pointer GPU imports can outlive a guest CPU mapping, so any
 physical-free reclamation needs to account for those import lifetimes. A
@@ -2020,3 +2022,65 @@ watchdog reads the complete byte range and returned status zero on the
 same log. We stopped the other arm once its exact APU backing matched the
 first arm. These runs establish the startup heap result. Neither is a
 cutscene comparison of the APU change.
+
+#### Native allocator retention and fixed-threshold comparison
+
+The second probe intercepted glibc's public `malloc`, `calloc`, `realloc`
+and `free` calls and counted live blocks of at least 64 KiB by immediate
+caller. Build it with `gcc -shared -fPIC -O2 -DVISPOT_TRACE_NATIVE_ALLOCATIONS`
+using `shims/vispot_unix/unix/mmap_owners.c`, link `-ldl -pthread`, and pass
+its absolute path as `VISPOT_MMAP_OWNERS`. The flag adds live-allocation
+accounting to the anonymous mmap tags. These counters measure usable
+allocation bytes. They overlap with the smaps categories and leave private
+allocator entry points and small blocks outside the probe's coverage.
+
+| Peak measured allocator capacity (MiB) | glibc adaptive | Fixed 128 KiB |
+|---|---:|---:|
+| Live large allocations called directly by NVIDIA libraries | 4,477.4 | 4,481.8 |
+| Live large allocations called directly by Wine libraries | 8.2 | 8.2 |
+| Live large allocations from other callers | 0.1 | 0.1 |
+| Free bytes inside glibc arenas | 2,541.9 | 171.9 |
+| Live glibc direct mmap allocations | 124.3 | 4,310.3 |
+
+The large live native allocation owner was NVIDIA. The two runs had nearly
+the same maximum tracked live NVIDIA bytes, while the fixed threshold
+moved large blocks out of arena storage. Freeing an individually mapped
+block returns its pages to the kernel immediately, even when neighboring
+blocks remain live. In a synthetic process with 128 freed 1 MiB blocks
+separated by live allocations, post-free RSS was 137,052 KiB with the
+adaptive policy and 6,000 KiB with the fixed threshold. The free-arena
+figures describe capacity, including nonresident bytes.
+
+The runs used matching binaries and initial copies of the pipeline,
+shader, driver and save caches. Both used the 256 KiB import granule,
+native and guest allocation probes, and the same scripted input. The
+allocator policy was the only treatment. Both reached the same two
+cutscene DSP activations, for 145,408 and 165,888 floats. Neither run
+logged a physical-page free through `XMemFreePhysicalPages`.
+
+| Metric through the common 509 s window | glibc adaptive | Fixed 128 KiB | Delta |
+|---|---:|---:|---:|
+| Peak title RSS, smaps rollup (MiB) | 10,273.7 | 9,634.5 | −639.2 |
+| Peak title swap, smaps rollup (MiB) | 7,577.8 | 6,508.3 | −1,069.5 |
+| System swap-out increase (4 KiB pages) | 1,396,971 | 1,509,956 | +112,985 |
+
+The adaptive run continued to 539 s with the same peaks and swap-out
+count. The fixed threshold removed 2,370 MiB of peak free-arena capacity,
+while the kernel recorded about 441 MiB more swap writes across the system.
+The runs started at 1,106 and 1,148 MiB of system swap occupancy,
+respectively. The allocator change reduced peak title footprint and did
+not meet the no-swap-growth target.
+
+Run the title with `VISPOT_MALLOC_MMAP_THRESHOLD=131072` to select the
+measured policy. The launcher sets glibc's threshold inside the Wine
+sandbox only. The adaptive policy remains the default because the fixed
+threshold increased system swap writes in this pair.
+
+The freeze watchdog ended both runs after 210 seconds without present
+progress. The last periodic present counters were 6,480 and 6,840. Neither
+run logged `game+0x75970e` or `game+0x4efca01`, and the kernel logged no Xid
+during the pair. The reported present interval medians were 33.36 and
+33.34 ms, and the worst intervals were 461.58 and 260.05 ms. The baseline
+had two black captures after the first picture, and the fixed-threshold
+run had zero. A single pair with both runs ending at a stall leaves
+post-cutscene rendering and frame pacing unverified.
