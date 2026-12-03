@@ -52,8 +52,8 @@ run d3d12_partial_residency 'PASS d3d12 partial residency' env VISPOT_TEX_SCAN_P
 run d3d12_video_plane_residency 'PASS d3d12 video plane residency' $R "$t/d3d12_partial_residency.exe" --video-plane
 run d3d12_video_plane_gate 'PASS d3d12 video plane residency \(committed plane under' env VISPOT_TEX_VRAM_GATE_PCT=1 \
   $R "$t/d3d12_partial_residency.exe" --video-plane
-# Admission gate: at 1% of the budget no tile pool may be created.
-run d3d12_residency_gate 'PASS d3d12 residency gate' env VISPOT_TEX_RECHECK_EVERY=1 VISPOT_TEX_VRAM_GATE_PCT=1 \
+# Admission gate at 1% of the budget: a texture in use is still backed at once (evict first, then past the gate).
+run d3d12_residency_gate 'PASS d3d12 residency gate \(texture in use bound' env VISPOT_TEX_RECHECK_EVERY=1 VISPOT_TEX_VRAM_GATE_PCT=1 \
   $R "$t/d3d12_partial_residency.exe"
 # Title-memory reclaim: quiet after 4 submissions; every byte through both aliases.
 run d3d12_reclaim 'PASS d3d12 reclaim' env VISPOT_TEX_RECLAIM=1 VISPOT_TEX_SCAN_PERIOD=1 VISPOT_TEX_RECLAIM_QUIET=4 \

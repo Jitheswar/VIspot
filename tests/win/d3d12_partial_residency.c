@@ -16,6 +16,9 @@
  * reserved image it read zero for up to VISPOT_TEX_RECHECK_EVERY (256)
  * submissions, and for good once the VRAM admission gate refused its tile
  * pool (run with VISPOT_TEX_VRAM_GATE_PCT=1): both were the green intro.
+ * Under VISPOT_TEX_VRAM_GATE_PCT=1 (every new tile pool over the admission
+ * line, nothing idle to evict) the texture in use is still backed at its
+ * first submission and reads exactly, never zero.
  * Every byte is checked through GPU readback. */
 #define COBJMACROS
 #include <windows.h>
@@ -288,13 +291,21 @@ int main(int argc, char **argv) {
     if (idle(2)) return 1;
     char gate[8];
     if (GetEnvironmentVariableA("VISPOT_TEX_VRAM_GATE_PCT", gate, sizeof gate) && atoi(gate) == 1) {
-        /* Admission gate at 1% of the budget: no tile pool may be created, so
-         * the texture stays unbacked (deferred) instead of spilling. */
-        if (residency(t, c) != 0 || c[3]) {
-            printf("FAIL gate: %llu tiles bound past the admission line\n", (unsigned long long)c[3]);
+        /* Admission gate at 1% of the budget: every new tile pool is over the
+         * line and nothing is idle to evict, yet the texture is in use (a view
+         * in a shader-visible slot). It must be backed by its first submission
+         * and read exactly: an unbacked texture reads zero (the missing menu
+         * glyphs and the green intro under a squeezed VRAM budget). */
+        if (residency(t, c) != 1 || !c[3]) {
+            printf("FAIL texture in use left unbacked under the VRAM admission gate: %llu of %llu tiles\n",
+                   (unsigned long long)c[3], (unsigned long long)c[4]);
             return 1;
         }
-        printf("PASS d3d12 residency gate (no pool past the line; texture deferred)\n");
+        for (UINT k = 1; k < MIPS; k++)
+            if (verify(t, k, 0x30, FALSE, "in use under the gate")) return 1;
+        if (verify(t, 0, 0, TRUE, "unmapped mip 0 under the gate")) return 1;
+        printf("PASS d3d12 residency gate (texture in use bound past the gate at once: %llu of %llu tiles, "
+               "mapped mips exact)\n", (unsigned long long)c[3], (unsigned long long)c[4]);
         return 0;
     }
     REQUIRE(residency(t, c) == 1);
