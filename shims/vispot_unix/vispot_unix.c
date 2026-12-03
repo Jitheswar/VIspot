@@ -16,6 +16,7 @@
  * WINEDLLPATH + vispot_unix=b); without it the callers disable themselves. */
 #include <windows.h>
 #include <stdint.h>
+#include "heap_stats.h"
 
 typedef LONG NTSTATUS_;
 typedef NTSTATUS_ (WINAPI *query_vm_fn)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *);
@@ -27,7 +28,7 @@ static uint64_t unix_handle;
 static dispatch_fn dispatch;
 static BOOL ready;
 
-enum { UNIX_DISCARD_SHARED, UNIX_WRITE_FORCE, UNIX_RESIDENT_BYTES };
+enum { UNIX_DISCARD_SHARED, UNIX_WRITE_FORCE, UNIX_RESIDENT_BYTES, UNIX_HEAP_STATS };
 struct discard_args { uint64_t addr, len; int32_t result, pad; };
 struct write_args { uint64_t dst, src, len; int32_t result, pad; };
 struct resident_args { uint64_t addr, len, bytes; int32_t result, pad; };
@@ -70,4 +71,10 @@ __declspec(dllexport) BOOL WINAPI VispotUnixResidentBytes(const void *addr, SIZE
     if (dispatch(unix_handle, UNIX_RESIDENT_BYTES, &a) || a.result) return FALSE;
     *bytes = a.bytes;
     return TRUE;
+}
+
+
+/* Native allocator accounting. These virtual bytes overlap the smaps totals. */
+__declspec(dllexport) BOOL WINAPI VispotUnixHeapStats(vispot_unix_heap_stats *stats) {
+    return ready && stats && !dispatch(unix_handle, UNIX_HEAP_STATS, stats);
 }

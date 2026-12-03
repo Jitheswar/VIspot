@@ -19,6 +19,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include "d3d12_xs_internal.h"
+#include "../vispot_unix/heap_stats.h"
 
 #define PG ((uint64_t)64 * 1024)
 #define MAX_RANGES 65536
@@ -2088,6 +2089,16 @@ void mem_log_budget(void) {
     uint64_t resident;
     if (xmem_resident_bytes && xmem_resident_bytes(&resident))
         vs_log("d3d12_xs: xmem backing resident: %.1f MiB", resident / 1048576.0);
+    if (GetEnvironmentVariableA("VISPOT_SMAPS_OWNERS", NULL, 0)) {
+        HMODULE ux = GetModuleHandleA("vispot_unix.dll");
+        BOOL (WINAPI *heap_stats)(vispot_unix_heap_stats *) =
+            ux ? (void *)GetProcAddress(ux, "VispotUnixHeapStats") : NULL;
+        vispot_unix_heap_stats heap;
+        if (heap_stats && heap_stats(&heap))
+            vs_log("d3d12_xs: native malloc (MiB): arena used %.1f, arena free %.1f, direct mmap %.1f, top free %.1f",
+                   heap.arena_used / 1048576.0, heap.arena_free / 1048576.0,
+                   heap.direct_mappings / 1048576.0, heap.top_free / 1048576.0);
+    }
     log_ledger(local.CurrentUsage, nonlocal.CurrentUsage, pinned);
 }
 

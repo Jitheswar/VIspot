@@ -3,6 +3,8 @@
  * gcc as vispot_unix.so; Wine loads it beside the builtin PE. */
 #include <errno.h>
 #include <fcntl.h>
+#include <malloc.h>
+#include "../heap_stats.h"
 #include <stdint.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -61,8 +63,20 @@ static NTSTATUS resident_bytes(void *p) {
     return 0;
 }
 
+static NTSTATUS heap_stats(void *p) {
+    struct mallinfo2 heap = mallinfo2();
+    *(vispot_unix_heap_stats *)p = (vispot_unix_heap_stats){
+        .arena_used = heap.uordblks,
+        .arena_free = heap.fordblks,
+        .direct_mappings = heap.hblkhd,
+        .top_free = heap.keepcost,
+    };
+    return 0;
+}
+
 __attribute__((visibility("default"))) const unixlib_entry_t __wine_unix_call_funcs[] = {
     discard_shared,
     write_force,
     resident_bytes,
+    heap_stats,
 };
