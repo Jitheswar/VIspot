@@ -5376,7 +5376,278 @@ impl<'a> E<'a> {
         Ok((id, it))
     }
 
+    /// `image_bvh(64)_intersect_ray`: the ray/node test of [`crate::bvh`],
+    /// per lane, with the node read through its device address (the same
+    /// operations in the same order, unfused, so it matches the reference
+    /// bit for bit). Only active lanes whose node pointer is valid read
+    /// memory; an fp32 box node's second half is read only for type 5.
+    fn bvh(&mut self, i: &Instruction) -> R<()> {
+        if matches!(i.extra, Extra::Mimg { a16: true, .. }) {
+            return unsup(i, "BVH a16");
+        }
+        let wide = i.name == "image_bvh64_intersect_ray";
+        let (Some(&Operand::Vreg { idx: vd, .. }), Some(&Operand::Sreg { idx: rs, .. })) =
+            (i.dst.first(), i.src.last())
+        else {
+            return unsup(i, "BVH operands");
+        };
+        let mut regs = vec![];
+        for o in &i.src[..i.src.len() - 1] {
+            match *o {
+                Operand::Vreg { idx, count } => {
+                    regs.extend((0..count as u32).map(|c| idx as u32 + c))
+                }
+                _ => return unsup(i, "BVH address"),
+            }
+        }
+        if regs.len() != if wide { 12 } else { 11 } {
+            return unsup(i, "BVH address count");
+        }
+        let (f32t, u64t, boolt) = (self.t.f32, self.t.u64, self.t.bool_);
+        let act = self.active()?;
+        // Lane inputs (all read before the results are written: the result
+        // VGPRs may overlap them).
+        let mut v = vec![];
+        for r in &regs {
+            v.push(self.rd_v(*r)?);
+        }
+        let p = if wide { 2 } else { 1 };
+        let mut f = vec![];
+        for r in p..p + 10 {
+            f.push(self.bc_f(v[r])?);
+        }
+        let extent = f[0];
+        let (o, d, inv) = ([f[1], f[2], f[3]], [f[4], f[5], f[6]], [f[7], f[8], f[9]]);
+        let mut w = vec![];
+        for k in 0..4 {
+            w.push(self.rd_s(rs + k)?);
+        }
+        // Descriptor fields.
+        let (c8, c24, c0xff) = (self.u(8), self.u(24), self.u(0xff));
+        let blo = self.bin(Op::ShiftLeftLogical, w[0], c8)?;
+        let w1lo = self.bin(Op::BitwiseAnd, w[1], c0xff)?;
+        let bhi0 = self.bin(Op::ShiftLeftLogical, w1lo, c8)?;
+        let bhi1 = self.bin(Op::ShiftRightLogical, w[0], c24)?;
+        let bhi = self.bin(Op::BitwiseOr, bhi0, bhi1)?;
+        let base = self.u64_of(blo, bhi)?;
+        let c23 = self.u(23);
+        let g0 = self.bin(Op::ShiftRightLogical, w[1], c23)?;
+        let grow = self.bin(Op::BitwiseAnd, g0, c0xff)?;
+        let c31 = self.u(31);
+        let s0 = self.bin(Op::ShiftRightLogical, w[1], c31)?;
+        let sort = self.nz(s0)?;
+        let c3ff = self.u(0x3ff);
+        let lhi = self.bin(Op::BitwiseAnd, w[3], c3ff)?;
+        let last = self.u64_of(w[2], lhi)?;
+        let m0 = self.bin(Op::ShiftRightLogical, w[3], c24)?;
+        let one = self.u(1);
+        let m1 = self.bin(Op::BitwiseAnd, m0, one)?;
+        let mode1 = self.nz(m1)?;
+        // Node pointer: type, index, address.
+        let zero = self.u(0);
+        let ptr = if wide { self.u64_of(v[0], v[1])? } else { self.u64_of(v[0], zero)? };
+        let c7 = self.u(7);
+        let ty = self.bin(Op::BitwiseAnd, v[0], c7)?;
+        let s3 = self.c(u64t, 3);
+        let idx = self.op(Op::ShiftRightLogical, u64t, &[ptr, s3])?;
+        let s6 = self.c(u64t, 6);
+        let off = self.op(Op::ShiftLeftLogical, u64t, &[idx, s6])?;
+        let addr = self.op(Op::IAdd, u64t, &[base, off])?;
+        let c5 = self.u(5);
+        let ty_ok = self.bin(Op::ULessThanEqual, ty, c5)?;
+        let in_range = self.op(Op::ULessThanEqual, boolt, &[idx, last])?;
+        let valid = self.bin(Op::LogicalAnd, ty_ok, in_range)?;
+        let read = self.bin(Op::LogicalAnd, act, valid)?;
+        let is5 = self.bin(Op::IEqual, ty, c5)?;
+        let read_hi = self.bin(Op::LogicalAnd, read, is5)?;
+        let load = |e: &mut Self, from: u64, n: u64| -> R<Vec<Word>> {
+            let mut out = vec![];
+            for k in from..from + n {
+                let o = e.c(e.t.u64, 4 * k);
+                let a = e.op(Op::IAdd, e.t.u64, &[addr, o])?;
+                out.push(e.psb_load_raw(a)?);
+            }
+            Ok(out)
+        };
+        let mut node = self.if_load(read, 16, |e| load(e, 0, 16))?;
+        node.extend(self.if_load(read_hi, 12, |e| load(e, 16, 12))?);
+
+        // ---- box nodes (types 4, 5)
+        let fzero = self.fc(0.0);
+        let finf = self.fc(f32::INFINITY);
+        let ulp = self.fc(1.0 / 8_388_608.0);
+        let growf = self.op(Op::ConvertUToF, f32t, &[grow])?;
+        let grow_step = self.bin(Op::FMul, growf, ulp)?;
+        let grows = self.nz(grow)?;
+        let nmin = |e: &mut Self, a: Word, b: Word| e.ext(e.t.f32, GLOp::NMin, &[a, b]);
+        let nmax = |e: &mut Self, a: Word, b: Word| e.ext(e.t.f32, GLOp::NMax, &[a, b]);
+        let umax = self.u(u32::MAX);
+        let mut key = vec![];
+        let mut kid = vec![];
+        for c in 0..4usize {
+            let mut lo = [0; 3];
+            let mut hi = [0; 3];
+            for k in 0..6usize {
+                let x32 = self.bc_f(node[4 + 6 * c + k])?;
+                let h = 6 * c + k;
+                let x16 = self.h2f(node[4 + h / 2], h % 2 == 1)?;
+                let x = self.sel(f32t, is5, x32, x16)?;
+                if k < 3 { lo[k] = x } else { hi[k - 3] = x }
+            }
+            let mut near = [0; 3];
+            let mut far = [0; 3];
+            for a in 0..3 {
+                let d1 = self.bin(Op::FSub, lo[a], o[a])?;
+                let t1 = self.bin(Op::FMul, d1, inv[a])?;
+                let d2 = self.bin(Op::FSub, hi[a], o[a])?;
+                let t2 = self.bin(Op::FMul, d2, inv[a])?;
+                near[a] = nmin(self, t1, t2)?;
+                far[a] = nmax(self, t1, t2)?;
+            }
+            let n01 = nmax(self, near[0], near[1])?;
+            let n012 = nmax(self, n01, near[2])?;
+            let tmin = nmax(self, n012, fzero)?;
+            let f01 = nmin(self, far[0], far[1])?;
+            let tmax0 = nmin(self, f01, far[2])?;
+            let abs = self.ext(f32t, GLOp::FAbs, &[tmax0])?;
+            let gm = self.bin(Op::FMul, abs, grow_step)?;
+            let grown = self.bin(Op::FAdd, tmax0, gm)?;
+            let tmax1 = self.sel(f32t, grows, grown, tmax0)?;
+            let tmax = nmin(self, tmax1, extent)?;
+            let hit = self.bin(Op::FOrdLessThanEqual, tmin, tmax)?;
+            key.push(self.sel(f32t, hit, tmin, finf)?);
+            kid.push(self.sel(self.t.u32, hit, node[c], umax)?);
+        }
+        for (a, b) in crate::bvh::SORT_NET {
+            let lt = self.bin(Op::FOrdLessThan, key[b], key[a])?;
+            let sw = self.bin(Op::LogicalAnd, sort, lt)?;
+            let (ka, kb) = (key[a], key[b]);
+            key[a] = self.sel(f32t, sw, kb, ka)?;
+            key[b] = self.sel(f32t, sw, ka, kb)?;
+            let (pa, pb) = (kid[a], kid[b]);
+            kid[a] = self.sel(self.t.u32, sw, pb, pa)?;
+            kid[b] = self.sel(self.t.u32, sw, pa, pb)?;
+        }
+
+        // ---- triangle nodes (types 0-3)
+        let c3 = self.u(3);
+        let tri = self.bin(Op::BitwiseAnd, ty, c3)?;
+        let mut tri_is = vec![];
+        for t in 0..4u32 {
+            let ct = self.u(t);
+            tri_is.push(self.bin(Op::IEqual, tri, ct)?);
+        }
+        let mut vert = [[0; 3]; 3];
+        for (j, vj) in vert.iter_mut().enumerate() {
+            for (a, x) in vj.iter_mut().enumerate() {
+                let pick = |t: usize| node[3 * crate::bvh::TRI_VERTS[t][j] + a];
+                let mut w = pick(3);
+                for t in (0..3).rev() {
+                    w = self.sel(self.t.u32, tri_is[t], pick(t), w)?;
+                }
+                *x = self.bc_f(w)?;
+            }
+        }
+        let vsub = |e: &mut Self, a: [Word; 3], b: [Word; 3]| -> R<[Word; 3]> {
+            Ok([
+                e.bin(Op::FSub, a[0], b[0])?,
+                e.bin(Op::FSub, a[1], b[1])?,
+                e.bin(Op::FSub, a[2], b[2])?,
+            ])
+        };
+        let cross = |e: &mut Self, a: [Word; 3], b: [Word; 3]| -> R<[Word; 3]> {
+            let mut r = [0; 3];
+            for (k, (x, y)) in [(1, 2), (2, 0), (0, 1)].into_iter().enumerate() {
+                let m1 = e.bin(Op::FMul, a[x], b[y])?;
+                let m2 = e.bin(Op::FMul, a[y], b[x])?;
+                r[k] = e.bin(Op::FSub, m1, m2)?;
+            }
+            Ok(r)
+        };
+        let dot = |e: &mut Self, a: [Word; 3], b: [Word; 3]| -> R<Word> {
+            let m0 = e.bin(Op::FMul, a[0], b[0])?;
+            let m1 = e.bin(Op::FMul, a[1], b[1])?;
+            let m2 = e.bin(Op::FMul, a[2], b[2])?;
+            let s = e.bin(Op::FAdd, m0, m1)?;
+            e.bin(Op::FAdd, s, m2)
+        };
+        let e1 = vsub(self, vert[1], vert[0])?;
+        let e2 = vsub(self, vert[2], vert[0])?;
+        let pv = cross(self, d, e2)?;
+        let det = dot(self, e1, pv)?;
+        let sv = vsub(self, o, vert[0])?;
+        let u_num = dot(self, sv, pv)?;
+        let qv = cross(self, sv, e1)?;
+        let v_num = dot(self, d, qv)?;
+        let t_num = dot(self, e2, qv)?;
+        let w0 = self.bin(Op::FSub, det, u_num)?;
+        let w_num = self.bin(Op::FSub, w0, v_num)?;
+        let neg = self.bin(Op::FOrdLessThan, det, fzero)?;
+        let fix = |e: &mut Self, x: Word| -> R<Word> {
+            let n = e.op(Op::FNegate, e.t.f32, &[x])?;
+            e.sel(e.t.f32, neg, n, x)
+        };
+        let mut hit = self.bin(Op::FUnordNotEqual, det, fzero)?;
+        for x in [u_num, v_num, w_num, t_num] {
+            let fx = fix(self, x)?;
+            let ge = self.bin(Op::FOrdGreaterThanEqual, fx, fzero)?;
+            hit = self.bin(Op::LogicalAnd, hit, ge)?;
+        }
+        let ft = fix(self, t_num)?;
+        let fd = fix(self, det)?;
+        let lim = self.bin(Op::FMul, extent, fd)?;
+        let within = self.bin(Op::FOrdLessThanEqual, ft, lim)?;
+        let hit = self.bin(Op::LogicalAnd, hit, within)?;
+        let id = node[15];
+        let tn = self.bc_u(t_num)?;
+        let td = self.bc_u(det)?;
+        let inf_bits = self.u(crate::bvh::MISS_T);
+        let one_bits = self.u(crate::bvh::ONE);
+        let bary = [self.bc_u(w_num)?, self.bc_u(u_num)?, self.bc_u(v_num)?];
+        let c8t = self.u(8);
+        let sh_t = self.bin(Op::IMul, tri, c8t)?;
+        let mut ij = vec![];
+        for sh in [0u32, 2] {
+            let csh = self.u(sh);
+            let s = self.bin(Op::IAdd, sh_t, csh)?;
+            let b = self.bin(Op::ShiftRightLogical, id, s)?;
+            let k = self.bin(Op::BitwiseAnd, b, c3)?;
+            let mut r = zero;
+            for (n, val) in bary.iter().enumerate().rev() {
+                let cn = self.u(n as u32);
+                let is = self.bin(Op::IEqual, k, cn)?;
+                r = self.sel(self.t.u32, is, *val, r)?;
+            }
+            ij.push(r);
+        }
+        let id_t = self.bin(Op::IAdd, id, tri)?;
+        let hit_u = self.b2u(hit)?;
+        let r0 = self.sel(self.t.u32, hit, tn, inf_bits)?;
+        let r1 = self.sel(self.t.u32, hit, td, one_bits)?;
+        let i1 = self.sel(self.t.u32, hit, ij[0], zero)?;
+        let j1 = self.sel(self.t.u32, hit, ij[1], zero)?;
+        let r2 = self.sel(self.t.u32, mode1, i1, id_t)?;
+        let r3 = self.sel(self.t.u32, mode1, j1, hit_u)?;
+        let tri_res = [r0, r1, r2, r3];
+
+        // ---- result per type; unread nodes miss.
+        let c4 = self.u(4);
+        let is_box = self.bin(Op::UGreaterThanEqual, ty, c4)?;
+        let is_box = self.bin(Op::LogicalAnd, is_box, ty_ok)?;
+        let miss = [inf_bits, one_bits, zero, zero];
+        for c in 0..4usize {
+            let tv = self.sel(self.t.u32, valid, tri_res[c], miss[c])?;
+            let bv = self.sel(self.t.u32, valid, kid[c], umax)?;
+            let r = self.sel(self.t.u32, is_box, bv, tv)?;
+            self.wr_v_pred(vd as u32 + c as u32, r, act)?;
+        }
+        Ok(())
+    }
+
     fn mimg(&mut self, i: &Instruction, k: usize) -> R<()> {
+        if i.name.starts_with("image_bvh") {
+            return self.bvh(i);
+        }
         let Extra::Mimg {
             dmask,
             dim,

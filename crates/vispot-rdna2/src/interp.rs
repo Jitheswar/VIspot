@@ -1945,7 +1945,68 @@ impl Ctx<'_> {
     }
 
     // ------------------------------------------------------------------ MIMG
+    /// `image_bvh(64)_intersect_ray` (see [`crate::bvh`]): per active lane,
+    /// the node is read from memory and tested against the ray.
+    fn bvh(&mut self, w: &mut Wave, i: &Instruction) -> R<()> {
+        let a16 = matches!(i.extra, Extra::Mimg { a16: true, .. });
+        if a16 {
+            return unsup(i, "BVH a16");
+        }
+        let wide = i.name == "image_bvh64_intersect_ray";
+        let (Some(&Operand::Vreg { idx: vd, .. }), Some(&Operand::Sreg { idx: rs, .. })) =
+            (i.dst.first(), i.src.last())
+        else {
+            return unsup(i, "BVH operands");
+        };
+        // Address VGPRs in order (NSA lists them one by one).
+        let mut regs = vec![];
+        for o in &i.src[..i.src.len() - 1] {
+            match *o {
+                Operand::Vreg { idx, count } => regs.extend((0..count as u32).map(|c| idx as u32 + c)),
+                _ => return unsup(i, "BVH address"),
+            }
+        }
+        let need = if wide { 12 } else { 11 };
+        if regs.len() != need {
+            return unsup(i, "BVH address count");
+        }
+        let desc = crate::bvh::Desc::decode([
+            self.rd_s(w, rs),
+            self.rd_s(w, rs + 1),
+            self.rd_s(w, rs + 2),
+            self.rd_s(w, rs + 3),
+        ]);
+        let p = if wide { 2 } else { 1 };
+        for l in 0..self.ws {
+            if !self.active(w, l) {
+                continue;
+            }
+            let v = |r: usize| w.v[regs[r] as usize][l];
+            let ptr = if wide {
+                v(0) as u64 | (v(1) as u64) << 32
+            } else {
+                v(0) as u64
+            };
+            let f = |r: usize| f32::from_bits(v(r));
+            let ray = crate::bvh::Ray {
+                extent: f(p),
+                origin: [f(p + 1), f(p + 2), f(p + 3)],
+                dir: [f(p + 4), f(p + 5), f(p + 6)],
+                inv_dir: [f(p + 7), f(p + 8), f(p + 9)],
+            };
+            let mem = &self.mem;
+            let out = crate::bvh::intersect(&desc, ptr, &ray, |a| mem.read32(a).ok());
+            for (c, x) in out.iter().enumerate() {
+                w.v[vd as usize + c][l] = *x;
+            }
+        }
+        Ok(())
+    }
+
     fn mimg(&mut self, w: &mut Wave, i: &Instruction, k: usize) -> R<()> {
+        if i.name.starts_with("image_bvh") {
+            return self.bvh(w, i);
+        }
         let Extra::Mimg {
             dmask,
             dim,
