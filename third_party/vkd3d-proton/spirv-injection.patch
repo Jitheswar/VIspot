@@ -485,14 +485,16 @@ index 1945f15..f4178b7 100644
 
 --- a/libs/vkd3d/memory.c
 +++ b/libs/vkd3d/memory.c
-@@ -968,9 +968,45 @@
+@@ -968,11 +968,49 @@
      return !!(heap_mask & (heap_mask - 1u));
  }
  
 +/* VIspot: system memory taken by the GPU (the sysmem fallback included) is
 + * pinned, so past MemAvailable it pushes the title into swap (int1d: 11.5 GiB
-+ * swapped, story-loading 12.24). Keep MemAvailable above a reserve:
-+ * VISPOT_SYSMEM_RESERVE_MIB, default an eighth of physical memory. */
++ * swapped, story-loading 12.24). Prefer keeping MemAvailable above a reserve:
++ * VISPOT_SYSMEM_RESERVE_MIB, default a sixteenth of physical memory. This is
++ * a preference only: an allocation no other heap can take still goes to
++ * system memory (a failed allocation crashes the title, int1e). */
 +static bool vkd3d_host_memory_has_room(VkDeviceSize size)
 +{
 +#ifdef _WIN32
@@ -506,13 +508,13 @@ index 1945f15..f4178b7 100644
 +        return true;
 +    if (reserve == ~(VkDeviceSize)0)
 +        reserve = vkd3d_get_env_var("VISPOT_SYSMEM_RESERVE_MIB", env, sizeof(env))
-+                ? (VkDeviceSize)strtoull(env, NULL, 10) << 20 : m.ullTotalPhys / 8u;
++                ? (VkDeviceSize)strtoull(env, NULL, 10) << 20 : m.ullTotalPhys / 16u;
 +    if (m.ullAvailPhys >= reserve && size <= m.ullAvailPhys - reserve)
 +        return true;
 +    if (!warned)
 +    {
 +        warned = true;
-+        WARN("Host memory: declining %"PRIu64" bytes of system memory, %"PRIu64" MiB available, reserve %"PRIu64" MiB.\n",
++        ERR("Host memory: declining %"PRIu64" bytes of system memory, %"PRIu64" MiB available, reserve %"PRIu64" MiB.\n",
 +                size, (uint64_t)(m.ullAvailPhys >> 20), reserve >> 20);
 +    }
 +    return false;
@@ -526,20 +528,26 @@ index 1945f15..f4178b7 100644
   * serialized by the D3D12 allocator. Use the current per-process heap budget,
 - * rather than the hardware heap size or DXGI's combined segment view. */
 + * rather than the hardware heap size or DXGI's combined segment view.
-+ * VIspot: system-memory heaps also need host room (above); when the host has
-+ * none, a device-local allocation may use the driver reserve (budget/16)
-+ * instead of spilling into memory the host cannot give. */
++ * VIspot: system-memory heaps also need host room (above) unless
++ * host_declined is NULL; when the host has none, a device-local allocation may
++ * use the driver reserve (budget/16) before spilling. */
  static bool vkd3d_memory_heap_has_room(struct d3d12_device *device,
-         uint32_t type, VkDeviceSize size)
+-        uint32_t type, VkDeviceSize size)
++        uint32_t type, VkDeviceSize size, bool *host_declined)
  {
-@@ -983,10 +1019,15 @@
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+     VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+@@ -983,10 +1021,18 @@
      VK_CALL(vkGetPhysicalDeviceMemoryProperties2(device->vk_physical_device, &props));
      limit = budget.heapBudget[heap];
      used = budget.heapUsage[heap];
 +    if (!(device->memory_properties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
 +    {
-+        if (!vkd3d_host_memory_has_room(size))
++        if (host_declined && !vkd3d_host_memory_has_room(size))
++        {
++            *host_declined = true;
 +            return false;
++        }
 +    }
 +    else if (limit && vkd3d_host_memory_has_room(size))
 +        limit -= limit / 16;
@@ -550,3 +558,51 @@ index 1945f15..f4178b7 100644
      if (used <= limit && size <= limit - used)
          return true;
      TRACE("Heap %u: declining %"PRIu64" bytes with %"PRIu64" used, %"PRIu64" budget.\n",
+@@ -1005,6 +1051,8 @@
+     VkDeviceSize *type_current, heap_size;
+     VkMemoryAllocateInfo allocate_info;
+     bool rebar_budget, can_fallback_sysmem;
++    bool host_declined = false, host_relaxed = false;
++    uint32_t all_candidates;
+     VkResult vr;
+ 
+     device_local_mask = 0u;
+@@ -1076,6 +1124,8 @@
+     /* Try candidate memory types in priority order. If one fails (e.g. uncached system memory
+      * fails on large contiguous allocation, or ReBAR budget is exceeded), fall back to subsequent
+      * compatible memory types in candidate_mask. */
++    all_candidates = candidate_mask;
++retry:
+     while (candidate_mask)
+     {
+         uint32_t candidate_type_index = vkd3d_bitmask_iter32(&candidate_mask);
+@@ -1134,7 +1184,8 @@
+         /* Serialize budget queries with explicit allocations from this device. */
+         if (check_heap && !(rebar_budget && respect_budget))
+             pthread_mutex_lock(&memory_info->budget_lock);
+-        if (!check_heap || vkd3d_memory_heap_has_room(device, candidate_type_index, size))
++        if (!check_heap || vkd3d_memory_heap_has_room(device, candidate_type_index, size,
++                host_relaxed ? NULL : &host_declined))
+             vr = VK_CALL(vkAllocateMemory(device->vk_device, &allocate_info, NULL, &allocation->vk_memory));
+         else
+             vr = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+@@ -1150,6 +1201,19 @@
+                 size, candidate_type_index, vr);
+     }
+ 
++    if (vr != VK_SUCCESS && host_declined && !host_relaxed)
++    {
++        static unsigned int logged;
++        if (logged < 8)
++        {
++            logged++;
++            ERR("Host memory below reserve and no other heap has room: %"PRIu64" bytes go to system memory anyway.\n", size);
++        }
++        host_relaxed = true;
++        candidate_mask = all_candidates;
++        goto retry;
++    }
++
+     if (vr != VK_SUCCESS)
+         return E_OUTOFMEMORY;
+ 
