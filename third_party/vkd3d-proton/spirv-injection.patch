@@ -410,3 +410,75 @@ index 1945f15..f4178b7 100644
      {
          /* We compiled this PSO without any cache (internal or app-provided),
           * so we should serialize this to internal disk cache.
+
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -968,6 +968,32 @@
+     return !!(heap_mask & (heap_mask - 1u));
+ }
+
++/* Leave room for allocations made internally by the driver, which are not
++ * serialized by the D3D12 allocator. Use the current per-process heap budget,
++ * rather than the hardware heap size or DXGI's combined segment view. */
++static bool vkd3d_memory_heap_has_room(struct d3d12_device *device,
++        uint32_t type, VkDeviceSize size)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
++    VkPhysicalDeviceMemoryProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
++    uint32_t heap = device->memory_properties.memoryTypes[type].heapIndex;
++    VkDeviceSize limit, used;
++
++    VK_CALL(vkGetPhysicalDeviceMemoryProperties2(device->vk_physical_device, &props));
++    limit = budget.heapBudget[heap];
++    used = budget.heapUsage[heap];
++    if (!limit)
++        return true;
++    if (device->memory_properties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
++        limit -= limit / 16;
++    if (used <= limit && size <= limit - used)
++        return true;
++    TRACE("Heap %u: declining %"PRIu64" bytes with %"PRIu64" used, %"PRIu64" budget.\n",
++            heap, size, used, budget.heapBudget[heap]);
++    return false;
++}
++
+ static HRESULT vkd3d_try_allocate_device_memory(struct d3d12_device *device,
+         VkDeviceSize size, VkMemoryPropertyFlags type_flags, const uint32_t base_type_mask,
+         void *pNext, bool respect_budget, struct vkd3d_device_memory_allocation *allocation)
+@@ -1053,6 +1079,8 @@
+     while (candidate_mask)
+     {
+         uint32_t candidate_type_index = vkd3d_bitmask_iter32(&candidate_mask);
++        bool check_heap = device->vk_info.EXT_memory_budget &&
++                device->device_info.properties2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+         allocate_info.memoryTypeIndex = candidate_type_index;
+
+         /* Budgets only apply to PCI-e BAR */
+@@ -1103,7 +1131,15 @@
+         /* In case we get address binding callbacks, ensure driver knows it's not a sparse bind that happens async. */
+         vkd3d_address_binding_tracker_mark_user_thread();
+
+-        vr = VK_CALL(vkAllocateMemory(device->vk_device, &allocate_info, NULL, &allocation->vk_memory));
++        /* Serialize budget queries with explicit allocations from this device. */
++        if (check_heap && !(rebar_budget && respect_budget))
++            pthread_mutex_lock(&memory_info->budget_lock);
++        if (!check_heap || vkd3d_memory_heap_has_room(device, candidate_type_index, size))
++            vr = VK_CALL(vkAllocateMemory(device->vk_device, &allocate_info, NULL, &allocation->vk_memory));
++        else
++            vr = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++        if (check_heap && !(rebar_budget && respect_budget))
++            pthread_mutex_unlock(&memory_info->budget_lock);
+         if (vr == VK_SUCCESS)
+             break;
+
+@@ -1190,7 +1226,8 @@
+     {
+         /* If we're allocating pure DEVICE_LOCAL_BIT memory, we should never need to fallback allocate ourselves.
+          * Allocating ReBAR can still fail. */
+-        if (!device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory ||
++        if (device->vk_info.EXT_memory_budget ||
++                !device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory ||
+                 type_flags != optional_flags)
+         {
+             if (vkd3d_memory_info_type_mask_covers_multiple_memory_heaps(&device->memory_properties, type_mask))

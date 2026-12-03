@@ -32,8 +32,8 @@ int main(void) {
     DWORD len = GetEnvironmentVariableA("VISPOT_COMPUTE_LIFETIME_CACHE", path, sizeof path);
     CHECK(len && len < sizeof path);
     CHECK(SetEnvironmentVariableA("VKD3D_SHADER_CACHE_PATH", path));
-    CHECK(SetEnvironmentVariableA("VISPOT_VKEXEC_PCACHE", "1"));
-    CHECK(SetEnvironmentVariableA("VISPOT_VKEXEC_PCACHE_MIN_MS", "0"));
+    CHECK(SetEnvironmentVariableA("VISPOT_CS_PSTORE", "1"));
+    CHECK(SetEnvironmentVariableA("VISPOT_CS_ASYNC", "0"));
     HMODULE dll = LoadLibraryA("d3d12_xs.dll");
     CHECK(dll);
     create_device_fn create = (void *)GetProcAddress(dll, "D3D12XboxCreateDevice");

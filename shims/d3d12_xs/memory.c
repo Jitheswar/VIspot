@@ -1614,7 +1614,7 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
          * B5G5R5A1 with RT+UAV): retry without UAV, then without RT. */
         static const D3D12_RESOURCE_FLAGS drop[] = {D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                                                     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
-        for (unsigned k = 0; FAILED(hr) && k < 2; k++) {
+        for (unsigned k = 0; FAILED(hr) && hr != E_OUTOFMEMORY && k < 2; k++) {
             if (!(d.Flags & drop[k])) continue;
             D3D12_RESOURCE_FLAGS was = d.Flags;
             d.Flags &= ~drop[k];

@@ -161,6 +161,11 @@ fn finalize(s: &mut Setup, addrs: &[u64], heap_addr: u64) -> (Dispatch, u64) {
             user_sgprs: user,
             root_sizes,
             table_window: heap_addr,
+            // The GPU side pushes this same value as `PC_TABLE_BYTES`.
+            table_bytes: s.heap.len() as u32,
+            sampler_window: 0,
+            sampler_bytes: 0,
+            sampler_heap: vec![],
             groups: s.groups,
             budget: 40_000_000,
             ftz32: true,

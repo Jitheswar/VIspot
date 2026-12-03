@@ -30,6 +30,8 @@ use std::fmt;
 mod gfx;
 #[path = "spirv_img.rs"]
 mod img;
+#[path = "spirv_plan.rs"]
+mod plan;
 #[path = "spirv_vkd3d.rs"]
 mod vkd3d;
 pub use gfx::{Interp, IoKind, IoType, IoVar};
@@ -241,6 +243,13 @@ struct Mb {
     hact: Word,
 }
 
+#[derive(Clone, Copy)]
+enum RegSlot {
+    S(usize),
+    Scc,
+    V(usize, usize),
+}
+
 struct E<'a> {
     b: Builder,
     fe: &'a Frontend<'a>,
@@ -253,6 +262,11 @@ struct E<'a> {
     v: [Vec<Word>; 2],
     pc: Word,
     pc_block: Word,
+    /// Dispatch-loop trip counter and bound (0 = none), shared by structured loops.
+    trip_var: Word,
+    trip_lim: Word,
+    /// Loop-diagnostic record address (u64; 0 = off).
+    diag_da: Word,
     lds: Word,
     /// Allocated LDS bytes (may be 0): accesses at or past it read 0 and
     /// drop writes, as on RDNA2.
@@ -289,7 +303,8 @@ struct E<'a> {
     gfx: Option<gfx::Gfx>,
     img_vars: HashMap<(abi::ImageKind, Option<vkd3d::Descriptor>), (Word, Word)>,
     /// Non-2D compute image arrays (dim, arrayed, storage) -> (variable, image type).
-    dim_imgs: HashMap<(u32, u32, bool), (Word, Word)>,
+    /// Non-2D compute image arrays aliasing set 0 bindings 0/1/2 (mode 0 sampled, 1 storage float, 2 storage r32ui).
+    dim_imgs: HashMap<(u32, u32, u8), (Word, Word)>,
     vkd3d: Option<vkd3d::Lowering<'a>>,
     root_pc: Word,
     hybrid: bool,
@@ -324,6 +339,29 @@ struct E<'a> {
     fmt_table: Option<(Word, Word)>,
     /// Typed MUBUF helper functions (load, store), once used.
     mb_fn: Option<(Word, Word)>,
+    /// Outlined guarded PSB load/store & V# range helpers (eliminates per-access
+    /// CFG blocks and code-table check duplication inside `main`).
+    psb_ld_fn: Option<Word>,
+    psb_st_fn: Option<Word>,
+    vs_range_fn: Option<Word>,
+    in_vs_range_helper: bool,
+    /// Per-basic-block register value cache + deferred EXEC-mask OpSelect +
+    /// intra-block OpBitcast cancellation + constant reverse maps.
+    reg_map: HashMap<Word, RegSlot>,
+    reg_cache_on: bool,
+    s_val: Vec<Option<Word>>,
+    s_dirty: Vec<bool>,
+    scc_val: Option<Word>,
+    scc_dirty: bool,
+    v_cur: [Vec<Option<Word>>; 2],
+    v_orig: [Vec<Option<Word>>; 2],
+    v_pred: [Vec<bool>; 2],
+    v_dirty: [Vec<bool>; 2],
+    v_pred_en: [Option<Word>; 2],
+    bc_u2f: HashMap<Word, Word>,
+    bc_f2u: HashMap<Word, Word>,
+    u32_consts: HashMap<Word, u32>,
+    f32_consts: HashMap<Word, u32>,
     /// Diagnostic address detector (`VISPOT_ADDR_CHECK=1`, off by default):
     /// `Private` `u64` control-block BDA, `Private` `u32` current-instruction
     /// byte offset (for typed MUBUF helpers), helper function id, and shader id.
@@ -489,6 +527,19 @@ fn phase_blocks(cfg: &crate::cfg::Cfg, start: usize, end: Option<usize>) -> Vec<
     (0..cfg.blocks.len()).filter(|&b| seen[b]).collect()
 }
 
+/// Keep the register cache live across the blocks of a planned chain.
+const CHAIN_REGS: bool = true;
+/// Plan natural loops as structured SPIR-V loops inside a case.
+const STRUCTURED_LOOPS: bool = true;
+
+/// Branch targets of the constructs enclosing a planned sequence.
+#[derive(Clone, Copy, Default)]
+struct SeqLabels {
+    stop: Option<Word>,
+    brk: Option<Word>,
+    cont: Option<Word>,
+}
+
 fn unsup<T>(i: &Instruction, what: &str) -> R<T> {
     Err(EmitError::Unsupported {
         offset: i.offset,
@@ -499,6 +550,13 @@ fn unsup<T>(i: &Instruction, what: &str) -> R<T> {
 impl<'a> E<'a> {
     // ---------------------------------------------------------------- basics
     fn op(&mut self, op: Op, ty: Word, args: &[Word]) -> R<Word> {
+        if op == Op::UConvert
+            && ty == self.t.u64
+            && args.len() == 1
+            && let Some(&v) = self.u32_consts.get(&args[0])
+        {
+            return Ok(self.c(self.t.u64, v as u64));
+        }
         let id = self.b.id();
         let inst = SInst::new(
             op,
@@ -522,6 +580,11 @@ impl<'a> E<'a> {
             self.b.constant_bit32(ty, v as u32)
         };
         self.consts.insert((ty, v), id);
+        if ty == self.t.u32 {
+            self.u32_consts.insert(id, v as u32);
+        } else if ty == self.t.f32 {
+            self.f32_consts.insert(id, v as u32);
+        }
         id
     }
 
@@ -546,14 +609,161 @@ impl<'a> E<'a> {
         id
     }
 
-    fn ld(&mut self, var: Word) -> R<Word> {
+    fn raw_ld(&mut self, var: Word) -> R<Word> {
         self.b
             .load(self.t.u32, None, var, None, vec![])
             .map_err(berr)
     }
 
-    fn st(&mut self, var: Word, val: Word) -> R<()> {
+    fn raw_st(&mut self, var: Word, val: Word) -> R<()> {
         self.b.store(var, val, None, vec![]).map_err(berr)
+    }
+
+    fn ld(&mut self, var: Word) -> R<Word> {
+        if self.reg_cache_on
+            && let Some(&slot) = self.reg_map.get(&var)
+        {
+            match slot {
+                RegSlot::S(i) => {
+                    if let Some(w) = self.s_val[i] {
+                        return Ok(w);
+                    }
+                    let w = self.raw_ld(var)?;
+                    self.s_val[i] = Some(w);
+                    return Ok(w);
+                }
+                RegSlot::Scc => {
+                    if let Some(w) = self.scc_val {
+                        return Ok(w);
+                    }
+                    let w = self.raw_ld(var)?;
+                    self.scc_val = Some(w);
+                    return Ok(w);
+                }
+                RegSlot::V(h, i) => {
+                    if let Some(w) = self.v_cur[h][i] {
+                        return Ok(w);
+                    }
+                    let w = self.raw_ld(var)?;
+                    self.v_cur[h][i] = Some(w);
+                    return Ok(w);
+                }
+            }
+        }
+        self.raw_ld(var)
+    }
+
+    fn st(&mut self, var: Word, val: Word) -> R<()> {
+        if self.reg_cache_on
+            && let Some(&slot) = self.reg_map.get(&var)
+        {
+            match slot {
+                RegSlot::S(i) => {
+                    self.s_val[i] = Some(val);
+                    self.s_dirty[i] = true;
+                    return Ok(());
+                }
+                RegSlot::Scc => {
+                    self.scc_val = Some(val);
+                    self.scc_dirty = true;
+                    return Ok(());
+                }
+                RegSlot::V(h, i) => {
+                    self.v_cur[h][i] = Some(val);
+                    self.v_orig[h][i] = None;
+                    self.v_pred[h][i] = false;
+                    self.v_dirty[h][i] = true;
+                    return Ok(());
+                }
+            }
+        }
+        self.raw_st(var, val)
+    }
+
+    fn materialize_v(&mut self, h: usize, i: usize) -> R<()> {
+        if !self.v_pred[h][i] {
+            return Ok(());
+        }
+        let en = self.v_pred_en[h].expect("predicated VGPR without active mask");
+        let orig = match self.v_orig[h][i] {
+            Some(w) => w,
+            None => self.raw_ld(self.v[h][i])?,
+        };
+        let cur = self.v_cur[h][i].expect("predicated VGPR without value");
+        let sel = self.sel(self.t.u32, en, cur, orig)?;
+        self.v_cur[h][i] = Some(sel);
+        self.v_orig[h][i] = None;
+        self.v_pred[h][i] = false;
+        self.v_dirty[h][i] = true;
+        Ok(())
+    }
+
+    fn materialize_half_v(&mut self, h: usize) -> R<()> {
+        if self.v_pred_en[h].is_none() {
+            return Ok(());
+        }
+        for i in 0..self.v_pred[h].len() {
+            if self.v_pred[h][i] {
+                self.materialize_v(h, i)?;
+            }
+        }
+        self.v_pred_en[h] = None;
+        Ok(())
+    }
+
+    fn materialize_all_v(&mut self) -> R<()> {
+        if !self.reg_cache_on {
+            return Ok(());
+        }
+        for h in 0..self.halves {
+            self.materialize_half_v(h)?;
+        }
+        Ok(())
+    }
+
+    fn flush_regs(&mut self) -> R<()> {
+        if !self.reg_cache_on {
+            return Ok(());
+        }
+        self.materialize_all_v()?;
+        for i in 0..self.s_dirty.len() {
+            if self.s_dirty[i] {
+                let v = self.s_val[i].unwrap();
+                self.raw_st(self.s[i], v)?;
+                self.s_dirty[i] = false;
+            }
+        }
+        if self.scc_dirty {
+            let v = self.scc_val.unwrap();
+            self.raw_st(self.scc, v)?;
+            self.scc_dirty = false;
+        }
+        for h in 0..self.halves {
+            for i in 0..self.v_dirty[h].len() {
+                if self.v_dirty[h][i] {
+                    let v = self.v_cur[h][i].unwrap();
+                    self.raw_st(self.v[h][i], v)?;
+                    self.v_dirty[h][i] = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn invalidate_regs(&mut self) {
+        self.s_val.fill(None);
+        self.s_dirty.fill(false);
+        self.scc_val = None;
+        self.scc_dirty = false;
+        for h in 0..2 {
+            self.v_cur[h].fill(None);
+            self.v_orig[h].fill(None);
+            self.v_pred[h].fill(false);
+            self.v_dirty[h].fill(false);
+            self.v_pred_en[h] = None;
+        }
+        self.bc_u2f.clear();
+        self.bc_f2u.clear();
     }
 
     fn ext(&mut self, ty: Word, g: GLOp, args: &[Word]) -> R<Word> {
@@ -569,18 +779,78 @@ impl<'a> E<'a> {
     }
 
     fn bc_f(&mut self, x: Word) -> R<Word> {
-        self.op(Op::Bitcast, self.t.f32, &[x])
+        if let Some(&bits) = self.u32_consts.get(&x) {
+            return Ok(self.c(self.t.f32, bits as u64));
+        }
+        if self.reg_cache_on
+            && let Some(&f) = self.bc_u2f.get(&x)
+        {
+            return Ok(f);
+        }
+        let f = self.op(Op::Bitcast, self.t.f32, &[x])?;
+        if self.reg_cache_on {
+            self.bc_u2f.insert(x, f);
+            self.bc_f2u.insert(f, x);
+        }
+        Ok(f)
     }
 
     fn bc_u(&mut self, x: Word) -> R<Word> {
-        self.op(Op::Bitcast, self.t.u32, &[x])
+        if let Some(&bits) = self.f32_consts.get(&x) {
+            return Ok(self.u(bits));
+        }
+        if self.reg_cache_on
+            && let Some(&u) = self.bc_f2u.get(&x)
+        {
+            return Ok(u);
+        }
+        let u = self.op(Op::Bitcast, self.t.u32, &[x])?;
+        if self.reg_cache_on {
+            self.bc_f2u.insert(x, u);
+            self.bc_u2f.insert(u, x);
+        }
+        Ok(u)
     }
 
     fn sel(&mut self, ty: Word, c: Word, a: Word, b: Word) -> R<Word> {
+        if a == b {
+            return Ok(a);
+        }
         self.op(Op::Select, ty, &[c, a, b])
     }
 
     fn bin(&mut self, op: Op, a: Word, b: Word) -> R<Word> {
+        // Exact integer constant folding and algebraic identities (never touch FP).
+        let ca = self.u32_consts.get(&a).copied();
+        let cb = self.u32_consts.get(&b).copied();
+        match (op, ca, cb) {
+            (Op::IAdd, Some(x), Some(y)) => return Ok(self.u(x.wrapping_add(y))),
+            (Op::IAdd, Some(0), _) => return Ok(b),
+            (Op::IAdd, _, Some(0)) => return Ok(a),
+            (Op::ISub, Some(x), Some(y)) => return Ok(self.u(x.wrapping_sub(y))),
+            (Op::ISub, _, Some(0)) => return Ok(a),
+            (Op::IMul, Some(x), Some(y)) => return Ok(self.u(x.wrapping_mul(y))),
+            (Op::IMul, Some(0), _) | (Op::IMul, _, Some(0)) => return Ok(self.u(0)),
+            (Op::IMul, Some(1), _) => return Ok(b),
+            (Op::IMul, _, Some(1)) => return Ok(a),
+            (Op::BitwiseAnd, Some(x), Some(y)) => return Ok(self.u(x & y)),
+            (Op::BitwiseAnd, Some(0), _) | (Op::BitwiseAnd, _, Some(0)) => return Ok(self.u(0)),
+            (Op::BitwiseAnd, Some(u32::MAX), _) => return Ok(b),
+            (Op::BitwiseAnd, _, Some(u32::MAX)) => return Ok(a),
+            (Op::BitwiseOr, Some(x), Some(y)) => return Ok(self.u(x | y)),
+            (Op::BitwiseOr, Some(0), _) => return Ok(b),
+            (Op::BitwiseOr, _, Some(0)) => return Ok(a),
+            (Op::BitwiseXor, Some(x), Some(y)) => return Ok(self.u(x ^ y)),
+            (Op::BitwiseXor, Some(0), _) => return Ok(b),
+            (Op::BitwiseXor, _, Some(0)) => return Ok(a),
+            (Op::ShiftLeftLogical, Some(x), Some(y)) if y < 32 => return Ok(self.u(x << y)),
+            (Op::ShiftLeftLogical, _, Some(0)) => return Ok(a),
+            (Op::ShiftRightLogical, Some(x), Some(y)) if y < 32 => return Ok(self.u(x >> y)),
+            (Op::ShiftRightLogical, _, Some(0)) => return Ok(a),
+            (Op::IEqual, Some(x), Some(y)) => return Ok(self.bool_c(x == y)),
+            (Op::INotEqual, Some(x), Some(y)) => return Ok(self.bool_c(x != y)),
+            _ => {}
+        }
         let ty = match op {
             Op::FAdd | Op::FSub | Op::FMul | Op::FDiv => self.t.f32,
             Op::IEqual
@@ -641,12 +911,14 @@ impl<'a> E<'a> {
     }
 
     fn block(&mut self, l: Word) -> R<()> {
+        self.invalidate_regs();
         self.cur_label = l;
         self.b.begin_block(Some(l)).map(|_| ()).map_err(berr)
     }
 
     /// Structured `if (c) { body }` within the current block.
     fn if_then(&mut self, c: Word, body: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
+        self.flush_regs()?;
         let (t, m) = (self.label(), self.label());
         self.b
             .selection_merge(m, SelectionControl::NONE)
@@ -654,6 +926,7 @@ impl<'a> E<'a> {
         self.b.branch_conditional(c, t, m, vec![]).map_err(berr)?;
         self.block(t)?;
         body(self)?;
+        self.flush_regs()?;
         self.b.branch(m).map_err(berr)?;
         self.block(m)
     }
@@ -666,6 +939,7 @@ impl<'a> E<'a> {
         body: impl FnOnce(&mut Self) -> R<Vec<Word>>,
     ) -> R<Vec<Word>> {
         let _ = n;
+        self.flush_regs()?;
         let (t, m) = (self.label(), self.label());
         let start = self.cur_label();
         self.b
@@ -674,6 +948,7 @@ impl<'a> E<'a> {
         self.b.branch_conditional(c, t, m, vec![]).map_err(berr)?;
         self.block(t)?;
         let vals = body(self)?;
+        self.flush_regs()?;
         let end = self.cur_label();
         self.b.branch(m).map_err(berr)?;
         self.block(m)?;
@@ -717,6 +992,7 @@ impl<'a> E<'a> {
             return Ok(());
         }
         if idx == sreg::EXEC_LO || idx == sreg::EXEC_HI {
+            self.materialize_all_v()?;
             self.exec_gen = self.exec_gen.wrapping_add(1);
         }
         self.st(self.s[idx as usize], val)
@@ -768,6 +1044,28 @@ impl<'a> E<'a> {
     }
 
     fn wr_v_pred(&mut self, idx: u32, val: Word, en: Word) -> R<()> {
+        if self.reg_cache_on {
+            let h = self.h;
+            let i = idx as usize;
+            let is_cur_active = matches!(
+                self.active_cache[h & 1],
+                Some((l, g, aw)) if l == self.cur_label && g == self.exec_gen && aw == en
+            );
+            if is_cur_active {
+                if self.v_pred_en[h].is_some_and(|prev| prev != en) {
+                    self.materialize_half_v(h)?;
+                }
+                self.v_pred_en[h] = Some(en);
+                if !self.v_pred[h][i] {
+                    self.v_orig[h][i] = self.v_cur[h][i];
+                    self.v_pred[h][i] = true;
+                }
+                self.v_cur[h][i] = Some(val);
+                self.v_dirty[h][i] = true;
+                return Ok(());
+            }
+            self.materialize_v(h, i)?;
+        }
         let old = self.rd_v(idx)?;
         let v = self.sel(self.t.u32, en, val, old)?;
         self.st(self.vvar(idx), v)
@@ -1027,6 +1325,7 @@ impl<'a> E<'a> {
 
     /// Cross-lane read of VGPR `idx` from absolute wave lane `l` (uniform).
     fn read_lane(&mut self, idx: u32, l: Word) -> R<Word> {
+        self.materialize_all_v()?;
         let m31 = self.u(31);
         let li = self.bin(Op::BitwiseAnd, l, m31)?;
         let lo = self.ld(self.v[0][idx as usize])?;
@@ -1044,6 +1343,7 @@ impl<'a> E<'a> {
     /// DPP16/DPP8 source fetch; returns the value (invalid sources yield 0
     /// with bound_ctrl, otherwise the write is suppressed in `dpp_write_en`).
     fn dpp_src(&mut self, i: &Instruction, d: Dpp) -> R<Word> {
+        self.materialize_all_v()?;
         let Operand::Vreg { idx, .. } = i.src[0] else {
             return unsup(i, "DPP on non-VGPR");
         };
@@ -1292,6 +1592,7 @@ impl<'a> E<'a> {
         then: impl FnOnce(&mut Self) -> R<Word>,
         els: impl FnOnce(&mut Self) -> R<Word>,
     ) -> R<Word> {
+        self.flush_regs()?;
         let (t, f, m) = (self.label(), self.label(), self.label());
         self.b
             .selection_merge(m, SelectionControl::NONE)
@@ -1299,10 +1600,12 @@ impl<'a> E<'a> {
         self.b.branch_conditional(c, t, f, vec![]).map_err(berr)?;
         self.block(t)?;
         let a = then(self)?;
+        self.flush_regs()?;
         let ta = self.cur_label();
         self.b.branch(m).map_err(berr)?;
         self.block(f)?;
         let b = els(self)?;
+        self.flush_regs()?;
         let fb = self.cur_label();
         self.b.branch(m).map_err(berr)?;
         self.block(m)?;
@@ -1569,7 +1872,89 @@ impl<'a> E<'a> {
         self.op(Op::Bitcast, self.t.u64, &[v])
     }
 
+    fn psb_load_if(&mut self, cond: Word, addr: Word) -> R<Word> {
+        if self.ac_tbl_var == 0 {
+            let f = *self.psb_ld_fn.get_or_insert_with(|| self.b.id());
+            return self
+                .b
+                .function_call(self.t.u32, None, f, [cond, addr])
+                .map_err(berr);
+        }
+        Ok(self.if_load(cond, 1, |e| Ok(vec![e.psb_load(addr)?]))?[0])
+    }
+
+    fn psb_store_if(&mut self, cond: Word, addr: Word, val: Word) -> R<()> {
+        if self.ac_tbl_var == 0 {
+            let f = *self.psb_st_fn.get_or_insert_with(|| self.b.id());
+            let void = self.b.type_void();
+            self.b
+                .function_call(void, None, f, [cond, addr, val])
+                .map_err(berr)?;
+            return Ok(());
+        }
+        self.if_then(cond, |e| e.psb_store(addr, val))
+    }
+
+    fn emit_mem_helpers(&mut self) -> R<()> {
+        self.reg_cache_on = false;
+        if let Some(f) = self.psb_ld_fn {
+            let fty = self.b.type_function(self.t.u32, [self.t.bool_, self.t.u64]);
+            self.b
+                .begin_function(self.t.u32, Some(f), FunctionControl::NONE, fty)
+                .map_err(berr)?;
+            let cond = self.b.function_parameter(self.t.bool_).map_err(berr)?;
+            let addr = self.b.function_parameter(self.t.u64).map_err(berr)?;
+            let l = self.label();
+            self.block(l)?;
+            let v = self.if_load(cond, 1, |e| Ok(vec![e.psb_load(addr)?]))?[0];
+            self.b.ret_value(v).map_err(berr)?;
+            self.b.end_function().map_err(berr)?;
+        }
+        if let Some(f) = self.psb_st_fn {
+            let void = self.b.type_void();
+            let fty = self
+                .b
+                .type_function(void, [self.t.bool_, self.t.u64, self.t.u32]);
+            self.b
+                .begin_function(void, Some(f), FunctionControl::NONE, fty)
+                .map_err(berr)?;
+            let cond = self.b.function_parameter(self.t.bool_).map_err(berr)?;
+            let addr = self.b.function_parameter(self.t.u64).map_err(berr)?;
+            let val = self.b.function_parameter(self.t.u32).map_err(berr)?;
+            let l = self.label();
+            self.block(l)?;
+            self.if_then(cond, |e| e.psb_store(addr, val))?;
+            self.b.ret().map_err(berr)?;
+            self.b.end_function().map_err(berr)?;
+        }
+        if let Some(f) = self.vs_range_fn {
+            let fty = self.b.type_function(
+                self.t.bool_,
+                [self.t.u32, self.t.u32, self.t.u32, self.t.u32, self.t.u32],
+            );
+            self.b
+                .begin_function(self.t.bool_, Some(f), FunctionControl::NONE, fty)
+                .map_err(berr)?;
+            let off = self.b.function_parameter(self.t.u32).map_err(berr)?;
+            let index = self.b.function_parameter(self.t.u32).map_err(berr)?;
+            let stride = self.b.function_parameter(self.t.u32).map_err(berr)?;
+            let num = self.b.function_parameter(self.t.u32).map_err(berr)?;
+            let oob = self.b.function_parameter(self.t.u32).map_err(berr)?;
+            let l = self.label();
+            self.block(l)?;
+            self.in_vs_range_helper = true;
+            let r = self.vs_in_range(off, index, stride, num, oob)?;
+            self.in_vs_range_helper = false;
+            self.b.ret_value(r).map_err(berr)?;
+            self.b.end_function().map_err(berr)?;
+        }
+        Ok(())
+    }
+
     fn add64(&mut self, a: Word, off32: Word) -> R<Word> {
+        if self.u32_consts.get(&off32) == Some(&0) {
+            return Ok(a);
+        }
         let o = self.op(Op::UConvert, self.t.u64, &[off32])?;
         self.op(Op::IAdd, self.t.u64, &[a, o])
     }
@@ -2294,6 +2679,13 @@ impl<'a> E<'a> {
         num: Word,
         oob: Word,
     ) -> R<Word> {
+        if !self.in_vs_range_helper {
+            let f = *self.vs_range_fn.get_or_insert_with(|| self.b.id());
+            return self
+                .b
+                .function_call(self.t.bool_, None, f, [off, index, stride, num, oob])
+                .map_err(berr);
+        }
         // oob 3 / 2-free: raw `off < num`; 1: index < num; 0: index < num && (stride==0 || off < stride); 2: always.
         let raw = self.bin(Op::ULessThan, off, num)?;
         let idx_ok = self.bin(Op::ULessThan, index, num)?;
@@ -2341,6 +2733,7 @@ impl<'a> E<'a> {
     }
 
     fn subgroup_barrier(&mut self) -> R<()> {
+        self.flush_regs()?;
         let sc = self.u(spirv::Scope::Subgroup as u32);
         let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE
             | spirv::MemorySemantics::WORKGROUP_MEMORY
@@ -2352,6 +2745,8 @@ impl<'a> E<'a> {
 
     // ------------------------------------------------------------ dispatch
     fn emit_block(&mut self, b: usize) -> R<()> {
+        self.invalidate_regs();
+        self.reg_cache_on = true;
         let blk = self.fe.cfg.blocks[b].clone();
         let first = match self.phase_start {
             Some((sb, k)) if sb == b => k + 1,
@@ -2364,6 +2759,9 @@ impl<'a> E<'a> {
             self.inst(i, k)?;
         }
         if end.is_some() {
+            self.flush_regs()?;
+            self.invalidate_regs();
+            self.reg_cache_on = false;
             let ph = self.u(PHASE);
             return self.st(self.pc, ph);
         }
@@ -2389,7 +2787,210 @@ impl<'a> E<'a> {
         } else {
             self.u(next_of(taken.or(fall)))
         };
+        self.flush_regs()?;
+        self.invalidate_regs();
+        self.reg_cache_on = false;
         self.st(self.pc, pcv)
+    }
+
+    /// One block of a planned case (`spirv_plan`): the body as in
+    /// `emit_block`, then the branch condition (when the block branches
+    /// conditionally) and the register flush, but no pc store.
+    /// `fresh`: the block starts a SPIR-V block (else it continues the
+    /// previous block of a chain with the register cache still live);
+    /// `keep`: the next block of the chain follows, so registers are not
+    /// flushed to their variables in between.
+    fn emit_body(&mut self, b: usize, fresh: bool, keep: bool) -> R<Option<Word>> {
+        if fresh {
+            self.invalidate_regs();
+            self.reg_cache_on = true;
+        }
+        let blk = self.fe.cfg.blocks[b].clone();
+        for k in blk.first..=blk.last {
+            let i = &self.fe.insts[k];
+            self.cur = i.offset;
+            self.inst(i, k)?;
+        }
+        let c = match blk.cond {
+            Some(cond) => {
+                let li = &self.fe.insts[blk.last];
+                Some(self.branch_cond(cond, li)?)
+            }
+            None => None,
+        };
+        if !keep {
+            self.flush_regs()?;
+            self.invalidate_regs();
+            self.reg_cache_on = false;
+        }
+        Ok(c)
+    }
+
+    /// Emits a planned sequence. `lbl`: the enclosing selection's merge and
+    /// the innermost structured loop's merge (`break`) and continue target.
+    fn emit_seq(&mut self, seq: &plan::Seq, lbl: SeqLabels) -> R<()> {
+        let mut last_c = None;
+        let mut fresh = true;
+        for (i, st) in seq.steps.iter().enumerate() {
+            match st {
+                plan::Step::Block { block, then } => {
+                    let next_is_block = matches!(seq.steps.get(i + 1), Some(plan::Step::Block { .. }));
+                    let chained = CHAIN_REGS && *then == plan::Then::Next && next_is_block;
+                    let c = self.emit_body(*block, fresh, chained)?;
+                    fresh = !chained;
+                    last_c = c;
+                    match then {
+                        plan::Then::Next => {}
+                        plan::Then::If { taken, fall } => {
+                            let c = c.ok_or_else(|| EmitError::Builder("planned if without condition".into()))?;
+                            let m = self.label();
+                            let tl = if taken.is_some() { self.label() } else { m };
+                            let fl = if fall.is_some() { self.label() } else { m };
+                            self.b
+                                .selection_merge(m, SelectionControl::NONE)
+                                .map_err(berr)?;
+                            self.b.branch_conditional(c, tl, fl, vec![]).map_err(berr)?;
+                            for (side, l) in [(taken, tl), (fall, fl)] {
+                                if let Some(q) = side {
+                                    self.block(l)?;
+                                    self.emit_seq(q, SeqLabels { stop: Some(m), ..lbl })?;
+                                }
+                            }
+                            self.block(m)?;
+                            last_c = None;
+                        }
+                        plan::Then::Escape { taken, to } => {
+                            // `if (c == taken) break/continue;` as a selection
+                            // whose merge is the rest of the sequence.
+                            let c = c.ok_or_else(|| EmitError::Builder("planned escape without condition".into()))?;
+                            let target = match to {
+                                plan::Esc::Break => lbl.brk,
+                                plan::Esc::Continue => lbl.cont,
+                            }
+                            .ok_or_else(|| EmitError::Builder("planned escape outside a loop".into()))?;
+                            let (rest, esc) = (self.label(), self.label());
+                            let (tl, fl) = if *taken { (esc, rest) } else { (rest, esc) };
+                            self.b
+                                .selection_merge(rest, SelectionControl::NONE)
+                                .map_err(berr)?;
+                            self.b.branch_conditional(c, tl, fl, vec![]).map_err(berr)?;
+                            self.block(esc)?;
+                            self.b.branch(target).map_err(berr)?;
+                            self.block(rest)?;
+                            last_c = None;
+                        }
+                    }
+                }
+                plan::Step::Loop { header, body } => {
+                    // Structured loop; the continue block counts the
+                    // iteration against the dispatch-loop trip bound and
+                    // leaves the loop at the bound like the dispatch loop.
+                    let (h, bl, cont, m) = (self.label(), self.label(), self.label(), self.label());
+                    self.b.branch(h).map_err(berr)?;
+                    self.block(h)?;
+                    self.b
+                        .loop_merge(m, cont, LoopControl::NONE, vec![])
+                        .map_err(berr)?;
+                    self.b.branch(bl).map_err(berr)?;
+                    self.block(bl)?;
+                    self.emit_seq(
+                        body,
+                        SeqLabels {
+                            stop: None,
+                            brk: Some(m),
+                            cont: Some(cont),
+                        },
+                    )?;
+                    self.block(cont)?;
+                    if self.trip_var != 0 {
+                        let n = self.ld(self.trip_var)?;
+                        let one = self.u(1);
+                        let n = self.bin(Op::IAdd, n, one)?;
+                        self.st(self.trip_var, n)?;
+                        let hb = self.u(*header as u32);
+                        self.loop_diag(hb)?;
+                        let under = self.bin(Op::ULessThan, n, self.trip_lim)?;
+                        self.b.branch_conditional(under, h, m, vec![]).map_err(berr)?;
+                    } else {
+                        self.b.branch(h).map_err(berr)?;
+                    }
+                    self.block(m)?;
+                    fresh = true;
+                    last_c = None;
+                }
+            }
+        }
+        let next_of = |s: Option<usize>| s.map_or(EXIT, |x| x as u32);
+        let to = |l: Option<Word>, what: &str| l.ok_or_else(|| EmitError::Builder(format!("planned {what} outside its construct")));
+        match seq.tail {
+            plan::Tail::Stop => {
+                let m = to(lbl.stop, "stop")?;
+                self.b.branch(m).map_err(berr)
+            }
+            plan::Tail::Break => {
+                let m = to(lbl.brk, "break")?;
+                self.b.branch(m).map_err(berr)
+            }
+            plan::Tail::Continue => {
+                let c = to(lbl.cont, "continue")?;
+                self.b.branch(c).map_err(berr)
+            }
+            plan::Tail::Exit => {
+                let v = self.u(EXIT);
+                self.st(self.pc, v)
+            }
+            plan::Tail::Goto(t) => {
+                let v = self.u(t as u32);
+                self.st(self.pc, v)
+            }
+            plan::Tail::PcSel { taken, fall } => {
+                let c = last_c.ok_or_else(|| EmitError::Builder("planned pc select without condition".into()))?;
+                let (t, f) = (self.u(next_of(taken)), self.u(next_of(fall)));
+                let v = self.sel(self.t.u32, c, t, f)?;
+                self.st(self.pc, v)
+            }
+        }
+    }
+
+    /// Loop diagnostics: the first invocation at CS_DIAG_TRIPS trips records
+    /// `block`, the trip count and its SGPRs (results unchanged). Runs at the
+    /// dispatch-loop header and in every structured loop's continue block;
+    /// the shared counter rises by one at each, so one of them sees the
+    /// threshold.
+    fn loop_diag(&mut self, block: Word) -> R<()> {
+        let (t, da) = (self.trip_var, self.diag_da);
+        if t == 0 || da == 0 {
+            return Ok(());
+        }
+        let n = self.ld(t)?;
+        let th = self.u(CS_DIAG_TRIPS);
+        let hit = self.bin(Op::IEqual, n, th)?;
+        let z64 = self.c(self.t.u64, 0);
+        let on = self.bin(Op::INotEqual, da, z64)?;
+        let cond = self.bin(Op::LogicalAnd, hit, on)?;
+        let svars: Vec<Word> = self.s[..CS_DIAG_SGPRS].to_vec();
+        self.if_then(cond, |e| {
+            let p = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[da])?;
+            let sc = e.u(spirv::Scope::Device as u32);
+            let (sem, one, z) = (e.u(0), e.u(1), e.u(0));
+            let old = e.op(Op::AtomicIAdd, e.t.u32, &[p, sc, sem, one])?;
+            let first = e.bin(Op::IEqual, old, z)?;
+            e.if_then(first, |e| {
+                let magic = e.u(abi::DIAG_MAGIC);
+                for (dw, v) in [(2u32, magic), (3, block), (4, n)] {
+                    let o = e.u(4 * dw);
+                    let a = e.add64(da, o)?;
+                    e.psb_store_unchecked(a, v)?;
+                }
+                for (k, &sv) in svars.iter().enumerate() {
+                    let v = e.ld(sv)?;
+                    let o = e.u(4 * (abi::DIAG_SGPR_DWORD + k as u32));
+                    let a = e.add64(da, o)?;
+                    e.psb_store_unchecked(a, v)?;
+                }
+                Ok(())
+            })
+        })
     }
 
     fn branch_cond(&mut self, c: crate::cfg::BranchCond, i: &Instruction) -> R<Word> {
@@ -2420,6 +3021,7 @@ impl<'a> E<'a> {
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => self.salu(i),
             Encoding::Smem => self.smem(i, k),
             Encoding::Ds if matches!(i.name, "ds_append" | "ds_consume") => self.ds_append(i),
+            Encoding::Ds if i.name == "ds_bpermute_b32" => self.ds_bpermute(i),
             Encoding::Ds => self.halves(|e| e.ds(i)),
             Encoding::Mubuf | Encoding::Mtbuf => self.halves(|e| e.mubuf(i, k)),
             Encoding::Mimg
@@ -2428,16 +3030,32 @@ impl<'a> E<'a> {
                     .as_ref()
                     .is_some_and(|g| g.stage == crate::translator::Stage::Mesh) =>
             {
+                self.materialize_all_v()?;
                 self.halves(|e| e.mimg_gfx(i, k))
             }
-            Encoding::Mimg if self.gfx.is_some() => self.mimg_gfx(i, k),
-            Encoding::Mimg => self.halves(|e| e.mimg(i, k)),
-            Encoding::Vop3 if i.name.starts_with("v_interp") => self.vintrp(i),
+            Encoding::Mimg if self.gfx.is_some() => {
+                self.materialize_all_v()?;
+                self.mimg_gfx(i, k)
+            }
+            Encoding::Mimg => {
+                self.materialize_all_v()?;
+                self.halves(|e| e.mimg(i, k))
+            }
+            Encoding::Vop3 if i.name.starts_with("v_interp") => {
+                self.materialize_all_v()?;
+                self.vintrp(i)
+            }
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p => {
                 self.valu(i)
             }
-            Encoding::Vintrp => self.vintrp(i),
-            Encoding::Exp => self.export(i),
+            Encoding::Vintrp => {
+                self.materialize_all_v()?;
+                self.vintrp(i)
+            }
+            Encoding::Exp => {
+                self.materialize_all_v()?;
+                self.export(i)
+            }
             Encoding::Flat => {
                 self.halves(|e| e.flat(i, k))?;
                 if i.name.contains("store") || i.name.contains("atomic") {
@@ -2485,6 +3103,7 @@ impl<'a> E<'a> {
                 Ok(())
             }
             "s_barrier" => {
+                self.flush_regs()?;
                 let wg = self.u(spirv::Scope::Workgroup as u32);
                 let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE
                     | spirv::MemorySemantics::WORKGROUP_MEMORY
@@ -2737,6 +3356,12 @@ impl<'a> E<'a> {
             let o = self.bin(Op::BitwiseOr, r_lo, r_hi)?;
             let c = self.nz(o)?;
             self.set_scc(c)?;
+            return self.wr_sdst(i, &[r_lo, r_hi]);
+        }
+        if n == "s_brev_b64" {
+            let (lo, hi) = (self.s_src(i, 0, 0)?, self.s_src(i, 0, 1)?);
+            let r_lo = self.op(Op::BitReverse, self.t.u32, &[hi])?;
+            let r_hi = self.op(Op::BitReverse, self.t.u32, &[lo])?;
             return self.wr_sdst(i, &[r_lo, r_hi]);
         }
         if i.enc == Encoding::Sopc && n.ends_with("_u64") {
@@ -3228,9 +3853,10 @@ impl<'a> E<'a> {
             let fetch = self.vkd3d.is_none() && self.window_fetch.contains(&k);
             if self.sampler_fetch.contains(&k) {
                 // Sampler window (ABI 4): byte offset in the 32-bit table
-                // pointer, bounded by the window size (0 past its end).
-                let off = self.bin(Op::IAdd, lo, off)?;
-                let off = self.op(Op::UConvert, self.t.u64, &[off])?;
+                // pointer, bounded by the window size in 64-bit arithmetic so
+                // a 32-bit wrap cannot land back inside the window.
+                let lo64 = self.op(Op::UConvert, self.t.u64, &[lo])?;
+                let off = self.add64(lo64, off)?;
                 let limit = self.op(Op::UConvert, self.t.u64, &[self.mirror_bytes[1]])?;
                 let window = self.sampler_window;
                 for d in 0..count {
@@ -3239,12 +3865,8 @@ impl<'a> E<'a> {
                     let four = self.u(4);
                     let end = self.add64(at, four)?;
                     let ok = self.bin(Op::ULessThanEqual, end, limit)?;
-                    vals.push(
-                        self.if_load(ok, 1, |e| {
-                            let addr = e.op(Op::IAdd, e.t.u64, &[window, at])?;
-                            Ok(vec![e.psb_load(addr)?])
-                        })?[0],
-                    );
+                    let addr = self.op(Op::IAdd, self.t.u64, &[window, at])?;
+                    vals.push(self.psb_load_if(ok, addr)?);
                 }
             } else if fetch && self.hybrid {
                 let bit = self.u(0x8000_0000);
@@ -3268,12 +3890,8 @@ impl<'a> E<'a> {
                     let four = self.u(4);
                     let end = self.add64(at, four)?;
                     let ok = self.bin(Op::ULessThanEqual, end, limit)?;
-                    vals.push(
-                        self.if_load(ok, 1, |e| {
-                            let addr = e.op(Op::IAdd, e.t.u64, &[window, at])?;
-                            Ok(vec![e.psb_load(addr)?])
-                        })?[0],
-                    );
+                    let addr = self.op(Op::IAdd, self.t.u64, &[window, at])?;
+                    vals.push(self.psb_load_if(ok, addr)?);
                 }
             } else {
                 let base = if fetch {
@@ -3308,12 +3926,14 @@ impl<'a> E<'a> {
                         let end = self.add64(rel, end)?;
                         let inside = self.bin(Op::ULessThanEqual, end, tb64)?;
                         let ok = self.bin(Op::LogicalOr, unbounded, inside)?;
-                        vals.push(self.if_load(ok, 1, |e| Ok(vec![e.psb_load(a)?]))?[0]);
+                        vals.push(self.psb_load_if(ok, a)?);
                     } else if self.hybrid {
-                        let zero = self.u(0);
-                        let zero = self.op(Op::UConvert, self.t.u64, &[zero])?;
+                        let zero = self.c(self.t.u64, 0);
                         let valid = self.bin(Op::INotEqual, base, zero)?;
-                        vals.push(self.if_load(valid, 1, |e| Ok(vec![e.psb_load(a)?]))?[0]);
+                        vals.push(self.psb_load_if(valid, a)?);
+                    } else if self.code_table.is_some() && self.ac_tbl_var == 0 {
+                        let tr = self.bool_c(true);
+                        vals.push(self.psb_load_if(tr, a)?);
                     } else {
                         vals.push(self.psb_load(a)?);
                     }
@@ -3352,11 +3972,8 @@ impl<'a> E<'a> {
                     let inside = self.root_ok(lim, o64, four)?;
                     ok = self.bin(Op::LogicalAnd, ok, inside)?;
                 }
-                let v = self.if_load(ok, 1, |e| {
-                    let ad = e.add64(a, o)?;
-                    Ok(vec![e.psb_load(ad)?])
-                })?;
-                vals.push(v[0]);
+                let ad = self.add64(a, o)?;
+                vals.push(self.psb_load_if(ok, ad)?);
             }
         } else {
             return unsup(i, "SMEM op");
@@ -3371,6 +3988,7 @@ impl<'a> E<'a> {
     /// `ds_swizzle_b32`: offset[15] set = quad permute (2 bits per lane of the
     /// quad); else bit-mask mode within 32 lanes: src = ((l & and) | or) ^ xor.
     fn ds_swizzle(&mut self, i: &Instruction, off: u32, act: Word) -> R<()> {
+        self.materialize_all_v()?;
         let (Some(Operand::Vreg { idx: d, .. }), Some(Operand::Vreg { idx: a, .. })) =
             (i.dst.first().copied(), i.src.first().copied())
         else {
@@ -3463,6 +4081,78 @@ impl<'a> E<'a> {
         }
         self.set_half(0)?;
         self.subgroup_barrier()
+    }
+
+    /// `ds_bpermute_b32 vd, addr, data0 [offset]`: backward permute (pull).
+    /// Each active lane reads `data0` from lane `((addr + offset) >> 2) & (W-1)`,
+    /// returning 0 if that source lane is inactive in EXEC. Runs wave-wide so
+    /// wave64 reads both halves of `data0` before writing `vd` (safe when
+    /// `vd == data0` or `vd == addr`).
+    fn ds_bpermute(&mut self, i: &Instruction) -> R<()> {
+        self.materialize_all_v()?;
+        let Extra::Ds {
+            offset0, offset1, ..
+        } = i.extra
+        else {
+            return unsup(i, "DS");
+        };
+        let (Some(Operand::Vreg { idx: vd, .. }), Some(&addr_op), Some(&data_op)) =
+            (i.dst.first().copied(), i.src.first(), i.src.get(1))
+        else {
+            return unsup(i, "ds_bpermute operands");
+        };
+        let off = self.u((offset1 as u32) << 8 | offset0 as u32);
+        let c2 = self.u(2);
+        let c31 = self.u(31);
+        let z = self.u(0);
+        let one = self.u(1);
+        let mask_lane = self.u(if self.wave64 { 63 } else { 31 });
+        let exec_lo = self.rd_s(sreg::EXEC_LO)?;
+        let exec_hi = if self.wave64 {
+            self.rd_s(sreg::EXEC_HI)?
+        } else {
+            z
+        };
+        let n = self.halves;
+        let mut addrs = [0u32; 2];
+        let mut datas = [0u32; 2];
+        for h in 0..n {
+            self.set_half(h)?;
+            addrs[h] = self.cval(&addr_op, 0, false)?;
+            datas[h] = self.cval(&data_op, 0, false)?;
+        }
+        let mut results = [0u32; 2];
+        for h in 0..n {
+            let a = self.bin(Op::IAdd, addrs[h], off)?;
+            let sl = self.bin(Op::ShiftRightLogical, a, c2)?;
+            let sl = self.bin(Op::BitwiseAnd, sl, mask_lane)?;
+            let idx32 = self.bin(Op::BitwiseAnd, sl, c31)?;
+            let from_lo = self.shuffle(datas[0], idx32)?;
+            let (val, src_exec) = if self.wave64 {
+                let c32 = self.u(32);
+                let is_hi = self.bin(Op::UGreaterThanEqual, sl, c32)?;
+                let from_hi = if n == 2 {
+                    self.shuffle(datas[1], idx32)?
+                } else {
+                    z
+                };
+                let v = self.sel(self.t.u32, is_hi, from_hi, from_lo)?;
+                let ex = self.sel(self.t.u32, is_hi, exec_hi, exec_lo)?;
+                (v, ex)
+            } else {
+                (from_lo, exec_lo)
+            };
+            let bit = self.bin(Op::ShiftRightLogical, src_exec, idx32)?;
+            let bit = self.bin(Op::BitwiseAnd, bit, one)?;
+            let src_act = self.nz(bit)?;
+            results[h] = self.sel(self.t.u32, src_act, val, z)?;
+        }
+        for (h, &res) in results.iter().enumerate().take(n) {
+            self.set_half(h)?;
+            let act = self.active()?;
+            self.wr_v_pred(vd as u32, res, act)?;
+        }
+        self.set_half(0)
     }
 
     fn ds(&mut self, i: &Instruction) -> R<()> {
@@ -3744,26 +4434,26 @@ impl<'a> E<'a> {
             for d in 0..nd {
                 vals.push(self.rd_v(vd as u32 + d)?);
             }
-            return self.if_then(act, |e| {
-                if bits < 32 {
-                    let (al, sh) = sub(e, addr)?;
-                    let m = e.u(((1u64 << bits) - 1) as u32);
-                    let v = e.bin(Op::BitwiseAnd, vals[0], m)?;
-                    let v = e.bin(Op::ShiftLeftLogical, v, sh)?;
-                    let mk = e.bin(Op::ShiftLeftLogical, m, sh)?;
-                    let keep = e.not(mk)?;
-                    let p = e.psb_atomic_ptr(al)?;
-                    let sc = e.u(spirv::Scope::Device as u32);
-                    let sem = e.u(0);
-                    e.op(Op::AtomicAnd, e.t.u32, &[p, sc, sem, keep])?;
-                    e.op(Op::AtomicOr, e.t.u32, &[p, sc, sem, v])?;
-                    return Ok(());
-                }
+            if bits == 32 {
                 for (d, &v) in vals.iter().enumerate() {
-                    let c = e.u(4 * d as u32);
-                    let a = e.add64(addr, c)?;
-                    e.psb_store(a, v)?;
+                    let c = self.u(4 * d as u32);
+                    let a = self.add64(addr, c)?;
+                    self.psb_store_if(act, a, v)?;
                 }
+                return Ok(());
+            }
+            return self.if_then(act, |e| {
+                let (al, sh) = sub(e, addr)?;
+                let m = e.u(((1u64 << bits) - 1) as u32);
+                let v = e.bin(Op::BitwiseAnd, vals[0], m)?;
+                let v = e.bin(Op::ShiftLeftLogical, v, sh)?;
+                let mk = e.bin(Op::ShiftLeftLogical, m, sh)?;
+                let keep = e.not(mk)?;
+                let p = e.psb_atomic_ptr(al)?;
+                let sc = e.u(spirv::Scope::Device as u32);
+                let sem = e.u(0);
+                e.op(Op::AtomicAnd, e.t.u32, &[p, sc, sem, keep])?;
+                e.op(Op::AtomicOr, e.t.u32, &[p, sc, sem, v])?;
                 Ok(())
             });
         }
@@ -3779,29 +4469,23 @@ impl<'a> E<'a> {
             _ => None,
         };
         if let Some((bits, signed)) = small {
-            let v = self.if_load(act, 1, |e| {
-                let (al, sh) = sub(e, addr)?;
-                let w = e.psb_load(al)?;
-                let wd = e.u(bits);
-                let r = if signed {
-                    e.op(Op::BitFieldSExtract, e.t.u32, &[w, sh, wd])?
-                } else {
-                    e.op(Op::BitFieldUExtract, e.t.u32, &[w, sh, wd])?
-                };
-                Ok(vec![r])
-            })?;
-            return self.wr_v_pred(vd as u32, v[0], act);
+            let (al, sh) = sub(self, addr)?;
+            let w = self.psb_load_if(act, al)?;
+            let wd = self.u(bits);
+            let r = if signed {
+                self.op(Op::BitFieldSExtract, self.t.u32, &[w, sh, wd])?
+            } else {
+                self.op(Op::BitFieldUExtract, self.t.u32, &[w, sh, wd])?
+            };
+            return self.wr_v_pred(vd as u32, r, act);
         }
         let nd = (crate::isa::mem_dwords(n) as u32).min(count as u32);
-        let vals = self.if_load(act, nd as usize, |e| {
-            let mut v = vec![];
-            for d in 0..nd {
-                let c = e.u(4 * d);
-                let a = e.add64(addr, c)?;
-                v.push(e.psb_load(a)?);
-            }
-            Ok(v)
-        })?;
+        let mut vals = Vec::with_capacity(nd as usize);
+        for d in 0..nd {
+            let c = self.u(4 * d);
+            let a = self.add64(addr, c)?;
+            vals.push(self.psb_load_if(act, a)?);
+        }
         for (d, v) in vals.into_iter().enumerate() {
             self.wr_v_pred(vd as u32 + d as u32, v, act)?;
         }
@@ -3886,33 +4570,28 @@ impl<'a> E<'a> {
         if let Some((bits, signed)) = small {
             let ok = check(self, rel, bytes)?;
             let addr = self.op(Op::IAdd, u64t, &[window, rel])?;
-            let v = self.if_load(ok, 1, |e| {
-                let m = e.c(e.t.u64, !3u64);
-                let al = e.op(Op::BitwiseAnd, e.t.u64, &[addr, m])?;
-                let a32 = e.op(Op::UConvert, e.t.u32, &[addr])?;
-                let (c3, c8) = (e.u(3), e.u(8));
-                let b = e.bin(Op::BitwiseAnd, a32, c3)?;
-                let sh = e.bin(Op::IMul, b, c8)?;
-                let w = e.psb_load(al)?;
-                let wd = e.u(bits);
-                let r = if signed {
-                    e.op(Op::BitFieldSExtract, e.t.u32, &[w, sh, wd])?
-                } else {
-                    e.op(Op::BitFieldUExtract, e.t.u32, &[w, sh, wd])?
-                };
-                Ok(vec![r])
-            })?;
-            return self.wr_v_pred(vd as u32, v[0], act);
+            let m = self.c(self.t.u64, !3u64);
+            let al = self.op(Op::BitwiseAnd, self.t.u64, &[addr, m])?;
+            let a32 = self.op(Op::UConvert, self.t.u32, &[addr])?;
+            let (c3, c8) = (self.u(3), self.u(8));
+            let b = self.bin(Op::BitwiseAnd, a32, c3)?;
+            let sh = self.bin(Op::IMul, b, c8)?;
+            let w = self.psb_load_if(ok, al)?;
+            let wd = self.u(bits);
+            let r = if signed {
+                self.op(Op::BitFieldSExtract, self.t.u32, &[w, sh, wd])?
+            } else {
+                self.op(Op::BitFieldUExtract, self.t.u32, &[w, sh, wd])?
+            };
+            return self.wr_v_pred(vd as u32, r, act);
         }
         let nd = (crate::isa::mem_dwords(i.name) as u32).min(count as u32);
         for d in 0..nd {
             let c = self.u(4 * d);
             let at = self.add64(rel, c)?;
             let ok = check(self, at, 4)?;
-            let v = self.if_load(ok, 1, |e| {
-                let a = e.op(Op::IAdd, u64t, &[window, at])?;
-                Ok(vec![e.psb_load(a)?])
-            })?[0];
+            let a = self.op(Op::IAdd, u64t, &[window, at])?;
+            let v = self.psb_load_if(ok, a)?;
             self.wr_v_pred(vd as u32 + d, v, act)?;
         }
         Ok(())
@@ -4093,16 +4772,12 @@ impl<'a> E<'a> {
             let ok = root_ok(self, ok, o, 4)?;
             if store {
                 let v = self.rd_v(vd as u32 + d)?;
-                self.if_then(ok, |e| {
-                    let ad = e.add64(base, o)?;
-                    e.psb_store(ad, v)
-                })?;
+                let ad = self.add64(base, o)?;
+                self.psb_store_if(ok, ad, v)?;
             } else {
-                let v = self.if_load(ok, 1, |e| {
-                    let ad = e.add64(base, o)?;
-                    Ok(vec![e.psb_load(ad)?])
-                })?;
-                self.wr_v_pred(vd as u32 + d, v[0], act)?;
+                let ad = self.add64(base, o)?;
+                let v = self.psb_load_if(ok, ad)?;
+                self.wr_v_pred(vd as u32 + d, v, act)?;
             }
         }
         if store {
@@ -4124,6 +4799,7 @@ impl<'a> E<'a> {
             a16,
             d16,
             nsa,
+            glc,
             ..
         } = i.extra
         else {
@@ -4155,12 +4831,15 @@ impl<'a> E<'a> {
             _ => return unsup(i, &format!("image dim {dim} (compute)")),
         };
         let store = n.starts_with("image_store");
+        let atomic = n.starts_with("image_atomic");
         let sample = n == "image_sample_lz" || n == "image_sample_l";
-        if !(store || sample || n.starts_with("image_load")) || n.starts_with("image_load_mip") {
+        if !(store || atomic || sample || n.starts_with("image_load"))
+            || n.starts_with("image_load_mip")
+        {
             return unsup(i, "image op (non-2D compute)");
         }
-        let storage = store || (!sample && class != Some(BindingClass::SrvInTable));
-        let regs: Vec<Operand> = if store {
+        let storage = store || atomic || (!sample && class != Some(BindingClass::SrvInTable));
+        let regs: Vec<Operand> = if store || atomic {
             i.src.clone()
         } else {
             [i.dst.clone(), i.src.clone()].concat()
@@ -4198,7 +4877,14 @@ impl<'a> E<'a> {
         let act = self.active()?;
         let index = self.rd_s(rsrc)?;
         let index = self.clamp_image_index(index)?;
-        let (var, ty) = self.compute_image_array(sdim, arrayed, storage)?;
+        let mode = if atomic {
+            2
+        } else if storage {
+            1
+        } else {
+            0
+        };
+        let (var, ty) = self.compute_image_array(sdim, arrayed, mode)?;
         let pimg = self.b.type_pointer(None, StorageClass::UniformConstant, ty);
         let ip = self
             .b
@@ -4272,21 +4958,66 @@ impl<'a> E<'a> {
             ok = self.bin(Op::LogicalAnd, ok, inb)?;
         }
         let xyz = vec_of(self, u32t, cs)?;
-        if store {
-            if !matches!(dmask, 0x1 | 0x3 | 0x7 | 0xf) {
-                return unsup(i, "non-prefix image store dmask");
+        if atomic {
+            let op = match n {
+                "image_atomic_add" => Op::AtomicIAdd,
+                "image_atomic_sub" => Op::AtomicISub,
+                "image_atomic_or" => Op::AtomicOr,
+                "image_atomic_and" => Op::AtomicAnd,
+                "image_atomic_xor" => Op::AtomicXor,
+                "image_atomic_umin" => Op::AtomicUMin,
+                "image_atomic_umax" => Op::AtomicUMax,
+                "image_atomic_smin" => Op::AtomicSMin,
+                "image_atomic_smax" => Op::AtomicSMax,
+                "image_atomic_swap" => Op::AtomicExchange,
+                // DATA[0] = new value, DATA[1] = compare value.
+                "image_atomic_cmpswap" => Op::AtomicCompareExchange,
+                _ => return unsup(i, "image atomic"),
+            };
+            let val = self.rd_v(vd as u32)?;
+            let cmp = if op == Op::AtomicCompareExchange {
+                Some(self.rd_v(vd as u32 + 1)?)
+            } else {
+                None
+            };
+            let r = self.if_load(ok, 1, |e| {
+                let z = e.u(0);
+                let p =
+                    e.b.image_texel_pointer(e.t.ptr_img_u32_texel, None, ip, xyz, z)
+                        .map_err(berr)?;
+                let sc = e.u(spirv::Scope::Device as u32);
+                let sem = e.u(0);
+                let v = if let Some(cmp) = cmp {
+                    e.op(op, e.t.u32, &[p, sc, sem, sem, val, cmp])?
+                } else {
+                    e.op(op, e.t.u32, &[p, sc, sem, val])?
+                };
+                Ok(vec![v])
+            })?;
+            if glc {
+                self.wr_v_pred(vd as u32, r[0], act)?;
             }
-            let nc = dmask.count_ones();
+            return self.subgroup_barrier();
+        }
+        if store {
+            if dmask == 0 {
+                return unsup(i, "zero image store dmask");
+            }
+            let mut src_idx = 0u32;
             let mut c = vec![];
             for d in 0..4u32 {
-                let f = if d >= nc {
+                let f = if (dmask >> d) & 1 == 0 {
                     self.fc(0.0)
-                } else if d16 {
-                    let v = self.rd_v(vd as u32 + d / 2)?;
-                    self.h2f(v, d % 2 == 1)?
                 } else {
-                    let v = self.rd_v(vd as u32 + d)?;
-                    self.bc_f(v)?
+                    let v = if d16 {
+                        let w = self.rd_v(vd as u32 + src_idx / 2)?;
+                        self.h2f(w, src_idx % 2 == 1)?
+                    } else {
+                        let w = self.rd_v(vd as u32 + src_idx)?;
+                        self.bc_f(w)?
+                    };
+                    src_idx += 1;
+                    v
                 };
                 c.push(f);
             }
@@ -4425,21 +5156,32 @@ impl<'a> E<'a> {
     }
 
     /// Bindless array of a non-2D compute image type, aliasing the sampled
-    /// (binding 0) or storage (binding 1) slot-indexed array of set 0.
-    fn compute_image_array(&mut self, dim: Dim, arrayed: u32, storage: bool) -> R<(Word, Word)> {
-        let key = (dim as u32, arrayed, storage);
+    /// (mode 0, binding 0), storage float (mode 1, binding 1), or storage
+    /// R32ui (mode 2, binding 2) slot-indexed array of set 0.
+    fn compute_image_array(&mut self, dim: Dim, arrayed: u32, mode: u8) -> R<(Word, Word)> {
+        if dim == Dim::Dim2D && arrayed == 0 {
+            let tys = [self.t.img_sampled, self.t.img_storage, self.t.img_u32];
+            return Ok((self.imgs[mode as usize], tys[mode as usize]));
+        }
+        let key = (dim as u32, arrayed, mode);
         if let Some(&v) = self.dim_imgs.get(&key) {
             return Ok(v);
         }
-        let f32t = self.t.f32;
+        let storage = mode != 0;
+        let st = if mode == 2 { self.t.u32 } else { self.t.f32 };
+        let fmt = if mode == 2 {
+            ImageFormat::R32ui
+        } else {
+            ImageFormat::Unknown
+        };
         let it = self.b.type_image(
-            f32t,
+            st,
             dim,
             0,
             arrayed,
             0,
             if storage { 2 } else { 1 },
-            ImageFormat::Unknown,
+            fmt,
             None,
         );
         if dim == Dim::Dim1D {
@@ -4461,10 +5203,10 @@ impl<'a> E<'a> {
         self.b.module_mut().types_global_values.push(inst);
         self.b
             .decorate(id, Decoration::DescriptorSet, [SOp::LiteralBit32(abi::SET)]);
-        let binding = if storage {
-            abi::BINDING_STORAGE
-        } else {
-            abi::BINDING_SAMPLED
+        let binding = match mode {
+            0 => abi::BINDING_SAMPLED,
+            1 => abi::BINDING_STORAGE,
+            _ => abi::BINDING_STORAGE_U32,
         };
         self.b
             .decorate(id, Decoration::Binding, [SOp::LiteralBit32(binding)]);
@@ -4645,9 +5387,15 @@ impl<'a> E<'a> {
                 "image_atomic_smin" => Op::AtomicSMin,
                 "image_atomic_smax" => Op::AtomicSMax,
                 "image_atomic_swap" => Op::AtomicExchange,
+                "image_atomic_cmpswap" => Op::AtomicCompareExchange,
                 _ => return unsup(i, "image atomic"),
             };
             let val = self.rd_v(vd as u32)?;
+            let cmp = if op == Op::AtomicCompareExchange {
+                Some(self.rd_v(vd as u32 + 1)?)
+            } else {
+                None
+            };
             let r = self.if_load(ok, 1, |e| {
                 let z = e.u(0);
                 let p =
@@ -4655,7 +5403,12 @@ impl<'a> E<'a> {
                         .map_err(berr)?;
                 let sc = e.u(spirv::Scope::Device as u32);
                 let sem = e.u(0);
-                Ok(vec![e.op(op, e.t.u32, &[p, sc, sem, val])?])
+                let v = if let Some(cmp) = cmp {
+                    e.op(op, e.t.u32, &[p, sc, sem, sem, val, cmp])?
+                } else {
+                    e.op(op, e.t.u32, &[p, sc, sem, val])?
+                };
+                Ok(vec![v])
             })?;
             if glc {
                 self.wr_v_pred(vd as u32, r[0], act)?;
@@ -4663,22 +5416,26 @@ impl<'a> E<'a> {
             return self.subgroup_barrier();
         }
         if store {
-            // dmask must select a prefix (x, xy, xyz, xyzw): the image format
-            // decides which channels are stored; missing channels are 0.
-            if !matches!(dmask, 0x1 | 0x3 | 0x7 | 0xf) {
-                return unsup(i, "non-prefix image store dmask");
+            // `dmask` bits [0..3] map to RGBA; packed `vdata` supplies only
+            // the enabled channels, and disabled channels are 0.0.
+            if dmask == 0 {
+                return unsup(i, "zero image store dmask");
             }
-            let nc = dmask.count_ones();
+            let mut src_idx = 0u32;
             let mut c = vec![];
             for d in 0..4u32 {
-                let f = if d >= nc {
+                let f = if (dmask >> d) & 1 == 0 {
                     self.fc(0.0)
-                } else if d16 {
-                    let v = self.rd_v(vd as u32 + d / 2)?;
-                    self.h2f(v, d % 2 == 1)?
                 } else {
-                    let v = self.rd_v(vd as u32 + d)?;
-                    self.bc_f(v)?
+                    let v = if d16 {
+                        let w = self.rd_v(vd as u32 + src_idx / 2)?;
+                        self.h2f(w, src_idx % 2 == 1)?
+                    } else {
+                        let w = self.rd_v(vd as u32 + src_idx)?;
+                        self.bc_f(w)?
+                    };
+                    src_idx += 1;
+                    v
                 };
                 c.push(f);
             }
@@ -5333,6 +6090,7 @@ impl<'a> E<'a> {
             // v[src + M0], movreld writes v[dst + M0], movrelsd does both.
             // Indices past the register file read 0 / drop the write.
             "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32" => {
+                self.materialize_all_v()?;
                 let (Operand::Vreg { idx: d, .. }, Some(&src0)) = (i.dst[0], i.src.first()) else {
                     return unsup(i, "movrel operands");
                 };
@@ -5917,6 +6675,50 @@ impl<'a> E<'a> {
                 let r = self.bin(Op::BitwiseAnd, r, m16)?;
                 wr!(r)
             }
+            "v_add_nc_u16" | "v_sub_nc_u16" | "v_mul_lo_u16" => {
+                let (opsel, clamp) = match i.extra {
+                    Extra::Valu { op_sel, clamp, .. } => (op_sel, clamp),
+                    _ => (0, false),
+                };
+                let (x, y) = (s(self, 0)?, s(self, 1)?);
+                let c16 = self.u(16);
+                let oa = self.u(if opsel & 1 != 0 { 16 } else { 0 });
+                let ob = self.u(if opsel & 2 != 0 { 16 } else { 0 });
+                let a = self.op(Op::BitFieldUExtract, self.t.u32, &[x, oa, c16])?;
+                let b = self.op(Op::BitFieldUExtract, self.t.u32, &[y, ob, c16])?;
+                let m16 = self.u(0xffff);
+                let z = self.u(0);
+                let r = match n {
+                    "v_add_nc_u16" => {
+                        let sum = self.bin(Op::IAdd, a, b)?;
+                        if clamp {
+                            self.ext(self.t.u32, GLOp::UMin, &[sum, m16])?
+                        } else {
+                            self.bin(Op::BitwiseAnd, sum, m16)?
+                        }
+                    }
+                    "v_sub_nc_u16" => {
+                        let diff = self.bin(Op::ISub, a, b)?;
+                        if clamp {
+                            let under = self.bin(Op::ULessThan, a, b)?;
+                            self.sel(self.t.u32, under, z, diff)?
+                        } else {
+                            self.bin(Op::BitwiseAnd, diff, m16)?
+                        }
+                    }
+                    _ => {
+                        let prod = self.bin(Op::IMul, a, b)?;
+                        self.bin(Op::BitwiseAnd, prod, m16)?
+                    }
+                };
+                let Operand::Vreg { idx, .. } = i.dst[0] else {
+                    return unsup(i, "u16 dst");
+                };
+                let old = self.rd_v(idx as u32)?;
+                let od = self.u(if opsel & 8 != 0 { 16 } else { 0 });
+                let r = self.op(Op::BitFieldInsert, self.t.u32, &[old, r, od, c16])?;
+                wr!(r)
+            }
             "v_rcp_f16" => {
                 let a = s(self, 0)?;
                 let x = self.h2f(a, false)?;
@@ -6018,6 +6820,12 @@ impl<'a> E<'a> {
             "v_and_b32" => ibin!(Op::BitwiseAnd),
             "v_or_b32" => ibin!(Op::BitwiseOr),
             "v_xor_b32" => ibin!(Op::BitwiseXor),
+            "v_xnor_b32" => {
+                let a = s(self, 0)?;
+                let b = s(self, 1)?;
+                let x = self.bin(Op::BitwiseXor, a, b)?;
+                wr!(self.not(x)?)
+            }
             "v_not_b32" => {
                 let a = s(self, 0)?;
                 wr!(self.not(a)?)
@@ -6274,6 +7082,7 @@ impl<'a> E<'a> {
             // (read inactive lanes), op_sel[1] = BOUND_CTRL (an inactive
             // source reads 0 instead of disabling the write).
             "v_permlanex16_b32" | "v_permlane16_b32" => {
+                self.materialize_all_v()?;
                 let Extra::Valu { op_sel, .. } = i.extra else {
                     return unsup(i, "permlane");
                 };
@@ -6699,13 +7508,21 @@ fn emit_impl<'a>(
         });
     }
     let wave = hw.wave_size();
-    // A workgroup smaller than one wave is a single partial wave: EXEC holds
-    // only the present lanes (larger groups must be whole waves).
-    let partial = !graphics && group_threads < wave;
-    if !partial && !group_threads.is_multiple_of(wave) {
+    // A workgroup smaller than one wave is a single partial wave (one subgroup
+    // with constant EXEC). A multi-wave workgroup whose thread count is not a
+    // multiple of the wave size pads to whole waves and masks the final wave's
+    // tail lanes out of EXEC at entry (`tid < group_threads`).
+    let single_partial = !graphics && group_threads < wave;
+    let multi_partial = !graphics && group_threads > wave && !group_threads.is_multiple_of(wave);
+    let padded_threads = if multi_partial {
+        group_threads.next_multiple_of(wave)
+    } else {
+        group_threads
+    };
+    if multi_partial && padded_threads / if wave64 { 2 } else { 1 } > 1024 {
         return Err(EmitError::Unsupported {
             offset: 0,
-            what: "partial waves".into(),
+            what: format!("partial waves ({group_threads} threads)"),
         });
     }
     let mut b = Builder::new();
@@ -7123,6 +7940,19 @@ fn emit_impl<'a>(
     } else {
         (0, 0)
     };
+    let mut reg_map = HashMap::with_capacity(s.len() + 1 + v[0].len() + v[1].len());
+    for (i, &w) in s.iter().enumerate() {
+        reg_map.insert(w, RegSlot::S(i));
+    }
+    reg_map.insert(scc, RegSlot::Scc);
+    for (h, vh) in v.iter().enumerate() {
+        for (i, &w) in vh.iter().enumerate() {
+            reg_map.insert(w, RegSlot::V(h, i));
+        }
+    }
+    let s_len = s.len();
+    let v0_len = v[0].len();
+    let v1_len = v[1].len();
     let mut e = E {
         b,
         fe,
@@ -7135,6 +7965,9 @@ fn emit_impl<'a>(
         v,
         pc: pcvar,
         pc_block: 0,
+        trip_var: 0,
+        trip_lim: 0,
+        diag_da: 0,
         lds,
         lds_limit: lds_bytes,
         imgs,
@@ -7179,6 +8012,25 @@ fn emit_impl<'a>(
         code_table,
         fmt_table,
         mb_fn: None,
+        psb_ld_fn: None,
+        psb_st_fn: None,
+        vs_range_fn: None,
+        in_vs_range_helper: false,
+        reg_map,
+        reg_cache_on: false,
+        s_val: vec![None; s_len],
+        s_dirty: vec![false; s_len],
+        scc_val: None,
+        scc_dirty: false,
+        v_cur: [vec![None; v0_len], vec![None; v1_len]],
+        v_orig: [vec![None; v0_len], vec![None; v1_len]],
+        v_pred: [vec![false; v0_len], vec![false; v1_len]],
+        v_dirty: [vec![false; v0_len], vec![false; v1_len]],
+        v_pred_en: [None, None],
+        bc_u2f: HashMap::new(),
+        bc_f2u: HashMap::new(),
+        u32_consts: HashMap::new(),
+        f32_consts: HashMap::new(),
         ac_tbl_var,
         ac_off_var,
         ac_fn: None,
@@ -7378,23 +8230,37 @@ fn emit_impl<'a>(
     } else {
         // EXEC = all lanes (a partial wave: the present ones); v0 = thread
         // id within the workgroup.
-        let lanes = |n: u32| if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
-        let (lo, hi) = if partial {
-            (
-                lanes(group_threads),
-                lanes(group_threads.saturating_sub(32)),
-            )
-        } else {
-            (u32::MAX, u32::MAX)
-        };
-        let lo = e.u(lo);
-        e.st(e.s[sreg::EXEC_LO as usize], lo)?;
-        if wave64 {
-            let hi = e.u(hi);
-            e.st(e.s[sreg::EXEC_HI as usize], hi)?;
-        }
         let wsz = e.u(wave);
         let wbase = e.bin(Op::IMul, sgid, wsz)?;
+        if multi_partial {
+            let gt = e.u(group_threads);
+            let tid0 = e.bin(Op::IAdd, wbase, sid)?;
+            let in0 = e.bin(Op::ULessThan, tid0, gt)?;
+            let lo = e.ballot(in0)?;
+            e.st(e.s[sreg::EXEC_LO as usize], lo)?;
+            if wave64 {
+                let tid1 = e.bin(Op::IAdd, wbase, e.lane_hi)?;
+                let in1 = e.bin(Op::ULessThan, tid1, gt)?;
+                let hi = e.ballot(in1)?;
+                e.st(e.s[sreg::EXEC_HI as usize], hi)?;
+            }
+        } else {
+            let lanes = |n: u32| if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+            let (lo, hi) = if single_partial {
+                (
+                    lanes(group_threads),
+                    lanes(group_threads.saturating_sub(32)),
+                )
+            } else {
+                (u32::MAX, u32::MAX)
+            };
+            let lo = e.u(lo);
+            e.st(e.s[sreg::EXEC_LO as usize], lo)?;
+            if wave64 {
+                let hi = e.u(hi);
+                e.st(e.s[sreg::EXEC_HI as usize], hi)?;
+            }
+        }
         for h in 0..halves {
             let off = e.u(32 * h as u32);
             let l = e.bin(Op::IAdd, sid, off)?;
@@ -7462,6 +8328,13 @@ fn emit_impl<'a>(
     // Mesh only: compute barriers inside the dispatch loop are verified on
     // GPUs (tests/gpu.rs), and splitting one large FidelityFX compute program
     // there (pass5) changed its GPU results; that is still unexplained.
+    if let Some(t) = trips {
+        e.trip_var = t;
+        e.trip_lim = trip_limit;
+    }
+    if let Some(da) = diag_addr {
+        e.diag_da = da;
+    }
     let phases = mesh_phases;
     for p in 0..=phases.len() {
         e.phase_start = p.checked_sub(1).map(|q| phases[q]);
@@ -7479,43 +8352,25 @@ fn emit_impl<'a>(
             .map_err(berr)?;
         e.b.branch(body).map_err(berr)?;
         e.block(body)?;
-        if let (Some(t), Some(da)) = (trips, diag_addr) {
-            // Loop diagnostics: the first invocation at CS_DIAG_TRIPS trips
-            // records its block, trip count and SGPRs (results unchanged).
-            let n = e.ld(t)?;
-            let th = e.u(CS_DIAG_TRIPS);
-            let hit = e.bin(Op::IEqual, n, th)?;
-            let z64 = e.c(e.t.u64, 0);
-            let on = e.bin(Op::INotEqual, da, z64)?;
-            let cond = e.bin(Op::LogicalAnd, hit, on)?;
-            let svars: Vec<Word> = e.s[..CS_DIAG_SGPRS].to_vec();
-            let pcvar = e.pc;
-            e.if_then(cond, |e| {
-                let p = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[da])?;
-                let sc = e.u(spirv::Scope::Device as u32);
-                let (sem, one, z) = (e.u(0), e.u(1), e.u(0));
-                let old = e.op(Op::AtomicIAdd, e.t.u32, &[p, sc, sem, one])?;
-                let first = e.bin(Op::IEqual, old, z)?;
-                e.if_then(first, |e| {
-                    let pcv_ = e.ld(pcvar)?;
-                    let magic = e.u(abi::DIAG_MAGIC);
-                    for (dw, v) in [(2u32, magic), (3, pcv_), (4, n)] {
-                        let o = e.u(4 * dw);
-                        let a = e.add64(da, o)?;
-                        e.psb_store_unchecked(a, v)?;
-                    }
-                    for (k, &sv) in svars.iter().enumerate() {
-                        let v = e.ld(sv)?;
-                        let o = e.u(4 * (abi::DIAG_SGPR_DWORD + k as u32));
-                        let a = e.add64(da, o)?;
-                        e.psb_store_unchecked(a, v)?;
-                    }
-                    Ok(())
-                })
-            })?;
+        if trips.is_some() && diag_addr.is_some() {
+            let pcv_ = e.ld(e.pc)?;
+            e.loop_diag(pcv_)?;
         }
         let pcv_now = e.ld(e.pc)?;
-        let labels: Vec<(usize, Word)> = reach.iter().map(|&k| (k, e.label())).collect();
+        // Cases cover planned regions (spirv_plan) unless the program has
+        // mesh barrier phases (then, or if planning fails: one case per block).
+        let planned = if phases.is_empty() {
+            let pixel = e.gfx.as_ref().is_some_and(|g| g.stage == crate::translator::Stage::Pixel);
+            plan::Planner::new(&e.fe.cfg, 0, &reach, STRUCTURED_LOOPS)
+                .top_level_joins(!pixel)
+                .cases()
+        } else {
+            None
+        };
+        let labels: Vec<(usize, Word)> = match &planned {
+            Some(cases) => cases.iter().map(|(k, _)| (*k, e.label())).collect(),
+            None => reach.iter().map(|&k| (k, e.label())).collect(),
+        };
         e.b.selection_merge(sw_merge, SelectionControl::NONE)
             .map_err(berr)?;
         e.b.switch(
@@ -7526,10 +8381,13 @@ fn emit_impl<'a>(
                 .map(|&(k, l)| (SOp::LiteralBit32(k as u32), l)),
         )
         .map_err(berr)?;
-        for &(k, l) in &labels {
+        for (i, &(k, l)) in labels.iter().enumerate() {
             e.block(l)?;
             e.pc_block = l;
-            e.emit_block(k)?;
+            match &planned {
+                Some(cases) => e.emit_seq(&cases[i].1, SeqLabels::default())?,
+                None => e.emit_block(k)?,
+            }
             e.b.branch(sw_merge).map_err(berr)?;
         }
         e.block(sw_merge)?;
@@ -7581,14 +8439,15 @@ fn emit_impl<'a>(
     e.b.ret().map_err(berr)?;
     e.b.end_function().map_err(berr)?;
     e.emit_mb_functions()?;
+    e.emit_mem_helpers()?;
     e.emit_addr_check_function()?;
 
     let local = if graphics && !mesh {
         hw.threads[0] as u32
-    } else if partial {
+    } else if single_partial {
         group_threads.min(32)
     } else {
-        group_threads / if wave64 { 2 } else { 1 }
+        padded_threads / if wave64 { 2 } else { 1 }
     };
     let mut iface = vec![pcv, bi_sid];
     if let Some((vars, _, _)) = &e.code_table {
@@ -7674,7 +8533,8 @@ fn emit_impl<'a>(
         e.b.execution_mode(fid, ExecutionMode::DenormFlushToZero, [32]);
     }
     let samplers = e.samplers.clone();
-    let module = e.b.module();
+    let mut module = e.b.module();
+    dce_pure(&mut module);
     use rspirv::binary::Assemble;
     let words = module.assemble();
     let relocations = vkd3d::relocation_words(&words, &e.relocations);
@@ -7692,6 +8552,101 @@ fn emit_impl<'a>(
         },
         relocations,
     ))
+}
+
+/// Drops strictly pure, undecorated SSA instructions whose `result_id` has zero
+/// uses (e.g. `OpBitcast` bypassed by intra-block bitcast cancellation, and
+/// overwritten intra-block `SCC` flag computations). Sound by construction.
+fn dce_pure(m: &mut rspirv::dr::Module) {
+    let bound = m.header.as_ref().map_or(0, |h| h.bound as usize).max(1);
+    let mut pinned = vec![false; bound];
+    for inst in m.annotations.iter().chain(m.debug_names.iter()) {
+        for op in &inst.operands {
+            if let SOp::IdRef(id) = *op
+                && (id as usize) < pinned.len()
+            {
+                pinned[id as usize] = true;
+            }
+        }
+    }
+    let is_pure = |op: Op| {
+        matches!(
+            op,
+            Op::Bitcast
+                | Op::Select
+                | Op::IAdd
+                | Op::ISub
+                | Op::IMul
+                | Op::BitwiseAnd
+                | Op::BitwiseOr
+                | Op::BitwiseXor
+                | Op::ShiftLeftLogical
+                | Op::ShiftRightLogical
+                | Op::ShiftRightArithmetic
+                | Op::Not
+                | Op::IEqual
+                | Op::INotEqual
+                | Op::ULessThan
+                | Op::UGreaterThan
+                | Op::ULessThanEqual
+                | Op::UGreaterThanEqual
+                | Op::SLessThan
+                | Op::SGreaterThan
+                | Op::SLessThanEqual
+                | Op::SGreaterThanEqual
+                | Op::LogicalAnd
+                | Op::LogicalOr
+                | Op::LogicalNot
+                | Op::UConvert
+                | Op::SConvert
+                | Op::BitFieldUExtract
+                | Op::BitFieldSExtract
+                | Op::BitFieldInsert
+                | Op::CompositeConstruct
+                | Op::CompositeExtract
+        )
+    };
+    let mut used = vec![0u32; bound];
+    let mut stamp = 0u32;
+    for func in &mut m.functions {
+        loop {
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                used.fill(0);
+                stamp = 1;
+            }
+            for blk in &func.blocks {
+                for inst in &blk.instructions {
+                    for op in &inst.operands {
+                        if let SOp::IdRef(id) = *op
+                            && (id as usize) < used.len()
+                        {
+                            used[id as usize] = stamp;
+                        }
+                    }
+                }
+            }
+            let mut removed = false;
+            for blk in &mut func.blocks {
+                blk.instructions.retain(|inst| {
+                    if let Some(id) = inst.result_id
+                        && (id as usize) < used.len()
+                        && is_pure(inst.class.opcode)
+                        && used[id as usize] != stamp
+                        && !pinned[id as usize]
+                    {
+                        removed = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            if !removed {
+                break;
+            }
+        }
+    }
 }
 
 fn max_vgpr(insts: &[Instruction]) -> usize {
@@ -8048,6 +9003,180 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn image_sample_d_cl_cube_and_2d_layouts() {
+        // Assembled with `llvm-mc -arch=amdgcn -mcpu=gfx1030`:
+        //   immediate S# in s[40:43], T# loaded from s4 into s[12:19], then:
+        //   - image_sample_d_cl Cube NSA (8 address dwords: ds/dh,dt/dh,ds/dv,dt/dv,s,t,face,clamp)
+        //   - image_sample_d_cl Cube non-NSA v[0:7]
+        //   - image_sample_d_cl 2D NSA (7 address dwords)
+        //   - image_sample_d_cl 2D a16 NSA (6 address dwords)
+        //   - image_sample_d_cl Cube g16 NSA (6 address dwords)
+        //   - image_sample_d_cl 3D g16 NSA (7 address dwords)
+        let prog: [u32; 33] = [
+            0xb028_0092,
+            0xbea9_03ff,
+            0x00c0_0000,
+            0xbeaa_0ba8,
+            0xbeab_0380,
+            0xbe96_0304,
+            0xbe97_0380,
+            0xf40c_030b,
+            0xfa00_0000,
+            0xbf8c_c07f,
+            0xf08c_071c,
+            0x0143_0000,
+            0x0403_0201,
+            0x0007_0605,
+            0xf08c_0718,
+            0x0143_0300,
+            0xf08c_0f0c,
+            0x0143_0600,
+            0x0403_0201,
+            0x0000_0605,
+            0xf08c_0f0c,
+            0x4143_0a00,
+            0x0403_0201,
+            0x0000_0005,
+            0xf08c_071d,
+            0x0143_0e00,
+            0x0403_0201,
+            0x0000_0005,
+            0xf088_0715,
+            0x0143_1100,
+            0x0403_0201,
+            0x0000_0605,
+            0xbf81_0000,
+        ];
+        let code: Vec<u8> = prog.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for wave32 in [true, false] {
+            let cs = crate::fssm::ComputeProgram {
+                record: 0,
+                code: &code,
+                wave32,
+                user_sgprs: 6,
+                rsrc2: 6 << 1,
+                threads: [64, 1, 1],
+                bindings: vec![],
+            };
+            let fe = crate::translator::title_compute_frontend(&cs).unwrap();
+            let m = emit(&fe, EmitOptions::default()).unwrap();
+            spirv_val(
+                &m,
+                if wave32 {
+                    "rdna2-sample-d-cl-32"
+                } else {
+                    "rdna2-sample-d-cl-64"
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn compute_non_prefix_store_3d_atomics_and_partial_waves() {
+        // Assembled with `llvm-mc -arch=amdgcn -mcpu=gfx1030`:
+        //   T# loaded from s4 into s[12:19], then:
+        //   - image_store 2D dmask:0x9 (non-prefix R+A)
+        //   - image_store 2D dmask:0x4 d16 (non-prefix B f16)
+        //   - image_store 2D_ARRAY NSA dmask:0xd (non-prefix R+B+A)
+        //   - image_store 3D dmask:0x9
+        //   - image_atomic_add 3D
+        //   - image_atomic_cmpswap 3D glc
+        let prog: [u32; 19] = [
+            0xbe96_0304,
+            0xbe97_0380,
+            0xf40c_030b,
+            0xfa00_0000,
+            0xbf8c_c07f,
+            0xf020_1908,
+            0x0003_0002,
+            0xf020_1408,
+            0x8003_0102,
+            0xf020_1d2a,
+            0x0003_0402,
+            0x0000_0703,
+            0xf020_1910,
+            0x0003_0004,
+            0xf044_1110,
+            0x0003_0210,
+            0xf040_3310,
+            0x0003_0a0d,
+            0xbf81_0000,
+        ];
+        let code: Vec<u8> = prog.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for (threads, wave32, want_local, rsrc2, tag) in [
+            ([64, 1, 1], true, 64, 6 << 1, "rdna2-img-3d-32"),
+            ([64, 1, 1], false, 32, 6 << 1, "rdna2-img-3d-64"),
+            ([9, 9, 1], true, 96, (6 << 1) | (1 << 11), "rdna2-pw-9x9-32"),
+            (
+                [9, 9, 1],
+                false,
+                64,
+                (6 << 1) | (1 << 11),
+                "rdna2-pw-9x9-64",
+            ),
+            (
+                [28, 36, 1],
+                true,
+                1024,
+                (6 << 1) | (1 << 11),
+                "rdna2-pw-28x36-32",
+            ),
+        ] {
+            let cs = crate::fssm::ComputeProgram {
+                record: 0,
+                code: &code,
+                wave32,
+                user_sgprs: 6,
+                rsrc2,
+                threads,
+                bindings: vec![],
+            };
+            let fe = crate::translator::title_compute_frontend(&cs).unwrap();
+            let m = emit(&fe, EmitOptions::default()).unwrap();
+            assert_eq!(m.local_size, [want_local, 1, 1], "{tag}");
+            spirv_val(&m, tag);
+        }
+    }
+
+    #[test]
+    fn local_reg_cache_and_outlined_helpers_trim_words() {
+        // 16 consecutive `v_add_f32 v0, v0, 1.0` (0x0600_01f2? Let's encode
+        // VOP2 v_add_f32_e32 v0, 1.0 (src0=0xf2), v0 (vsrc1=0):
+        // op=3 -> (3 << 25) | (0 << 17) | (0 << 9) | 0xf2 = 0x0600_00f2),
+        // followed by `s_mov_b32 exec_lo, 1` (0xbefe_0381), another `v_add_f32`,
+        // and `s_endpgm` (0xbf81_0000).
+        let mut prog = vec![0x0600_00f2u32; 16];
+        prog.push(0xbefe_0381); // s_mov_b32 exec_lo, 1
+        prog.push(0x0600_00f2); // v_add_f32 v0, 1.0, v0
+        prog.push(0xbf81_0000); // s_endpgm
+        let fspx = build_fspx(&[1; 16], &prog, true);
+        let blob = build(&[(b"ACCC", &fspx)]);
+        let c = Container::parse(&blob).unwrap();
+        let fe = crate::translator::frontend(&c).unwrap();
+        let m = emit(&fe, EmitOptions::default()).unwrap();
+        spirv_val(&m, "rdna2-reg-cache");
+        // Count OpSelect (169) and OpBitcast (124) in the emitted SPIR-V.
+        let (mut selects, mut bitcasts) = (0usize, 0usize);
+        let mut i = 5;
+        while i < m.words.len() {
+            let w = m.words[i];
+            let wc = (w >> 16) as usize;
+            match w & 0xffff {
+                169 => selects += 1,
+                124 => bitcasts += 1,
+                _ => {}
+            }
+            i += wc;
+        }
+        // Without deferred EXEC materialization: 17+ OpSelects and 34+ OpBitcasts.
+        // With reg cache + deferred OpSelect + bitcast cache: <= 4 selects, <= 4 bitcasts.
+        assert!(
+            selects <= 4 && bitcasts <= 4,
+            "expected compact SPIR-V, got selects={selects} bitcasts={bitcasts}"
+        );
     }
 
     #[test]

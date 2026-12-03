@@ -105,6 +105,10 @@ fn classify(code: &[u8], wave64: bool) -> (Verdict, Verdict) {
         user_sgprs: [0; 16],
         root_sizes: [0; vispot_rdna2::abi::ROOT_SIZE_SLOTS],
         table_window: 0x7f_0000_0000,
+        table_bytes: 0,
+        sampler_window: 0,
+        sampler_bytes: 0,
+        sampler_heap: vec![],
         groups: [1, 1, 1],
         budget: 10_000,
         ftz32: true,
@@ -201,6 +205,14 @@ const ASYMMETRIC_OK: &[(&str, &str)] = &[
     ("image_store", "interpreter: table-resolved 2D images only"),
     (
         "image_store_mip",
+        "interpreter: table-resolved 2D images only",
+    ),
+    (
+        "image_atomic_add",
+        "interpreter: table-resolved 2D images only",
+    ),
+    (
+        "image_atomic_cmpswap",
         "interpreter: table-resolved 2D images only",
     ),
 ];

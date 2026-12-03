@@ -14,8 +14,10 @@
 void vkx_init(void *real_device);
 uint32_t vkx_vspv_flags(void);
 /* Backend-device VkPipelineCache helpers (pipeline_cache.c); 0 = unavailable. */
+int vkx_pipeline_cache_header_valid(const void *data, size_t len);
 int vkx_pipeline_cache_create(const void *data, size_t len, uint64_t *cache);
 size_t vkx_pipeline_cache_store(uint64_t cache, const char *path);
+void *vkx_pipeline_cache_data(uint64_t cache, size_t *len); /* HeapAlloc copy */
 void vkx_pipeline_cache_destroy(uint64_t cache);
 typedef struct vkx_heap vkx_heap;
 /* Shader-visible CBV_SRV_UAV shadow heap (gpu_start = backend GPU handle start). */
@@ -52,7 +54,8 @@ int vkx_is_pso(void *pso);
 uint32_t vkx_pso_serial(void *pso);
 /* Reason of this thread's last vkx_create_compute_pso* rejection. */
 const char *vkx_last_reject(void);
-/* SetPipelineState on wrapped list `list` (pso: translated PSO or NULL). */
+/* SetPipelineState on wrapped list `list` (pso: translated PSO or NULL).
+ * Prioritizes a still-queued deferred compute PSO. */
 void vkx_list_set_pso(void *list, void *pso);
 void vkx_list_clear_pipelines(void *list, BOOL release);
 void vkx_track_submission(void *queue, UINT count, void *const *lists);
@@ -68,9 +71,18 @@ typedef struct {
 void WINAPI VispotD3D12ComputePipelineStats(vkx_compute_stats *stats);
 void vkx_log_compute_pipelines(void);
 
-/* Dispatch with a translated PSO bound: records into the backend list.
- * Returns 1 if executed, 0 if it was skipped (reason logged, counted). */
+/* Waits until the list's bound RDNA2 compute PSO finishes deferred compilation
+ * (returns 1 if ready, 0 if failed/unbound). */
+int vkx_list_wait_pso(void *list);
+/* 1 if the list's bound RDNA2 compute PSO originated from native slot 67. */
+int vkx_list_pso_is_native(void *list);
+/* Dispatch with a translated PSO bound: waits if deferred compilation is still
+ * pending, then records into the backend list. Returns 1 if executed, 0 if
+ * skipped (missing binding/heap), -1 if deferred translation/compile failed. */
 int vkx_dispatch(void *list, void *real_list, unsigned x, unsigned y, unsigned z);
+/* Offline precompile of recorded compute corpus (.cjob) + game compute shaders
+ * into the per-pipeline compute store. Returns number of failures, or -1. */
+int vkx_precompile(int threads);
 /* Installs root-argument recorders (compute slots 31 SetComputeRootDescriptorTable,
  * 37 SetComputeRootConstantBufferView) into a wrapped list's vtable; they
  * record and forward to the backend. */

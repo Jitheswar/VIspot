@@ -10,6 +10,9 @@
  *    /proc/self/mem, which reaches PAGE_NOACCESS private pages without making
  *    them accessible to other threads first.
  *  - VispotUnixResidentBytes: mincore over a shared backing view for telemetry.
+ *  - VispotUnixSetThreadNice: setpriority() on the calling Linux thread.
+ *    Wine leaves nice values alone without RLIMIT_NICE, so a Win32 thread
+ *    priority does not lower the CPU weight of a background compile worker.
  * Raw `syscall` from PE code does not reach Linux under Wine 11 (it is taken
  * as an NT system call), hence the Unixlib. The .so half is
  * unix/vispot_unix_so.c. Loaded by Wine as a builtin (scripts/run.sh:
@@ -28,10 +31,11 @@ static uint64_t unix_handle;
 static dispatch_fn dispatch;
 static BOOL ready;
 
-enum { UNIX_DISCARD_SHARED, UNIX_WRITE_FORCE, UNIX_RESIDENT_BYTES, UNIX_HEAP_STATS, UNIX_TRIM_HEAP };
+enum { UNIX_DISCARD_SHARED, UNIX_WRITE_FORCE, UNIX_RESIDENT_BYTES, UNIX_HEAP_STATS, UNIX_TRIM_HEAP, UNIX_SET_THREAD_NICE };
 struct discard_args { uint64_t addr, len; int32_t result, pad; };
 struct write_args { uint64_t dst, src, len; int32_t result, pad; };
 struct resident_args { uint64_t addr, len, bytes; int32_t result, pad; };
+struct nice_args { int32_t nice, result; };
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
@@ -82,4 +86,12 @@ __declspec(dllexport) BOOL WINAPI VispotUnixHeapStats(vispot_unix_heap_stats *st
 __declspec(dllexport) BOOL WINAPI VispotUnixTrimHeap(void) {
     int trimmed = 0;
     return ready && !dispatch(unix_handle, UNIX_TRIM_HEAP, &trimmed) && trimmed;
+}
+
+/* 0 or -errno: sets the calling thread's Linux nice value (only upwards
+ * without RLIMIT_NICE). */
+__declspec(dllexport) int WINAPI VispotUnixSetThreadNice(int nice) {
+    if (!ready) return -38;
+    struct nice_args a = {nice, 0};
+    return dispatch(unix_handle, UNIX_SET_THREAD_NICE, &a) ? -38 : a.result;
 }
