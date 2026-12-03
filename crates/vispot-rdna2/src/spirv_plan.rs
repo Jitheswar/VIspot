@@ -7,16 +7,22 @@
 //! the loop header with one operand per case. Title modules with ~1,000 blocks
 //! took the NVIDIA compiler 60-110 s and ~3 GB each (run dc3cold).
 //!
-//! A case now covers a region: a chain of blocks whose successor has no other
-//! predecessor, and acyclic single-entry/single-exit `if`/`if-else` regions
-//! (merge = immediate post-dominator), emitted as structured selections inside
-//! the case. Only loop back edges, joins with outside predecessors and
-//! anything the planner cannot prove structured go through the pc. All branch
-//! conditions are wave-uniform scalars, so the selections never diverge.
+//! A case now covers a region:
+//! * a chain of blocks whose successor has no other predecessor;
+//! * acyclic single-entry/single-exit `if`/`if-else` regions (merge = immediate
+//!   post-dominator), emitted as structured selections inside the case;
+//! * natural loops with one latch and one exit block (e.g. waterfall loops),
+//!   emitted as structured SPIR-V loops: the back edge is a `continue`, exit
+//!   edges are `break`s (when `loops` is enabled).
+//!
+//! Joins with outside predecessors, irreducible or multi-exit loops and
+//! anything else the planner cannot prove structured go through the pc. All
+//! branch conditions are wave-uniform scalars, so the constructs never diverge.
 
 use crate::cfg::{Cfg, EdgeKind};
+use std::collections::BTreeSet;
 
-/// How a case (or a nested region) ends after its last block.
+/// How a case (or a nested region) ends after its last step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Tail {
     /// `pc = EXIT`.
@@ -30,6 +36,16 @@ pub(super) enum Tail {
     },
     /// Branch to the enclosing selection's merge.
     Stop,
+    /// Branch to the innermost structured loop's continue target (back edge).
+    Continue,
+    /// Branch to the innermost structured loop's merge (its exit block).
+    Break,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Esc {
+    Break,
+    Continue,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,12 +58,27 @@ pub(super) enum Then {
         taken: Option<Box<Seq>>,
         fall: Option<Box<Seq>>,
     },
+    /// `if (cond == taken) break/continue;` then the sequence continues with
+    /// the other successor.
+    Escape { taken: bool, to: Esc },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Step {
-    pub block: usize,
-    pub then: Then,
+pub(super) enum Step {
+    /// One machine block, then `then`.
+    Block { block: usize, then: Then },
+    /// A structured loop whose body starts at its header; the sequence
+    /// continues with the loop's exit block after it.
+    Loop { header: usize, body: Box<Seq> },
+}
+
+impl Step {
+    pub fn first_block(&self) -> usize {
+        match self {
+            Step::Block { block, .. } => *block,
+            Step::Loop { header, .. } => *header,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,20 +93,61 @@ enum Succ {
     Cond(Option<usize>, Option<usize>),
 }
 
+/// Innermost structured loop: header (`continue` target) and exit (`break`).
+#[derive(Clone, Copy)]
+struct LoopCtx {
+    header: usize,
+    exit: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Ctx {
+    /// Enclosing selection merge.
+    stop: Option<usize>,
+    lp: Option<LoopCtx>,
+}
+
+impl Ctx {
+    /// Inside a structured construct: pc tails are impossible.
+    fn nested(&self) -> bool {
+        self.stop.is_some() || self.lp.is_some()
+    }
+    fn escape(&self, s: usize) -> Option<Esc> {
+        let lp = self.lp?;
+        if s == lp.header {
+            Some(Esc::Continue)
+        } else if s == lp.exit {
+            Some(Esc::Break)
+        } else {
+            None
+        }
+    }
+}
+
+struct LoopInfo {
+    exit: usize,
+    body: BTreeSet<usize>,
+}
+
 pub(super) struct Planner<'c> {
     cfg: &'c Cfg,
     ipdom: Vec<usize>,
     header: Vec<bool>,
+    /// Structurable natural loop per header (one latch, one exit block).
+    loops: Vec<Option<LoopInfo>>,
     start: usize,
     reach: Vec<bool>,
 }
 
 impl<'c> Planner<'c> {
-    pub fn new(cfg: &'c Cfg, start: usize, reach: &[usize]) -> Self {
+    pub fn new(cfg: &'c Cfg, start: usize, reach: &[usize], loops: bool) -> Self {
         let n = cfg.blocks.len();
         let mut header = vec![false; n];
-        for l in cfg.natural_loops() {
+        let natural = cfg.natural_loops();
+        let mut latches = vec![0usize; n];
+        for l in &natural {
             header[l.header] = true;
+            latches[l.header] += 1;
         }
         // Any retreating edge target is treated as a loop header, so a cycle
         // is never folded into a case even if the CFG is irreducible.
@@ -84,10 +156,12 @@ impl<'c> Planner<'c> {
         for (i, &b) in rpo.iter().enumerate() {
             pos[b] = i;
         }
+        let mut retreat = vec![0usize; n];
         for (b, blk) in cfg.blocks.iter().enumerate() {
             for &(s, _) in &blk.succs {
                 if pos[b] != usize::MAX && pos[s] <= pos[b] {
                     header[s] = true;
+                    retreat[s] += 1;
                 }
             }
         }
@@ -95,10 +169,27 @@ impl<'c> Planner<'c> {
         for &b in reach {
             in_reach[b] = true;
         }
+        let mut infos: Vec<Option<LoopInfo>> = (0..n).map(|_| None).collect();
+        if loops {
+            for l in natural {
+                let h = l.header;
+                // One latch (one back edge, which is also the only retreating
+                // edge into the header) and one exit block, all in reach.
+                if latches[h] != 1 || retreat[h] != 1 || l.exits.len() != 1 {
+                    continue;
+                }
+                let exit = *l.exits.iter().next().unwrap();
+                if !l.body.iter().all(|&b| in_reach[b]) || !in_reach[exit] || exit == start {
+                    continue;
+                }
+                infos[h] = Some(LoopInfo { exit, body: l.body });
+            }
+        }
         Planner {
             cfg,
             ipdom: cfg.post_dominators(),
             header,
+            loops: infos,
             start,
             reach: in_reach,
         }
@@ -140,27 +231,49 @@ impl<'c> Planner<'c> {
             && p.iter().all(|&q| q == from)
     }
 
-    /// Acyclic single-entry/single-exit region of conditional block `b`:
-    /// every block reachable from `t`/`f` before the merge (ipdom of `b`) has
-    /// only predecessors in the region or `b`, is no loop header and does not
-    /// end the program. Returns the merge and region membership.
-    fn sese(&self, b: usize, t: usize, f: usize) -> Option<(usize, Vec<bool>)> {
+    /// Loop at header `s` entered only from `inside` blocks (outside the loop).
+    fn loop_entry_from(&self, s: usize, inside: impl Fn(usize) -> bool) -> bool {
+        let Some(info) = &self.loops[s] else {
+            return false;
+        };
+        s != self.start
+            && self.cfg.blocks[s]
+                .preds
+                .iter()
+                .all(|&p| info.body.contains(&p) || inside(p))
+    }
+
+    /// The structurable loop at `s` can be entered here: its only outside
+    /// predecessors satisfy `inside` and its body plans in `ctx`.
+    fn enter_loop(&self, s: usize, ctx: Ctx, inside: impl Fn(usize) -> bool) -> bool {
+        self.header[s] && self.loop_entry_from(s, inside) && self.plan_loop(s, ctx).is_some()
+    }
+
+    /// Acyclic-at-this-level single-entry/single-exit region of conditional
+    /// block `b`: every block reachable from `t`/`f` before the merge (ipdom
+    /// of `b`) has only predecessors in the region or `b`, and does not end
+    /// the program. Edges to the innermost loop's header/exit are `continue`/
+    /// `break` escapes. Nested loops must lie wholly inside the region.
+    fn sese(&self, b: usize, t: usize, f: usize, ctx: Ctx) -> Option<(usize, Vec<bool>)> {
         let n = self.cfg.blocks.len();
         let m = *self.ipdom.get(b)?;
-        if m >= n || m == b || m == self.start || !self.reach[m] {
+        if m >= n || m == b || m == self.start || !self.reach[m] || ctx.escape(m).is_some() {
             return None;
         }
         let mut region = vec![false; n];
         let mut stack = Vec::new();
         for s in [t, f] {
-            if s != m && !region[s] {
+            if s != m && ctx.escape(s).is_none() && !region[s] {
                 region[s] = true;
                 stack.push(s);
             }
         }
         let mut members = Vec::new();
         while let Some(x) = stack.pop() {
-            if x == b || x == self.start || self.header[x] || !self.reach[x] {
+            if x == b || x == self.start || !self.reach[x] {
+                return None;
+            }
+            if self.header[x] && self.loops[x].is_none() {
                 return None;
             }
             let blk = &self.cfg.blocks[x];
@@ -169,7 +282,7 @@ impl<'c> Planner<'c> {
             }
             members.push(x);
             for &(s, _) in &blk.succs {
-                if s != m && !region[s] {
+                if s != m && ctx.escape(s).is_none() && !region[s] {
                     region[s] = true;
                     stack.push(s);
                 }
@@ -187,19 +300,101 @@ impl<'c> Planner<'c> {
         Some((m, region))
     }
 
-    /// Plans the sequence starting at `b`. With `stop` (inside a selection),
-    /// every path must reach `stop`; `None` means the region is not
-    /// structurable and the caller falls back to the pc.
+    /// Tail for an edge to `s` that leaves the current construct, if any.
+    fn leave(&self, s: usize, ctx: Ctx) -> Option<Tail> {
+        if Some(s) == ctx.stop {
+            return Some(Tail::Stop);
+        }
+        match ctx.escape(s) {
+            Some(Esc::Break) => Some(Tail::Break),
+            Some(Esc::Continue) => Some(Tail::Continue),
+            None => None,
+        }
+    }
+
+    /// Plans the structured loop headed by `h`. Its body is planned with `h`
+    /// as `continue` and its exit as `break`; the outer construct `outer`
+    /// (selection merge / enclosing loop) is not reachable from inside.
+    fn plan_loop(&self, h: usize, outer: Ctx) -> Option<(Step, usize)> {
+        let info = self.loops[h].as_ref()?;
+        if let Some(lp) = outer.lp
+            && (info.body.contains(&lp.header) || info.exit == lp.header)
+        {
+            // The enclosing loop's header inside this one: not nested.
+            return None;
+        }
+        let ctx = Ctx {
+            stop: None,
+            lp: Some(LoopCtx {
+                header: h,
+                exit: info.exit,
+            }),
+        };
+        let body = self.plan_in(h, ctx, true)?;
+        Some((
+            Step::Loop {
+                header: h,
+                body: Box::new(body),
+            },
+            info.exit,
+        ))
+    }
+
+    /// Plans the sequence starting at `b` at the top of a case.
     pub fn plan(&self, b: usize, stop: Option<usize>) -> Option<Seq> {
+        self.plan_in(b, Ctx { stop, lp: None }, false)
+    }
+
+    /// `body_start`: `b` is the header of the innermost loop and starts its body.
+    fn plan_in(&self, b: usize, ctx: Ctx, body_start: bool) -> Option<Seq> {
         let mut steps = Vec::new();
         let mut cur = b;
+        let mut first = true;
         loop {
-            match self.succ(cur) {
-                Succ::Exit | Succ::Uncond(None) => {
-                    if stop.is_some() {
+            // A structurable loop at `cur` (not the body start of the loop
+            // being planned) becomes a loop step.
+            if self.loops[cur].is_some() && !(first && body_start) {
+                if let Some((step, exit)) = self.plan_loop(cur, ctx) {
+                    steps.push(step);
+                    if let Some(t) = self.leave(exit, ctx) {
+                        return Some(Seq { steps, tail: t });
+                    }
+                    let body = &self.loops[cur].as_ref().unwrap().body;
+                    let joins_inside = self.cfg.blocks[exit].preds.iter().all(|p| body.contains(p));
+                    if joins_inside && exit != self.start {
+                        if self.header[exit] {
+                            if self.enter_loop(exit, ctx, |p| body.contains(&p)) {
+                                cur = exit;
+                                first = false;
+                                continue;
+                            }
+                        } else {
+                            cur = exit;
+                            first = false;
+                            continue;
+                        }
+                    }
+                    if ctx.nested() {
                         return None;
                     }
-                    steps.push(Step {
+                    return Some(Seq {
+                        steps,
+                        tail: Tail::Goto(exit),
+                    });
+                }
+                if !first || ctx.nested() {
+                    return None;
+                }
+                // Top of a case: an unstructurable loop header stays a
+                // block whose back edge goes through the pc.
+            }
+            first = false;
+            match self.succ(cur) {
+                Succ::Exit | Succ::Uncond(None) => {
+                    if ctx.nested() {
+                        return None;
+                    }
+                    steps.push(Step::Block {
                         block: cur,
                         then: Then::Next,
                     });
@@ -209,21 +404,18 @@ impl<'c> Planner<'c> {
                     });
                 }
                 Succ::Uncond(Some(s)) => {
-                    steps.push(Step {
+                    steps.push(Step::Block {
                         block: cur,
                         then: Then::Next,
                     });
-                    if Some(s) == stop {
-                        return Some(Seq {
-                            steps,
-                            tail: Tail::Stop,
-                        });
+                    if let Some(t) = self.leave(s, ctx) {
+                        return Some(Seq { steps, tail: t });
                     }
-                    if self.absorbable(cur, s) {
+                    if self.absorbable(cur, s) || self.enter_loop(s, ctx, |p| p == cur) {
                         cur = s;
                         continue;
                     }
-                    if stop.is_some() {
+                    if ctx.nested() {
                         return None;
                     }
                     return Some(Seq {
@@ -232,39 +424,79 @@ impl<'c> Planner<'c> {
                     });
                 }
                 Succ::Cond(taken, fall) => {
+                    // `if (c) break/continue;` with the other side continuing.
+                    if let (Some(t), Some(f)) = (taken, fall) {
+                        let (et, ef) = (self.leave(t, ctx), self.leave(f, ctx));
+                        let esc = |x: &Option<Tail>| match x {
+                            Some(Tail::Break) => Some(Esc::Break),
+                            Some(Tail::Continue) => Some(Esc::Continue),
+                            _ => None,
+                        };
+                        let one = match (esc(&et), esc(&ef)) {
+                            (Some(e), _) => Some((true, e, f, ef)),
+                            (None, Some(e)) => Some((false, e, t, et)),
+                            _ => None,
+                        };
+                        if let Some((on_taken, to, other, other_leave)) = one {
+                            steps.push(Step::Block {
+                                block: cur,
+                                then: Then::Escape { taken: on_taken, to },
+                            });
+                            if let Some(tl) = other_leave {
+                                return Some(Seq { steps, tail: tl });
+                            }
+                            if self.absorbable(cur, other) || self.enter_loop(other, ctx, |p| p == cur) {
+                                cur = other;
+                                continue;
+                            }
+                            if ctx.nested() {
+                                return None;
+                            }
+                            // Top level: the escape cannot happen outside a
+                            // loop, so this is unreachable; fall back.
+                            return None;
+                        }
+                    }
                     if let (Some(t), Some(f)) = (taken, fall)
-                        && let Some((m, region)) = self.sese(cur, t, f)
+                        && let Some((m, region)) = self.sese(cur, t, f, ctx)
                     {
+                        let sub = Ctx {
+                            stop: Some(m),
+                            lp: ctx.lp,
+                        };
                         let side = |s: usize| -> Option<Option<Box<Seq>>> {
                             if s == m {
                                 Some(None)
                             } else {
-                                self.plan(s, Some(m)).map(|q| Some(Box::new(q)))
+                                self.plan_in(s, sub, false).map(|q| Some(Box::new(q)))
                             }
                         };
                         if let (Some(ts), Some(fs)) = (side(t), side(f)) {
-                            steps.push(Step {
+                            steps.push(Step::Block {
                                 block: cur,
                                 then: Then::If {
                                     taken: ts,
                                     fall: fs,
                                 },
                             });
-                            if Some(m) == stop {
-                                return Some(Seq {
-                                    steps,
-                                    tail: Tail::Stop,
-                                });
+                            if let Some(tl) = self.leave(m, ctx) {
+                                return Some(Seq { steps, tail: tl });
                             }
                             let joins_inside = self.cfg.blocks[m]
                                 .preds
                                 .iter()
                                 .all(|&p| p == cur || region[p]);
-                            if joins_inside && !self.header[m] && m != self.start {
-                                cur = m;
-                                continue;
+                            if joins_inside && m != self.start {
+                                if !self.header[m] {
+                                    cur = m;
+                                    continue;
+                                }
+                                if self.enter_loop(m, ctx, |p| p == cur || region[p]) {
+                                    cur = m;
+                                    continue;
+                                }
                             }
-                            if stop.is_some() {
+                            if ctx.nested() {
                                 return None;
                             }
                             return Some(Seq {
@@ -273,10 +505,10 @@ impl<'c> Planner<'c> {
                             });
                         }
                     }
-                    if stop.is_some() {
+                    if ctx.nested() {
                         return None;
                     }
-                    steps.push(Step {
+                    steps.push(Step::Block {
                         block: cur,
                         then: Then::Next,
                     });
@@ -317,39 +549,68 @@ impl<'c> Planner<'c> {
             }
             out.push((l, seq));
         }
-        // A leader must start its own case, never sit inside another one.
         for (l, seq) in &out {
-            if !leads(seq, *l) {
+            if seq.steps.first().map(Step::first_block) != Some(*l) {
                 return None;
             }
-        }
-        let folded: usize = out.iter().map(|(_, s)| count(s)).sum();
-        if folded != emitted.iter().filter(|&&e| e).count() {
-            return None;
-        }
-        for (b, &e) in emitted.iter().enumerate() {
-            if e && is_leader[b] && !out.iter().any(|(l, _)| *l == b) {
-                return None;
-            }
-        }
-        for (_, seq) in &out {
             if inner_leader(seq, &is_leader, true) {
                 return None;
             }
         }
         out.sort_by_key(|(l, _)| *l);
+        if std::env::var_os("VISPOT_RDNA2_PLAN_STATS").is_some() {
+            self.stats(&out);
+        }
         Some(out)
+    }
+
+    /// Diagnostic (`VISPOT_RDNA2_PLAN_STATS`, stderr): why each case exists.
+    fn stats(&self, cases: &[(usize, Seq)]) {
+        let (mut hdr, mut pcsel, mut goto, mut exit) = (0, 0, 0, 0);
+        let natural = self.cfg.natural_loops();
+        let structured = self.loops.iter().filter(|l| l.is_some()).count();
+        for (l, seq) in cases {
+            if self.header[*l] {
+                hdr += 1;
+            }
+            match seq.tail {
+                Tail::PcSel { .. } => pcsel += 1,
+                Tail::Goto(_) => goto += 1,
+                _ => exit += 1,
+            }
+        }
+        eprintln!(
+            "plan: {} blocks, {} cases ({} loop headers), tails pcsel {} goto {} exit {}, \
+             natural loops {} ({} structurable)",
+            self.cfg.blocks.len(),
+            cases.len(),
+            hdr,
+            pcsel,
+            goto,
+            exit,
+            natural.len(),
+            structured
+        );
     }
 }
 
 fn mark(seq: &Seq, emitted: &mut [bool], targets: &mut Vec<usize>) -> bool {
     for st in &seq.steps {
-        if std::mem::replace(&mut emitted[st.block], true) {
-            return false;
-        }
-        if let Then::If { taken, fall } = &st.then {
-            for s in [taken, fall].into_iter().flatten() {
-                if !mark(s, emitted, targets) {
+        match st {
+            Step::Block { block, then } => {
+                if std::mem::replace(&mut emitted[*block], true) {
+                    return false;
+                }
+                if let Then::If { taken, fall } = then {
+                    for s in [taken, fall].into_iter().flatten() {
+                        if !mark(s, emitted, targets) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            Step::Loop { body, .. } => {
+                if !mark(body, emitted, targets) {
                     return false;
                 }
             }
@@ -358,40 +619,74 @@ fn mark(seq: &Seq, emitted: &mut [bool], targets: &mut Vec<usize>) -> bool {
     match seq.tail {
         Tail::Goto(t) => targets.push(t),
         Tail::PcSel { taken, fall } => targets.extend(taken.into_iter().chain(fall)),
-        Tail::Exit | Tail::Stop => {}
+        Tail::Exit | Tail::Stop | Tail::Break | Tail::Continue => {}
     }
     true
 }
 
-fn leads(seq: &Seq, l: usize) -> bool {
-    seq.steps.first().is_some_and(|s| s.block == l)
-}
-
+#[cfg(test)]
 fn count(seq: &Seq) -> usize {
     seq.steps
         .iter()
-        .map(|st| {
-            1 + match &st.then {
-                Then::If { taken, fall } => {
-                    taken.as_deref().map_or(0, count) + fall.as_deref().map_or(0, count)
+        .map(|st| match st {
+            Step::Block { then, .. } => {
+                1 + match then {
+                    Then::If { taken, fall } => {
+                        taken.as_deref().map_or(0, count) + fall.as_deref().map_or(0, count)
+                    }
+                    Then::Next | Then::Escape { .. } => 0,
                 }
-                Then::Next => 0,
             }
+            Step::Loop { body, .. } => count(body),
         })
         .sum()
 }
 
 /// True if a block other than the case's first is a pc target.
 fn inner_leader(seq: &Seq, is_leader: &[bool], top: bool) -> bool {
-    seq.steps.iter().enumerate().any(|(i, st)| {
-        (!(top && i == 0) && is_leader[st.block])
-            || match &st.then {
-                Then::If { taken, fall } => [taken, fall]
-                    .into_iter()
-                    .flatten()
-                    .any(|s| inner_leader(s, is_leader, false)),
-                Then::Next => false,
+    seq.steps.iter().enumerate().any(|(i, st)| match st {
+        Step::Block { block, then } => {
+            (!(top && i == 0) && is_leader[*block])
+                || match then {
+                    Then::If { taken, fall } => [taken, fall]
+                        .into_iter()
+                        .flatten()
+                        .any(|s| inner_leader(s, is_leader, false)),
+                    Then::Next | Then::Escape { .. } => false,
+                }
+        }
+        Step::Loop { header, body } => {
+            (!(top && i == 0) && is_leader[*header])
+                || body
+                    .steps
+                    .iter()
+                    .skip(1)
+                    .any(|s| is_leader[s.first_block()])
+                || inner_leader_rest(body, is_leader)
+        }
+    })
+}
+
+/// Leaders anywhere inside a loop body (its header excepted).
+fn inner_leader_rest(body: &Seq, is_leader: &[bool]) -> bool {
+    let mut first = true;
+    body.steps.iter().any(|st| {
+        let skip = std::mem::replace(&mut first, false);
+        match st {
+            Step::Block { block, then } => {
+                (!skip && is_leader[*block])
+                    || match then {
+                        Then::If { taken, fall } => [taken, fall]
+                            .into_iter()
+                            .flatten()
+                            .any(|s| inner_leader(s, is_leader, false)),
+                        Then::Next | Then::Escape { .. } => false,
+                    }
             }
+            Step::Loop { header, body } => {
+                is_leader[*header] || inner_leader_rest(body, is_leader)
+            }
+        }
     })
 }
 
@@ -430,6 +725,11 @@ mod tests {
     }
     use EdgeKind::{Fallthrough as Ft, Taken as Br};
 
+    fn cases(c: &Cfg, loops: bool) -> Vec<(usize, Seq)> {
+        let reach: Vec<usize> = (0..c.blocks.len()).collect();
+        Planner::new(c, 0, &reach, loops).cases().unwrap()
+    }
+
     #[test]
     fn diamond_and_chain_fold_into_one_case() {
         // 0 -> {1, 2} -> 3 -> 4(exit)
@@ -440,15 +740,14 @@ mod tests {
             (&[(4, Ft)], false),
             (&[], true),
         ]);
-        let reach: Vec<usize> = (0..5).collect();
-        let cases = Planner::new(&c, 0, &reach).cases().unwrap();
-        assert_eq!(cases.len(), 1);
-        assert_eq!(count(&cases[0].1), 5);
-        assert_eq!(cases[0].1.tail, Tail::Exit);
+        let cs = cases(&c, true);
+        assert_eq!(cs.len(), 1);
+        assert_eq!(count(&cs[0].1), 5);
+        assert_eq!(cs[0].1.tail, Tail::Exit);
     }
 
     #[test]
-    fn loop_header_stays_a_case() {
+    fn do_while_loop_header_stays_a_case_without_loops() {
         // 0 -> 1(header) -> 2 -> {1 (back), 3(exit)}
         let c = cfg(&[
             (&[(1, Ft)], false),
@@ -456,27 +755,100 @@ mod tests {
             (&[(1, Br), (3, Ft)], false),
             (&[], true),
         ]);
-        let reach: Vec<usize> = (0..4).collect();
-        let cases = Planner::new(&c, 0, &reach).cases().unwrap();
-        let leaders: Vec<usize> = cases.iter().map(|c| c.0).collect();
+        let cs = cases(&c, false);
+        let leaders: Vec<usize> = cs.iter().map(|c| c.0).collect();
         assert_eq!(leaders, vec![0, 1, 3]);
-        assert_eq!(cases[1].1.tail, Tail::PcSel { taken: Some(1), fall: Some(3) });
+        assert_eq!(
+            cs[1].1.tail,
+            Tail::PcSel {
+                taken: Some(1),
+                fall: Some(3)
+            }
+        );
+    }
+
+    #[test]
+    fn do_while_loop_is_structured() {
+        let c = cfg(&[
+            (&[(1, Ft)], false),
+            (&[(2, Ft)], false),
+            (&[(1, Br), (3, Ft)], false),
+            (&[], true),
+        ]);
+        let cs = cases(&c, true);
+        assert_eq!(cs.len(), 1);
+        assert_eq!(count(&cs[0].1), 4);
+        let Step::Loop { header, body } = &cs[0].1.steps[1] else {
+            panic!("no loop step: {:?}", cs[0].1);
+        };
+        assert_eq!(*header, 1);
+        assert_eq!(
+            body.steps[1],
+            Step::Block {
+                block: 2,
+                then: Then::Escape {
+                    taken: true,
+                    to: Esc::Continue
+                }
+            }
+        );
+        assert_eq!(body.tail, Tail::Break);
+    }
+
+    #[test]
+    fn while_loop_with_break_at_header_and_if_inside() {
+        // 0 -> 1(header: {4 exit, 2}); 2 -> {3, 5}; 3 -> 5; 5 -> 1 (back); 4 exit
+        let c = cfg(&[
+            (&[(1, Ft)], false),
+            (&[(4, Br), (2, Ft)], false),
+            (&[(5, Br), (3, Ft)], false),
+            (&[(5, Ft)], false),
+            (&[], true),
+            (&[(1, Br)], false),
+        ]);
+        let cs = cases(&c, true);
+        assert_eq!(cs.len(), 1, "{cs:?}");
+        assert_eq!(count(&cs[0].1), 6);
+    }
+
+    #[test]
+    fn self_loop_is_structured() {
+        // 0 -> 1 -> {1, 2}; 2 exit
+        let c = cfg(&[(&[(1, Ft)], false), (&[(1, Br), (2, Ft)], false), (&[], true)]);
+        let cs = cases(&c, true);
+        assert_eq!(cs.len(), 1, "{cs:?}");
+        assert_eq!(count(&cs[0].1), 3);
+    }
+
+    #[test]
+    fn multi_exit_loop_falls_back_to_the_pc() {
+        // 0 -> 1(header) -> {5 exit A, 2}; 2 -> {6 exit B, 3}; 3 -> 1
+        let c = cfg(&[
+            (&[(1, Ft)], false),
+            (&[(4, Br), (2, Ft)], false),
+            (&[(5, Br), (3, Ft)], false),
+            (&[(1, Br)], false),
+            (&[], true),
+            (&[], true),
+        ]);
+        let cs = cases(&c, true);
+        let total: usize = cs.iter().map(|c| count(&c.1)).sum();
+        assert_eq!(total, 6);
+        assert!(cs.iter().any(|c| c.0 == 1), "header stays a case");
     }
 
     #[test]
     fn join_with_outside_predecessor_is_a_pc_target() {
-        // 0 -> {1, 3}; 1 -> {2, 3}; 2 -> 3: 3's ipdom-based regions overlap.
+        // 0 -> {1, 3}; 1 -> {2, 3}; 2 -> 3: nested if-then sharing the merge.
         let c = cfg(&[
             (&[(3, Br), (1, Ft)], false),
             (&[(3, Br), (2, Ft)], false),
             (&[(3, Ft)], false),
             (&[], true),
         ]);
-        let reach: Vec<usize> = (0..4).collect();
-        let cases = Planner::new(&c, 0, &reach).cases().unwrap();
-        let total: usize = cases.iter().map(|c| count(&c.1)).sum();
+        let cs = cases(&c, true);
+        let total: usize = cs.iter().map(|c| count(&c.1)).sum();
         assert_eq!(total, 4);
-        // Nested if-then sharing the merge: one case with nested selections.
-        assert_eq!(cases.len(), 1);
+        assert_eq!(cs.len(), 1);
     }
 }

@@ -262,6 +262,11 @@ struct E<'a> {
     v: [Vec<Word>; 2],
     pc: Word,
     pc_block: Word,
+    /// Dispatch-loop trip counter and bound (0 = none), shared by structured loops.
+    trip_var: Word,
+    trip_lim: Word,
+    /// Loop-diagnostic record address (u64; 0 = off).
+    diag_da: Word,
     lds: Word,
     /// Allocated LDS bytes (may be 0): accesses at or past it read 0 and
     /// drop writes, as on RDNA2.
@@ -524,6 +529,16 @@ fn phase_blocks(cfg: &crate::cfg::Cfg, start: usize, end: Option<usize>) -> Vec<
 
 /// Keep the register cache live across the blocks of a planned chain.
 const CHAIN_REGS: bool = true;
+/// Plan natural loops as structured SPIR-V loops inside a case.
+const STRUCTURED_LOOPS: bool = true;
+
+/// Branch targets of the constructs enclosing a planned sequence.
+#[derive(Clone, Copy, Default)]
+struct SeqLabels {
+    stop: Option<Word>,
+    brk: Option<Word>,
+    cont: Option<Word>,
+}
 
 fn unsup<T>(i: &Instruction, what: &str) -> R<T> {
     Err(EmitError::Unsupported {
@@ -2811,39 +2826,114 @@ impl<'a> E<'a> {
         Ok(c)
     }
 
-    /// Emits a planned sequence; `stop` is the enclosing selection's merge.
-    fn emit_seq(&mut self, seq: &plan::Seq, stop: Option<Word>) -> R<()> {
+    /// Emits a planned sequence. `lbl`: the enclosing selection's merge and
+    /// the innermost structured loop's merge (`break`) and continue target.
+    fn emit_seq(&mut self, seq: &plan::Seq, lbl: SeqLabels) -> R<()> {
         let mut last_c = None;
         let mut fresh = true;
         for (i, st) in seq.steps.iter().enumerate() {
-            let chained = CHAIN_REGS && st.then == plan::Then::Next && i + 1 < seq.steps.len();
-            let c = self.emit_body(st.block, fresh, chained)?;
-            fresh = !chained;
-            last_c = c;
-            if let plan::Then::If { taken, fall } = &st.then {
-                let c = c.ok_or_else(|| EmitError::Builder("planned if without condition".into()))?;
-                let m = self.label();
-                let tl = if taken.is_some() { self.label() } else { m };
-                let fl = if fall.is_some() { self.label() } else { m };
-                self.b
-                    .selection_merge(m, SelectionControl::NONE)
-                    .map_err(berr)?;
-                self.b.branch_conditional(c, tl, fl, vec![]).map_err(berr)?;
-                for (side, l) in [(taken, tl), (fall, fl)] {
-                    if let Some(q) = side {
-                        self.block(l)?;
-                        self.emit_seq(q, Some(m))?;
+            match st {
+                plan::Step::Block { block, then } => {
+                    let next_is_block = matches!(seq.steps.get(i + 1), Some(plan::Step::Block { .. }));
+                    let chained = CHAIN_REGS && *then == plan::Then::Next && next_is_block;
+                    let c = self.emit_body(*block, fresh, chained)?;
+                    fresh = !chained;
+                    last_c = c;
+                    match then {
+                        plan::Then::Next => {}
+                        plan::Then::If { taken, fall } => {
+                            let c = c.ok_or_else(|| EmitError::Builder("planned if without condition".into()))?;
+                            let m = self.label();
+                            let tl = if taken.is_some() { self.label() } else { m };
+                            let fl = if fall.is_some() { self.label() } else { m };
+                            self.b
+                                .selection_merge(m, SelectionControl::NONE)
+                                .map_err(berr)?;
+                            self.b.branch_conditional(c, tl, fl, vec![]).map_err(berr)?;
+                            for (side, l) in [(taken, tl), (fall, fl)] {
+                                if let Some(q) = side {
+                                    self.block(l)?;
+                                    self.emit_seq(q, SeqLabels { stop: Some(m), ..lbl })?;
+                                }
+                            }
+                            self.block(m)?;
+                            last_c = None;
+                        }
+                        plan::Then::Escape { taken, to } => {
+                            // `if (c == taken) break/continue;` as a selection
+                            // whose merge is the rest of the sequence.
+                            let c = c.ok_or_else(|| EmitError::Builder("planned escape without condition".into()))?;
+                            let target = match to {
+                                plan::Esc::Break => lbl.brk,
+                                plan::Esc::Continue => lbl.cont,
+                            }
+                            .ok_or_else(|| EmitError::Builder("planned escape outside a loop".into()))?;
+                            let (rest, esc) = (self.label(), self.label());
+                            let (tl, fl) = if *taken { (esc, rest) } else { (rest, esc) };
+                            self.b
+                                .selection_merge(rest, SelectionControl::NONE)
+                                .map_err(berr)?;
+                            self.b.branch_conditional(c, tl, fl, vec![]).map_err(berr)?;
+                            self.block(esc)?;
+                            self.b.branch(target).map_err(berr)?;
+                            self.block(rest)?;
+                            last_c = None;
+                        }
                     }
                 }
-                self.block(m)?;
-                last_c = None;
+                plan::Step::Loop { header, body } => {
+                    // Structured loop; the continue block counts the
+                    // iteration against the dispatch-loop trip bound and
+                    // leaves the loop at the bound like the dispatch loop.
+                    let (h, bl, cont, m) = (self.label(), self.label(), self.label(), self.label());
+                    self.b.branch(h).map_err(berr)?;
+                    self.block(h)?;
+                    self.b
+                        .loop_merge(m, cont, LoopControl::NONE, vec![])
+                        .map_err(berr)?;
+                    self.b.branch(bl).map_err(berr)?;
+                    self.block(bl)?;
+                    self.emit_seq(
+                        body,
+                        SeqLabels {
+                            stop: None,
+                            brk: Some(m),
+                            cont: Some(cont),
+                        },
+                    )?;
+                    self.block(cont)?;
+                    if self.trip_var != 0 {
+                        let n = self.ld(self.trip_var)?;
+                        let one = self.u(1);
+                        let n = self.bin(Op::IAdd, n, one)?;
+                        self.st(self.trip_var, n)?;
+                        let hb = self.u(*header as u32);
+                        self.loop_diag(hb)?;
+                        let under = self.bin(Op::ULessThan, n, self.trip_lim)?;
+                        self.b.branch_conditional(under, h, m, vec![]).map_err(berr)?;
+                    } else {
+                        self.b.branch(h).map_err(berr)?;
+                    }
+                    self.block(m)?;
+                    fresh = true;
+                    last_c = None;
+                }
             }
         }
         let next_of = |s: Option<usize>| s.map_or(EXIT, |x| x as u32);
+        let to = |l: Option<Word>, what: &str| l.ok_or_else(|| EmitError::Builder(format!("planned {what} outside its construct")));
         match seq.tail {
             plan::Tail::Stop => {
-                let m = stop.ok_or_else(|| EmitError::Builder("planned stop outside a selection".into()))?;
+                let m = to(lbl.stop, "stop")?;
                 self.b.branch(m).map_err(berr)
+            }
+            plan::Tail::Break => {
+                let m = to(lbl.brk, "break")?;
+                self.b.branch(m).map_err(berr)
+            }
+            plan::Tail::Continue => {
+                let c = to(lbl.cont, "continue")?;
+                self.b.branch(c).map_err(berr)
             }
             plan::Tail::Exit => {
                 let v = self.u(EXIT);
@@ -2860,6 +2950,47 @@ impl<'a> E<'a> {
                 self.st(self.pc, v)
             }
         }
+    }
+
+    /// Loop diagnostics: the first invocation at CS_DIAG_TRIPS trips records
+    /// `block`, the trip count and its SGPRs (results unchanged). Runs at the
+    /// dispatch-loop header and in every structured loop's continue block;
+    /// the shared counter rises by one at each, so one of them sees the
+    /// threshold.
+    fn loop_diag(&mut self, block: Word) -> R<()> {
+        let (t, da) = (self.trip_var, self.diag_da);
+        if t == 0 || da == 0 {
+            return Ok(());
+        }
+        let n = self.ld(t)?;
+        let th = self.u(CS_DIAG_TRIPS);
+        let hit = self.bin(Op::IEqual, n, th)?;
+        let z64 = self.c(self.t.u64, 0);
+        let on = self.bin(Op::INotEqual, da, z64)?;
+        let cond = self.bin(Op::LogicalAnd, hit, on)?;
+        let svars: Vec<Word> = self.s[..CS_DIAG_SGPRS].to_vec();
+        self.if_then(cond, |e| {
+            let p = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[da])?;
+            let sc = e.u(spirv::Scope::Device as u32);
+            let (sem, one, z) = (e.u(0), e.u(1), e.u(0));
+            let old = e.op(Op::AtomicIAdd, e.t.u32, &[p, sc, sem, one])?;
+            let first = e.bin(Op::IEqual, old, z)?;
+            e.if_then(first, |e| {
+                let magic = e.u(abi::DIAG_MAGIC);
+                for (dw, v) in [(2u32, magic), (3, block), (4, n)] {
+                    let o = e.u(4 * dw);
+                    let a = e.add64(da, o)?;
+                    e.psb_store_unchecked(a, v)?;
+                }
+                for (k, &sv) in svars.iter().enumerate() {
+                    let v = e.ld(sv)?;
+                    let o = e.u(4 * (abi::DIAG_SGPR_DWORD + k as u32));
+                    let a = e.add64(da, o)?;
+                    e.psb_store_unchecked(a, v)?;
+                }
+                Ok(())
+            })
+        })
     }
 
     fn branch_cond(&mut self, c: crate::cfg::BranchCond, i: &Instruction) -> R<Word> {
@@ -7834,6 +7965,9 @@ fn emit_impl<'a>(
         v,
         pc: pcvar,
         pc_block: 0,
+        trip_var: 0,
+        trip_lim: 0,
+        diag_da: 0,
         lds,
         lds_limit: lds_bytes,
         imgs,
@@ -8194,6 +8328,13 @@ fn emit_impl<'a>(
     // Mesh only: compute barriers inside the dispatch loop are verified on
     // GPUs (tests/gpu.rs), and splitting one large FidelityFX compute program
     // there (pass5) changed its GPU results; that is still unexplained.
+    if let Some(t) = trips {
+        e.trip_var = t;
+        e.trip_lim = trip_limit;
+    }
+    if let Some(da) = diag_addr {
+        e.diag_da = da;
+    }
     let phases = mesh_phases;
     for p in 0..=phases.len() {
         e.phase_start = p.checked_sub(1).map(|q| phases[q]);
@@ -8211,46 +8352,15 @@ fn emit_impl<'a>(
             .map_err(berr)?;
         e.b.branch(body).map_err(berr)?;
         e.block(body)?;
-        if let (Some(t), Some(da)) = (trips, diag_addr) {
-            // Loop diagnostics: the first invocation at CS_DIAG_TRIPS trips
-            // records its block, trip count and SGPRs (results unchanged).
-            let n = e.ld(t)?;
-            let th = e.u(CS_DIAG_TRIPS);
-            let hit = e.bin(Op::IEqual, n, th)?;
-            let z64 = e.c(e.t.u64, 0);
-            let on = e.bin(Op::INotEqual, da, z64)?;
-            let cond = e.bin(Op::LogicalAnd, hit, on)?;
-            let svars: Vec<Word> = e.s[..CS_DIAG_SGPRS].to_vec();
-            let pcvar = e.pc;
-            e.if_then(cond, |e| {
-                let p = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[da])?;
-                let sc = e.u(spirv::Scope::Device as u32);
-                let (sem, one, z) = (e.u(0), e.u(1), e.u(0));
-                let old = e.op(Op::AtomicIAdd, e.t.u32, &[p, sc, sem, one])?;
-                let first = e.bin(Op::IEqual, old, z)?;
-                e.if_then(first, |e| {
-                    let pcv_ = e.ld(pcvar)?;
-                    let magic = e.u(abi::DIAG_MAGIC);
-                    for (dw, v) in [(2u32, magic), (3, pcv_), (4, n)] {
-                        let o = e.u(4 * dw);
-                        let a = e.add64(da, o)?;
-                        e.psb_store_unchecked(a, v)?;
-                    }
-                    for (k, &sv) in svars.iter().enumerate() {
-                        let v = e.ld(sv)?;
-                        let o = e.u(4 * (abi::DIAG_SGPR_DWORD + k as u32));
-                        let a = e.add64(da, o)?;
-                        e.psb_store_unchecked(a, v)?;
-                    }
-                    Ok(())
-                })
-            })?;
+        if trips.is_some() && diag_addr.is_some() {
+            let pcv_ = e.ld(e.pc)?;
+            e.loop_diag(pcv_)?;
         }
         let pcv_now = e.ld(e.pc)?;
         // Cases cover planned regions (spirv_plan) unless the program has
         // mesh barrier phases (then, or if planning fails: one case per block).
         let planned = if phases.is_empty() {
-            plan::Planner::new(&e.fe.cfg, 0, &reach).cases()
+            plan::Planner::new(&e.fe.cfg, 0, &reach, STRUCTURED_LOOPS).cases()
         } else {
             None
         };
@@ -8272,7 +8382,7 @@ fn emit_impl<'a>(
             e.block(l)?;
             e.pc_block = l;
             match &planned {
-                Some(cases) => e.emit_seq(&cases[i].1, None)?,
+                Some(cases) => e.emit_seq(&cases[i].1, SeqLabels::default())?,
                 None => e.emit_block(k)?,
             }
             e.b.branch(sw_merge).map_err(berr)?;
