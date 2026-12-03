@@ -2526,6 +2526,49 @@ static void cs_job_run(cs_job *j, int on_waiter) {
     HeapFree(GetProcessHeap(), 0, j);
 }
 
+static int vkx_heap_budget(VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget, VkPhysicalDeviceMemoryProperties2 *props) {
+    if (!g.vkGetPhysicalDeviceMemoryProperties2) return 0;
+    *budget = (VkPhysicalDeviceMemoryBudgetPropertiesEXT){
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    *props = (VkPhysicalDeviceMemoryProperties2){
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = budget};
+    g.vkGetPhysicalDeviceMemoryProperties2(g.phys, props);
+    return 1;
+}
+
+/* A warm cache hit still creates a driver object. Stop speculative creation
+ * when the local heap has reached the same reserve as the backend allocator.
+ * Sample outside the queue lock so promotions and first use keep their path. */
+static int cs_background_has_room(void) {
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static ULONGLONG next_sample;
+    static int room = 1;
+    AcquireSRWLockExclusive(&lock);
+    const ULONGLONG now = GetTickCount64();
+    if (now >= next_sample) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget;
+        VkPhysicalDeviceMemoryProperties2 props;
+        int permitted = 1;
+        if (vkx_heap_budget(&budget, &props)) {
+            for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; ++i) {
+                VkMemoryHeapFlags flags = props.memoryProperties.memoryHeaps[i].flags;
+                VkDeviceSize limit = budget.heapBudget[i];
+                if ((flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && limit && budget.heapUsage[i] >= limit - limit / 16) {
+                    permitted = 0;
+                    break;
+                }
+            }
+        }
+        if (permitted != room)
+            vs_log("d3d12_xs: background compute creation %s by local heap budget", permitted ? "resumed" : "paused");
+        room = permitted;
+        next_sample = now + 100;
+    }
+    const int permitted = room;
+    ReleaseSRWLockExclusive(&lock);
+    return permitted;
+}
+
 static DWORD WINAPI cs_worker(void *arg) {
     const int q = (int)(intptr_t)arg;
     if (q == CS_Q_BACKGROUND) {
@@ -2537,9 +2580,20 @@ static DWORD WINAPI cs_worker(void *arg) {
     CONDITION_VARIABLE *cv = q == CS_Q_URGENT ? &cs_uq_cv : &cs_q_cv;
     for (;;) {
         EnterCriticalSection(&cs_q_lock);
-        cs_job *j;
-        while (!(j = cs_fifo_pop(q))) SleepConditionVariableCS(cv, &cs_q_lock, INFINITE);
+        while (!cs_fifos[q].head) SleepConditionVariableCS(cv, &cs_q_lock, INFINITE);
+        if (q == CS_Q_BACKGROUND) {
+            LeaveCriticalSection(&cs_q_lock);
+            int room = cs_background_has_room();
+            EnterCriticalSection(&cs_q_lock);
+            if (!room) {
+                SleepConditionVariableCS(cv, &cs_q_lock, 100);
+                LeaveCriticalSection(&cs_q_lock);
+                continue;
+            }
+        }
+        cs_job *j = cs_fifo_pop(q);
         LeaveCriticalSection(&cs_q_lock);
+        if (!j) continue;
         InterlockedDecrement(&cs_q_len);
         cs_job_run(j, 0);
     }
@@ -3217,12 +3271,9 @@ __declspec(dllexport) void WINAPI VispotD3D12ComputePipelineStats(vkx_compute_st
 }
 
 void vkx_log_compute_pipelines(void) {
-    if (g.vkGetPhysicalDeviceMemoryProperties2) {
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 props = {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &budget};
-        g.vkGetPhysicalDeviceMemoryProperties2(g.phys, &props);
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget;
+    VkPhysicalDeviceMemoryProperties2 props;
+    if (vkx_heap_budget(&budget, &props)) {
         for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; i++)
             if (budget.heapBudget[i])
                 vs_log("d3d12_xs: Vulkan heap %u (%s) usage %.1f MiB budget %.1f MiB", i,
