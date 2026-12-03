@@ -1861,6 +1861,126 @@ Neither run had an Xid or an NVRM OOM.
   The remaining candidates are the 23 commits in `856f29b..0f090d9` (allocator trim, mapping
   tags, PSO detection).
 
+### 12.24 The 2.6 GiB outside Vulkan's accounting: per-thread code tables (2026-12-03, dd21262)
+
+**Measurement.** `vispot_precompile.exe probe N KEEP` (`VispotPipelineProbe`) creates every
+warm corpus compute pipeline headlessly from the pipeline store. With `KEEP=1` it holds them;
+with `KEEP=0` it destroys each one after creation. It logs local heap usage and budget at
+milestones, and `target/tmp/probe-vram.sh` samples nvidia-smi alongside. With
+`VISPOT_PROBE_IDS=<hex,...>` it creates only the listed pipelines, 2.5 s apart.
+
+| Probe | Pipelines | nvidia-smi peak (MiB) | Local heapUsage (MiB) | Budget after (MiB) |
+|---|---:|---:|---:|---:|
+| Rev 17, held | 2,611 | 4,259 | 1,553 | 3,151 |
+| Rev 17, 11 candidates, destroyed | 11 | 151 -> 2,643 at `3ab0f7e7cac705a8` | 33 | 3,247 |
+| dd21262, held | 2,641 | 1,909 | 1,553 | 5,501 |
+| dd21262, destroyed | 2,641 | 384 | 33 | 5,506 |
+
+- Held pipelines are inside the accounting: about 0.6 MiB each, 1.55 GiB for the whole corpus.
+- The step outside it was one pipeline, `3ab0f7e7cac705a8`. Its +2.47 GiB stayed after the
+  pipeline was destroyed, for the life of the device. The rev 17 full-corpus destroyed run showed
+  the same single step; its sample file was overwritten, so it is not in the table.
+
+**Cause.** A program with `s_getpc_b64` reads constant tables placed after its code, so the
+emitter embedded the whole code image as a `Private` u32 array with an initializer.
+- For `3ab0f7e7cac705a8` the image is 20,768 words (83,072 B). Its tables are only the last
+  328 B, at `pc + literal` of both `s_getpc_b64` sites.
+- NVIDIA places such an array in per-thread local memory. It sizes that memory for every
+  resident thread (83 KB x ~30k threads ≈ 2.47 GiB), allocates it at pipeline creation and
+  never returns it.
+- In the title this is the 2.6 GiB that collapsed the budget (12.23). The collapse drove the
+  sysmem fallback into pinned host memory, and from there into swap.
+
+**Fix (vispot-rdna2).**
+- `spirv::code_table_floor` returns `min(pc + literal) & !3` when every `s_getpc_b64 s[n:n+1]`
+  is followed within 16 instructions by `s_add_u32 sn, sn, literal`, with no branch and nothing
+  else reading or writing the pair before it. Otherwise it returns 0, the whole image.
+- Only the image from that floor onward is embedded. Code-window reads below the floor return 0,
+  as reads past the end already did.
+- In the corpus, 126 of 2,713 records have `s_getpc_b64`. Before the fix they embedded
+  4.10 MB in total; after it, 1.14 MB, of which only the five fallback programs take more than
+  2.8 KB (139-239 KB each).
+- Those five are the long-branch programs (`s_getpc_b64` feeding `s_setpc_b64`). All are BVH
+  ray-tracing shaders, still untranslatable (`image_bvh_intersect_ray`), so none is ever
+  created. When BVH support lands, branch-target `s_getpc_b64` sites must be excluded from the
+  floor too, or these will allocate up to 7 GiB of local memory.
+- No other emitter array is large: `fmt_table` is 512 B, and registers are scalar `Function`
+  variables.
+- `EMITTER_REVISION` stays at 17. The SPIR-V cache key gains `-ct1` for `s_getpc_b64` programs
+  only, and the compute pipeline store hashes the SPIR-V. So only those programs went cold:
+  `vispot precompile` rewarmed 108 of them in 129 s, and none failed.
+- Tests: the gpu_ops case `s_getpc_b64 code table tail` passes on the reference, the interpreter
+  and the GPU (wave32 and wave64). `code_table_embeds_tail_only_when_every_getpc_adds_a_literal`
+  passes.
+
+**Re-create cost from a warm `VkPipelineCache`.**
+- Mean 0.5 ms per pipeline.
+- Giants (742): mean 47 ms, max 65 ms.
+- Before the fix, giants were up to 113 ms in held mode.
+
+A bounded LRU of `VkPipeline`s over the warm store is therefore viable. It is not added: after
+the fix, all held pipelines cost 1.55 GiB inside the budget. Keep it in reserve in case the
+title's working set still presses the local heap.
+
+**Background compute pause (c9e4a4b, owned by host-memory).** The pause started at
+`heapUsage >= budget - budget/16`, which is exactly the vkd3d allocator's own device-local
+admission line. With the sysmem fallback the allocator keeps the heap there, so a pause that
+ended only below that line never ended (int1c). The minimal change:
+- the pause ends below `budget - budget/8` (hysteresis);
+- while it lasts, one queued job still runs every 500 ms (about 0.6 MiB of pipeline memory
+  each), so warming completes instead of turning into urgent compiles on first use;
+- the resume log gives the pause length and the number of trickled jobs;
+- `VISPOT_CS_BACKGROUND_BUDGET=0` still disables the pause.
+
+**Sysmem fallback cap (vkd3d-proton patch, new `memory.c` section).**
+- An allocation from a non-device-local heap must leave host `MemAvailable`
+  (`GlobalMemoryStatusEx`) above a reserve: `VISPOT_SYSMEM_RESERVE_MIB`, default physical/8.
+- When the host has no room, a device-local allocation may use the driver reserve (budget/16)
+  rather than spill. Only after that is an allocation declined.
+- The first decline is logged.
+- Our own caches are not yet evicted under host pressure. The compile admission in
+  `pso_stream.c` already keeps compiles above its own floor, and the remaining large owner (the
+  CPU-sourced texture copies, about 1.9-2.4 GiB, 13) is device-local.
+
+**Title runs (1,800 s warm, `VISPOT_GPU_CRUMBS=1`, systemd units).**
+
+| Run | Build | Reached | End | Peak VRAM / RSS / swap, min MemAvailable (MiB) | NVRM OOM |
+|---|---|---|---|---|---|
+| int1e | dd21262 | 6,360 presents, ~290 s | 375 `CreatePlacedResourceX` `E_OUTOFMEMORY`, then AV at `game+0xf7d27b` (null resource) | 5,857 / 10,066 / 4,281, 1,706 | 0 |
+| int1f | 7a562e4 | 6,600 presents; presents trickle until the watchdog at `game+0x23cf683` (~750 s) | host thrash | 5,857 / 9,983 / 10,997, 290 | 16 (`pool_alloc.c`) |
+
+Neither run had an Xid. Neither beat e17warm (11,400 presents), so the pass bar is not met.
+
+- **The fix works in the title.** The local heap now holds the title: usage and budget are
+  5,567 MiB, against 3,198 MiB before. The gap to nvidia-smi (5,857 MiB) is about 290 MiB,
+  down from 2.6 GiB.
+- **The freed VRAM fills at once.** The local heap again sits at its budget, and the sysmem
+  fallback still grows: 2.1 GiB at 290 s in int1e; 5.8-6.0 GiB in int1f, of which about 2 GiB
+  are host imports.
+- **int1e: the first cap was wrong.** MemAvailable sat at 1.7-1.9 GiB, under the physical/8
+  reserve (1.96 GiB). The cap declined the fallback, and the title read through the null
+  resource. A failed allocation crashes the title. The reserve is now only a preference
+  (7a562e4), in this order:
+  1. device-local within `budget - budget/16`;
+  2. system memory with host room;
+  3. device-local within the full budget;
+  4. system memory anyway.
+  The default reserve is now physical/16. Declines are logged as `err:vkd3d-proton ... Host
+  memory`; int1f logged 8.
+- **int1f: the title's total demand does not fit.** Local heap (5.6 GiB), spill (3.8 GiB),
+  imports (2 GiB) and title RSS (8-10 GiB) exceed 6 GiB of VRAM plus 15.6 GiB of RAM. Swap
+  reached 11 GiB, and presents slowed until the watchdog fired. e17warm also reached 10.7 GiB
+  of swap, but got further.
+- The background pause started once (line 382,632), late in the run, so the pause change was
+  not the limit here.
+- **What is left of ours in VRAM.**
+  - 2,689 live compute pipelines, about 1.2 GiB by the cache-blob proxy and 1.55 GiB by the
+    probe.
+  - CPU-sourced texture device copies, 1.1-2.4 GiB.
+  A bounded pipeline LRU over the warm store is the next lever: re-creating costs 0.5 ms on
+  average and at most 65 ms for giants. It needs the native code kept or re-read from the corpus,
+  and destruction fenced against in-flight submissions (`pso_submission`).
+
 ## 13. Host memory and the story-cutscene object fault
 
 ### Fault provenance
