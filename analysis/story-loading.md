@@ -2304,3 +2304,15 @@ cause of the glyphs or verify rendering parity.
 The priority-zero Windows suite returned 0 with all 32 tests passing,
 including the compute release/re-create and residency-gate regressions.
 `cargo test --locked` returned 0 with 118 passing and 15 ignored tests.
+
+The repeat (`hm11-repeat`) hit Xid 109 at 372 s after the last periodic
+counter of 5,160 presents. We stopped the session after the 404 s sample.
+The two deferral runs both ended before the original 670 s allocation
+failure. The repeat had no NVRM OOM, `vkAllocateMemory` exception, or fault
+at `game+0x75970e` or `game+0x4efca01`. The local heap ended at 3,198 MiB
+usage and budget. The system heap ended at 3,655 of 11,747 MiB. Peak title
+RSS from proc status was 11,442 MiB and peak system swap was 8,739 MiB.
+The system wrote another 2,065,515 swap pages. The longest logged native
+compute first-use wait was 297 ms, and some pipeline creation moved into
+the story phase. The final ledger had an approximately 415 MiB serialized
+compute footprint, zero retained compute pipelines, and 5 MiB of staging.
