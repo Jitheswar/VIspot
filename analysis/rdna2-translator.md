@@ -1481,3 +1481,74 @@ All in-scope code changes and Rust unit + headless GPU tests are implemented on 
 1. Rebase or merge `t3/binding-coverage-2` onto current `origin/x109-title-va` (resolve any `cache.rs` `EMITTER_REVISION` / `vkexec.c` / `spirv.rs` merge deltas cleanly), re-run `cargo clippy`, `cargo test` (GPU-locked), and `shims/build.sh`.
 2. Run `tests/win/build.sh && tests/win/run.sh` to completion.
 3. Run `VISPOT_GPU_CRUMBS=1 scripts/quality-run.sh bindcov 1200 120`, compare `not translated` counts (compute + graphics/mesh) against `.cache/logs/q-e8b.log`, check `journalctl -k | grep -i Xid`, update `analysis/rdna2-translator.md`, and finalize/push.
+
+## 20. Coverage: BVH intersection and the exec-copy sampler (`t3/coverage-rt-1`, 2026-12-04)
+
+**Sampler (c8215d7).** Eight title compute programs (974803cae3b6270a, c4ea0c876960004d,
+43abd778ab7895a0, 6f76c62e0642f9fd, 154deb08a0d6915a, e3d79701c83e9d1f, c805184ed315152e,
+0e58d1cee606580d) build their `image_sample_lz` S# through `s_mov_b32 s73, exec_lo`, then
+`s84 = s73`, then an LLVM 3-XOR swap of `s[76:77]` with `s[84:85]`. `exec_lo` and `m0` are
+outside the tracked SGPRs, so the copies had no `DefId`. The swap cancels only between
+identified slots, so the sampler came out `Unknown`. Now a copy from an unidentified source
+gets an identity at the copy instruction (`resources.rs` `copied`). The regression test has a
+negative control. No `EMITTER_REVISION` bump: it changes only programs that used to fail, and
+the cache never stores failures.
+
+**BVH (0a80d24).** `image_bvh_intersect_ray` and `image_bvh64_intersect_ray` (GDKX
+`docs/features/graphics/newfeatures/raytracing/rt-hardware-design.md`) test one node, not a
+whole tree. The title traverses in its own compute code: an LDS stack and raw `global_load` /
+`s_load` reads of nodes and headers (§18 `flat.bvh_traversal`, `smem.bvh_traversal`).
+
+- **`VK_KHR_ray_query` does not fit.** A ray query traverses an opaque
+  `VkAccelerationStructureKHR`. It has no per-node entry point, and nothing can address the
+  title's AMD-format nodes as an acceleration structure. Mapping the title's per-node loop onto
+  a ray query would mean rebuilding every BLAS/TLAS ourselves from the title's geometry and
+  instance data. It would also mean replacing whole traversal programs, not one instruction,
+  and those programs read node memory directly as well. This needs a VIspot-side BVH build
+  for each title structure. Not done.
+- **Chosen: exact per-node emulation.** `src/bvh.rs` is the reference semantics:
+  - T#: base bits 39:0 in 256-byte units, box-growth ULPs bits 62:55, sort bit 63,
+    `last_node` bits 105:64, triangle return mode bit 120.
+  - Nodes: pointer bits 2:0 give the type, and the node address is base + (ptr >> 3) << 6.
+    Box nodes are fp16 (type 4) or fp32 (type 5, 112 bytes). Types 0–3 are triangles.
+  - Box test: slab test with ULP growth, then a nearest-first sorting network.
+  - Triangle test: the numerator/denominator form, mode 0 (t, denominator, id, hit) or mode 1
+    (t, denominator, I/J barycentric picks).
+  - The interpreter and emitter follow the reference op for op, unfused, and match it bit for
+    bit. Only active lanes with a valid pointer read memory; reserved types and nodes past
+    `last_node` miss without a read.
+- **Tests.**
+  - `tests/gpu_bvh.rs`: reference vs interpreter vs GPU over generated nodes. It covers five
+    T# variants, relative and absolute (title-style, base 0) pointers, wave32/64 and a partial
+    EXEC: 60 runs and 1334 lane hits, all exact on the RTX 3050. A sorting-network mutation
+    fails it.
+  - Corpus: all 64 BVH and 8 sampler records translate, and all pass
+    `spirv-val --target-env vulkan1.3` (80K–1.85M words).
+  - `title_cs_report`: CS 2619 → **2683/2689**. Left: 5 `v_add_f64` and 1 control-flow-joined
+    Unknown sampler.
+  - `vispot precompile`: 70 new compute pipelines, 0 failed. Driver compile mean is 20 s,
+    max 132 s.
+- **Off by default (`VISPOT_RDNA2_BVH=1` opts in, capi `finish`, checked before the cache).**
+  - The title's BVH is not built here. The XboxBvhBuilder dispatches are skipped
+    (`UNIMPL DispatchX USE_THREAD_DIMENSIONS`), and static BVHs stream dehydrated from
+    `core_bvh4.rpf`.
+  - On by default, the traversal programs would follow garbage node pointers through the raw,
+    unbounded loads above: the unmapped-address hang class (Xid 109, §18).
+  - VIctory's notes (victory-reference D6) add a second hazard: a partly working builder
+    corrupts title memory. Run the builder only when all of its pipelines exist.
+  - **Turn the switch on once the builder runs** (DispatchX thread dimensions plus the
+    DXIL builder PSOs, roadmap #9). Bounded node loads are a further step.
+- **What 7d5f72971c898c6e does (static reading).**
+  - It reads 2D screen inputs (`image_load` at pixel coordinates) and makes 15 `image_bvh64`
+    calls.
+  - At hits it samples bindless material textures (`image_sample_l` through a dynamic table)
+    and uses `image_gather4_lz`.
+  - Outputs are RGBA `image_store` (dmask 0xf) and half4 typed-buffer stores.
+  - So it shades hits: most likely RT reflections or GI, not a 1-channel shadow or AO mask.
+    Runtime evidence is pending.
+  - Title runs bind the BVH programs only in-world, from about 6,300 presents (q-ih5).
+- **Title check (q-gv-bvh1, 696e39b + this branch, BVH on).** Xid 109 at 79 s and about
+  1,200 presents, then the title's 30 s watchdog (`+0x23cf683`). This is before any of the 72
+  programs is bound. The integration-1 run just before it (q-int1l, 6fab823, without this
+  branch) hit the same Xid at 78 s, and crumbs there point at a `draw86`. So the run says
+  nothing about BVH in-title.

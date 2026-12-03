@@ -182,6 +182,19 @@ fn binding_of(b: &vispot_rdna2::accc::HwBinding) -> Vr2Binding {
     }
 }
 
+/// `VISPOT_RDNA2_BVH=1`: translate compute programs with
+/// `image_bvh(64)_intersect_ray` (off by default). The translation is exact
+/// (`vispot_rdna2::bvh`, `tests/gpu_bvh.rs`), but the title's traversal
+/// programs follow node pointers through raw, unbounded loads, and the
+/// title's BVH is not built yet (the XboxBvhBuilder dispatches are skipped:
+/// `DispatchX USE_THREAD_DIMENSIONS`), so on by default they would chase
+/// garbage pointers: the unmapped-address GPU hang class (Xid 109,
+/// analysis/rdna2-translator.md §18, §20). Enable once the builder runs.
+fn bvh_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VISPOT_RDNA2_BVH").as_deref() == Ok("1"))
+}
+
 fn addr_check_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VISPOT_ADDR_CHECK").as_deref() == Ok("1"))
@@ -395,6 +408,20 @@ fn finish(
     cache_dir: Option<&str>,
     fourcc: [u32; 8],
 ) -> Result<Box<Vr2Module>, (i32, String)> {
+    // Before the cache: a module cached while the switch was on must not
+    // run with it off.
+    if !bvh_enabled()
+        && let Some(i) = fe.insts.iter().find(|i| i.name.starts_with("image_bvh"))
+    {
+        return Err((
+            VR2_UNSUPPORTED,
+            format!(
+                "{} at +{:#x}: BVH programs are off until the title's BVH is built \
+                 (VISPOT_RDNA2_BVH=1 translates them)",
+                i.name, i.offset
+            ),
+        ));
+    }
     let opts = EmitOptions {
         ftz32,
         addr_check: addr_check_enabled(),
