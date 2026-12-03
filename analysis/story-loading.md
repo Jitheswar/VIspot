@@ -2300,3 +2300,7 @@ writes. The runs started with different system swap occupancy (1,335,
 missing text glyphs on the first-run setup and legal notices, a symptom
 previously documented in the boot trace. These images do not establish the
 cause of the glyphs or verify rendering parity.
+
+The priority-zero Windows suite returned 0 with all 32 tests passing,
+including the compute release/re-create and residency-gate regressions.
+`cargo test --locked` returned 0 with 118 passing and 15 ignored tests.
