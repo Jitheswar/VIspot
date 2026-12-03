@@ -1955,3 +1955,49 @@ can discard selected offsets through `MADV_REMOVE` after its own ownership
 checks. Host-pointer GPU imports can outlive a guest CPU mapping, so any
 physical-free reclamation needs to account for those import lifetimes. A
 free-path change would release no pages in the measured cutscene workload.
+
+#### Guest stack attribution and APU heap
+
+`hm8-guest-owners` combined the Linux tags with the Wine guest allocation
+tracer. For each sampled live reservation of at least 1 MiB, the tracer
+recorded the first title, shim or vkd3d/DXVK frame. The sampler attributed
+resident and swapped bytes when an anonymous mapping fit inside a tracked
+reservation. Explicit xmem arenas took precedence. The bounded snapshots
+reported zero omitted ranges. Small reservations, anonymous mappings that
+Wine coalesced across reservation boundaries, and native allocator internals
+can still appear in the unattributed rows.
+
+The guest-traced run reached both cutscene DSP activations. At 431 s, the
+highest RSS of its full mapping samples, the breakdown was as follows.
+Values are MiB.
+
+| Owner or mapping | RSS | PSS | Swap |
+|---|---:|---:|---:|
+| xmem physical memfd sections | 4,442.4 | 2,650.0 | 2,801.7 |
+| Untagged anonymous mappings | 3,492.5 | 3,492.5 | 2,043.2 |
+| Anonymous mmap from Wine, guest owner unresolved | 1,232.1 | 1,232.1 | 1,036.7 |
+| NVIDIA device mappings | 362.1 | 362.1 | 0.0 |
+| Title private xmem arenas | 286.8 | 286.8 | 246.6 |
+| Native brk heap | 148.9 | 148.9 | 584.9 |
+| Reservations traced to VIspot shims | 66.1 | 66.1 | 173.5 |
+| Reservations traced to vkd3d/DXVK | 33.8 | 33.8 | 50.3 |
+| Anonymous mmap from NVIDIA | 0.0 | 0.0 | 0.7 |
+| Other mappings | 119.7 | 104.7 | 32.9 |
+
+The tracer recorded two direct title reservations of 1.125 and 1.5625 MiB.
+Neither backed a separately attributable mapping at 431 s. Title requests
+via xmem accounted for an additional 286.8 MiB RSS and 246.6 MiB swap.
+The rollup peaked at 10,184 MiB RSS and 7,138 MiB swap. The system wrote
+1,567,481 swap pages from the first sample through 443 s. The run logged no
+physical-page frees and was stopped after the cutscene samples.
+
+The guest stack identified AcpHal's 255 MiB cached heap and XApu's 93 MiB
+stream reservation. The XApu mapping had only 8 KiB resident when checked.
+AcpHal allocated a 251.6 MiB contiguous block at startup and zeroed its
+entire contents, even though Wine's fresh committed pages already supplied
+zero bytes. By the 428 s sample, the APU heap had only 8.7 MiB present and
+243.0 MiB swapped. Those values came from pagemap for its exact address
+range. The largest source of demonstrably avoidable backing identified by
+this run was the eager initialization of that heap. The fix explicitly
+clears only previously allocated bytes and preserves the returned contents
+on mixed fresh and reused ranges.
