@@ -1833,6 +1833,34 @@ budget. The sysmem fallback then put 3.5-4.2 GiB in the system heap. Host availa
 0.6-1.1 GiB with 7-8 GiB of swap in use. Two host-memory imports failed with `E_OUTOFMEMORY` and
 fell back to tight ranges. No NVRM OOM was logged, so VRAM is no longer the limit; host memory is.
 
+**int1c and int1d (cd46edb).**
+
+| Run | Setting | Reached | End | Peak VRAM / RSS / swap (MiB) |
+|---|---|---|---|---|
+| int1c | defaults | 6,480 presents, ~435 s | presents stop, title watchdog | 5,857 / 11,906 / 7,275 |
+| int1d | `VISPOT_CS_BACKGROUND_BUDGET=0` | 6,360 presents, ~439 s | presents stop, title watchdog (`game+0x2215c35`) | 5,857 / 10,416 / 11,497 |
+
+Neither run had an Xid or an NVRM OOM.
+
+- In int1c, background compute creation (c9e4a4b) paused at log line 3,010 and never resumed. The
+  queue held 1,557 jobs at 382 s, against an empty queue by 205 s in e17warm. Producer lists
+  were recorded behind about 240 dispatch waits of 100-200 ms each. The 0x198a GPU waits were met
+  after more than 20 s, and the guard released the 0x198b waits after 2 s.
+- In int1d, with the pause disabled, the queue was empty by 389 s, and no vkd3d queue sat in a
+  fence wait. The stall was host thrashing: the title's submit thread was inside the NVIDIA
+  driver (`CreateCommandList`, called from `tex_execute` uploads), with 0.2-0.8 GiB available and
+  10-11.5 GiB of swap in use.
+- The local heap budget starts at 5.7 GiB and falls to the process's own usage, about 3.16 GiB,
+  while nvidia-smi reports 5,857 MiB. About 2.6 GiB of VRAM therefore sits outside the Vulkan
+  heaps. Pipelines and other driver objects are a plausible owner, but this is not measured. The
+  sysmem fallback then moves 4-7 GiB into pinned host memory.
+- **Green intro frame.** The 60 s shot (the intro video, between the account picker and the
+  brightness screen) is solid green, which is a YUV frame with zero planes. It appears in
+  m20warm2, int1, int1c and int1d, but not in e17warm (black). So it came with the master
+  20a0bcc merge. It remains with `VISPOT_XMEM_PUNCH=0` and with `VISPOT_CS_BACKGROUND_BUDGET=0`.
+  The remaining candidates are the 23 commits in `856f29b..0f090d9` (allocator trim, mapping
+  tags, PSO detection).
+
 ## 13. Host memory and the story-cutscene object fault
 
 ### Fault provenance
