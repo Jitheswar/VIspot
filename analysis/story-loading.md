@@ -2084,3 +2084,8 @@ during the pair. The reported present interval medians were 33.36 and
 had two black captures after the first picture, and the fixed-threshold
 run had zero. A single pair with both runs ending at a stall leaves
 post-cutscene rendering and frame pacing unverified.
+
+`cargo test` returned 0 with 98 passes and 15 ignored tests. The complete
+Windows suite returned 0 with 31 passes under both the adaptive policy
+and the launcher override. The test process environment confirmed that
+Wine received `MALLOC_MMAP_THRESHOLD_=131072` under the override.
