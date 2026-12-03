@@ -20,17 +20,11 @@
 #define MAX_BLOCKS 65536
 
 typedef struct { uint32_t off, size; int used; } block;
-typedef struct {
-    uint8_t *base;
-    uint32_t size, apu, used_end;
-    block *b;
-    unsigned n;
-} heap_t;
+typedef struct { uint8_t *base; uint32_t size, apu; block *b; unsigned n; } heap_t;
 
 static SRWLOCK lock = SRWLOCK_INIT;
 static heap_t heaps[2]; /* 0 = cached, 1 = non-cached */
 static int created;
-static int eager_zero;
 
 static int heap_init(heap_t *h, uint32_t size, uint32_t apu) {
     h->size = size;
@@ -51,11 +45,7 @@ __declspec(dllexport) HRESULT WINAPI ApuCreateHeap(UINT32 cached, UINT32 noncach
     else if ((uint64_t)cached + noncached + APU_BASE > UINT32_MAX) hr = E_INVALIDARG;
     else if (!heap_init(&heaps[0], cached, APU_BASE) || !heap_init(&heaps[1], noncached, APU_BASE + cached))
         hr = E_OUTOFMEMORY;
-    else {
-        char mode[2];
-        eager_zero = GetEnvironmentVariableA("VISPOT_APU_EAGER_ZERO", mode, sizeof mode) == 1 && mode[0] == '1';
-        created = 1;
-    }
+    else created = 1;
     ReleaseSRWLockExclusive(&lock);
     vs_log("acphal: ApuCreateHeap(cached=%#x, noncached=%#x) -> %#lx", cached, noncached, (unsigned long)hr);
     return hr;
@@ -98,13 +88,7 @@ __declspec(dllexport) HRESULT WINAPI ApuAlloc(void **va, UINT32 *apu, UINT32 siz
             h->n++;
             h->b[i + 1] = (block){start + size, tail, 0};
         }
-        /* VirtualAlloc already supplies zeroes for bytes never handed out.
-         * Keep those pages demand-zero until the caller accesses them, and
-         * explicitly clear the part of the block that could have been used. */
-        uint32_t end = start + size;
-        uint32_t clear_end = eager_zero || end < h->used_end ? end : h->used_end;
-        if (clear_end > start) memset(h->base + start, 0, clear_end - start);
-        if (end > h->used_end) h->used_end = end;
+        memset(h->base + start, 0, size);
         *va = h->base + start;
         if (apu) *apu = h->apu + start;
         hr = S_OK;
