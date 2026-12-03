@@ -4682,6 +4682,9 @@ void vkx_crumb_indirect(void *real, uint32_t crumb, UINT type, UINT stride,
                        ID3D12Resource *args, uint64_t off, uint64_t delta, uint64_t width,
                        ID3D12Resource *count, uint64_t count_off, uint64_t count_delta, uint64_t count_width) {
     uint32_t k = crumb & (CRUMB_N - 1);
+    /* The readback exists only with VISPOT_INDIRECT_PEEK=1; crumbs alone
+     * reach here from RDNA2 ExecuteIndirect dispatches (run int1). */
+    if (!cr.ind_res || !cr.ind_map || !cr.ind_meta) return;
     if (cr.ind_id && cr.meta[k].id != cr.ind_id) return;
     UINT bytes;
     switch (type) {
