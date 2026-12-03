@@ -200,7 +200,7 @@ Unmerged design worth knowing: shadPS4 #3404 (Readback optimizations).
 | AnyPS5 ARCHITECTURE L165 | NVIDIA Windows driver: shader reads of a **host-pointer import are far slower** than device memory (Astro Bot: 164 vs 45 ms of draws per frame). Binding Astroneer's small hot inputs in place raised GPU time from 41 to 68 ms. A reads-count threshold (≤ 512) brought it to 42 ms |
 | AnyPS5 ARCHITECTURE L166 | On Linux RADV, the **first submission that uses a 3 GiB dma-buf import stalled about 2 s** (kernel page mapping). Fix: "settle" each large import with a 4-byte GPU copy on a side queue right after it is made. Some drivers mark every page of a host import as written until its first GPU use completes, so write-watch results are wrong until then. AnyPS5 probes each driver (`ProbeImportWriteProtection`) |
 | AnyPS5 debt L266 | On Linux, host-pointer imports can **drop uffd write tracking**, while udmabuf imports keep it. udmabuf is limited to 64 MiB by default (`size_limit_mb`). NVIDIA's proprietary driver imports no dma-buf |
-| VIspot `analysis/xcl-reference.md` L175 | The XCL reference: each `GetWriteWatch` call costs about 3.5 µs whatever the range size, so ranges closer than 64 MiB are merged |
+| VIspot `analysis/d3d12-loader-reference.md` L175 | The D3D12 reference loader reference: each `GetWriteWatch` call costs about 3.5 µs whatever the range size, so ranges closer than 64 MiB are merged |
 
 ---
 

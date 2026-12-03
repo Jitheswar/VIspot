@@ -175,27 +175,6 @@ analysis/             findings, designs and benchmark results
 `AGENTS.md` holds the full engineering rules and roadmap;
 `analysis/architecture.md` holds the design decisions.
 
-## How VIspot differs from VIctory
-
-[VIctory](https://github.com/Marvisak/VIctory) and its forks are the other
-projects that run this game. They work, and their published findings (formats,
-slot numbers, bug causes) helped here; VIspot copies none of their code.
-
-| | VIctory (original) | VIspot |
-|---|---|---|
-| Platform | Windows | Linux |
-| How the game runs | Its own loader on Windows with a D3D12 host | Wine, with replacement Xbox system DLLs |
-| Graphics | Direct to the PC's D3D12 driver | Xbox D3D12 calls translated to Vulkan through vkd3d-proton |
-| Game memory seen by the GPU | Copied to GPU buffers; changes found by watching and hashing memory | Mapped in place where the driver allows (host-memory import), so most memory is not copied. On the Linux NVIDIA driver, GPU access to imported memory measured as fast as driver-allocated memory ([`analysis/uma-driver-heap.md`](analysis/uma-driver-heap.md)) |
-| Xbox GPU shaders | Translated by its own translator | Translated by VIspot's own RDNA2 -> SPIR-V translator |
-| License | GPL-3.0 | MIT / Apache-2.0, clean-room |
-| State | Playable (forks report e.g. ~44 fps at 1080p on an AMD RX 9070 XT) | Not playable yet (see Status) |
-
-Linux forks such as VIctory-xmem run VIctory under Wine with patched Mesa
-drivers on AMD cards. VIspot targets NVIDIA as well, where that driver route
-does not exist. Notes on what each reference project found:
-[`analysis/victory-reference.md`](analysis/victory-reference.md).
-
 ## License
 
 VIspot's own code is dual-licensed under your choice of the
@@ -210,7 +189,7 @@ tools can be used locally if you have them; they are never committed.
 
 Third-party components keep their own licenses: Wine and vkd3d-proton are
 LGPL-2.1+ and are used as separate components; Mesa addrlib is MIT. No GPL
-emulator code (such as shadPS4 or VIctory) is copied into VIspot.
+emulator code (such as shadPS4) is copied into VIspot.
 
 Unless you state otherwise, any contribution you submit for inclusion is
 dual-licensed as above, without additional terms.

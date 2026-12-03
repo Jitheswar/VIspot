@@ -4,7 +4,7 @@
 
 ## Project Goal & Architecture
 
-**VIspot** is a native Linux compatibility and translation runtime for an Xbox Series X|S (GDK) title (**Grand Theft Auto VI**, `game_scarlett_master.exe`, built with April 2026 GXDK Update 5 / `clang.19.1.7_rsg-llvm`), legally owned and dumped by the user.
+**VIspot** is a native Linux compatibility and translation runtime for an Xbox Series X|S (GDK) title (`game_scarlett_master.exe`, built with April 2026 GXDK Update 5 / `clang.19.1.7_rsg-llvm`), legally owned and dumped by the user.
 
 Because Xbox Series X|S uses an AMD Zen 2 x86-64 CPU, **no CPU translation or recompilation is needed**. VIspot uses a **modular hybrid native-speed architecture**:
 

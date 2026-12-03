@@ -34,7 +34,7 @@ reviews:
           dumps, pipeline caches, screenshots, decompiled game code, REA evidence). Flag any binary blob.
         - Never hardcode the game path, user paths, GPU PCI IDs, VRAM sizes or thread counts; the game
           directory comes from VISPOT_GAME_DIR / .vispot.local.
-        - No code copied from GPL projects (shadPS4, VIctory and its forks, WinDurango). Facts only.
+        - No code copied from GPL projects (shadPS4, WinDurango). Facts only.
         - Nothing may write outside the repository (caches in .cache/, build output in target/).
         - Network access is never allowed at runtime (the game must stay offline).
         Prefer evidence: a fix should name the failing case and include or update a test.

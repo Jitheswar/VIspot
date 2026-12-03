@@ -6,7 +6,7 @@ Scope: a feasibility survey and map, with no hooks implemented. Addresses are pr
 - a whole-`.text` capstone sweep bounded by `.pdata`, which tracks device-global → vtable → `call [vt+off]`,
   import thunks, direct-call edges and `.rdata` code pointers (fallback scan);
 - REA/Ghidra `decompile` and `procedure-references` for the key functions;
-- cross-checks against [victory-reference.md §P](victory-reference.md).
+- cross-checks against [compatibility-reference.md §P](compatibility-reference.md).
 
 Only facts are recorded here. No decompiled code is included.
 
@@ -29,7 +29,7 @@ the hook's cost.
    - how often the GPU reads it through the host import (today it is inside the 175 MiB import at
      `0x103800000`).
 3. **Measure the descriptor rescan cost per submission.** This covers write-watch pages of shader-visible
-   heaps and records re-synced per frame. victory measured about 4,300 placed SRVs, 2,100 CBVs and
+   heaps and records re-synced per frame. Reference Loader measured about 4,300 placed SRVs, 2,100 CBVs and
    3,700 copies re-created every frame.
 
 These three numbers decide whether any hook in §5 is worth it.
@@ -114,12 +114,12 @@ from imported host memory are 3-4× slower than from device memory.
 |---|---|---|
 | Streamed textures (dual view) | **Leave the data path as is.** DirectStorage completion is the exact producer notification. Write-watch on the *CPU view* catches the rare other writers. | The GPU view is never CPU-written. Every protection or watch must cover the CPU-view alias of the same pages. Remaps go through `0x140f2c470` → `XMemMapPhysicalPagesScatter` (already an import boundary): drop stale backend images/imports there. |
 | Self-allocated textures and static buffers (heap 2) | Write-watch dirty plus upload per ExecuteCommandLists, with a 64 KiB generation stamp | Written once at creation. Steady-state cost is near zero. |
-| Constant ring (0x8404) | **Measured: leave as is** (≤110 KiB/frame; ReBAR would save ≤0.005 ms GPU but cost ~1.3 ms CPU on title reads; see "Measured" below). Was: **Ring, not tracking:** device-local + host-visible (ReBAR) placement of the whole 27 MiB region, or a per-frame copy of the bump range | It is read through the host import today (3-4× slower). Moving it needs the CPU base `[0x1475df140]` and GPU base `[0x1475df138]` to stay consistent; victory P4.4 lists the copies and blockers. Measure first (§0.2). |
-| Descriptor regions A/B | Keep the record scheme. Optionally use writer notifications instead of write-watch (victory layer 1: 11 replaced, 14 wrapped, 449 changes per frame, all notified) | Only worth doing if the §0.3 rescan cost is large. victory saw no frame-time gain. |
+| Constant ring (0x8404) | **Measured: leave as is** (≤110 KiB/frame; ReBAR would save ≤0.005 ms GPU but cost ~1.3 ms CPU on title reads; see "Measured" below). Was: **Ring, not tracking:** device-local + host-visible (ReBAR) placement of the whole 27 MiB region, or a per-frame copy of the bump range | It is read through the host import today (3-4× slower). Moving it needs the CPU base `[0x1475df140]` and GPU base `[0x1475df138]` to stay consistent; Reference Loader P4.4 lists the copies and blockers. Measure first (§0.2). |
+| Descriptor regions A/B | Keep the record scheme. Optionally use writer notifications instead of write-watch (Reference Loader layer 1: 11 replaced, 14 wrapped, 449 changes per frame, all notified) | Only worth doing if the §0.3 rescan cost is large. Reference Loader saw no frame-time gain. |
 | Onion heaps 0/4/5 (CPU-written dynamic buffers) | Write-watch plus upload for small ones. Device-local + host-visible (ReBAR) for hot ranges found by the §0.1 map | Vertex/index data read from imports should be copied to the device. |
 | GPU→CPU readback (triple-buffered rings; reader `0x145121690`) | Asynchronous download at fence completion, one batch per fence. The title reads a slot 3 frame ticks later without a fence wait. | Read-protect only ranges with a history of CPU reads, and download a 512 KiB window per fault. |
 | Fence page | Host-coherent, as now | |
-| Render targets / page pool | GPU-only; no CPU copy | No CPU access was found statically (victory P3 also found no Map and no texel re-read). |
+| Render targets / page pool | GPU-only; no CPU copy | No CPU access was found statically (Reference Loader P3 also found no Map and no texel re-read). |
 
 ## 4. Facts that make page protection / write-watch safe
 
@@ -139,7 +139,7 @@ from imported host memory are 3-4× slower than from device memory.
   alias table must be used for every protection or watch reset.
 - **Fail-stop paths** that make mistakes loud: the title's out-of-memory `int3` at `0x1422106e0` (from
   `0x142219650`), and an `int3` after every failed create in `0x141e1cf60` and `0x1456f7fc0`. "The pools
-  have no slack" (victory P3), so do not shrink the pools.
+  have no slack" (Reference Loader P3), so do not shrink the pools.
 - **Hang watchdog flag, resolved.** The monitor thread loop is `0x142215a60` (thread entry, no direct
   callers).
   - It exits when bit 0 of **`0x1471b6340`** is set (tests at `0x142215ab8`, `0x142215c44`,
@@ -159,11 +159,11 @@ from imported host memory are 3-4× slower than from device memory.
 | 1 | `0x142474690` GPU memory alloc (record-only) | in: class bits, heap-kind bits (0/1 → heap 2 garlic, 2/3 → heap 0 onion, via `0x144fc99c0`), size, align (bit 0 rounds to 128). out: CPU VA or 0 | Creation only: 3 sites, a few thousand per burst | Classifies every owned allocation by purpose. Check: forward to the original and log `(ret, size, flags, caller)`. Compare with xmem's page map. |
 | 2 | `0x14193de10` texture create (record, later placement) | in: texture object (`+0xe` usage, `+0x10` alloc bits, bit 4 = owns memory; `+0x18` memory; `+0x38` desc; `+0x44` flags) and optional init struct (`+0` source, `+0x10` caller memory, `+0x18` size). out: bool, resource at `+0x20` | About 38k per run, all at load time | Gives texture identity, ownership and the *linear source pointer* before the XG swizzle `0x1416f7100`. Check: the original's `+0x428` arguments against ours. |
 | 3 | `0x1416f7100` CPU swizzle into title memory | in: dest VA, linear source, layout, desc | Linear sources only (water/river reflections, "DownloadedTexture" `0x140979c40`, `0x1403441f0`) | Upload straight from the linear source and skip swizzle + detile + dirty scan. Moderate value; only worth it if these textures update every frame. Check: a byte compare of the title-layout output. |
-| 4 | Constant-ring base (`0x141e86440` carve, no per-draw hook) | Set `[0x1475df140]`/`[0x1475df138]` to a ReBAR region once at init | Once | Removes import reads of the hottest stream. Gate on §0.2. Check: shader-visible addresses stay base+delta-consistent (victory P4.4 list). |
+| 4 | Constant-ring base (`0x141e86440` carve, no per-draw hook) | Set `[0x1475df140]`/`[0x1475df138]` to a ReBAR region once at init | Once | Removes import reads of the hottest stream. Gate on §0.2. Check: shader-visible addresses stay base+delta-consistent (Reference Loader P4.4 list). |
 | 5 | Remap notification (already at the `XMemMapPhysicalPagesScatter` import, caller `0x140f2cc43`) | page list, VA array | 4 calls per run (batches) | No title hook needed; invalidate imports and images there. |
 
 **Not hookable to staging:** CPU writes to buffers, the ring and textures are plain stores through VAs. The
-title has no lock/map helper (victory found no Map), so there is no API call to redirect. Coherency must stay
+title has no lock/map helper (Reference Loader found no Map), so there is no API call to redirect. Coherency must stay
 page-based.
 
 **Verdict:** a full RHI replacement is not needed, and an RHI-level removal of UMA is impractical, because
@@ -225,7 +225,7 @@ positions each frame; 8 workgroups per draw; GPU timestamps; median of 9 runs):
 The import penalty scales with bytes read: about 0.04 ms of GPU time per MiB of constants. At the title's
 measured ≤110 KiB a frame, **moving the ring to VRAM/ReBAR saves at most ~0.005 ms of GPU time per frame**.
 The 3-4× NVIDIA slowdown is real for bulk reads (13×) but tiny at this volume. Against that, the title's own
-~20 KiB a frame CPU read from the ring (victory §A2) would cost **~1.3 ms of CPU per frame** from uncached
+~20 KiB a frame CPU read from the ring (Reference Loader §A2) would cost **~1.3 ms of CPU per frame** from uncached
 ReBAR.
 
 **Verdict for option (a): not implemented.** It is a net loss. Mapping ReBAR at the title VA is also blocked:
@@ -253,7 +253,7 @@ at most ~0.15-0.45 ms a frame, out of a 33.3 ms frame that spends 13-28 ms idle 
 in these phases.
 
 **Verdict for option (b): not implemented.** Writer notifications would need a byte-checked hook on every
-title record writer (victory P4.3 lists 14+), plus a check mode, to save under 1.5 % of a frame. The rare
+title record writer (Reference Loader P4.3 lists 14+), plus a check mode, to save under 1.5 % of a frame. The rare
 5-23 ms worst submissions scan at most a few pages, so they are time spent in `GetWriteWatch` itself or
 preemption (likely contention on Wine's VM lock with allocation-heavy threads; not verified), not scan work. Revisit them only if the in-world stall monitor attributes stalls to them.
 

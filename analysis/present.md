@@ -22,7 +22,7 @@ WineDbg traced the vkd3d-proton fence assertion to title call `0x144fb0aef`. The
 
 ## Console profile and two-plane PresentX (Series S)
 
-Sources: GDKX `d3d12_xs.h`, `D3D12XBOX_PRESENT_PLANE_PARAMETERS`, "Hardware overlays and swap resources" and `XSystemDeviceType`; clean-room notes in [victory-reference.md](victory-reference.md) A1.
+Sources: GDKX `d3d12_xs.h`, `D3D12XBOX_PRESENT_PLANE_PARAMETERS`, "Hardware overlays and swap resources" and `XSystemDeviceType`; clean-room notes in [compatibility-reference.md](compatibility-reference.md) A1.
 
 - **Device type.** The title's own probe (`FUN_1455deb88`) reads `HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM\ConsoleMode`. `0x60` maps to `XboxScarlettLockhart` (6, Series S) and `0x64` to `XboxScarlettAnaconda` (7, Series X). The official enum is Unknown 0, Pc 1, XboxOne 2, XboxOneS 3, XboxOneX 4, XboxOneXDevkit 5, Lockhart 6, Anaconda 7, ScarlettDevkit 8. `scripts/run.sh` sets the value on every run from `VISPOT_CONSOLE=s|x`. It reads `system.reg` with no Wine start and rewrites only on change. `XSystemGetDeviceType` maps the same registry value, so the two always agree. The default stays `x` until the Series S blocker below is fixed.
 - **Plane struct (0x48 bytes).** Token `+0x00`, ResourceCount `+0x08`, ppResources `+0x10`, pSrcViewRects `+0x18`, pDestPlacementBase `+0x20` (normalized), ColorSpace `+0x28`, ScaleFilter `+0x2c` (ignored on Series X|S), ExtendedDescCount `+0x30`, pExtendedDescs `+0x38`, Flags `+0x40`.

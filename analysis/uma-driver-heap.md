@@ -1,6 +1,6 @@
 # Driver heap probe
 
-[XCL PR #2844](https://github.com/xcl-dev/xcl/pull/2844) reports a world-frame replay going from 1,427 ms to 165 ms GPU time and live world FPS going from 0.62 to 3.03 on an RTX 5070 Ti under Windows. The replay changed the coherent window from an imported user address to a driver-allocated write-back system-memory heap. XCL kept the imported path under Wine.
+D3D12 reference loader PR #2844 (D3D12 reference /pull/2844) reports a world-frame replay going from 1,427 ms to 165 ms GPU time and live world FPS going from 0.62 to 3.03 on an RTX 5070 Ti under Windows. The replay changed the coherent window from an imported user address to a driver-allocated write-back system-memory heap. D3D12 reference loader kept the imported path under Wine.
 
 Run `tests/bench/heap-ops.sh` to compare device-local VRAM, imported shared system pages, and driver-allocated cached system memory on the same Vulkan device. The import uses `VK_EXT_external_memory_host` with `HOST_ALLOCATION_BIT_EXT` and the write-back memory flags used by vkd3d-proton for `OpenExistingHeapFromAddress1`. The probe uses a shared memfd view to represent the shared pagefile-section views in xmem. It bypasses Wine and D3D12 resource creation.
 

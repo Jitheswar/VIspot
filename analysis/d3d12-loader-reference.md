@@ -1,7 +1,10 @@
-# XCL and VIctory (late Nov 2026): clean-room reference notes
+# D3D12 reference loader and Reference Loader (late Nov 2026): clean-room reference notes
+
+Project and fork names are aliases. Source paths and configuration variable
+prefixes that contained those names also use aliases.
 
 These notes come from reading three GPL-3.0 projects as text only. Two are
-newer than [victory-reference.md](victory-reference.md), and that note's
+newer than [compatibility-reference.md](compatibility-reference.md), and that note's
 content is not repeated here. Everything below is a fact or a measurement,
 written in my own words. No code, table or binary was copied, and no code was
 paraphrased line by line. Each fact gives its source as `[repo:path]` or
@@ -12,15 +15,15 @@ The VIspot comparisons ("VIspot does X") come from reading this tree on
 
 **What these projects are.**
 
-- **XCL** is a full HLE loader on Windows with a native D3D12 host. It
+- **D3D12 reference loader** is a full HLE loader on Windows with a native D3D12 host. It
   translates shaders RDNA2 → HLSL → DXIL, with a newer direct DXIL backend.
   Its README says the title starts in about 4 s, holds a steady 30 fps in its
   menus, reaches its settings, and has about 5 fps in the 3D world on the
   NVIDIA branch, averaging 14 fps over a 5-minute run on an RTX 5090.
-  [xcl:README.md]
-- **VIctory-NVIDIA**, on its foxhound base, plays the opening at 26–30 fps
+  [D3D12 reference loader:README.md]
+- **NVIDIA fork**, on its NVIDIA base base, plays the opening at 26–30 fps
   rendered (33–38 ms) on an RTX 5070, with the title's ray tracing off.
-  [VIctory-NVIDIA:README.md, docs/README-foxhound.md]
+  [NVIDIA fork:README.md, docs/README-NVIDIA base.md]
 
 Both copy title memory to host memory. VIspot aliases it instead, so their
 coherency machinery is only partly relevant. Their **waiting, trapping and
@@ -33,37 +36,37 @@ pacing** findings apply directly.
 ### 1.1 The trap cost of Zen 2-only instructions (likely VIspot's biggest hidden cost)
 
 - **The title zeroes memory with `clzero` loops at its first frames and
-  afterwards.** VIctory measured **about 25,000 illegal-instruction
+  afterwards.** Reference Loader measured **about 25,000 illegal-instruction
   exceptions a second (about 2,100 a frame)** in one scene. They came from
   five 12-byte `clzero` loops in one title function, each zeroing a few KB.
   That was **ten times what the wait instructions raised**.
-  [VIctory-NVIDIA:crates/victory-loader/src/console_insn.rs, doc comment on the
+  [NVIDIA fork:crates/reference-loader/src/console_insn.rs, doc comment on the
   clzero patch switch]
-- **Fix 1, from XCL.** The decoder recognises the whole loop shape: `clzero`,
+- **Fix 1, from D3D12 reference loader.** The decoder recognises the whole loop shape: `clzero`,
   add 0x40 to rax, compare rax with an end register, branch back. On the first
   fault the handler zeroes the whole range from rax to the end register at
   once. It sets rax and the flags as the loop would leave them, so one trap
   replaces one trap per cache line. It falls back to a single line when the
   range is empty, wraps, or is not writable. With an address-size prefix (0x67)
   the line is at EAX, zero-extended.
-  [xcl:crates/xcl/src/insn.rs, crates/xcl/src/eh.rs]
-- **Fix 2, from VIctory (on by default).** The first fault of such a loop
+  [D3D12 reference loader:crates/d3d12-reference/src/insn.rs, crates/d3d12-reference/src/eh.rs]
+- **Fix 2, from Reference Loader (on by default).** The first fault of such a loop
   **rewrites it in memory into a jump** to a generated stub. The stub runs the
   same loop with plain 64-byte stores and leaves the registers and flags
   identical, so the loop never faults again. Monitorx is rewritten once into
   a 3-byte NOP, and mwaitx into `pause` plus a NOP. Their stated reasoning: each
   pass of an emulated wait loop is two kernel round trips through every
   vectored handler, and the emulation waits no longer than `pause` does.
-  Opt-outs: `VICTORY_PATCH_WAITS=0` and `VICTORY_PATCH_CLZERO=0`.
-  [VIctory-NVIDIA:crates/victory-loader/src/console_insn.rs]
-- **XCL** also rewrites `clwb` in place into NOPs after the first fault. It
+  Opt-outs: `REFERENCE_PATCH_WAITS=0` and `REFERENCE_PATCH_CLZERO=0`.
+  [NVIDIA fork:crates/reference-loader/src/console_insn.rs]
+- **D3D12 reference loader** also rewrites `clwb` in place into NOPs after the first fault. It
   emulates `rdpru` with QPC and `rdpid` with the processor number.
-  [xcl:crates/xcl/src/eh.rs]
+  [D3D12 reference loader:crates/d3d12-reference/src/eh.rs]
 - **VIspot today.** `shims/xmem/xmem.c` handles one cache line per trap for
   CLZERO and calls `SwitchToThread` per trap for MWAITX. Under Wine, each #UD
   goes through SIGILL delivery, context conversion and the vectored-handler
   chain. That costs far more than on Windows, roughly tens of µs.
-  - At VIctory's 2,100 clzero faults a frame, this alone could cost tens of
+  - At Reference Loader's 2,100 clzero faults a frame, this alone could cost tens of
     ms per frame, spread across the title's threads. That fits "no thread
     above about 31 %, GPU idle".
   - The host CPU (i5-13450HX) lacks clzero, mwaitx and SSE4a but has clwb.
@@ -71,12 +74,12 @@ pacing** findings apply directly.
 
 ### 1.2 Fences, memory waits and serialization
 
-- **Completed-value address.** XCL does what VIspot does. Each fence asked
+- **Completed-value address.** D3D12 reference loader does what VIspot does. Each fence asked
   for its address gets a value on its own cache line. Every Signal the title
   queues arms SetEventOnCompletion on one shared auto-reset event, and one
-  `xcl-fences` thread refreshes every cell on each wake. CPU Signals update the
-  cell at once. [xcl:crates/xcl/src/hle/d3d12x/fence_x.rs]
-- **Memory waits must not block the submitting CPU thread.** XCL first held
+  `d3d12-reference-fences` thread refreshes every cell on each wake. CPU Signals update the
+  cell at once. [D3D12 reference loader:crates/d3d12-reference/src/hle/d3d12x/fence_x.rs]
+- **Memory waits must not block the submitting CPU thread.** D3D12 reference loader first held
   the CPU submission thread on `Wait64BitValueX` / `Wait32BitValueX` until a
   timeout. They replaced this with bridging: a monotonic Write64 on one queue
   becomes a real fence Signal, and the matching wait on another queue becomes
@@ -86,11 +89,11 @@ pacing** findings apply directly.
   - A list that holds a Write64 followed later by a Wait on a value that
     another queue produces from that write is **split into segments** around
     the wait. Run as one atomic submission, it would deadlock.
-  - A GPU watchdog (5 s, `XCL_GPU_WAIT_TIMEOUT_MS`) releases stuck waits, and
+  - A GPU watchdog (5 s, `D3D12_REFERENCE_GPU_WAIT_TIMEOUT_MS`) releases stuck waits, and
     its clock is paused while a submit is held for a pipeline build.
 
-  [xcl@8a5643f4e, xcl@285560fae, xcl@52e9014e9, xcl:README.md]
-- **VIctory's measurement of the same issue.** Settling ("wait for the card,
+  [D3D12 reference loader@8a5643f4e, D3D12 reference loader@285560fae, D3D12 reference loader@52e9014e9, D3D12 reference loader:README.md]
+- **Reference Loader's measurement of the same issue.** Settling ("wait for the card,
   copy back, apply bottom-of-pipe writes") at every point where the title
   could observe results left **172 ms of waiting in a 200 ms frame**. Their
   "late wait" design does the following:
@@ -102,7 +105,7 @@ pacing** findings apply directly.
   - The "relay" mode adds a dedicated landing thread, so the submitting
     thread never waits.
 
-  [VIctory-NVIDIA:crates/victory-gpu/src/host.rs, docs on `late`, stages 1–3,
+  [NVIDIA fork:crates/reference-gpu/src/host.rs, docs on `late`, stages 1–3,
   and the relay]
 - **VIspot today.** `memwait_before_submit` in `shims/d3d12_xs/fence.c` spins
   with SwitchToThread for up to `VISPOT_MEMWAIT_MS` (100 ms) per unmet wait,
@@ -113,12 +116,12 @@ pacing** findings apply directly.
 - **CPU-side bottom-of-pipe writes** (into memory the GPU cannot see) are done
   by a worker after a per-queue fence passes. A wait on such memory reads the
   CPU copy. Dropping these writes made the title wait forever after its
-  second frame. [xcl:crates/xcl/src/hle/d3d12x/cpu_writes.rs; xcl:HANDOFF.md
+  second frame. [D3D12 reference loader:crates/d3d12-reference/src/hle/d3d12x/cpu_writes.rs; D3D12 reference loader:HANDOFF.md
   "Retail game bring-up"]
 
 ### 1.3 Frame events and the frame interval
 
-- **XCL's frame clock** runs on its own time-critical thread. It sleeps on a
+- **D3D12 reference loader's frame clock** runs on its own time-critical thread. It sleeps on a
   high-resolution waitable timer and spins the last ~0.6 ms. Its rules:
   - It is **not locked to vblank**.
   - **Every event type due at the same deadline fires together.** The retail
@@ -135,7 +138,7 @@ pacing** findings apply directly.
     when 2–3 frames are in flight.
   - ScheduleFrameEventX flag 1 means unschedule.
 
-  [xcl:crates/xcl/src/hle/d3d12x/frame.rs; xcl:HANDOFF.md]
+  [D3D12 reference loader:crates/d3d12-reference/src/hle/d3d12x/frame.rs; D3D12 reference loader:HANDOFF.md]
 - **VIspot today.** `shims/d3d12_xs/present.c` times each event inside the
   waiter itself, with millisecond condition-variable sleeps. It **ignores the
   ancillary block** (the `params`/`origin` pointer) and the unschedule flag.
@@ -143,36 +146,36 @@ pacing** findings apply directly.
   through its own timeouts, so check whether the title passes non-null blocks.
 - **The interval is quantised.** With a 33,333 µs interval, a frame that takes
   even slightly longer than 33 ms waits for the next origin and runs at
-  15 fps. VIspot's **13–15 fps is exactly that bucket**. XCL offers
-  `XCL_FRAME_INTERVAL_US=0` (WaitFrameEventX returns at once with a fresh
+  15 fps. VIspot's **13–15 fps is exactly that bucket**. D3D12 reference loader offers
+  `D3D12_REFERENCE_FRAME_INTERVAL_US=0` (WaitFrameEventX returns at once with a fresh
   token) or a smaller cap, for measuring real throughput.
-  [xcl:README.md switches; frame.rs `parse_interval_override`] To go past
+  [D3D12 reference loader:README.md switches; frame.rs `parse_interval_override`] To go past
   30 fps, the title's three reads of the setting must be raised, as
-  victory-reference D5 describes.
+  compatibility-reference D5 describes.
 
 ### 1.4 Present
 
-- **XCL** presents plane 0's resource at once. It queues the copy, then marks
+- **D3D12 reference loader** presents plane 0's resource at once. It queues the copy, then marks
   the token flipped, so flip statistics follow the queued copy.
   - The swap chain is FLIP_DISCARD with **3 buffers**, `Present(0, 0)`, with
     no vsync wait.
   - A **2-slot allocator and fence ring** means frame N waits only for frame
     N−2. Only a resize, a queue switch or a frame dump drains everything
-    (`XCL_PRESENT_SYNC=1` drops to 1 slot).
+    (`D3D12_REFERENCE_PRESENT_SYNC=1` drops to 1 slot).
   - The copy runs on the title's own queue.
 
-  [xcl:crates/xcl/src/hle/d3d12x/present.rs]
-- **VIctory stage 3** sends the back-buffer copy as an unwaited flight, and
-  the queue call returns at once. [VIctory-NVIDIA:host.rs `late` stage 3]
+  [D3D12 reference loader:crates/d3d12-reference/src/hle/d3d12x/present.rs]
+- **Reference Loader stage 3** sends the back-buffer copy as an unwaited flight, and
+  the queue call returns at once. [NVIDIA fork:host.rs `late` stage 3]
 - **VIspot today.** VIspot waits for the previous copy (N−1) inside PresentX
   and copies 3840×2160. Moving to N−2 with 3 buffers takes that wait off the
   title's present thread.
 
 ### 1.5 Detecting CPU-written textures cheaply
 
-XCL, on write-watched memory:
+D3D12 reference loader, on write-watched memory:
 
-- XCL watches only **write-watched** regions with `GetWriteWatch` and
+- D3D12 reference loader watches only **write-watched** regions with `GetWriteWatch` and
   `WRITE_WATCH_FLAG_RESET`. Each call costs about 3.5 µs, however little it
   covers. Thousands of small calls put the intro video's submitting thread at
   **42 % in GetWriteWatch**, so ranges closer than **64 MiB are merged** into
@@ -189,23 +192,23 @@ XCL, on write-watched memory:
   render thread. Uploads go in batches capped at 32 MiB / 256 textures, and
   batches of 1 MiB or more are detiled on several threads.
 
-[xcl:crates/xcl/src/hle/d3d12x/title_textures.rs, xcl@fb9d05910]
+[D3D12 reference loader:crates/d3d12-reference/src/hle/d3d12x/title_textures.rs, D3D12 reference loader@fb9d05910]
 
-XCL, on unwatched memory:
+D3D12 reference loader, on unwatched memory:
 
 - **Memory that cannot be write-watched** (physical-page and mapped views,
   which is VIspot's file-backed case) is not hashed in full on every submit.
-  XCL fingerprints at most 48 KiB per texture (start, middle and end slices of
+  D3D12 reference loader fingerprints at most 48 KiB per texture (start, middle and end slices of
   16 KiB each). It re-checks only at frames **4, 12, 40, 120 and 400** after
   the last upload or change. A change re-queues the texture and restarts its
-  schedule, so later mip streams are caught. Switch: `XCL_TEXTURE_STREAM_RECHECK`.
-  [xcl@dea355211]
+  schedule, so later mip streams are caught. Switch: `D3D12_REFERENCE_TEXTURE_STREAM_RECHECK`.
+  [D3D12 reference loader@dea355211]
 - Reads use a VirtualQuery-checked copy that never trips guard pages.
   [title_textures.rs `read_committed`]
 
-VIctory, on unwatched memory:
+Reference Loader, on unwatched memory:
 
-- **VIctory uses guards instead of hashing.** Each 64 KiB block of a
+- **Reference Loader uses guards instead of hashing.** Each 64 KiB block of a
   physical-page view is left read-only after a copy takes it. A vectored
   handler takes the first write, marks the block dirty and restores access.
   A block counts as clean only while **every view of the same physical page
@@ -215,36 +218,36 @@ VIctory, on unwatched memory:
     protection.
   - Write-watch is used wherever it works.
 
-  [VIctory-NVIDIA:crates/victory-gpu/src/watch.rs]
+  [NVIDIA fork:crates/reference-gpu/src/watch.rs]
 - A hot fault source was the title's per-use "flag set" stores
   (`or byte [obj+n], bit`) into guarded objects: a fifth of one frame's write
-  faults came from one site. VIctory learns these sites at runtime and
+  faults came from one site. Reference Loader learns these sites at runtime and
   rewrites them to test the byte first and store only if it would change.
-  [VIctory-NVIDIA:crates/victory-loader/src/write_sites.rs]
+  [NVIDIA fork:crates/reference-loader/src/write_sites.rs]
 - "Stores into guarded memory looked at first, fewer guards reset" took
-  thread time from **69 ms to about 6 ms**. [VIctory-NVIDIA:docs/findings.md]
+  thread time from **69 ms to about 6 ms**. [NVIDIA fork:docs/findings.md]
 
 **Relevance to VIspot.** Snapshotting and hashing up to 200 MB per submission
-(about 26 ms) is the opposite end of this trade-off. Either XCL's spaced,
-sampled re-check or VIctory's alias-aware read-only guards removes almost all
+(about 26 ms) is the opposite end of this trade-off. Either D3D12 reference loader's spaced,
+sampled re-check or Reference Loader's alias-aware read-only guards removes almost all
 of it.
 
 ### 1.6 Where their other ~2× wins came from
 
-- **Pipeline waits off the title's threads.** In XCL, SetPipelineState binds
+- **Pipeline waits off the title's threads.** In D3D12 reference loader, SetPipelineState binds
   whatever exists. A dispatch whose pipeline is still being built ends the
   list segment and is recorded at submit, so the title keeps recording and
   more builds run in parallel. A pipeline without shaders gets a stand-in at
   once. Huge pipelines (256 KiB or more of DXIL) are built on background
-  workers in a gated lane. [xcl@52e9014e9, xcl:README.md switches]
+  workers in a gated lane. [D3D12 reference loader@52e9014e9, D3D12 reference loader:README.md switches]
 - **The title's stall watchdog.** A title thread ticks once a second with
   Sleep and **ends the process after 30 ticks** without a sign of the main
-  thread. XCL hooks Sleep: a sleep of 100 ms or more does not count time
+  thread. D3D12 reference loader hooks Sleep: a sleep of 100 ms or more does not count time
   during which the title was held inside a "PC call" (bind wait, submit,
   placement, in-call PSO build) once such calls sum to 250 ms since the last
-  shown frame. Shorter sleeps pass through untouched. Switch: `XCL_SLEEP_HOLD`.
-  [xcl@9cdae10f0, xcl@d4c6d3455]
-- **VIctory's costs** (foxhound, RX 7900 XTX):
+  shown frame. Shorter sleeps pass through untouched. Switch: `D3D12_REFERENCE_SLEEP_HOLD`.
+  [D3D12 reference loader@9cdae10f0, D3D12 reference loader@d4c6d3455]
+- **Reference Loader's costs** (NVIDIA base, RX 7900 XTX):
   - The submission-preparing thread was 48 ms of a 55 ms frame, and the
     GPU's 41 ms was the next limit.
   - The title makes 36,000 list calls a frame, 67,000 in a chase.
@@ -253,18 +256,18 @@ of it.
   - A dedicated preparing thread gave 103 → 75 ms.
   - Eight translation threads gave 75 → 68 ms.
 
-  [VIctory-NVIDIA:docs/findings.md]
+  [NVIDIA fork:docs/findings.md]
 - **"Soft views"** keep the title's tiled-heap page mappings without Windows
-  views. They removed freezes at scene cuts. [VIctory-NVIDIA:docs/README-foxhound.md]
+  views. They removed freezes at scene cuts. [NVIDIA fork:docs/README-NVIDIA base.md]
 - **Measured and not worth it:** a second graphics queue, the Series S
   profile, mapping pages on 16 threads, and shader micro-options (each about
-  0.1 ms). [VIctory-NVIDIA:docs/findings.md]
-- **The timer.** XCL sets the finest timer resolution and opts out of power
+  0.1 ms). [NVIDIA fork:docs/findings.md]
+- **The timer.** D3D12 reference loader sets the finest timer resolution and opts out of power
   throttling. At the default 15.6 ms tick, the title's audio mixer ran at a
   third of real time. Under Wine, check that `Sleep(1)` really sleeps about
-  1 ms. [xcl:crates/xcl/src/hle/kernelx.rs `fine_timer`]
+  1 ms. [D3D12 reference loader:crates/d3d12-reference/src/hle/kernelx.rs `fine_timer`]
 - **Driver caches are kept per program path** (NVIDIA). A build run from
-  another folder starts cold. [VIctory-NVIDIA:docs/README-foxhound.md]
+  another folder starts cold. [NVIDIA fork:docs/README-NVIDIA base.md]
 
 ---
 
@@ -273,7 +276,7 @@ of it.
 None of the projects names the stall directly. These are concrete mismatches
 between VIspot and what made their boots progress:
 
-1. **DirectStorage status arrays must start complete.** XCL created every slot
+1. **DirectStorage status arrays must start complete.** D3D12 reference loader created every slot
    as E_PENDING, so IsComplete was false for a slot never enqueued. "A title
    that waits for IsComplete before it reuses a ring slot, including the
    slot's first use, waits forever." The fix starts every slot at S_OK,
@@ -285,7 +288,7 @@ between VIspot and what made their boots progress:
    - Whether it shows up depends on which ring slot the title reuses first,
      so it can look intermittent.
 
-   [xcl@5bd7cd8e7]
+   [D3D12 reference loader@5bd7cd8e7]
 2. **The audio processor channel must talk.** AcpHalCreate's object is
    Connect, Disconnect, SubmitCommand, PopMessage (returns a bool), a message
    count, then Release. Messages are `{u32 type; u32; u64 value; u64 id}`:
@@ -293,7 +296,7 @@ between VIspot and what made their boots progress:
    - type 0x10 is **command done** for an id;
    - type 0x80 is disconnected.
 
-   XCL's channel acknowledges each command with id ≠ 0 by a type-0x10
+   D3D12 reference loader's channel acknowledges each command with id ≠ 0 by a type-0x10
    message. When nothing is queued, it returns an audio-frame message once
    one is due, without catching up more than 8 late frames. The title sends
    one command (type 2, id `0xF0F0F0F0`) right after Connect. `chad.dll`
@@ -304,24 +307,24 @@ between VIspot and what made their boots progress:
      and no audio frames. An audio thread pacing itself on those messages
      would never advance.
 
-   [xcl:crates/xcl/src/hle/acphal.rs]
+   [D3D12 reference loader:crates/d3d12-reference/src/hle/acphal.rs]
 3. **The ancillary frame-event handles** (§1.3) are never signalled by VIspot.
 4. **The stall watchdog** (§1.6). VIspot's long CPU memory waits, synchronous
    pipeline builds and snapshots all keep title threads inside "free" console
    calls. That does not freeze boot, but it explains self-termination about
    30 s into heavy phases.
-5. **Device association.** XCL associates every input device with the local
+5. **Device association.** D3D12 reference loader associates every input device with the local
    user once the title has the user, and calls each registered
    `XUserRegisterForDeviceAssociationChanged` callback once, on that queue's
    completion port. Minecraft treats a controller as connected only through
-   this callback. VIctory instead associates nothing and never calls these
+   this callback. Reference Loader instead associates nothing and never calls these
    callbacks, and it still reaches the account picker and gameplay, so this is
    **not required for this title**.
    - VIspot has no such registration at all, so look for an unimplemented
      log.
 
-   [xcl:crates/xcl/src/hle/xgameruntime/mod.rs; VIctory-NVIDIA:crates/victory-hle/src/modules/xuser.rs]
-6. **Other XGameRuntime facts from VIctory:**
+   [D3D12 reference loader:crates/d3d12-reference/src/hle/xgameruntime/mod.rs; NVIDIA fork:crates/reference-hle/src/modules/xuser.rs]
+6. **Other XGameRuntime facts from Reference Loader:**
    - HDR mode reports "disabled" (2).
    - The device type is not a runtime call: linked code reads a `ConsoleMode`
      registry value, and a missing value means PC.
@@ -330,17 +333,17 @@ between VIspot and what made their boots progress:
      than workers are idle, so a callback that blocks on another never starves
      it.
 
-   [VIctory-NVIDIA:crates/victory-hle/src/modules/{display,xsystem,lifecycle,xasync}.rs]
-7. **XCL hands most of XTaskQueue/XAsync to the real Windows `xgameruntime.dll`**
+   [NVIDIA fork:crates/reference-hle/src/modules/{display,xsystem,lifecycle,xasync}.rs]
+7. **D3D12 reference loader hands most of XTaskQueue/XAsync to the real Windows `xgameruntime.dll`**
    when Gaming Services is installed. Its own queue behaviour is therefore not
-   evidence of what this title needs. VIctory's own implementation is.
-   [xcl:crates/xcl/src/hle/xgameruntime/api.rs module doc]
+   evidence of what this title needs. Reference Loader's own implementation is.
+   [D3D12 reference loader:crates/d3d12-reference/src/hle/xgameruntime/api.rs module doc]
 
 ---
 
 ## 3. Story loading (archives stream, but no world appears)
 
-- **Ray tracing is not needed to load or play.** VIctory runs with the title's
+- **Ray tracing is not needed to load or play.** Reference Loader runs with the title's
   BVH builder **off by default**: builder dispatches are dropped, and the
   world loads and plays. Turned on, it gives about 3 fps and a broken picture.
   - About **1,000 `CS_RaytracingResolve` pipelines** are also left out of the
@@ -348,8 +351,8 @@ between VIspot and what made their boots progress:
   - The screen-probe ray activation must still run: left out, surfaces took a
     magenta cast.
 
-  [VIctory-NVIDIA:crates/victory-gpu/src/{pipeline.rs, pipeline/make.rs, upload.rs};
-  docs/README-foxhound.md]
+  [NVIDIA fork:crates/reference-gpu/src/{pipeline.rs, pipeline/make.rs, upload.rs};
+  docs/README-NVIDIA base.md]
 - **Re-read DirectStorage destination page lists when the request runs, not
   at enqueue.** The title fills a slot of its own page-list table after
   EnqueueRequest. A list captured at enqueue still names the previous
@@ -363,7 +366,7 @@ between VIspot and what made their boots progress:
   - **VIspot today:** `capture_destination_pages` runs inside EnqueueRequest
     (`shims/xcrdapi/xcrdapi.c`).
 
-  [xcl@bb27ed6d6]
+  [D3D12 reference loader@bb27ed6d6]
 - **XApu (Opus) must decode.** The title drives XApu for speech and music:
   - Commands are a 24-byte header plus fields: kind 1 activates (channels,
     48 kHz), kind 3 processes one raw Opus packet (960 frames, pre-skip 312 on
@@ -371,27 +374,27 @@ between VIspot and what made their boots progress:
   - Output is float PCM into a fixed ring. The title polls
     XApuDequeueResult, where state bit 0 means output ready and bit 1 means
     more input wanted.
-  - XCL decodes through Windows' `MSOpusDecoder.dll`. For VIspot, libopus
+  - D3D12 reference loader decodes through Windows' `MSOpusDecoder.dll`. For VIspot, libopus
     (BSD-3) is a clean equivalent.
   - **VIspot today:** `XApuEnqueueCommand` and `XApuDequeueResult` return
     E_NOTIMPL, and `XApuGetResultCount` returns 0. Loading a scene that waits
     for its audio streams to prime would never finish.
 
-  [xcl:crates/xcl/src/hle/acphal.rs module doc, crates/xcl/src/hle/opus.rs; xcl:README.md]
-- **BCPack.** XCL now decodes BCPack streams for BC1, BC3, BC4, BC5, BC6H and
+  [D3D12 reference loader:crates/d3d12-reference/src/hle/acphal.rs module doc, crates/d3d12-reference/src/hle/opus.rs; D3D12 reference loader:README.md]
+- **BCPack.** D3D12 reference loader now decodes BCPack streams for BC1, BC3, BC4, BC5, BC6H and
   BC7, byte-exact on retail chunks. BC2 and the hardware swizzle are refused.
-  Decoding (see victory-reference §B) is needed for correct pictures, not for
+  Decoding (see compatibility-reference §B) is needed for correct pictures, not for
   progress.
   - A late BC7 fix keeps all 32 indices in dictionary entry 0.
   - BC7 rotation applies only in modes 4 and 5.
 
-  [xcl:README.md, xcl@7881dbc94; VIctory-NVIDIA@6726920a8]
+  [D3D12 reference loader:README.md, D3D12 reference loader@7881dbc94; NVIDIA fork@6726920a8]
 - **The minimap trap.** A few pipeline streams place an **MS container in the
   AS subobject slot** with no MS subobject (the minimap's `MSNC_VS_TransformUnlit_*`).
   Translated as mesh shaders, "the title rendered nothing from then on, black
-  every run". XCL **refuses** these pipelines. [xcl:HANDOFF.md "Retail game
-  bring-up"; xcl:README.md limits]
-- **Other world-loading requirements XCL hit:**
+  every run". D3D12 reference loader **refuses** these pipelines. [D3D12 reference loader:HANDOFF.md "Retail game
+  bring-up"; D3D12 reference loader:README.md limits]
+- **Other world-loading requirements D3D12 reference loader hit:**
   - Physical pages mapped into plain reservations are committed lazily.
   - XMemMapPhysicalPagesScatter with no page array unmaps every address; the
     title hits its own `int3` if that fails. VIspot already accepts this.
@@ -402,18 +405,18 @@ between VIspot and what made their boots progress:
   - The struct-returning device methods take either argument order.
   - Without the warm-up pass, loading compiles about 3,500 shaders.
 
-  [xcl:HANDOFF.md "Retail game bring-up"; xcl@d4c6d3455]
-- **Ocean maps need GPU→CPU readback** (victory-reference D9); without it,
+  [D3D12 reference loader:HANDOFF.md "Retail game bring-up"; D3D12 reference loader@d4c6d3455]
+- **Ocean maps need GPU→CPU readback** (compatibility-reference D9); without it,
   physics sinks boats. **Command-list allocation (slot 148)** and **DispatchX
-  thread counts** are already in victory-reference D1.
+  thread counts** are already in compatibility-reference D1.
 
 ---
 
-## 4. XCL's RDNA2 → DXIL approach, in brief
+## 4. D3D12 reference loader's RDNA2 → DXIL approach, in brief
 
-- **Pipeline.** XCL decodes RDNA2 and builds a structured CFG and SSA. It
+- **Pipeline.** D3D12 reference loader decodes RDNA2 and builds a structured CFG and SSA. It
   then lowers either to HLSL and compiles with DXC (in parallel, with a disk
-  cache), or goes straight to DXIL (`XCL_DIRECT_DXIL=1`).
+  cache), or goes straight to DXIL (`D3D12_REFERENCE_DIRECT_DXIL=1`).
   - It reports **26,698 / 26,698 programs of the retail pack translating**.
   - Compute programs with many memory accesses are compiled as two linked
     libraries.
@@ -422,7 +425,7 @@ between VIspot and what made their boots progress:
   - The per-access memory-window `switch` doubled DXC and driver time
     (41.6 s vs 22.5 s for one 21,000-instruction CS).
 
-  [xcl:README.md; xcl:HANDOFF.md]
+  [D3D12 reference loader:README.md; D3D12 reference loader:HANDOFF.md]
 - **Mesh (NGG) and GS run as two passes.** The console program runs as a
   compute pass that writes one record per group. A pass-through mesh shader
   generated for the paired PS then emits it.
@@ -432,18 +435,18 @@ between VIspot and what made their boots progress:
     location-based linking makes VIspot's direct MeshEXT path naturally
     index-based, so keep it that way.
   - The **32 KiB mesh output limit per group** is exceeded by large PSs
-    (17 attributes × 16 B × 128 vertices). XCL then splits one record across
+    (17 attributes × 16 B × 128 vertices). D3D12 reference loader then splits one record across
     N mesh groups, each with its own copies of vertices, and dispatches
     groups × N. NVIDIA's `maxMeshOutputMemorySize` is the same limit.
   - Rect lists (topology 17 / type 19) are drawn as two triangles per rect.
   - A GPU without mesh shaders draws none of these.
 
-  [xcl:HANDOFF.md "MS (NGG) and GS pipelines"; xcl:README.md]
+  [D3D12 reference loader:HANDOFF.md "MS (NGG) and GS pipelines"; D3D12 reference loader:README.md]
 - **Wave64 mesh on wave32** is designed only on paper. The default exchange
   between halves is a bounded spin: plain group barriers can hang an SM if the
-  halves diverge. [xcl:crates/xcl/src/gpu/recomp/mesh_dispatch.rs, mesh_wave.rs;
-  xcl@066ae5b2d; xcl:docs/wave64-on-wave32.md]
-- **`s_getpc_b64`.** XCL uses it only for **far jumps**: getpc, then a
+  halves diverge. [D3D12 reference loader:crates/d3d12-reference/src/gpu/recomp/mesh_dispatch.rs, mesh_wave.rs;
+  D3D12 reference loader@066ae5b2d; D3D12 reference loader:docs/wave64-on-wave32.md]
+- **`s_getpc_b64`.** D3D12 reference loader uses it only for **far jumps**: getpc, then a
   32-bit add/sub on the low half and an addc/subb on the high half, then
   setpc. That resolves to a fixed branch. Its getpc lowering yields the
   address after the instruction, as a program offset.
@@ -454,15 +457,15 @@ between VIspot and what made their boots progress:
     partway through keeps the jump indirect.
   - VIspot's `crates/vispot-rdna2/src/cfg.rs` `resolve_setpc` accepts the
     constant only as the second source and only a zero high carry.
-  - XCL's test runner also places the code region at address 0, so
+  - D3D12 reference loader's test runner also places the code region at address 0, so
     PC-relative constant loads resolve. No runtime path for getpc-addressed
     data appears.
 
-  [xcl:crates/xcl/src/gpu/rdna2.rs far-jump docs; gpu/recomp/lower.rs `salu`;
-  gpu/recomp/runner.rs; xcl:README.md "Far-jump address calculations"]
+  [D3D12 reference loader:crates/d3d12-reference/src/gpu/rdna2.rs far-jump docs; gpu/recomp/lower.rs `salu`;
+  gpu/recomp/runner.rs; D3D12 reference loader:README.md "Far-jump address calculations"]
 - **Image cases that VIspot's translator rejects** (VIspot's
   `spirv.rs` compute path accepts DIM 0/1/2/5 only; `spirv_img.rs` rejects
-  MSAA, sample offsets and a16). XCL covers all of these:
+  MSAA, sample offsets and a16). D3D12 reference loader covers all of these:
   - Cube T#s are treated as **cube arrays**, where the layer is face plus
     8 × cube. Hardware (s, t, face) becomes a direction.
   - `image_get_resinfo` on a **1D array returns layers in y**. Depth is 0 for
@@ -479,8 +482,8 @@ between VIspot and what made their boots progress:
   - An image_load after an image_store to the same image returns the stored
     value.
 
-  [xcl:crates/xcl/src/gpu/dxil/lower_image.rs; xcl@ec356bc5c, xcl@cafda82ea,
-  xcl@2dcc926d8]
+  [D3D12 reference loader:crates/d3d12-reference/src/gpu/dxil/lower_image.rs; D3D12 reference loader@ec356bc5c, D3D12 reference loader@cafda82ea,
+  D3D12 reference loader@2dcc926d8]
 
 ---
 
@@ -493,7 +496,7 @@ between VIspot and what made their boots progress:
    - `mwaitx` into `pause` plus a NOP;
    - `monitorx` into a NOP.
 
-   VIctory saw 2,100 clzero traps a frame, ten times the wait traps. Under
+   Reference Loader saw 2,100 clzero traps a frame, ten times the wait traps. Under
    Wine each one is far more expensive than on Windows. This is the cheapest
    change and the most likely large win for CPU-bound, unevenly loaded frames.
 2. **Move memory waits from the CPU to the GPU (§1.2).** Replace
@@ -503,7 +506,7 @@ between VIspot and what made their boots progress:
    - a wait that an in-flight bottom-of-pipe write will satisfy counting as
      met.
 
-   VIctory measured 172 of 200 ms a frame lost to this kind of settling. It
+   Reference Loader measured 172 of 200 ms a frame lost to this kind of settling. It
    is the best match for an idle GPU at P8.
 3. **Measure the 30 → 15 fps quantisation and unblock present (§1.3, §1.4).**
    - Add an uncapped or override frame-interval switch to confirm that
@@ -514,9 +517,9 @@ between VIspot and what made their boots progress:
      deadline.
 4. **Replace the up-to-200 MB per-submit snapshot and hash (§1.5).** For
    file-backed views use either:
-   - XCL's spaced, sampled re-check (frames 4, 12, 40, 120, 400; 48 KiB per
+   - D3D12 reference loader's spaced, sampled re-check (frames 4, 12, 40, 120, 400; 48 KiB per
      texture); or
-   - VIctory's alias-aware read-only guards per 64 KiB block.
+   - Reference Loader's alias-aware read-only guards per 64 KiB block.
 
    Also merge write-watch ranges with a 64 MiB gap, hash before re-upload,
    and defer the first upload to the next submit.
@@ -539,11 +542,11 @@ the merge, so their dates go back to 2026-11-23. Each line says what changed,
 how, and the commit. Most of the work is lock splitting, telemetry and exact
 pipeline-generation bookkeeping. None of that is listed. The README still
 gives **~5 fps in the world** on an RTX 5090. Even with the switches below,
-XCL's own runs stay **over the video memory budget** in the world (for
-example 3.1 GB over on a 16 GB card, `24fdb7b9`). XCL has not solved the
+D3D12 reference loader's own runs stay **over the video memory budget** in the world (for
+example 3.1 GB over on a 16 GB card, `24fdb7b9`). D3D12 reference loader has not solved the
 memory problem; it has only made it smaller.
 
-Background for the memory lines. XCL also keeps every CPU-written texture
+Background for the memory lines. D3D12 reference loader also keeps every CPU-written texture
 twice: once in title memory and once as a PC texture. Each placed texture is
 a reserved resource. Its 64 KiB tiles map onto video-memory pages keyed by
 the **title address**, so two placements over the same title pages share one
@@ -554,7 +557,7 @@ at 753e8b1. What follows is new.
 ### Video memory and RAM (blocker 1)
 
 - **Lazy level backing, and giving back levels that lost their texels.**
-  With `XCL_TEXTURE_LEVEL_PAGES=1` a streamed texture's mip level gets pages
+  With `D3D12_REFERENCE_TEXTURE_LEVEL_PAGES=1` a streamed texture's mip level gets pages
   only at the first upload that has texels for it. New: when the title takes
   memory away from the large levels of a texture it no longer shows at that
   size, those levels upload as all zeros. A group of levels that is all zero
@@ -566,7 +569,7 @@ at 753e8b1. What follows is new.
   `db0780c3`, `0c837846`
 - **A sparse page pool committed up front is backed only on first use.** On
   the Series S profile the title commits a 63,632-page pool (4.3 GB) at once,
-  and 3.75 GB of it is never written by the CPU. With `XCL_SPARSE_LAZY=1` a
+  and 3.75 GB of it is never written by the CPU. With `D3D12_REFERENCE_SPARSE_LAZY=1` a
   committed tile gets VRAM at its first CPU bytes, its first recorded GPU
   write, or its first placed buffer. Bytes that find no memory are owed until
   some is free. On an RTX 3060 Ti 8 GB this took VRAM from 7,503 to
@@ -598,7 +601,7 @@ at 753e8b1. What follows is new.
 - **Small sampled textures go on 4 KiB placements.** A texture the shared
   pages refuse used to be committed, at 64 KiB minimum. There were 8,361 of
   them (523 MiB), mostly ~5k Texture1D RGBA8 of 4 KiB or less. With
-  `XCL_SMALL_TEXTURES=1` these go into 4 MiB heaps of XCL's own when
+  `D3D12_REFERENCE_SMALL_TEXTURES=1` these go into 4 MiB heaps of D3D12 reference loader's own when
   `GetResourceAllocationInfo` reports 4 KiB alignment. Result: 8,192 textures
   in 58 MiB, and -461 MB of VRAM. Frame rate did not change. `24fdb7b9`
 - **Command allocators leaked through parked list segments.** Spare segments
@@ -612,7 +615,7 @@ at 753e8b1. What follows is new.
   `budget/32` clamped to 256-512 MiB, ceiling `min(budget/4, 2 GiB)`). Waits
   are bounded, and record buffers shrink step by step. `a2c10b4a`, `42ae6051`
 - **Compute pipelines can be evicted under pressure (opt-in, experimental).**
-  Above 90% of budget, `XCL_PSO_PRESSURE_EVICT=1` releases at most one
+  Above 90% of budget, `D3D12_REFERENCE_PSO_PRESSURE_EVICT=1` releases at most one
   rebuildable compute pipeline every 2 s. A candidate must have been unused
   for 600 frames. Eviction stops below 75%. The README says Release does not
   prove the driver freed the memory. `5ec65338` and its chain
@@ -625,19 +628,19 @@ at 753e8b1. What follows is new.
   loads from imported host pages (`OpenExistingHeapFromAddress`) ran 8-24x
   slower, and atomics 13-22x slower, than from a driver CUSTOM write-back L0
   heap of the same CPU caching. One captured frame took 1,427 ms of GPU time
-  imported and 172 ms in a driver heap. XCL releases the window, holds every
+  imported and 172 ms in a driver heap. D3D12 reference loader releases the window, holds every
   other free gap of 1 GiB or more so the driver's mapping can only land in the
   hole, and copies the pages back. The mixed mode keeps one range of the
   window in GPU_UPLOAD (BAR) VRAM and the rest in L0 heaps: 25 fps against
-  12. CPU reads through the BAR ran at 12-84 MiB/s, so XCL reads those
+  12. CPU reads through the BAR ran at 12-84 MiB/s, so D3D12 reference loader reads those
   ranges with a GPU copy. An opt-in sets the BAR segment to maximum residency
   priority, because Windows demoted that 1.8 GB heap first when over budget.
   `8d36887d`, `dbaa3b24`, `b3d63124`, `2fc61b64`, `da9c69f7`
-- **Memory telemetry by owner.** Every 2 s XCL logs memory by owner, the
+- **Memory telemetry by owner.** Every 2 s D3D12 reference loader logs memory by owner, the
   budget on every memory line, and an over-budget warning. `d3e60ecb`,
   `de57fe43`, `e2716790`, `33c18faf`, `db157fe5`
 - **Groundwork for budget eviction of texture SRVs, not a policy yet.**
-  `XCL_TEXTURE_BUDGET_EVICT` records the exact generation of every live
+  `D3D12_REFERENCE_TEXTURE_BUDGET_EVICT` records the exact generation of every live
   texture SRV (all eight console words, heap generation, leases). The commits
   say outright that recorded lists can still name older descriptor contents,
   so it does not yet make eviction GPU-safe. `d87f1a05`, `00dfb305`,
@@ -702,11 +705,11 @@ at 753e8b1. What follows is new.
   `7654a2a4`
 - **Depth buffers with UAV access get a twin texture (opt-in).** Before,
   UAVs of such buffers were null views, which lost the stencil codes the
-  lighting tests. `XCL_DEPTH_UAV_TWIN=1` gives them a twin texture (R8 for
+  lighting tests. `D3D12_REFERENCE_DEPTH_UAV_TWIN=1` gives them a twin texture (R8 for
   stencil) and redirects clears to it. `6580640a`, `4f32a5ab`, `8f775c95`
-- **Two-pass mesh cost.** `XCL_GPU_TIMES` showed two-pass draws taking 114 ms
+- **Two-pass mesh cost.** `D3D12_REFERENCE_GPU_TIMES` showed two-pass draws taking 114 ms
   of a 195 ms frame. The cost was the barrier drain between the passes, not
-  the shaders. Double-buffered records halve the barriers (`XCL_TWO_PASS_BATCH`).
+  the shaders. Double-buffered records halve the barriers (`D3D12_REFERENCE_TWO_PASS_BATCH`).
   Moving the state sets into the batched runs gave 10.2 → 11.1 fps.
   `5506ab14`, `6f3ad70c`
 - **3D render targets of unknown console size no longer overwrite their
@@ -722,13 +725,13 @@ at 753e8b1. What follows is new.
   on NVIDIA and 0.6-1.7 ms on AMD. Released textures go into a FIFO pool of
   512 per device once every queue has passed them; their tiles are unmapped on
   a background thread. `cd1c1d8d`
-- **The last Release of a texture is handed to XCL's thread.** Before, it
+- **The last Release of a texture is handed to D3D12 reference loader's thread.** Before, it
   signalled every queue and waited for idle, 130-190 µs each; a title releases
   thousands when it changes place. Now it costs 2-5 µs. Queues found busy are
   assumed busy for 5 ms. Only buffers over pages about to be freed keep the
   synchronous path. `0ba3b8c4`, `680a7193`, `6a7e44e2`
 - **Texture uploads run on the title's own DIRECT queue, ahead of its lists,
-  with no CPU wait.** Before, uploads went to XCL's queue with a CPU fence
+  with no CPU wait.** Before, uploads went to D3D12 reference loader's queue with a CPU fence
   wait. While the world streamed over the VRAM budget, the submit thread sat
   in that wait, presents dropped to a few per 20 s, and the title's watchdog
   killed it on the loading screen. Batches retire by fence, and only above
@@ -752,15 +755,15 @@ at 753e8b1. What follows is new.
 - **Pipelines.** All ~2,700 lazy graphics pipelines the title makes in its
   first 6 s are compiled in the background, in the previous run's first-use
   order. Without that, 14 new pipelines meant 156 s with no frame. Wait
-  budgets per bind (`XCL_GFX_PSO_WAIT_MS`, `XCL_CS_PSO_WAIT_MS`) keep cold
+  budgets per bind (`D3D12_REFERENCE_GFX_PSO_WAIT_MS`, `D3D12_REFERENCE_CS_PSO_WAIT_MS`) keep cold
   compiles off title threads. One 827 KB compute program took 57 s in the
   driver and stalled a frame for all of it. Late builds wait for half the
   commit headroom instead of all of it. `69a48a24`, `58674b54`, `a2883d87`,
   `4bc4cea9`, `7716b4cf`
-- **Diagnostics.** `XCL_STALL_TRACE`, `XCL_GPU_PROFILE` / `XCL_GPU_TIMES`
+- **Diagnostics.** `D3D12_REFERENCE_STALL_TRACE`, `D3D12_REFERENCE_GPU_PROFILE` / `D3D12_REFERENCE_GPU_TIMES`
   (per-program GPU time) and a submit-cost breakdown. In the world, each
   submit waited ~2.1 ms for the sparse lock, ~45 ms a frame
-  (`XCL_SUBMIT_LOCK_FIRST`). The intro cutscene at 0.3-0.5 fps had the GPU at
+  (`D3D12_REFERENCE_SUBMIT_LOCK_FIRST`). The intro cutscene at 0.3-0.5 fps had the GPU at
   98-100%. `ad05bf97`, `ea22791d`, `eb784bc3`, `3c1a475a`
 
 ### Loading screen to world (blocker 4)
@@ -798,16 +801,16 @@ at 753e8b1. What follows is new.
    (`db0780c3`).**
    - VIspot's uncommitted "Residency units" work in `texture_upload.c`
      already backs each mip unit only while its title pages are committed.
-   - XCL's further rule: a level group whose texels are **all zero** gets no
+   - D3D12 reference loader's further rule: a level group whose texels are **all zero** gets no
      tiles, or gives its tiles back, even when its memory is present.
      Unbacked tiles read as zero, so this is exact.
    - VIspot measured 3.85 GB of texture memory that is allocated and zeroed
      but not yet streamed (rc2). Under a committed-pages rule that memory is
      still backed once it is bindable. A zero check per unit at upload (the
      CRC `digest` is already computed) would keep it unbacked.
-   - XCL saw target pages grow 2.7 → 4.2 GB in 4 minutes without this rule.
+   - D3D12 reference loader saw target pages grow 2.7 → 4.2 GB in 4 minutes without this rule.
      It is the closest match to the 300-340 s VRAM fill.
-2. **Audit system-memory growth by owner before blaming textures.** XCL's
+2. **Audit system-memory growth by owner before blaming textures.** D3D12 reference loader's
    largest RAM win was not textures: leaked command allocators cost ~4 GB of
    non-local memory by 240 s (`bf42a6ee`).
    - VIspot's RAM goes from 5 to 9.5 GB in the late load.
@@ -823,7 +826,7 @@ at 753e8b1. What follows is new.
    - Smaller heaps let freed runs actually return.
 4. **The mesh hang patterns (`fb55e49e`, `1be95b1b`, `46b385a9`,
    `2536d2ff`).**
-   - VIspot's fix (uniform barriers, bounded loop) matches XCL's findings.
+   - VIspot's fix (uniform barriers, bounded loop) matches D3D12 reference loader's findings.
    - Also check three things in `vispot-rdna2` mesh output:
      - exports are bounded by `max_vertices`/`max_primitives`;
      - no plain workgroup barrier sits where some waves skip it (the
@@ -837,10 +840,10 @@ at 753e8b1. What follows is new.
 5. **Console barrier flag bits and cache flushes.** `list_barrier` in
    `shims/d3d12_xs/d3d12_xs.c` passes title barrier records straight to
    vkd3d-proton, console-only flag bits included.
-   - XCL saw such records (`0x4`, `0x10000`, `0x80000000` bits) and now masks
+   - D3D12 reference loader saw such records (`0x4`, `0x10000`, `0x80000000` bits) and now masks
      the flags to `BEGIN_ONLY|END_ONLY` (`b3e67617`). Do the same and log the
      bits once.
-   - XCL also turns slot 132 into a UAV barrier. VIspot keeps 132 a no-op by
+   - D3D12 reference loader also turns slot 132 into a UAV barrier. VIspot keeps 132 a no-op by
      default because of the black-UI result, so retest that once the flags
      are masked.
 6. **Intro lag: take resource churn off the title thread.**
@@ -873,17 +876,17 @@ at 753e8b1. What follows is new.
 All repositories are GPL-3.0. They were read on 2026-11-28 as depth-1 clones
 under `target/ref2/`, removed afterwards, plus commit metadata through `gh api`.
 The update section was read on 2026-11-29 from a blobless clone under
-`target/ref/xcl/` (removed afterwards).
+`target/ref/d3d12-reference/` (removed afterwards).
 
-- **xcl-dev/xcl** @ `753e8b1a2568`. Paths:
+- **D3D12 reference loader** @ `753e8b1a2568`. Paths:
   - `README.md`, `HANDOFF.md`, `docs/wave64-on-wave32.md`
-  - `crates/xcl/src/{insn.rs, eh.rs}`
-  - `crates/xcl/src/hle/d3d12x/{frame.rs, fence_x.rs, cpu_writes.rs,
+  - `crates/d3d12-reference/src/{insn.rs, eh.rs}`
+  - `crates/d3d12-reference/src/hle/d3d12x/{frame.rs, fence_x.rs, cpu_writes.rs,
     present.rs, title_textures.rs, vram.rs, uma_driver.rs, late_release.rs}`
-  - `crates/xcl/src/gpu/fence.rs`
-  - `crates/xcl/src/hle/{acphal.rs, dstorage.rs, kernelx.rs, user.rs}`
-  - `crates/xcl/src/hle/xgameruntime/{api.rs, mod.rs, taskqueue.rs, xasync.rs}`
-  - `crates/xcl/src/gpu/{rdna2.rs, recomp/lower.rs, recomp/runner.rs,
+  - `crates/d3d12-reference/src/gpu/fence.rs`
+  - `crates/d3d12-reference/src/hle/{acphal.rs, dstorage.rs, kernelx.rs, user.rs}`
+  - `crates/d3d12-reference/src/hle/xgameruntime/{api.rs, mod.rs, taskqueue.rs, xasync.rs}`
+  - `crates/d3d12-reference/src/gpu/{rdna2.rs, recomp/lower.rs, recomp/runner.rs,
     recomp/mesh_dispatch.rs, recomp/mesh_wave.rs, recomp/partition.rs,
     dxil/lower_image.rs}`
   - Commits: `5bd7cd8e7`, `bb27ed6d6`, `9cdae10f0`, `d4c6d3455`, `52e9014e9`,
@@ -891,20 +894,20 @@ The update section was read on 2026-11-29 from a blobless clone under
     `7881dbc94`, `ec356bc5c`, `cafda82ea`, `2dcc926d8`.
   - Its PR and issue numbers (for example #2057) did not resolve through the
     API.
-- **xcl-dev/xcl** @ `d8bd9a382` (HEAD, 2026-11-29), range `753e8b1a2568..d8bd9a382`
+- **D3D12 reference loader** @ `d8bd9a382` (HEAD, 2026-11-29), range `753e8b1a2568..d8bd9a382`
   (927 commits). Read: commit messages of the whole range; diffs and doc
-  comments of `crates/xcl/src/hle/d3d12x/{vram.rs, uma_driver.rs,
+  comments of `crates/d3d12-reference/src/hle/d3d12x/{vram.rs, uma_driver.rs,
   late_release.rs, title_textures.rs}`; `README.md` diff. Commits cited are
   in "Updates since 753e8b1".
-- **trustno1-coder/VIctory-NVIDIA** @ `a4d05e7fd0af` (foxhound base). Paths:
-  - `README.md`, `docs/{findings.md, README-foxhound.md, bug-journal.md}`
-  - `crates/victory-loader/src/{console_insn.rs, write_sites.rs}`
-  - `crates/victory-gpu/src/{watch.rs, host.rs, pipeline.rs, pipeline/make.rs,
+- **NVIDIA fork author/NVIDIA fork** @ `a4d05e7fd0af` (NVIDIA base base). Paths:
+  - `README.md`, `docs/{findings.md, README-NVIDIA base.md, bug-journal.md}`
+  - `crates/reference-loader/src/{console_insn.rs, write_sites.rs}`
+  - `crates/reference-gpu/src/{watch.rs, host.rs, pipeline.rs, pipeline/make.rs,
     upload.rs}`
-  - `crates/victory-hle/src/modules/{xuser.rs, lifecycle.rs, xgameui.rs,
+  - `crates/reference-hle/src/modules/{xuser.rs, lifecycle.rs, xgameui.rs,
     display.rs, xsystem.rs, xasync.rs}`
   - Commit `6726920a8`.
-- **Marvisak/VIctory** @ `63bcca43c6a0`: cloned. Nothing new beyond
-  victory-reference.md was used from it.
+- **Upstream author/Reference Loader** @ `63bcca43c6a0`: cloned. Nothing new beyond
+  compatibility-reference.md was used from it.
 
 Nothing was copied from these repositories.

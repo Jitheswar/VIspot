@@ -6,7 +6,6 @@ From `MicrosoftGame.Config` and `appxmanifest.xml`:
 
 | Field | Value |
 | --- | --- |
-| Title | Grand Theft Auto VI (`Rockstar Games`) |
 | Identity | `RockstarGamesInc.28872443D20A7` (`v1.0.2.1`) |
 | TitleId / MSAAppId / StoreId | `7952987A` / `000000004060F900` / `9NL3WWNZLZZN` |
 | Main Executable | `game_scarlett_master.exe` (`Id="GTAO"`, `TargetDeviceFamily="Scarlett"`) |

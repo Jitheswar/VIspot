@@ -51,9 +51,9 @@ hidden aggregate-return pointer.
 | 9 | `dst, plane, subresource, src, rowPitch, slicePitch` | CopyFromSubresource HRESULT. Destination is linear memory. Public console-oracle ABI, no title hit yet. |
 | 10 | `totalTiles*, packedMipInfo*, tileShape*, count*, first, tilings*` | GetResourceTiling HRESULT. `140344283` initializes count to 16, first to 0, and consumes 12-byte records and the two packed-mip count bytes. |
 
-Independent field corroboration comes from the public [XCL console-oracle
-tests](https://github.com/xcl-dev/xcl/blob/main/crates/xcl/tests/xg_oracle.rs)
-and [ABI notes](https://github.com/xcl-dev/xcl/blob/main/crates/xcl/src/hle/xg.rs).
+Independent field corroboration comes from the public D3D12 reference loader console-oracle
+tests (D3D12 reference /blob/main/crates/d3d12-reference/tests/xg_oracle.rs)
+and ABI notes (D3D12 reference /blob/main/crates/d3d12-reference/src/hle/xg.rs).
 Only interface facts were used. VIspot computes layouts with Mesa AddrLib.
 
 | Structure | Size | Offsets |
@@ -73,7 +73,7 @@ Mesa AddrLib is pinned at
 factory dispatch to Gfx10. The console layout model uses Gfx10.3 with
 32 pipes, 8 packers and 256-byte pipe interleave. The host GPU is independent
 of these layout parameters. Pipe/packer values are corroborated by the
-[XCL console measurements](https://github.com/xcl-dev/xcl/blob/main/HANDOFF.md).
+D3D12 reference loader console measurements (D3D12 reference /blob/main/HANDOFF.md).
 
 Distinct title tuples with the implemented Suggest policy, all one mip and
 one sample with flags `0x300000`.

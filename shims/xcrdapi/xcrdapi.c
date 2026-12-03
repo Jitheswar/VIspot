@@ -645,7 +645,7 @@ static HRESULT execute_paged_read(const ds_command *cmd, unsigned bcpack, vs_tex
          * now; use it when it differs and every page in it is accepted, else
          * keep the snapshot. A list that lived on the enqueuing thread's
          * stack may be gone, so it always keeps the snapshot.
-         * Source: analysis/xcl-reference.md (re-read page lists at execution). */
+         * Source: analysis/d3d12-loader-reference.md (re-read page lists at execution). */
         uint64_t local[8], *fresh = NULL;
         BOOL refreshed = FALSE;
         if (cmd->pages_final) {

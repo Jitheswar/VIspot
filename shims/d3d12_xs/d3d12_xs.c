@@ -543,7 +543,7 @@ static void WINAPI list_write64_bop(void *obj, uint64_t va, uint64_t value, UINT
  * as (va, 7, value, 1) = "wait until *va >= value" (D3D12 comparison codes).
  * Until 2026-11-27 slot 74 was misread as a 64-bit write, which clobbered the
  * title's progress counters and released dependent work early. See fence.c
- * memwait_*; source of the reading: analysis/victory-reference.md D1.1,
+ * memwait_*; source of the reading: analysis/compatibility-reference.md D1.1,
  * consistent with every logged call (comparison argument always 7). */
 static void WINAPI list_wait64(void *obj, uint64_t va, UINT cmp, uint64_t ref, UINT flags) {
     XL_ONCE("WaitOnMemory64X[74]", va, cmp, ref, flags);
@@ -2210,7 +2210,7 @@ static void WINAPI list_draw_indexed(void *obj, UINT a, UINT b, UINT c, INT d, U
     ui_probe_after_draw(obj, a, c, d);
 }
 /* Slot 129 (+0x408, newer layout): DispatchMesh(x, y, z). The console
- * numbers mesh groups in x only (analysis/victory-reference.md section C). */
+ * numbers mesh groups in x only (analysis/compatibility-reference.md section C). */
 /* VISPOT_MESH_DRAW=0 (diagnostics only, off by default): mesh pipelines are
  * still created and compiled, but mesh draws are not executed. Title mesh
  * programs hang the GPU on their first draws (Xid 109, device lost); this

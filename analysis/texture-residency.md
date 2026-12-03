@@ -364,6 +364,6 @@ The `stall:` thread stacks showed, in order:
 | g6 | + placement holds, per-thread holds | 0 | 5,164 | 10.8 GB | none (1200 s), leaks 0.0 MiB/min | "Vice City, two years ago" story card from 360 s, frozen by Xid 109 |
 
 Host imports pin ~3.2 GB (1,247 imports at the 2 MiB granule) of the 3.45 GB
-GPU-visible system heap: the next host-RAM lever (VIctory-Lite fixed its
+GPU-visible system heap: the next host-RAM lever (Low-memory fork fixed its
 16 GB crash by a 64 KiB import grid; mesh vertex streams run ~2.4 MB past
 their start, so bounds must still cover the whole mapped run).

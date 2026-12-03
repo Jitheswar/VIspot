@@ -158,7 +158,7 @@ without per-present probes.**
 The call chain is `+0x6eb1c8 ← +0x6e9b55 ← +0x6e93c6 ← +0x48b1594`: a NULL
 object pointer in streamed world data.
 
-xcl-reference §3 describes this symptom ("objects got garbage pointers, a
+d3d12-loader-reference §3 describes this symptom ("objects got garbage pointers, a
 crash about 20 s into world loading") when DirectStorage destination page
 lists are captured at EnqueueRequest instead of re-read when the request
 runs. XCRDAPI still captures them at enqueue (`capture_destination_pages`).
@@ -605,7 +605,7 @@ still live.
 2. **XCRDAPI `capture_destination_pages`** (still open, §7). It captures destination page frames
    at EnqueueRequest and writes through `phys_access_pages` by PFN when the request runs. If the
    title has remapped or freed those frames by then, the file bytes land in pages now owned by
-   other objects. xcl-reference §3 reports this symptom; the console reads the page list at
+   other objects. d3d12-loader-reference §3 reports this symptom; the console reads the page list at
    execution. Zero-heavy asset data would look like zeros. Confidence: medium-low.
 3. **d3d12_xs chunk-heap placed buffers** (CreatePlacedResourceX buffer path, `chunk_heap_for`).
    These are placed at a physical-chunk offset fixed at creation. After a remap through

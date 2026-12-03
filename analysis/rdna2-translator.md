@@ -559,7 +559,7 @@ interpreter.
 - The compute regression (`tests/gpu.rs`) still matches on 59/59 runs.
 
 ### Mesh shaders (`MeshEXT`, VK_EXT_mesh_shader)
-Facts first taken from the clean-room notes ([victory-reference.md](victory-reference.md) §C), then
+Facts first taken from the clean-room notes ([compatibility-reference.md](compatibility-reference.md) §C), then
 checked over the whole archive (`tests/title_corpus.rs`, liveness over all programs):
 
 - **Record.** Mesh containers (DXIL kind 13) have stage-table entry 8 (`+0x58`). The record has the
