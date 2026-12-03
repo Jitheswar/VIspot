@@ -20,7 +20,7 @@ int main(void)
     D3D12_RESOURCE_DESC buffer_desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
         .Width = 4096, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
         .SampleDesc.Count = 1, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-    BOOL shared_block = FALSE;
+    BOOL shared_block = FALSE, tightly_packed = FALSE;
     UINT size = sizeof(buffer_span);
 
     CHECK(SUCCEEDED(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&dev)));
@@ -50,10 +50,13 @@ int main(void)
             shared_block = TRUE;
             CHECK(spans[i].offset + spans[i].size <= spans[j].offset ||
                   spans[j].offset + spans[j].size <= spans[i].offset);
+            uint64_t lo = min(spans[i].offset, spans[j].offset);
+            uint64_t hi = max(spans[i].offset, spans[j].offset);
+            if (hi - lo <= 4096) tightly_packed = TRUE;
         }
     }
     if (spans[0].size <= 4096)
-        CHECK(shared_block);
+        CHECK(tightly_packed);
     printf("PASS d3d12 small packing (%llu bytes per image, shared block %d)\n",
             (unsigned long long)spans[0].size, shared_block);
     for (UINT i = 0; i < IMAGE_COUNT; ++i) ID3D12Resource_Release(images[i]);
