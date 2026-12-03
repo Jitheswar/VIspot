@@ -1848,7 +1848,48 @@ struct vpso {
     volatile LONG fail_logged;
     cs_job *volatile job; /* active deferred job while CS_STATE_PENDING; NULL once finished */
     vpso *shared_owner;
+    /* Bounded pipeline LRU (story-loading 12.25), pipeline owners only
+     * (shared_owner NULL); followers bind through their owner. */
+    SRWLOCK pipe_lock;        /* pipe against eviction and re-creation */
+    volatile LONG uses;       /* recorded lists + in-flight submissions (owner + followers) */
+    volatile LONG64 last_use; /* GetTickCount64 of the last recorded dispatch */
+    uint64_t dkey64;          /* corpus .cjob key to re-create from; 0: not evictable */
+    VkPipelineLayout restore_layout; /* compile_module: create against this layout (re-creation) */
+    vpso *lru_prev, *lru_next;
+    int lru_listed;
 };
+
+/* ---- bounded pipeline LRU (story-loading 12.25) -------------------------
+ * Every live VkPipeline costs device memory (about 0.6 MiB on NVIDIA; the
+ * corpus held 1.55 GiB). While the local heap is under pressure, a sweeper
+ * destroys the pipelines of owners no recorded list or in-flight submission
+ * uses (uses == 0) and that were idle longest, until the resident estimate is
+ * within budget / VISPOT_PSO_LRU_SHARE (default 16). The next dispatch that
+ * records one re-creates it from its corpus record and the warm pipeline
+ * store (0.5 ms mean, 65 ms worst measured) against the owner's existing
+ * layout and sampler set. VISPOT_PSO_LRU=0 disables eviction. */
+static SRWLOCK lru_lock = SRWLOCK_INIT;
+static vpso *lru_head;
+static volatile LONG64 lru_evicted, lru_restored, lru_restore_ms, lru_restore_max_ms, lru_restore_failed,
+    lru_evicted_bytes;
+static inline vpso *pso_owner(vpso *p) { return p->shared_owner ? p->shared_owner : p; }
+static void use_hold(vpso *p) {
+    vpso *o = pso_owner(p);
+    InterlockedIncrement(&o->uses);
+    InterlockedExchange64(&o->last_use, (LONG64)GetTickCount64());
+}
+static void use_put(vpso *p) { InterlockedDecrement(&pso_owner(p)->uses); }
+static void lru_unregister(vpso *o) {
+    AcquireSRWLockExclusive(&lru_lock);
+    if (o->lru_listed) {
+        if (o->lru_prev) o->lru_prev->lru_next = o->lru_next;
+        else lru_head = o->lru_next;
+        if (o->lru_next) o->lru_next->lru_prev = o->lru_prev;
+        o->lru_listed = 0;
+    }
+    ReleaseSRWLockExclusive(&lru_lock);
+}
+static void lru_register(vpso *o, uint64_t dkey64);
 
 static SRWLOCK pso_stats_lock = SRWLOCK_INIT;
 static vkx_compute_stats pso_stats;
@@ -1856,6 +1897,7 @@ static vkx_compute_stats pso_stats;
 static void pso_put(vpso *p);
 static void destroy_pso(vpso *p) {
     if (p->shared_owner) { pso_put(p->shared_owner); HeapFree(GetProcessHeap(), 0, p); return; }
+    lru_unregister(p);
     if (p->b) HeapFree(GetProcessHeap(), 0, p->b);
     if (p->pipe) g.vkDestroyPipeline(g.vk, p->pipe, NULL);
     if (p->sampler_pool) g.vkDestroyDescriptorPool(g.vk, p->sampler_pool, NULL);
@@ -2165,7 +2207,7 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
         p->layout = p->sampler_heap ? g.layout_sh : g.layout;
         if (info.nsamplers) {
             why = make_sampler_set(m, info.nsamplers, p, &smp_words,
-                                   precompile_only ? &tmp_dsl : NULL);
+                                   precompile_only || p->restore_layout ? &tmp_dsl : NULL);
         }
     }
     if (why) {
@@ -2228,7 +2270,7 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
                   .stage = VK_SHADER_STAGE_COMPUTE_BIT,
                   .module = sm,
                   .pName = "main"},
-        .layout = p->layout};
+        .layout = p->restore_layout ? p->restore_layout : p->layout};
     if (!precompile_only && nw >= 200000 && !warm) {
         vs_log("d3d12_xs: RDNA2 compute pipeline %016llx: compiling %zu SPIR-V words (%s %zu B, cold)",
                (unsigned long long)code_id, nw, origin, len);
@@ -2295,6 +2337,13 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
     }
     if (sm) g.vkDestroyShaderModule(g.vk, sm, NULL);
     vr2.free(m);
+    if (p->restore_layout) { /* re-creation keeps the owner's layout and sampler set */
+        if (p->layout && p->layout != g.layout && p->layout != g.layout_sh)
+            g.vkDestroyPipelineLayout(g.vk, p->layout, NULL);
+        p->layout = VK_NULL_HANDLE;
+        if (tmp_dsl) g.vkDestroyDescriptorSetLayout(g.vk, tmp_dsl, NULL);
+        tmp_dsl = VK_NULL_HANDLE;
+    }
     if (precompile_only) {
         if (p->pipe) { g.vkDestroyPipeline(g.vk, p->pipe, NULL); p->pipe = VK_NULL_HANDLE; }
         if (p->layout && p->layout != g.layout && p->layout != g.layout_sh) {
@@ -2555,6 +2604,7 @@ static void cs_job_run(cs_job *j, int on_waiter) {
     for (cs_follower *it = f; it; it = it->next) cs_publish_result(it->pso, j->owner, &res, ok, err);
     WakeAllConditionVariable(&cs_done_cv);
     LeaveCriticalSection(&cs_q_lock);
+    if (ok) lru_register(j->owner, j->dkey[0] ^ (j->dkey[1] * 0x9e3779b97f4a7c15ull));
 
     while (f) {
         cs_follower *n = f->next;
@@ -2806,8 +2856,8 @@ static void *submit_compute_pso(int is_parts, uint8_t *buf, size_t hw_len, size_
                                                 buf + hw_len + id_len + code_len, bind_len, g.ftz32,
                                                 g.cache_dir[0] ? g.cache_dir : NULL, &m)
                           : vr2.translate(buf, code_len, g.ftz32, g.cache_dir[0] ? g.cache_dir : NULL, &m);
+        uint64_t dkey[2] = {0, 0};
         if (rc == VR2_OK) {
-            uint64_t dkey[2];
             cs_job_key(dkey, is_parts, buf, total, hw_len, id_len, code_len, bind_len);
             cs_job tmp = {.is_parts = is_parts, .buf = buf, .hw_len = hw_len, .id_len = id_len,
                           .code_len = code_len, .bind_len = bind_len, .dkey = {dkey[0], dkey[1]}};
@@ -2836,6 +2886,7 @@ static void *submit_compute_pso(int is_parts, uint8_t *buf, size_t hw_len, size_
         p->state = CS_STATE_READY;
         void *o = wrap_vpso(p);
         if (!o) { destroy_pso(p); return NULL; }
+        lru_register(p, dkey[0] ^ (dkey[1] * 0x9e3779b97f4a7c15ull));
         return o;
     }
 
@@ -3043,6 +3094,211 @@ static int cjob_load(const char *path, vr2_module **m, uint64_t *cid, size_t *cl
         return -1;
     }
     return 1;
+}
+
+/* ---- bounded pipeline LRU: registration, eviction, re-creation ----------- */
+static int lru_enabled(void) {
+    static int on = -1;
+    if (on < 0) {
+        char v[4];
+        on = !(GetEnvironmentVariableA("VISPOT_PSO_LRU", v, sizeof v) == 1 && v[0] == '0');
+    }
+    return on;
+}
+
+static void lru_cjob_path(uint64_t dkey64, char *path, size_t n) {
+    snprintf(path, n, "%s/%02x/%016llx.cjob", corpus_dir(), (unsigned)(dkey64 >> 56), (unsigned long long)dkey64);
+}
+
+static DWORD WINAPI lru_sweeper(void *arg);
+static INIT_ONCE lru_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK lru_start(INIT_ONCE *o, void *a, void **c) {
+    (void)o; (void)a; (void)c;
+    HANDLE t = CreateThread(NULL, 0, lru_sweeper, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+    return TRUE;
+}
+
+/* Lists an owner whose pipeline can be re-created: a corpus record exists
+ * (written when the job was queued) and the pipeline store holds its blob. */
+static void lru_register(vpso *o, uint64_t dkey64) {
+    if (!o || o->shared_owner || !o->pipe || !dkey64 || !corpus_dir()[0] || !pstore_cs_enabled()) return;
+    o->dkey64 = dkey64;
+    InterlockedExchange64(&o->last_use, (LONG64)GetTickCount64());
+    AcquireSRWLockExclusive(&lru_lock);
+    if (!o->lru_listed) {
+        o->lru_prev = NULL;
+        o->lru_next = lru_head;
+        if (lru_head) lru_head->lru_prev = o;
+        lru_head = o;
+        o->lru_listed = 1;
+    }
+    ReleaseSRWLockExclusive(&lru_lock);
+    if (lru_enabled()) InitOnceExecuteOnce(&lru_once, lru_start, NULL, NULL);
+}
+
+/* Re-creates o->pipe (caller holds o->pipe_lock) from the corpus record and
+ * the warm store, against o's existing layout. */
+static void lru_restore(vpso *o) {
+    const ULONGLONG t0 = GetTickCount64();
+    char path[MAX_PATH + 64];
+    lru_cjob_path(o->dkey64, path, sizeof path);
+    vr2_module *m = NULL;
+    uint64_t cid = 0;
+    size_t clen = 0;
+    int parts = 0;
+    char err[160] = "corpus record unreadable";
+    int ok = 0;
+    vpso tmp = {0};
+    if (cjob_load(path, &m, &cid, &clen, &parts) == 1) {
+        if (cid != o->code_id) {
+            snprintf(err, sizeof err, "corpus record holds %016llx", (unsigned long long)cid);
+            vr2.free(m);
+        } else {
+            tmp.serial = o->serial;
+            tmp.code_id = o->code_id;
+            tmp.restore_layout = o->layout;
+            volatile LONG prio = 1;
+            ok = compile_module(m, clen, "lru restore", o->code_id, 0, &prio, 0, &tmp, err, NULL, NULL, NULL);
+        }
+    }
+    if (tmp.b) HeapFree(GetProcessHeap(), 0, tmp.b);
+    if (tmp.sampler_pool) g.vkDestroyDescriptorPool(g.vk, tmp.sampler_pool, NULL);
+    if (tmp.sampler_layout) g.vkDestroyDescriptorSetLayout(g.vk, tmp.sampler_layout, NULL);
+    const LONG64 ms = (LONG64)(GetTickCount64() - t0);
+    if (ok && tmp.pipe) {
+        o->pipe = tmp.pipe;
+        const LONG64 n = InterlockedIncrement64(&lru_restored);
+        InterlockedAdd64(&lru_restore_ms, ms);
+        cs_max64(&lru_restore_max_ms, ms);
+        if (n <= 16 || vs_should_log((LONG)n) || ms >= 100)
+            vs_log("d3d12_xs: pipeline LRU: re-created %016llx in %lld ms (#%lld)", (unsigned long long)o->code_id,
+                   (long long)ms, (long long)n);
+    } else {
+        if (tmp.pipe) g.vkDestroyPipeline(g.vk, tmp.pipe, NULL);
+        InterlockedIncrement64(&lru_restore_failed);
+        vs_log("d3d12_xs: pipeline LRU: re-creating %016llx FAILED: %s", (unsigned long long)o->code_id, err);
+    }
+}
+
+/* The pipeline to bind for p; the caller already holds a use (record_pso). */
+static VkPipeline pso_pipe(vpso *p) {
+    vpso *o = pso_owner(p);
+    AcquireSRWLockExclusive(&o->pipe_lock);
+    if (!o->pipe && o->dkey64) lru_restore(o);
+    const VkPipeline pipe = o->pipe;
+    ReleaseSRWLockExclusive(&o->pipe_lock);
+    return pipe;
+}
+
+static uint64_t lru_bytes(const vpso *o) { return o->driver_bytes ? o->driver_bytes : (512u << 10); }
+
+typedef struct { vpso *o; LONG64 last; uint64_t bytes; } lru_cand;
+static int lru_cmp(const void *a, const void *b) {
+    const LONG64 x = ((const lru_cand *)a)->last, y = ((const lru_cand *)b)->last;
+    return x < y ? -1 : x > y;
+}
+static int pso_try_hold(vpso *p) {
+    for (LONG r = p->refs; r > 0; r = p->refs)
+        if (InterlockedCompareExchange(&p->refs, r + 1, r) == r) return 1;
+    return 0;
+}
+
+/* One sweep. force: ignore pressure and idleness, evict every unused
+ * pipeline (tests). Returns the number evicted. */
+static int lru_sweep(int force) {
+    static LONG64 share = 0, idle_ms = 0;
+    if (!share) {
+        char v[16];
+        DWORD n = GetEnvironmentVariableA("VISPOT_PSO_LRU_SHARE", v, sizeof v);
+        share = n && n < sizeof v && atoi(v) > 0 ? atoi(v) : 16;
+        n = GetEnvironmentVariableA("VISPOT_PSO_LRU_IDLE_MS", v, sizeof v);
+        idle_ms = n && n < sizeof v ? atoi(v) : 5000;
+    }
+    uint64_t cap = 0;
+    if (!force) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget;
+        VkPhysicalDeviceMemoryProperties2 props;
+        if (!vkx_heap_budget(&budget, &props)) return 0;
+        int pressure = 0;
+        uint64_t local = 0;
+        for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; ++i) {
+            const VkDeviceSize limit = budget.heapBudget[i];
+            if (!(props.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) || !limit) continue;
+            if (budget.heapUsage[i] >= limit - limit / 8) pressure = 1;
+            if (limit > local) local = limit;
+        }
+        if (!pressure) return 0;
+        cap = local / (uint64_t)share;
+    }
+    const LONG64 now = (LONG64)GetTickCount64();
+    AcquireSRWLockShared(&lru_lock);
+    size_t n = 0, cap_n = 0;
+    for (vpso *o = lru_head; o; o = o->lru_next) cap_n++;
+    ReleaseSRWLockShared(&lru_lock);
+    lru_cand *c = cap_n ? HeapAlloc(GetProcessHeap(), 0, cap_n * sizeof *c) : NULL;
+    if (!c) return 0;
+    uint64_t resident = 0;
+    AcquireSRWLockShared(&lru_lock);
+    for (vpso *o = lru_head; o; o = o->lru_next) {
+        if (!o->pipe) continue;
+        resident += lru_bytes(o);
+        if (n == cap_n || o->uses || (!force && now - o->last_use < idle_ms)) continue;
+        if (!pso_try_hold(o)) continue;
+        c[n++] = (lru_cand){o, o->last_use, lru_bytes(o)};
+    }
+    ReleaseSRWLockShared(&lru_lock);
+    qsort(c, n, sizeof *c, lru_cmp);
+    int evicted = 0;
+    uint64_t freed = 0;
+    for (size_t i = 0; i < n; i++) {
+        vpso *o = c[i].o;
+        if (resident - freed > cap) {
+            char path[MAX_PATH + 64];
+            lru_cjob_path(o->dkey64, path, sizeof path);
+            AcquireSRWLockExclusive(&o->pipe_lock);
+            if (!o->uses && o->pipe && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+                g.vkDestroyPipeline(g.vk, o->pipe, NULL);
+                o->pipe = VK_NULL_HANDLE;
+                freed += c[i].bytes;
+                evicted++;
+            }
+            ReleaseSRWLockExclusive(&o->pipe_lock);
+        }
+        pso_put(o);
+    }
+    HeapFree(GetProcessHeap(), 0, c);
+    if (evicted) {
+        InterlockedAdd64(&lru_evicted, evicted);
+        InterlockedAdd64(&lru_evicted_bytes, (LONG64)freed);
+        static volatile LONG64 last_log;
+        if (force || now - last_log >= 10000) {
+            InterlockedExchange64(&last_log, now);
+            const LONG64 r = lru_restored;
+            vs_log("d3d12_xs: pipeline LRU: evicted %d (%.1f MiB), resident %.1f MiB, cap %.1f MiB; totals evicted %lld "
+                   "(%.0f MiB), re-created %lld (mean %.1f ms, max %lld ms), failed %lld",
+                   evicted, freed / 1048576.0, (resident - freed) / 1048576.0, cap / 1048576.0, (long long)lru_evicted,
+                   lru_evicted_bytes / 1048576.0, (long long)r, r ? (double)lru_restore_ms / r : 0.0,
+                   (long long)lru_restore_max_ms, (long long)lru_restore_failed);
+        }
+    }
+    return evicted;
+}
+
+static DWORD WINAPI lru_sweeper(void *arg) {
+    (void)arg;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;) {
+        Sleep(1000);
+        lru_sweep(0);
+    }
+    return 0;
+}
+
+/* Test hook: one forced sweep (every unused pipeline). Returns the number evicted. */
+__declspec(dllexport) int WINAPI VispotPipelineLruSweep(void) {
+    vkx_reap_pipelines();
+    return lru_sweep(1);
 }
 
 static void cs_precompile_one_cjob(cs_precompile_ctx *c, LONG idx) {
@@ -3296,7 +3552,10 @@ void vkx_list_clear_pipelines(void *list, BOOL release) {
     if (!s) return;
     if (s->pso) pso_put(s->pso);
     s->pso = NULL;
-    for (size_t i = 0; i < s->nrecorded_psos; i++) pso_put(s->recorded_psos[i]);
+    for (size_t i = 0; i < s->nrecorded_psos; i++) {
+        use_put(s->recorded_psos[i]);
+        pso_put(s->recorded_psos[i]);
+    }
     s->nrecorded_psos = 0;
     if (release && s->recorded_psos) {
         HeapFree(GetProcessHeap(), 0, s->recorded_psos);
@@ -3317,6 +3576,7 @@ static BOOL record_pso(lstate *s, vpso *p) {
         s->recorded_pso_cap = cap;
     }
     pso_hold(p);
+    use_hold(p);
     s->recorded_psos[s->nrecorded_psos++] = p;
     return TRUE;
 }
@@ -3344,6 +3604,7 @@ static void retain_untracked_pso(vpso *p) {
     /* On an allocation or signal failure we cannot prove completion. */
     if (InterlockedExchange(&p->untracked, 1)) return;
     pso_hold(p);
+    use_hold(p); /* never evicted again */
     AcquireSRWLockExclusive(&pso_stats_lock);
     pso_stats.untracked++;
     ReleaseSRWLockExclusive(&pso_stats_lock);
@@ -3368,6 +3629,7 @@ void vkx_track_submission(void *queue, UINT count, void *const *lists) {
             vpso *p = s->recorded_psos[j];
             if (batch) {
                 pso_hold(p);
+                use_hold(p);
                 batch->psos[used++] = p;
             } else retain_untracked_pso(p);
         }
@@ -3400,6 +3662,7 @@ void vkx_track_submission(void *queue, UINT count, void *const *lists) {
     if (batch) {
         for (size_t i = 0; i < batch->count; i++) {
             retain_untracked_pso(batch->psos[i]);
+            use_put(batch->psos[i]);
             pso_put(batch->psos[i]);
         }
         HeapFree(GetProcessHeap(), 0, batch);
@@ -3434,7 +3697,10 @@ void vkx_reap_pipelines(void) {
     while (done) {
         pso_submission *batch = done;
         done = batch->next;
-        for (size_t i = 0; i < batch->count; i++) pso_put(batch->psos[i]);
+        for (size_t i = 0; i < batch->count; i++) {
+            use_put(batch->psos[i]);
+            pso_put(batch->psos[i]);
+        }
         ID3D12Fence_Release(batch->fence);
         HeapFree(GetProcessHeap(), 0, batch);
     }
@@ -3447,6 +3713,9 @@ __declspec(dllexport) void WINAPI VispotD3D12ComputePipelineStats(vkx_compute_st
     *stats = pso_stats;
     ReleaseSRWLockShared(&pso_stats_lock);
     stats->cache_loads = (uint64_t)InterlockedCompareExchange64(&pcache_loads, 0, 0);
+    stats->lru_evicted = (uint64_t)InterlockedCompareExchange64(&lru_evicted, 0, 0);
+    stats->lru_restored = (uint64_t)InterlockedCompareExchange64(&lru_restored, 0, 0);
+    stats->lru_failed = (uint64_t)InterlockedCompareExchange64(&lru_restore_failed, 0, 0);
 }
 
 void vkx_log_compute_pipelines(void) {
@@ -4224,6 +4493,9 @@ static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsig
             }
     }
     if (!record_pso(s, p)) return skip("cannot retain recorded PSO", p, 0);
+    /* The recording's use keeps the pipeline from eviction from here on. */
+    const VkPipeline pipe = pso_pipe(p);
+    if (!pipe) return skip("compute pipeline re-creation failed", p, 0);
     cs_probe(p, s, heap, raw_off, x, y, z);
     addr_check_refresh();
     /* Indirect: the Vulkan buffers behind the argument (and count) resources. */
@@ -4266,7 +4538,7 @@ static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsig
         }
     }
     g.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dst_stage, 0, 1, &mb, 0, NULL, 0, NULL);
-    g.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
+    g.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     g.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &heap->set, 0, NULL);
     if (p->sampler_set)
         g.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 1, 1, &p->sampler_set, 0, NULL);

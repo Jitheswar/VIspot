@@ -75,6 +75,11 @@ pso_cache="$(mktemp -d "$root/.cache/pipelines/vkx-test.XXXXXXXX")"
 run d3d12_compute_lifetime 'PASS d3d12 compute pipeline lifetime' env VISPOT_COMPUTE_LIFETIME_CACHE="$pso_cache" \
   $R "$t/d3d12_compute_lifetime.exe"
 rm -rf -- "$pso_cache"
+# Bounded pipeline LRU: fenced eviction and re-creation (story-loading 12.25).
+pso_cache="$(mktemp -d "$root/.cache/pipelines/vkx-test.XXXXXXXX")"
+run d3d12_compute_lru 'PASS d3d12 compute pipeline LRU' env VISPOT_COMPUTE_LIFETIME_CACHE="$pso_cache" \
+  $R "$t/d3d12_compute_lru.exe"
+rm -rf -- "$pso_cache"
 run xcrdapi_pages 'PASS XCRDAPI destination pages' $R "$t/xcrdapi_pages.exe"
 run xapu_opus 'PASS xapu opus' $R "$t/xapu_opus.exe"
 run xdsp 'PASS xdsp' $R "$t/xdsp.exe"

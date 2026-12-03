@@ -72,6 +72,7 @@ typedef struct {
     uint64_t live_bytes, retained_bytes;
     uint64_t live_unestimated, retained_unestimated;
     uint64_t cache_loads, untracked;
+    uint64_t lru_evicted, lru_restored, lru_failed; /* bounded pipeline LRU (story-loading 12.25) */
 } vkx_compute_stats;
 void WINAPI VispotD3D12ComputePipelineStats(vkx_compute_stats *stats);
 void vkx_log_compute_pipelines(void);
