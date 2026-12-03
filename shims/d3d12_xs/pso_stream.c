@@ -813,54 +813,118 @@ static HRESULT translate_stages(ID3D12Device *device, D3D12_GRAPHICS_PIPELINE_ST
                                 BOOL mesh, BOOL use_hybrid, uint32_t rt_uint, uint32_t rt_sint,
                                 void *bytecode[2], size_t size[2], gfx_hybrid *hybrid, const char **why);
 
-/* Host-memory admission for backend compiles: each one (translation plus the
- * driver compiler) holds native heap while it runs, and thousands queue in
- * story loading on ncpu/2 workers; in run g2 that took the game's anonymous
- * RSS from 5.3 to 7.3 GB in 30 s with 2.3 GB left on the host. A worker starts
- * only while host available memory stays above a reserve, unless no compile
- * runs at all (so compiling never stops). Reserve: VISPOT_COMPILE_RESERVE_PCT
- * (default 20) % of host memory; 0 disables. */
+/* Host-memory admission for backend compiles. The driver compiler's heap
+ * grows after a compile starts (a giant RDNA2 compute module: ~3 GB over its
+ * 30-100 s), so checking available memory only at the start let several
+ * giants pass at once and take the host to 240-700 MiB available (run h5h,
+ * killed). Each running compile is therefore charged its expected peak,
+ * SPIR-V bytes x a per-byte cost, minus what it has already drawn (the drop
+ * in MemAvailable since it started). A compile starts only while
+ *     MemAvailable - outstanding charges >= floor + its own charge
+ * (a compile the title waits for: + half its charge), or when nothing
+ * compiles (compiling never stops). The per-byte cost starts at
+ * VISPOT_COMPILE_COST_PER_BYTE (default 768: 3 GB for a 4 MiB module, run
+ * dc3cold) and follows measurements: a sampler records the lowest MemAvailable
+ * while compiles run, and each compile that ran alone updates the cost from
+ * its own drop (rising at once, falling slowly). Floor: VISPOT_COMPILE_FLOOR_MIB
+ * (default 1536); VISPOT_COMPILE_RESERVE_PCT=0 disables the memory gate. */
+#define COMPILE_SLOTS 64
+typedef struct {
+    BOOL used, solo;
+    uint64_t a0, low, charge;
+    size_t bytes;
+} compile_slot;
 static INIT_ONCE compile_once = INIT_ONCE_STATIC_INIT;
 static SRWLOCK compile_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE compile_changed = CONDITION_VARIABLE_INIT;
 static LONG compiles_running, giants_running, giant_limit, priority_waiters, urgent_running;
-static uint64_t compile_reserve;
-static _Thread_local int compile_urgent; /* this thread's admitted compile was urgent */
-static volatile LONG64 compile_waits;
+static BOOL compile_gate;
+static uint64_t compile_floor, cost_per_byte;
+static compile_slot compile_slots[COMPILE_SLOTS];
+static _Thread_local int compile_urgent;   /* this thread's admitted compile was urgent */
+static _Thread_local int compile_slot_ix;  /* 1-based slot of this thread's compile, 0 none */
+static volatile LONG64 compile_waits, compile_low_mib = -1, compile_learned;
+
+static uint64_t mem_available(void) {
+    MEMORYSTATUSEX m = {.dwLength = sizeof m};
+    return GlobalMemoryStatusEx(&m) ? m.ullAvailPhys : 0;
+}
+
+/* Lowest MemAvailable per running compile; marks overlapping compiles. */
+static DWORD WINAPI compile_sampler(void *arg) {
+    (void)arg;
+    for (;;) {
+        AcquireSRWLockExclusive(&compile_lock);
+        while (!compiles_running) SleepConditionVariableSRW(&compile_changed, &compile_lock, INFINITE, 0);
+        ReleaseSRWLockExclusive(&compile_lock);
+        const uint64_t avail = mem_available();
+        AcquireSRWLockExclusive(&compile_lock);
+        for (int i = 0; i < COMPILE_SLOTS; i++) {
+            compile_slot *c = &compile_slots[i];
+            if (!c->used) continue;
+            if (avail < c->low) c->low = avail;
+            if (compiles_running > 1) c->solo = FALSE;
+        }
+        const LONG64 mib = (LONG64)(avail >> 20);
+        if (compile_low_mib < 0 || mib < compile_low_mib) compile_low_mib = mib;
+        ReleaseSRWLockExclusive(&compile_lock);
+        Sleep(50);
+    }
+    return 0;
+}
 
 static BOOL CALLBACK compile_init(INIT_ONCE *once, void *arg, void **ctx) {
     (void)once; (void)arg; (void)ctx;
-    char e[8];
+    char e[16];
     DWORD n = GetEnvironmentVariableA("VISPOT_MESH_GIANT_COMPILES", e, sizeof e);
     giant_limit = n && n < sizeof e ? atol(e) : 2;
     if (giant_limit < 1) giant_limit = 1;
     n = GetEnvironmentVariableA("VISPOT_COMPILE_RESERVE_PCT", e, sizeof e);
-    int pct = n && n < sizeof e ? atoi(e) : 20;
-    MEMORYSTATUSEX m = {.dwLength = sizeof m};
-    if (pct > 0 && GlobalMemoryStatusEx(&m))
-        compile_reserve = m.ullTotalPhys / 100 * (uint64_t)pct;
+    compile_gate = !(n == 1 && e[0] == '0');
+    n = GetEnvironmentVariableA("VISPOT_COMPILE_FLOOR_MIB", e, sizeof e);
+    LONG64 floor_mib = n && n < sizeof e ? _atoi64(e) : 1536;
+    compile_floor = (uint64_t)(floor_mib > 0 ? floor_mib : 0) << 20;
+    n = GetEnvironmentVariableA("VISPOT_COMPILE_COST_PER_BYTE", e, sizeof e);
+    LONG64 cpb = n && n < sizeof e ? _atoi64(e) : 768;
+    cost_per_byte = cpb > 0 ? (uint64_t)cpb : 1;
+    if (compile_gate) {
+        HANDLE t = CreateThread(NULL, 0, compile_sampler, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+    }
     return TRUE;
 }
 
-void compile_admit(BOOL giant, volatile LONG *priority) {
+/* Charges of running compiles not yet drawn from MemAvailable. */
+static uint64_t compile_outstanding(void) {
+    uint64_t out = 0;
+    for (int i = 0; i < COMPILE_SLOTS; i++) {
+        const compile_slot *c = &compile_slots[i];
+        if (!c->used) continue;
+        const uint64_t drawn = c->a0 > c->low ? c->a0 - c->low : 0;
+        if (c->charge > drawn) out += c->charge - drawn;
+    }
+    return out;
+}
+
+void compile_admit(BOOL giant, size_t bytes, volatile LONG *priority) {
     InitOnceExecuteOnce(&compile_once, compile_init, NULL, NULL);
     AcquireSRWLockExclusive(&compile_lock);
     BOOL urgent = FALSE, waited = FALSE;
+    uint64_t avail = 0, charge = 0;
     for (;;) {
         if (!urgent && priority && InterlockedCompareExchange(priority, 0, 0)) {
             urgent = TRUE;
             ++priority_waiters;
         }
-        MEMORYSTATUSEX m = {.dwLength = sizeof m};
-        const uint64_t avail = compile_reserve && GlobalMemoryStatusEx(&m) ? m.ullAvailPhys : 0;
-        /* One compile the title waits for always has room: under memory
-         * pressure the gate admitted one compile at a time, and the title's
-         * first-use compiles queued behind 60-100 s background giants until
-         * presents stopped (run cd1, black from 840 s). Further title-waited
-         * compiles may use half the reserve: in dc3cold five command-list
-         * threads each waited on a different cold pipeline, one at a time. */
-        BOOL room = !compile_reserve || !compiles_running || (urgent && !urgent_running) ||
-                    (urgent && avail > compile_reserve / 2) || avail > compile_reserve;
+        avail = compile_gate ? mem_available() : 0;
+        charge = (uint64_t)bytes * cost_per_byte;
+        const uint64_t out = compile_outstanding();
+        const uint64_t free_after = avail > out ? avail - out : 0;
+        /* A compile the title waits for may count half its charge: its
+         * first-use compiles otherwise queued behind background giants
+         * until presents stopped (run cd1, black from 840 s). */
+        const uint64_t need = compile_floor + (urgent ? charge / 2 : charge);
+        const BOOL room = !compile_gate || !compiles_running || free_after >= need;
         /* One giant slot beyond the limit is kept for a pipeline the title
          * waits for, so a first use never queues behind background giants. */
         if (room && (!giant || giants_running < giant_limit + (urgent ? 1 : 0)) && (urgent || !priority_waiters))
@@ -869,9 +933,11 @@ void compile_admit(BOOL giant, volatile LONG *priority) {
             waited = TRUE;
             LONG64 k = InterlockedIncrement64(&compile_waits);
             if (vs_should_log((LONG)k))
-                vs_log("d3d12_xs: compile #%lld waits for host memory (%.0f MiB available, reserve %.0f MiB, %ld "
-                       "compiling)", (long long)k, m.ullAvailPhys / 1048576.0, compile_reserve / 1048576.0,
-                       (long)compiles_running);
+                vs_log("d3d12_xs: compile #%lld waits for host memory (%.0f MiB available, %.0f MiB charged to %ld "
+                       "running, needs %.0f MiB: floor %.0f + %.0f for %zu KiB SPIR-V%s)",
+                       (long long)k, avail / 1048576.0, out / 1048576.0, (long)compiles_running,
+                       need / 1048576.0, compile_floor / 1048576.0, (need - compile_floor) / 1048576.0, bytes >> 10,
+                       urgent ? ", title waits" : "");
         }
         /* Recheck memory and promotions even when no compile finishes. */
         SleepConditionVariableSRW(&compile_changed, &compile_lock, 20, 0);
@@ -883,7 +949,18 @@ void compile_admit(BOOL giant, volatile LONG *priority) {
         ++urgent_running;
     }
     compile_urgent = urgent;
+    compile_slot_ix = 0;
+    if (compile_gate) {
+        for (int i = 0; i < COMPILE_SLOTS; i++) compile_slots[i].solo = FALSE; /* overlapped now */
+        for (int i = 0; i < COMPILE_SLOTS; i++) {
+            if (compile_slots[i].used) continue;
+            compile_slots[i] = (compile_slot){TRUE, compiles_running == 1, avail, avail, charge, bytes};
+            compile_slot_ix = i + 1;
+            break;
+        }
+    }
     ReleaseSRWLockExclusive(&compile_lock);
+    WakeAllConditionVariable(&compile_changed); /* starts the sampler */
 }
 
 void compile_done(BOOL giant) {
@@ -892,6 +969,23 @@ void compile_done(BOOL giant) {
     if (giant) --giants_running;
     if (compile_urgent) --urgent_running;
     compile_urgent = 0;
+    if (compile_slot_ix) {
+        compile_slot *c = &compile_slots[compile_slot_ix - 1];
+        /* Learn from compiles that ran alone and were large enough to measure. */
+        if (c->solo && c->bytes >= (256u << 10) && c->a0 > c->low) {
+            const uint64_t per = (c->a0 - c->low) / c->bytes * 5 / 4; /* +25% margin */
+            const uint64_t old = cost_per_byte;
+            cost_per_byte = per > old ? per : (3 * old + per) / 4;
+            if (cost_per_byte < 1) cost_per_byte = 1;
+            LONG64 k = InterlockedIncrement64(&compile_learned);
+            if (vs_should_log((LONG)k))
+                vs_log("d3d12_xs: compile memory: %zu KiB SPIR-V drew %.0f MiB alone; cost %llu -> %llu B per byte "
+                       "(lowest available %lld MiB)", c->bytes >> 10, (c->a0 - c->low) / 1048576.0,
+                       (unsigned long long)old, (unsigned long long)cost_per_byte, (long long)compile_low_mib);
+        }
+        c->used = FALSE;
+        compile_slot_ix = 0;
+    }
     ReleaseSRWLockExclusive(&compile_lock);
     WakeAllConditionVariable(&compile_changed);
 }
@@ -935,7 +1029,7 @@ static void mesh_job_run(mesh_job *j) {
     }
     const BOOL heavy = bytes >= pstore_min_bytes() && !warm;
     BOOL giant = heavy && bytes > (1u << 20);
-    if (heavy) compile_admit(giant, NULL);
+    if (heavy) compile_admit(giant, bytes, NULL);
     const ULONGLONG t_create = GetTickCount64();
     int slot = mesh_begin(&j->g.VS, &j->g.PS);
     HRESULT hr = create_cached(j->device, &j->g, TRUE, &pso);
@@ -1393,7 +1487,7 @@ static int precompile_one(precompile_ctx *c, const char *path) {
             const size_t bytes = sz[0] + sz[1];
             const BOOL heavy = bytes >= pstore_min_bytes();
             const BOOL giant = bytes > (1u << 20);
-            if (heavy) compile_admit(giant, NULL);
+            if (heavy) compile_admit(giant, bytes, NULL);
             ULONGLONG t = GetTickCount64();
             ID3D12PipelineState *pso = NULL;
             hr = create_cached(c->device, &g, TRUE, &pso);

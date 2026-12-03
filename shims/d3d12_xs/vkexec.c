@@ -2169,7 +2169,7 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
              * at once left ~1.3 GB of 15 GB free during boot (run dc3a). */
             const BOOL admit = heavy || (!precompile_only && !InterlockedCompareExchange(priority, 0, 0));
             const ULONGLONG admission_start = GetTickCount64();
-            if (admit) compile_admit(giant, priority);
+            if (admit) compile_admit(giant, spv_bytes, priority);
             const ULONGLONG t0 = GetTickCount64();
             admission_ms = t0 - admission_start;
             r = g.vkCreateComputePipelines(g.vk, cache, 1, &ci, NULL, &p->pipe);

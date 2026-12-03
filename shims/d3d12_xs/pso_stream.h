@@ -88,10 +88,12 @@ HRESULT pso_get_hybrid(ID3D12PipelineState *pso, gfx_hybrid *data);
 extern const GUID pso_root_blob_key;
 /* Offline precompile of the mesh PSO corpus (d3d12_xs VispotPrecompileMesh). */
 int pso_stream_precompile(ID3D12Device *device, int threads);
-/* Backend-compile host-memory admission (VISPOT_COMPILE_RESERVE_PCT) and the
+/* Backend-compile host-memory admission (keeps MemAvailable above
+ * VISPOT_COMPILE_FLOOR_MIB after charging each running compile its expected
+ * peak, `bytes` of SPIR-V x a measured per-byte cost; see pso_stream.c) and the
  * giant-compile limit (VISPOT_MESH_GIANT_COMPILES), shared by mesh PSO jobs
  * and RDNA2 compute pipelines. Pass the same giant flag to admit and done. A
  * nonzero priority promotes a waiter without bypassing either resource limit. */
-void compile_admit(BOOL giant, volatile LONG *priority);
+void compile_admit(BOOL giant, size_t bytes, volatile LONG *priority);
 void compile_done(BOOL giant);
 #endif
