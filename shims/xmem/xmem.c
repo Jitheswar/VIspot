@@ -342,6 +342,11 @@ __declspec(dllexport) BOOL VispotXMemContigRun(const void *va, void **chunk_view
     return phys_contig_run(va, chunk_view, chunk_bytes, run_va, run_len, run_chunk_off);
 }
 
+__declspec(dllexport) HRESULT WINAPI VispotXMemImport(const void *base, uint64_t size,
+                                                     vispot_xmem_import_callback import, void *context) {
+    return phys_import(base, size, import, context);
+}
+
 /* VIspot-internal exports for d3d12_xs stale-placement tracking: a counter
  * that changes with every page-mapping change, the pages currently mapped
  * under a VA range, per-page live GPU placement counts (logged when such a

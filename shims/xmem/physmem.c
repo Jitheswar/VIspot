@@ -33,10 +33,11 @@ typedef struct {
     HANDLE section;
     uint8_t *view;               /* whole-chunk view for zeroing */
     uint64_t used[CHUNK_PAGES / 64];
-    uint64_t dirty[CHUNK_PAGES / 64]; /* page has been handed out before */
+    uint64_t dirty[CHUNK_PAGES / 64]; /* backing may contain old bytes */
     uint32_t nfree;
     uint8_t **mapped_at;         /* VISPOT_XMEM_ALIAS_LOG: last VA each page was mapped at */
-    uint16_t *maps;              /* per page: VA slots currently mapping it (lazy) */
+    uint16_t maps[CHUNK_PAGES]; /* per page: VA slots, saturated pages stay mapped */
+    uint64_t imported[CHUNK_PAGES / 64]; /* cached GPU host imports retain these offsets */
     uint64_t free_pending[CHUNK_PAGES / 64]; /* freed by the title while still mapped */
     /* Reclaim guards (see "Reclaim guards" below). */
     uint64_t guard[CHUNK_PAGES / 64]; /* every alias and the chunk view are protected */
@@ -104,19 +105,17 @@ static size_t span_owners(region_t *r, uint64_t i, uint32_t *owners, size_t no) 
  * still mapped at the first (legal on Xbox, but a sign of overlapping pools). */
 static int alias_log = -1;
 static uint64_t pending_frees, deferred_frees;
+static BOOL pending_unmap; /* a pending page reached zero aliases during this map operation */
 static void note_mapped(uint64_t pfn, uint8_t *va, void *caller) {
-    {
-        chunk_t *c = chunks[pfn / CHUNK_PAGES];
-        if (!c->maps) c->maps = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CHUNK_PAGES * sizeof *c->maps);
-        if (c->maps && c->maps[pfn % CHUNK_PAGES] < 0xffff) c->maps[pfn % CHUNK_PAGES]++;
-    }
+    chunk_t *c = chunks[pfn / CHUNK_PAGES];
+    uint16_t *maps = &c->maps[pfn % CHUNK_PAGES];
+    if (*maps < UINT16_MAX) ++*maps;
     if (alias_log < 0) {
         char v[4];
         DWORD n = GetEnvironmentVariableA("VISPOT_XMEM_ALIAS_LOG", v, sizeof v);
         alias_log = n == 1 && v[0] == '1';
     }
     if (!alias_log) return;
-    chunk_t *c = chunks[pfn / CHUNK_PAGES];
     if (!c->mapped_at) c->mapped_at = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CHUNK_PAGES * sizeof *c->mapped_at);
     if (!c->mapped_at) return;
     uint8_t **slot = &c->mapped_at[pfn % CHUNK_PAGES];
@@ -133,13 +132,8 @@ static void note_unmapped(uint64_t pfn, uint8_t *va) {
     if (pfn / CHUNK_PAGES >= nchunks) return;
     chunk_t *c = chunks[pfn / CHUNK_PAGES];
     uint32_t i = (uint32_t)(pfn % CHUNK_PAGES);
-    if (c->maps && c->maps[i] && !--c->maps[i] && (c->free_pending[i / 64] & (1ull << (i % 64)))) {
-        /* Last mapping of a page the title freed while mapped: free it now. */
-        c->free_pending[i / 64] &= ~(1ull << (i % 64));
-        c->used[i / 64] &= ~(1ull << (i % 64));
-        c->nfree++;
-        pending_frees--;
-    }
+    if (c->maps[i] && c->maps[i] != UINT16_MAX && !--c->maps[i] &&
+        (c->free_pending[i / 64] & (1ull << (i % 64)))) pending_unmap = TRUE;
     if (alias_log <= 0) return;
     if (c->mapped_at && c->mapped_at[pfn % CHUNK_PAGES] == va) c->mapped_at[pfn % CHUNK_PAGES] = NULL;
 }
@@ -318,8 +312,56 @@ int phys_alloc_pages(uint64_t *count, uint64_t *pfns) {
     return got == want;
 }
 
+typedef int (WINAPI *discard_fn)(void *, SIZE_T);
+static discard_fn unix_discard;
+static discard_fn discard_shared(void);
+
+/* Caller holds lock and has observed zero guest aliases. The chunk view is
+ * shared and permanent. MADV_REMOVE punches its file offset with KEEP_SIZE. */
+static void release_page(chunk_t *c, uint32_t i) {
+    uint32_t word = i / 64;
+    uint64_t bit = 1ull << (i % 64);
+    if (!(c->imported[word] & bit) && (c->dirty[word] & bit) && !(c->guard[word] & bit)) {
+        discard_fn discard = unix_discard;
+        if (discard) {
+            int err = discard(c->view + (uint64_t)i * PG, (SIZE_T)PG);
+            if (!err) c->dirty[word] &= ~bit;
+            else {
+                static volatile LONG failures;
+                VS_LOG_ONCE_PER_POW2(failures, "xmem: physical backing hole punch failed (%d)", err);
+            }
+        }
+    }
+    c->used[word] &= ~bit;
+    c->nfree++;
+}
+
+/* A map operation can temporarily remove and restore part of a view. Finish
+ * pending frees only after all of its remaps, while the map lock is held. */
+static void finish_pending_frees(void) {
+    if (!pending_unmap) return;
+    pending_unmap = FALSE;
+    for (uint32_t ci = 0; pending_frees && ci < nchunks; ci++) {
+        chunk_t *c = chunks[ci];
+        for (uint32_t w = 0; w < CHUNK_PAGES / 64; w++) {
+            uint64_t pending = c->free_pending[w];
+            while (pending) {
+                uint32_t b = (uint32_t)__builtin_ctzll(pending);
+                uint64_t bit = 1ull << b;
+                pending &= ~bit;
+                uint32_t i = w * 64 + b;
+                if (c->maps[i]) continue;
+                c->free_pending[w] &= ~bit;
+                pending_frees--;
+                release_page(c, i);
+            }
+        }
+    }
+}
+
 int phys_free_pages(uint64_t *count, const uint64_t *pfns) {
     if (!count || !pfns) return 0;
+    discard_shared();
     for (int tries = 0;; tries++) {
         AcquireSRWLockExclusive(&lock);
         uint32_t owners[GUARD_OWNERS];
@@ -336,9 +378,9 @@ int phys_free_pages(uint64_t *count, const uint64_t *pfns) {
         chunk_t *c = chunks[pfns[k] / CHUNK_PAGES];
         uint32_t i = (uint32_t)(pfns[k] % CHUNK_PAGES);
         freed++;
-        note_gpu_referenced(pfns[k], c->maps && c->maps[i] ? "freed (still mapped)" : "freed",
+        note_gpu_referenced(pfns[k], c->maps[i] ? "freed (still mapped)" : "freed",
                             __builtin_return_address(0));
-        if (c->maps && c->maps[i]) {
+        if (c->maps[i]) {
             /* Still mapped at some VA: the console never hands out (and zeroes)
              * a page that is still mapped. Handing it out again here zeroed
              * live title objects through the old mapping (story-loading CPU
@@ -351,8 +393,7 @@ int phys_free_pages(uint64_t *count, const uint64_t *pfns) {
             }
             continue;
         }
-        c->used[i / 64] &= ~(1ull << (i % 64));
-        c->nfree++;
+        release_page(c, i);
     }
     static LONG deferring_calls;
     if (deferred_frees != before && (++deferring_calls <= 8 || vs_should_log(deferring_calls)))
@@ -440,24 +481,9 @@ static int map_run(region_t *r, uint64_t idx, uint64_t pfn, uint64_t n) {
         if (InterlockedIncrement(&warned) <= 4)
             vs_log("xmem: %llu-page view at %p not possible (err=%lu); mapping per page", (unsigned long long)n,
                    (void *)va, GetLastError());
-        for (uint64_t k = 0; k < n; k++) {
-            uint8_t *pv = va + k * PG;
-            if (k + 1 < n) VirtualFree(pv, (SIZE_T)PG, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-            if (p_mv3(c->section, GetCurrentProcess(), pv, ((pfn + k) % CHUNK_PAGES) * PG, (SIZE_T)PG,
-                      MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0) != pv) {
-                vs_log("xmem: per-page map %p failed err=%lu", (void *)pv, GetLastError());
-                return 0;
-            }
-        }
-        /* Record as single-page views. */
-        r->spans[si].len = 1;
-        r->spans[si].view = 1;
-        r->slot[idx] = (uint32_t)pfn;
-        for (uint64_t k = 0; k < n; k++) note_mapped(pfn + k, va + k * PG, __builtin_return_address(0));
-        for (uint64_t k = 1; k < n; k++) {
-            if (!span_insert(r, (uint32_t)(si + k), (uint32_t)(idx + k), 1, 1)) return 0;
-            r->slot[idx + k] = (uint32_t)(pfn + k);
-        }
+        /* Record each successful map before trying the next one. */
+        for (uint64_t k = 0; k < n; k++)
+            if (!map_run(r, idx + k, pfn + k, 1)) return 0;
         return 1;
     }
     if (v != va) {
@@ -624,6 +650,7 @@ int phys_map(void *va, uint64_t count, const uint64_t *pfns) {
         k++;
     }
     if (r && count && idx + count <= r->pages) maplog_note(va, count * PG);
+    finish_pending_frees();
     ReleaseSRWLockExclusive(&lock);
     return ok;
 }
@@ -657,6 +684,7 @@ int phys_map_scatter(void *const *vas, uint64_t count, const uint64_t *pfns) {
         ok = map_slot(r, idx, pfns ? pfns[k] : PHYS_NO_PAGE);
         maplog_note(vas[k], PG);
     }
+    finish_pending_frees();
     ReleaseSRWLockExclusive(&lock);
     return ok;
 }
@@ -727,6 +755,43 @@ int phys_contig_run(const void *va, void **chunk_view, uint64_t *chunk_bytes, vo
     return ok;
 }
 
+static void mark_imported(chunk_t *chunk, uint32_t page) {
+    chunk->imported[page / 64] |= 1ull << (page % 64);
+}
+
+/* The backend caches its host-pointer imports for the device lifetime.
+ * Preserve their backing even after the guest removes its last CPU alias. */
+HRESULT phys_import(const void *base, uint64_t size, vispot_xmem_import_callback import, void *context) {
+    uintptr_t lo = (uintptr_t)base;
+    if (!import || !size || size > UINTPTR_MAX - lo) return E_INVALIDARG;
+    uintptr_t hi = lo + size;
+    AcquireSRWLockExclusive(&lock);
+    HRESULT hr = import(context);
+    if (SUCCEEDED(hr)) {
+        for (uint32_t j = 0; j < nchunks; j++) {
+            chunk_t *chunk = chunks[j];
+            uintptr_t start = (uintptr_t)chunk->view, end = start + CHUNK_PAGES * PG;
+            if (lo >= end || hi <= start) continue;
+            uint32_t first = lo > start ? (lo - start) / PG : 0;
+            uint32_t last = hi < end ? (hi - start - 1) / PG + 1 : CHUNK_PAGES;
+            for (uint32_t i = first; i < last; i++) mark_imported(chunk, i);
+        }
+        for (uint32_t j = 0; j < nregions; j++) {
+            region_t *r = &regions[j];
+            uintptr_t start = (uintptr_t)r->base, end = start + r->pages * PG;
+            if (lo >= end || hi <= start) continue;
+            uint64_t first = lo > start ? (lo - start) / PG : 0;
+            uint64_t last = hi < end ? (hi - start - 1) / PG + 1 : r->pages;
+            for (uint64_t i = first; i < last; i++) {
+                uint32_t pfn = r->slot[i];
+                if (pfn != SLOT_UNSPLIT) mark_imported(chunks[pfn / CHUNK_PAGES], pfn % CHUNK_PAGES);
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return hr;
+}
+
 /* VIspot-internal: the page number mapped at each of `pages` 64 KiB pages from
  * va (UINT32_MAX where nothing is mapped). Returns how many are mapped. */
 uint64_t phys_pages_of(const void *va, uint64_t pages, uint32_t *pfns) {
@@ -759,7 +824,7 @@ uint32_t phys_page_state(uint64_t pfn) {
         uint32_t i = (uint32_t)(pfn % CHUNK_PAGES);
         LONG g = gpu_ref_of(pfn);
         st = page_valid(pfn) | (c->free_pending[i / 64] >> (i % 64) & 1) << 1 |
-             (uint32_t)(c->maps ? c->maps[i] : 0) << 8 | (uint32_t)(g > 0xff ? 0xff : g < 0 ? 0 : g) << 24;
+             (uint32_t)c->maps[i] << 8 | (uint32_t)(g > 0xff ? 0xff : g < 0 ? 0 : g) << 24;
     }
     ReleaseSRWLockShared(&lock);
     return st;
@@ -953,8 +1018,6 @@ static void *chunk_page(uint64_t pfn) { return chunks[pfn / CHUNK_PAGES]->view +
 
 void phys_set_guard_hook(vispot_xmem_guard_hook hook) { guard_hook = hook; }
 
-typedef int (WINAPI *discard_fn)(void *, SIZE_T);
-static discard_fn unix_discard;
 static BOOL (WINAPI *unix_resident)(const void *, SIZE_T, uint64_t *);
 
 static void init_unix_memory(void) {
