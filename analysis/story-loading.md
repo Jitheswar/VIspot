@@ -2173,3 +2173,27 @@ heap region. PSO detection now compares the vtable pointer with the native
 compute wrapper's shared vtable. The complete rerun returned 0 with all 31
 Windows tests passing, including both regressions. No title runs were
 queued or launched.
+
+### Host-memory-10 native compute pipeline release
+
+The old zero-refcount path retained an unbounded set of `VkPipeline`
+objects. Each Create call made a fresh pipeline, and the executor had no
+lookup for old objects. The hash selected an on-disk Vulkan pipeline cache
+entry, which did not own or return the live pipeline.
+
+The executor now destroys the wrapper at final COM release. A bound
+pipeline and each command list recording hold independent references to the
+Vulkan objects. Every submitted recording takes another reference until its
+queue fence signals, including when the caller resets or releases the list
+before the GPU finishes. Retirement uses the existing fence watcher and
+requires no queue wait. A failed allocation or fence signal conservatively
+retains the affected objects and logs the tracking failure. Private sampler
+descriptor pools and layouts follow the same pipeline lifetime.
+
+Re-creation uses the same shader translation cache and per-pipeline
+`VkPipelineCache` key as before. The ledger counts live pipelines with COM
+owners and retained pipelines needed by recordings or submissions. Its
+estimated driver bytes use the size of the accepted or written per-pipeline
+cache blob as a proxy. It reports coverage separately for pipelines without
+a blob, and reports any untracked submissions. The ledger adds no compiler
+or cache-serialization work to the recording path.

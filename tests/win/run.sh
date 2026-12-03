@@ -57,6 +57,11 @@ run d3d12_stale_placement 'PASS d3d12 stale placement: GPU' $R "$t/d3d12_stale_p
 run d3d12_stale_placement_detect 'PASS d3d12 stale placement \(detect only\)' $R "$t/d3d12_stale_placement.exe" --detect-only
 # Backend buffer device address colliding with committed title memory (FSR ring, story-loading section 10).
 run d3d12_backend_va 'PASS d3d12 backend VA' $R "$t/d3d12_backend_va.exe"
+# Synthetic native PSO fixture, in a fresh per-test pipeline cache.
+pso_cache="$(mktemp -d "$root/.cache/pipelines/vkx-test.XXXXXXXX")"
+run d3d12_compute_lifetime 'PASS d3d12 compute pipeline lifetime' env VISPOT_COMPUTE_LIFETIME_CACHE="$pso_cache" \
+  $R "$t/d3d12_compute_lifetime.exe"
+rm -rf -- "$pso_cache"
 run xcrdapi_pages 'PASS XCRDAPI destination pages' $R "$t/xcrdapi_pages.exe"
 run xapu_opus 'PASS xapu opus' $R "$t/xapu_opus.exe"
 run xdsp 'PASS xdsp' $R "$t/xdsp.exe"

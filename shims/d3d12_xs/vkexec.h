@@ -54,6 +54,20 @@ uint32_t vkx_pso_serial(void *pso);
 const char *vkx_last_reject(void);
 /* SetPipelineState on wrapped list `list` (pso: translated PSO or NULL). */
 void vkx_list_set_pso(void *list, void *pso);
+void vkx_list_clear_pipelines(void *list, BOOL release);
+void vkx_track_submission(void *queue, UINT count, void *const *lists);
+void vkx_release_queue(void *queue);
+void vkx_reap_pipelines(void);
+
+typedef struct {
+    uint64_t live, retained;
+    uint64_t live_bytes, retained_bytes;
+    uint64_t live_unestimated, retained_unestimated;
+    uint64_t cache_loads, untracked;
+} vkx_compute_stats;
+void WINAPI VispotD3D12ComputePipelineStats(vkx_compute_stats *stats);
+void vkx_log_compute_pipelines(void);
+
 /* Dispatch with a translated PSO bound: records into the backend list.
  * Returns 1 if executed, 0 if it was skipped (reason logged, counted). */
 int vkx_dispatch(void *list, void *real_list, unsigned x, unsigned y, unsigned z);

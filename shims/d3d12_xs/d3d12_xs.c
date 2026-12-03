@@ -205,6 +205,7 @@ static void WINAPI queue_execute(void *obj, UINT n, void *const *lists) {
     real->lpVtbl->GetDesc(real, &desc);
     memwait_before_submit(n, lists); /* Xbox WaitOnMemory (slots 73/74) */
     tex_execute(real, desc.Type, n, unwrapped, journals);
+    vkx_track_submission(obj, n, lists);
     cpuw_submit(real, n, lists); /* GPU-ordered writes into CPU memory (fence.c) */
     if (unwrapped != stack) HeapFree(GetProcessHeap(), 0, unwrapped);
 }
@@ -344,10 +345,17 @@ static HRESULT WINAPI queue_update_page_mappings(void *q, UINT count, const page
     return result;
 }
 
+static ULONG WINAPI queue_release(void *obj) {
+    ULONG refs = ID3D12CommandQueue_Release((ID3D12CommandQueue *)vs_real(obj));
+    if (!refs) vkx_release_queue(obj);
+    return refs;
+}
+
 static void *wrap_queue(void *real) {
     void *q = vs_xobj_new("d3d12_xs.dll", "ID3D12CommandQueueX", real, QUEUE_FORWARD_SLOTS, 0x1000);
     if (q) {
         void **s = vs_meta(q)->slots;
+        s[2] = (void *)queue_release;
         s[10] = (void *)queue_execute;
         s[11] = (void *)queue_x11;
         s[12] = (void *)queue_x12;
@@ -466,12 +474,11 @@ static HRESULT WINAPI list_reset(void *obj, void *alloc, void *pso) {
     tex_reset_journal(&vs_meta(obj)->texture_ops);
     disable_inline_recording(obj);
     vkx_graphics_reset(obj);
+    vkx_list_clear_pipelines(obj, FALSE);
     *draw_state(obj) = (list_draw_state){0};
     vs_meta(obj)->flags &= ~(LIST_FLAG_GRAPHICS_PSO | LIST_FLAG_NATIVE57 | LIST_FLAG_PRESENT_RT);
-    if (pso) { list_set_pso(obj, pso); return hr; }
-    vs_xmeta *m = vs_meta(obj);
-    if (m->flags & LIST_FLAG_RDNA2_PSO) vkx_list_set_pso(obj, NULL);
-    m->flags &= ~(LIST_FLAG_RDNA2_PSO | LIST_FLAG_UNTRANSLATED_PSO);
+    vs_meta(obj)->flags &= ~(LIST_FLAG_RDNA2_PSO | LIST_FLAG_UNTRANSLATED_PSO);
+    if (pso) list_set_pso(obj, pso);
     return hr;
 }
 
@@ -759,7 +766,10 @@ static void WINAPI list_enhanced_barrier(void *obj, UINT32 count, const D3D12_BA
 
 static ULONG WINAPI list_release(void *obj) {
     ULONG refs = ID3D12GraphicsCommandList_Release((ID3D12GraphicsCommandList *)vs_real(obj));
-    if (!refs) tex_reset_journal(&vs_meta(obj)->texture_ops);
+    if (!refs) {
+        tex_reset_journal(&vs_meta(obj)->texture_ops);
+        vkx_list_clear_pipelines(obj, TRUE);
+    }
     return refs;
 }
 
@@ -996,15 +1006,12 @@ static uint64_t fnv1a(const uint8_t *p, size_t n) {
 static HRESULT WINAPI ph_qi(void *o, const GUID *iid, void **out) { *out = o; return S_OK; }
 static ULONG WINAPI ph_addref(void *o) { return (ULONG)InterlockedIncrement(&vs_meta(o)->refs); }
 static ULONG WINAPI ph_release(void *o) { LONG r = InterlockedDecrement(&vs_meta(o)->refs); return r > 0 ? (ULONG)r : 0; }
-static const char untranslated_tag[] = "untranslated-pso";
+static void *ph_pso_slots[VS_XSLOTS];
 
 static int is_placeholder_pso(void *o) {
-    if (!o) return 0;
-    vs_xmeta *m = vs_meta(o);
-    return *(void ***)o == m->slots && m->user == (void *)untranslated_tag;
+    return o && *(void ***)o == ph_pso_slots;
 }
 
-static void *ph_pso_slots[VS_XSLOTS];
 static INIT_ONCE ph_pso_vtbl_once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK ph_pso_vtbl_init(INIT_ONCE *o, void *p, void **c) {
     (void)o; (void)p; (void)c;
@@ -1024,7 +1031,6 @@ static void *placeholder_pso(const char *kind, const void *code, size_t len) {
                                  0x30 - sizeof(void *));
     if (!p) return NULL;
     vs_xmeta *m = vs_meta(p);
-    m->user = (void *)untranslated_tag;
     m->def_ret = S_OK;
     static volatile LONG n;
     LONG k = InterlockedIncrement(&n);
@@ -1075,9 +1081,11 @@ static HRESULT WINAPI dev_create_compute_pso(void *obj, const D3D12_COMPUTE_PIPE
 }
 /* The title reads 32 bytes of inline PSO state and uses the fallback list
  * slots when the packet buffer is full. Keep these bytes zero, as for stubs. */
-static const char graphics_pso_tag[] = "backend-graphics-pso";
+static void *gfx_pso_slots[VS_XSLOTS], *gfx_pso_pending_slots[VS_XSLOTS];
 static int is_graphics_pso(void *o) {
-    return o && *(void ***)o == vs_meta(o)->slots && vs_meta(o)->user == (void *)graphics_pso_tag;
+    if (!o) return 0;
+    void **slots = *(void ***)o;
+    return slots == gfx_pso_slots || slots == gfx_pso_pending_slots;
 }
 
 static HRESULT WINAPI gfx_pso_qi(void *obj, const GUID *iid, void **out) {
@@ -1102,7 +1110,6 @@ static ULONG WINAPI gfx_pso_release(void *obj) {
     return (ULONG)refs;
 }
 
-static void *gfx_pso_slots[VS_XSLOTS], *gfx_pso_pending_slots[VS_XSLOTS];
 static INIT_ONCE gfx_pso_vtbl_once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK gfx_pso_vtbl_init(INIT_ONCE *o, void *p, void **c) {
     (void)o; (void)p; (void)c;
@@ -1126,7 +1133,6 @@ static void *wrap_graphics_pso(ID3D12PipelineState *pso) {
                                    pso, pso ? gfx_pso_slots : gfx_pso_pending_slots, 0x30 - sizeof(void *));
     if (!obj) return NULL;
     vs_xmeta *m = vs_meta(obj);
-    m->user = (void *)graphics_pso_tag;
     if (!pso) m->def_ret = S_OK;
     return obj;
 }

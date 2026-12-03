@@ -20,6 +20,8 @@ cc="${VISPOT_MINGW_CC:-x86_64-w64-mingw32-gcc}"
   -o "$out/d3d12_import_placement.exe" "$root/tests/win/d3d12_import_placement.c" -ldxguid
 "$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" \
   -o "$out/d3d12_backend_va.exe" "$root/tests/win/d3d12_backend_va.c" -ldxguid
+"$cc" -O2 -Wall -Wextra -Werror -o "$out/d3d12_compute_lifetime.exe" \
+  "$root/tests/win/d3d12_compute_lifetime.c" -ldxguid
 "$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" \
   -o "$out/d3d12_stale_placement.exe" "$root/tests/win/d3d12_stale_placement.c" -ldxguid
 "$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" \

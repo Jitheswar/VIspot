@@ -91,7 +91,8 @@ typedef HRESULT(WINAPI *PFN_IopEnd)(void *, ID3D12CommandList *);
     X(vkCreateComputePipelines) X(vkCreatePipelineCache) X(vkCreateDescriptorPool) X(vkAllocateDescriptorSets) \
     X(vkUpdateDescriptorSets) X(vkCreateImageView) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets)            \
     X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkGetBufferDeviceAddress)              \
-    X(vkCreateSampler) X(vkGetPipelineCacheData) X(vkDestroyPipelineCache)
+    X(vkCreateSampler) X(vkGetPipelineCacheData) X(vkDestroyPipelineCache) \
+    X(vkDestroyPipeline) X(vkDestroyDescriptorPool) X(vkDestroyPipelineLayout) X(vkDestroyDescriptorSetLayout)
 #define DECL_FN(f) PFN_##f f;
 static struct {
     int ok;
@@ -184,9 +185,12 @@ static vkx_heap *heap_for(uint64_t gpu) {
 }
 
 /* ---- per-list root state (open-addressing map keyed by list object) ----- */
+typedef struct vpso vpso;
 typedef struct {
     void *list;
-    void *pso;
+    vpso *pso;
+    vpso **recorded_psos;
+    size_t nrecorded_psos, recorded_pso_cap;
     uint64_t table[MAX_ROOT], cbv[MAX_ROOT], cbv_title[MAX_ROOT];
     ID3D12RootSignature *gfx_root;
     gfx_hybrid gfx;
@@ -257,7 +261,7 @@ static lstate *list_state(void *list, int create) {
 static char pcache_dir[1024];
 static LONG pcache_min_ms = 25;
 static volatile LONG pcache_hits, pcache_misses, pcache_stored, pcache_stale, pcache_rejected;
-static volatile LONG64 pcache_stored_bytes;
+static volatile LONG64 pcache_stored_bytes, pcache_loads;
 static VkPipelineCacheHeaderVersionOne pcache_header;
 static uint32_t pcache_driver_version;
 
@@ -302,8 +306,9 @@ static void pcache_file_for(const uint64_t key[2], char *out, size_t n) {
     snprintf(out, n, "%s\\%016llx%016llx.vkpc", pcache_dir, (unsigned long long)key[0], (unsigned long long)key[1]);
 }
 
-static VkPipelineCache pcache_begin(const uint64_t key[2], int *hit) {
+static VkPipelineCache pcache_begin(const uint64_t key[2], int *hit, size_t *bytes) {
     *hit = 0;
+    *bytes = 0;
     if (!pcache_dir[0]) return VK_NULL_HANDLE;
     char path[1100];
     pcache_file_for(key, path, sizeof path);
@@ -329,6 +334,8 @@ static VkPipelineCache pcache_begin(const uint64_t key[2], int *hit) {
     if (len >= sizeof pcache_header && !memcmp(data, &pcache_header, sizeof pcache_header) &&
         g.vkCreatePipelineCache(g.vk, &ci, NULL, &cache) == VK_SUCCESS) {
         *hit = 1;
+        if (len > sizeof pcache_header) *bytes = len;
+        InterlockedIncrement64(&pcache_loads);
     } else {
         if (data) InterlockedIncrement(&pcache_rejected);
         ci.initialDataSize = 0;
@@ -373,8 +380,9 @@ size_t vkx_pipeline_cache_store(uint64_t handle, const char *path) {
     return 0;
 }
 
-static void pcache_end(const uint64_t key[2], VkPipelineCache cache, int hit, VkResult r, double ms, size_t nw) {
-    if (!cache) return;
+static size_t pcache_end(const uint64_t key[2], VkPipelineCache cache, int hit, VkResult r, double ms, size_t nw,
+                         size_t bytes) {
+    if (!cache) return 0;
     if (r == VK_SUCCESS) {
         if (hit && ms < 250.0) {
             InterlockedIncrement(&pcache_hits);
@@ -387,6 +395,7 @@ static void pcache_end(const uint64_t key[2], VkPipelineCache cache, int hit, Vk
                 pcache_file_for(key, path, sizeof path);
                 size_t got = vkx_pipeline_cache_store((uint64_t)cache, path);
                 if (got) {
+                    bytes = got > sizeof pcache_header ? got : 0;
                     LONG k = InterlockedIncrement(&pcache_stored);
                     InterlockedAdd64(&pcache_stored_bytes, (LONG64)got);
                     if (vs_should_log(k) || ms >= 1000.0)
@@ -398,6 +407,7 @@ static void pcache_end(const uint64_t key[2], VkPipelineCache cache, int hit, Vk
         }
     }
     g.vkDestroyPipelineCache(g.vk, cache, NULL);
+    return bytes;
 }
 
 /* Pipeline caches on the backend's VkDevice for pipeline_cache.c (per-pipeline
@@ -1820,22 +1830,65 @@ static int materialize(vkx_heap *h) {
 }
 
 /* ---- pipelines ------------------------------------------------------------ */
-typedef struct {
+struct vpso {
     VkPipeline pipe;
     VkPipelineLayout layout; /* g.layout, or g.dsl + a static-sampler set 1 (+ sampler heap set 2) */
     VkDescriptorSet sampler_set;
+    VkDescriptorPool sampler_pool;
+    VkDescriptorSetLayout sampler_layout;
+    volatile LONG refs, untracked;
+    uint64_t driver_bytes; /* per-pipeline serialized cache size, if available */
     int sampler_heap; /* abi.rs ABI 4: reads S# through the sampler window (set 2) */
     vr2_info info;
     uint32_t nb, serial;
     uint64_t code_id; /* FNV-1a 64 of the native ISA bytes (run-stable) */
     vr2_binding b[MAX_BINDINGS + MAX_HEAP_BINDINGS];
     uint16_t table_slots[MAX_ROOT]; /* raw-table copy slots per root parameter (pso_stream.h) */
-} vpso;
+};
+
+static SRWLOCK pso_stats_lock = SRWLOCK_INIT;
+static vkx_compute_stats pso_stats;
+
+static void destroy_pso(vpso *p) {
+    if (p->pipe) g.vkDestroyPipeline(g.vk, p->pipe, NULL);
+    if (p->sampler_pool) g.vkDestroyDescriptorPool(g.vk, p->sampler_pool, NULL);
+    if (p->layout && p->layout != g.layout && p->layout != g.layout_sh)
+        g.vkDestroyPipelineLayout(g.vk, p->layout, NULL);
+    if (p->sampler_layout) g.vkDestroyDescriptorSetLayout(g.vk, p->sampler_layout, NULL);
+    HeapFree(GetProcessHeap(), 0, p);
+}
+
+static void pso_hold(vpso *p) { InterlockedIncrement(&p->refs); }
+static void pso_put(vpso *p) {
+    if (InterlockedDecrement(&p->refs)) return;
+    AcquireSRWLockExclusive(&pso_stats_lock);
+    pso_stats.retained--;
+    pso_stats.retained_bytes -= p->driver_bytes;
+    pso_stats.retained_unestimated -= !p->driver_bytes;
+    ReleaseSRWLockExclusive(&pso_stats_lock);
+    destroy_pso(p);
+}
 
 static void *rdna2_pso_slots[VS_XSLOTS];
 static HRESULT WINAPI pso_qi(void *o, const GUID *iid, void **out) { *out = o; InterlockedIncrement(&vs_meta(o)->refs); return S_OK; }
 static ULONG WINAPI pso_addref(void *o) { return (ULONG)InterlockedIncrement(&vs_meta(o)->refs); }
-static ULONG WINAPI pso_release(void *o) { LONG r = InterlockedDecrement(&vs_meta(o)->refs); return r > 0 ? (ULONG)r : 0; }
+static ULONG WINAPI pso_release(void *o) {
+    vs_xmeta *m = vs_meta(o);
+    LONG refs = InterlockedDecrement(&m->refs);
+    if (refs) return (ULONG)refs;
+    vpso *p = (vpso *)(uintptr_t)m->flags;
+    AcquireSRWLockExclusive(&pso_stats_lock);
+    pso_stats.live--;
+    pso_stats.live_bytes -= p->driver_bytes;
+    pso_stats.live_unestimated -= !p->driver_bytes;
+    pso_stats.retained++;
+    pso_stats.retained_bytes += p->driver_bytes;
+    pso_stats.retained_unestimated += !p->driver_bytes;
+    ReleaseSRWLockExclusive(&pso_stats_lock);
+    vs_xobj_free(m);
+    pso_put(p);
+    return 0;
+}
 
 int vkx_is_pso(void *o) {
     /* Backend COM objects have no shim header before their vtable pointer. */
@@ -1928,19 +1981,21 @@ static const char *make_sampler_set(vr2_module *m, uint32_t count, vpso *p) {
     VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_SAMPLER, count, VK_SHADER_STAGE_COMPUTE_BIT, smp};
     VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                            .bindingCount = 1, .pBindings = &b};
-    VkDescriptorSetLayout sets[3] = {g.dsl, VK_NULL_HANDLE, g.sdsl};
-    if (g.vkCreateDescriptorSetLayout(g.vk, &dci, NULL, &sets[1]) != VK_SUCCESS) return "sampler set layout";
+    if (g.vkCreateDescriptorSetLayout(g.vk, &dci, NULL, &p->sampler_layout) != VK_SUCCESS) return "sampler set layout";
+    VkDescriptorSetLayout sets[3] = {g.dsl, p->sampler_layout, g.sdsl};
     VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, PC_BYTES /* abi.rs PC_SIZE */};
     VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
                                       .setLayoutCount = p->sampler_heap ? 3 : 2,
                                       .pSetLayouts = sets, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
-    if (g.vkCreatePipelineLayout(g.vk, &pli, NULL, &p->layout) != VK_SUCCESS) return "sampler pipeline layout";
+    VkPipelineLayout layout;
+    if (g.vkCreatePipelineLayout(g.vk, &pli, NULL, &layout) != VK_SUCCESS) return "sampler pipeline layout";
+    p->layout = layout;
     VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_SAMPLER, count};
     VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1,
                                      .poolSizeCount = 1, .pPoolSizes = &ps};
-    VkDescriptorPool pool;
-    if (g.vkCreateDescriptorPool(g.vk, &pi, NULL, &pool) != VK_SUCCESS) return "sampler descriptor pool";
-    VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool,
+    if (g.vkCreateDescriptorPool(g.vk, &pi, NULL, &p->sampler_pool) != VK_SUCCESS) return "sampler descriptor pool";
+    VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                      .descriptorPool = p->sampler_pool,
                                       .descriptorSetCount = 1, .pSetLayouts = &sets[1]};
     if (g.vkAllocateDescriptorSets(g.vk, &ai, &p->sampler_set) != VK_SUCCESS) return "sampler descriptor set";
     return NULL;
@@ -2044,7 +2099,7 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
         p->layout = p->sampler_heap ? g.layout_sh : g.layout;
         if (info.nsamplers) why = make_sampler_set(m, info.nsamplers, p);
     }
-    if (why) { vr2.free(m); HeapFree(GetProcessHeap(), 0, p); return reject(why, len, &info, 0); }
+    if (why) { vr2.free(m); if (p) destroy_pso(p); return reject(why, len, &info, 0); }
     p->nb = info.nbindings;
     p->info = info;
     size_t nw = 0;
@@ -2107,15 +2162,16 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
     double ms = 0;
     if (r == VK_SUCCESS) {
         int pcache_hit;
+        size_t cache_bytes;
         ci.stage.module = sm;
-        VkPipelineCache local_cache = pcache_begin(pkey, &pcache_hit);
+        VkPipelineCache local_cache = pcache_begin(pkey, &pcache_hit, &cache_bytes);
         QueryPerformanceCounter(&c0);
         r = g.vkCreateComputePipelines(g.vk, local_cache, 1, &ci, NULL, &p->pipe);
         QueryPerformanceCounter(&c1);
         QueryPerformanceFrequency(&cf);
         ms = 1000.0 * (c1.QuadPart - c0.QuadPart) / cf.QuadPart;
         g.vkDestroyShaderModule(g.vk, sm, NULL);
-        pcache_end(pkey, local_cache, pcache_hit, r, ms, nw);
+        p->driver_bytes = pcache_end(pkey, local_cache, pcache_hit, r, ms, nw, cache_bytes);
     }
     if (giant) {
         compile_done();
@@ -2130,7 +2186,7 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
     }
     if (r != VK_SUCCESS) {
         snprintf(buf, sizeof buf, "Vulkan pipeline creation failed (%d)", r);
-        HeapFree(GetProcessHeap(), 0, p);
+        destroy_pso(p);
         return reject(buf, len, &info, 0);
     }
     static INIT_ONCE rdna2_pso_once = INIT_ONCE_STATIC_INIT;
@@ -2143,7 +2199,13 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
         InitOnceComplete(&rdna2_pso_once, 0, NULL);
     }
     void *o = vs_xobj_new_shared("d3d12_xs.dll", "ID3D12PipelineStateX(rdna2)", NULL, rdna2_pso_slots, 0x100);
-    if (!o) return NULL;
+    if (!o) { destroy_pso(p); return NULL; }
+    p->refs = 1;
+    AcquireSRWLockExclusive(&pso_stats_lock);
+    pso_stats.live++;
+    pso_stats.live_bytes += p->driver_bytes;
+    pso_stats.live_unestimated += !p->driver_bytes;
+    ReleaseSRWLockExclusive(&pso_stats_lock);
     vs_xmeta *xm = vs_meta(o);
     xm->flags = (uint64_t)(uintptr_t)p;
     xm->def_ret = S_OK;
@@ -2230,7 +2292,181 @@ void *vkx_create_compute_pso_native(const void *desc) {
 /* ---- command lists --------------------------------------------------------- */
 void vkx_list_set_pso(void *list, void *pso) {
     lstate *s = list_state(list, pso != NULL);
-    if (s) s->pso = pso;
+    if (!s) return;
+    vpso *next = pso ? (vpso *)(uintptr_t)vs_meta(pso)->flags : NULL;
+    if (next == s->pso) return;
+    if (next) pso_hold(next);
+    if (s->pso) pso_put(s->pso);
+    s->pso = next;
+}
+
+void vkx_list_clear_pipelines(void *list, BOOL release) {
+    lstate *s = list_state(list, 0);
+    if (!s) return;
+    if (s->pso) pso_put(s->pso);
+    s->pso = NULL;
+    for (size_t i = 0; i < s->nrecorded_psos; i++) pso_put(s->recorded_psos[i]);
+    s->nrecorded_psos = 0;
+    if (release && s->recorded_psos) {
+        HeapFree(GetProcessHeap(), 0, s->recorded_psos);
+        s->recorded_psos = NULL;
+        s->recorded_pso_cap = 0;
+    }
+}
+
+static BOOL record_pso(lstate *s, vpso *p) {
+    for (size_t i = s->nrecorded_psos; i > 0; i--)
+        if (s->recorded_psos[i - 1] == p) return TRUE;
+    if (s->nrecorded_psos == s->recorded_pso_cap) {
+        size_t cap = s->recorded_pso_cap ? s->recorded_pso_cap * 2 : 8;
+        vpso **next = s->recorded_psos ? HeapReAlloc(GetProcessHeap(), 0, s->recorded_psos, cap * sizeof *next) :
+                                        HeapAlloc(GetProcessHeap(), 0, cap * sizeof *next);
+        if (!next) return FALSE;
+        s->recorded_psos = next;
+        s->recorded_pso_cap = cap;
+    }
+    pso_hold(p);
+    s->recorded_psos[s->nrecorded_psos++] = p;
+    return TRUE;
+}
+
+/* The recording owns every referenced pipeline until Reset/Release. Each
+ * execution takes independent references, since Reset can reuse the list
+ * while its previous command buffer still runs on any queue. */
+typedef struct {
+    ID3D12Fence *fence;
+    uint64_t value;
+} pso_queue;
+
+typedef struct pso_submission {
+    struct pso_submission *next;
+    ID3D12Fence *fence;
+    uint64_t value;
+    size_t count;
+    vpso *psos[];
+} pso_submission;
+
+static SRWLOCK pso_submit_lock = SRWLOCK_INIT;
+static pso_submission *pso_submissions;
+
+static void retain_untracked_pso(vpso *p) {
+    /* On an allocation or signal failure we cannot prove completion. */
+    if (InterlockedExchange(&p->untracked, 1)) return;
+    pso_hold(p);
+    AcquireSRWLockExclusive(&pso_stats_lock);
+    pso_stats.untracked++;
+    ReleaseSRWLockExclusive(&pso_stats_lock);
+    static volatile LONG failures;
+    VS_LOG_ONCE_PER_POW2(failures, "d3d12_xs: retained compute pipeline after submission tracking failed");
+}
+
+void vkx_track_submission(void *queue, UINT count, void *const *lists) {
+    if (!InterlockedCompareExchange(&n_translated, 0, 0)) return;
+    size_t n = 0;
+    for (UINT i = 0; i < count; i++) {
+        lstate *s = list_state(lists[i], 0);
+        if (s) n += s->nrecorded_psos;
+    }
+    if (!n) return;
+    pso_submission *batch = HeapAlloc(GetProcessHeap(), 0, sizeof *batch + n * sizeof *batch->psos);
+    size_t used = 0;
+    for (UINT i = 0; i < count; i++) {
+        lstate *s = list_state(lists[i], 0);
+        if (!s) continue;
+        for (size_t j = 0; j < s->nrecorded_psos; j++) {
+            vpso *p = s->recorded_psos[j];
+            if (batch) {
+                pso_hold(p);
+                batch->psos[used++] = p;
+            } else retain_untracked_pso(p);
+        }
+    }
+    if (!batch) return;
+    batch->count = used;
+
+    AcquireSRWLockExclusive(&pso_submit_lock);
+    vs_xmeta *meta = vs_meta(queue);
+    pso_queue *q = meta->aux;
+    if (!q) {
+        q = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *q);
+        if (q && FAILED(ID3D12Device_CreateFence(g.dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence,
+                                                 (void **)&q->fence))) {
+            HeapFree(GetProcessHeap(), 0, q);
+            q = NULL;
+        }
+        meta->aux = q;
+    }
+    if (q && SUCCEEDED(ID3D12CommandQueue_Signal((ID3D12CommandQueue *)meta->real, q->fence, q->value + 1))) {
+        ID3D12Fence_AddRef(q->fence);
+        batch->fence = q->fence;
+        batch->value = ++q->value;
+        batch->next = pso_submissions;
+        pso_submissions = batch;
+        batch = NULL;
+    }
+    ReleaseSRWLockExclusive(&pso_submit_lock);
+
+    if (batch) {
+        for (size_t i = 0; i < batch->count; i++) {
+            retain_untracked_pso(batch->psos[i]);
+            pso_put(batch->psos[i]);
+        }
+        HeapFree(GetProcessHeap(), 0, batch);
+    }
+}
+
+void vkx_release_queue(void *queue) {
+    AcquireSRWLockExclusive(&pso_submit_lock);
+    pso_queue *q = vs_meta(queue)->aux;
+    vs_meta(queue)->aux = NULL;
+    ReleaseSRWLockExclusive(&pso_submit_lock);
+    if (!q) return;
+    ID3D12Fence_Release(q->fence);
+    HeapFree(GetProcessHeap(), 0, q);
+}
+
+void vkx_reap_pipelines(void) {
+    pso_submission *done = NULL;
+    AcquireSRWLockExclusive(&pso_submit_lock);
+    pso_submission **next = &pso_submissions;
+    while (*next) {
+        pso_submission *batch = *next;
+        if (ID3D12Fence_GetCompletedValue(batch->fence) < batch->value) {
+            next = &batch->next;
+            continue;
+        }
+        *next = batch->next;
+        batch->next = done;
+        done = batch;
+    }
+    ReleaseSRWLockExclusive(&pso_submit_lock);
+    while (done) {
+        pso_submission *batch = done;
+        done = batch->next;
+        for (size_t i = 0; i < batch->count; i++) pso_put(batch->psos[i]);
+        ID3D12Fence_Release(batch->fence);
+        HeapFree(GetProcessHeap(), 0, batch);
+    }
+}
+
+__declspec(dllexport) void WINAPI VispotD3D12ComputePipelineStats(vkx_compute_stats *stats) {
+    if (!stats) return;
+    vkx_reap_pipelines();
+    AcquireSRWLockShared(&pso_stats_lock);
+    *stats = pso_stats;
+    ReleaseSRWLockShared(&pso_stats_lock);
+    stats->cache_loads = (uint64_t)InterlockedCompareExchange64(&pcache_loads, 0, 0);
+}
+
+void vkx_log_compute_pipelines(void) {
+    vkx_compute_stats stats;
+    VispotD3D12ComputePipelineStats(&stats);
+    vs_log("d3d12_xs: native compute pipelines: %llu live, %llu retained; "
+           "estimated driver bytes (cache blob proxy) %llu live, %llu retained (%llu/%llu without estimate, %llu untracked)",
+           (unsigned long long)stats.live, (unsigned long long)stats.retained,
+           (unsigned long long)stats.live_bytes, (unsigned long long)stats.retained_bytes,
+           (unsigned long long)stats.live_unestimated, (unsigned long long)stats.retained_unestimated,
+           (unsigned long long)stats.untracked);
 }
 
 static void WINAPI rs_table(void *obj, UINT p, D3D12_GPU_DESCRIPTOR_HANDLE h) {
@@ -2764,8 +3000,8 @@ static void cs_probe(const vpso *p, lstate *s, vkx_heap *heap, const uint64_t *r
 static void crumb_diag_pc(uint32_t crumb, uint32_t *pc);
 int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
     lstate *s = list_state(list, 0);
-    if (!s || !vkx_is_pso(s->pso)) return skip("no translated PSO state", NULL, 0);
-    const vpso *p = (const vpso *)(uintptr_t)vs_meta(s->pso)->flags;
+    if (!s || !s->pso) return skip("no translated PSO state", NULL, 0);
+    vpso *p = s->pso;
     uint32_t pc[PC_WORDS] = {0};
     vkx_heap *heap = NULL;
     /* abi.rs ABI 4: the bound sampler heap behind sampler tables / the bindless sampler heap. */
@@ -2939,6 +3175,7 @@ int vkx_dispatch(void *list, void *real, unsigned x, unsigned y, unsigned z) {
                            c[r + 3], c[r + 4], c[r + 5], c[r + 6], c[r + 7]);
             }
     }
+    if (!record_pso(s, p)) return skip("cannot retain recorded PSO", p, 0);
     cs_probe(p, s, heap, raw_off, x, y, z);
     addr_check_refresh();
     uint32_t crumb = vkx_crumb_begin(list, real, 0, p->code_id, p->serial, x, y, z);

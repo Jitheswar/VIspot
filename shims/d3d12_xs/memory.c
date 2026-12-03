@@ -19,6 +19,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include "d3d12_xs_internal.h"
+#include "vkexec.h"
 #include "../vispot_unix/heap_stats.h"
 #include "../xmem/physmem.h"
 
@@ -2114,6 +2115,7 @@ void mem_log_budget(void) {
                    heap.direct_mappings / 1048576.0, heap.top_free / 1048576.0);
     }
     log_ledger(local.CurrentUsage, nonlocal.CurrentUsage, pinned);
+    vkx_log_compute_pipelines();
 }
 
 

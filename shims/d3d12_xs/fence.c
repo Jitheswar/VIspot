@@ -11,6 +11,7 @@
 #include "vispot_shim.h"
 #include "vs_xobj.h"
 #include "d3d12_xs_internal.h"
+#include "vkexec.h"
 
 #define MAX_FENCES 1024
 #define WAIT_BATCH (MAXIMUM_WAIT_OBJECTS - 1)
@@ -51,6 +52,7 @@ static DWORD WINAPI watcher(void *arg) {
         DWORD k = 0;
         h[k++] = wake;
         drain_writes(h, &k);
+        vkx_reap_pipelines();
         AcquireSRWLockShared(&fence_lock);
         for (LONG i = 0; i < n && k < MAXIMUM_WAIT_OBJECTS; i++)
             if (fences[i].real) h[k++] = fences[i].event;
