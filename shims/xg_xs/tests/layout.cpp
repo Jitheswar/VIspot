@@ -297,6 +297,7 @@ void official(HMODULE dll, Create create, decltype(&VispotXGDetileSubresource) d
         make_desc(3, 98, 259, 133, 3, 7, 0x11a, 0), make_desc(3, 77, 1024, 1024, 1, 0, 0, 0),
         make_desc(3, 61, 256, 128, 1, 1, 0, 0x300000), make_desc(3, 10, 300, 200, 6, 0, 0, 0),
         make_desc(4, 28, 39, 21, 9, 4, 0x105, 0),   make_desc(3, 28, 77, 33, 1, 3, 0x100, 0),
+        make_desc(3, DXGI_FORMAT_R16_UNORM, 64, 64, 32, 1, 0x105, 0x300000),
     };
     for (const D3D12_RESOURCE_DESC &d : cases) forwarded(d, create, detile, span, touches, same);
 }
