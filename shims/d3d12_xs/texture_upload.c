@@ -45,6 +45,9 @@ typedef struct placed_texture {
     uint64_t gpu_bytes; /* backend image allocation size */
     UINT count, stage_refs;
     BOOL scan_unwatched, initial, inactive, uploaded, decays;
+    /* Source provenance (telemetry, story-loading 12.25): title bytes changed
+     * after the first upload by storage writes (XCRDAPI) or CPU stores. */
+    BOOL storage_since_upload, changed_storage, changed_cpu;
     BOOL gpu_target; /* RT or UAV at placement: the GPU renders it */
     BOOL video_plane; /* CPU-written single-subresource R8 (Bink video planes) */
     /* Residency (reserved backend image; see residency.h). */
@@ -1097,6 +1100,7 @@ void tex_watch_mapped(ID3D12Resource *res) {
 }
 
 /* Caller holds upload_lock. */
+static BOOL notify_from_storage; /* io_drain: the writes are XCRDAPI's (upload_lock) */
 static void notify_write(const void *address, uint64_t size, const VispotXGComputer *computer, UINT index) {
     uintptr_t begin = (uintptr_t)address;
     if (!size || size > UINTPTR_MAX - begin) return;
@@ -1104,6 +1108,7 @@ static void notify_write(const void *address, uint64_t size, const VispotXGCompu
     for (placed_texture *t = textures; t; t = t->next) {
         if (t->inactive || begin >= t->va + t->size || end <= t->va) continue;
         t->last_change = submissions;
+        if (notify_from_storage) t->storage_since_upload = TRUE;
         if (t->reserved) t->rz_recheck = TRUE; /* unbound (zero) units may have content now */
         if (computer && index < t->count && t->va + t->sub[index].offset == begin &&
             same_layout && same_layout(computer, t->computer)) {
@@ -1172,7 +1177,9 @@ static void io_drain(void) {
     }
     ReleaseSRWLockExclusive(&io_lock);
     if (!v) return;
+    notify_from_storage = TRUE;
     for (size_t i = 0; i < n; i++) notify_write((const void *)v[i].address, v[i].size, NULL, 0);
+    notify_from_storage = FALSE;
     if (v != local) HeapFree(GetProcessHeap(), 0, v);
 }
 
@@ -1486,6 +1493,10 @@ static staging *stage_texture(placed_texture *t) {
             }
         }
         if (!sub->dirty && hash == sub->digest) continue;
+        if (t->uploaded && sub->digest && hash != sub->digest) {
+            if (t->storage_since_upload) t->changed_storage = TRUE;
+            else t->changed_cpu = TRUE;
+        }
         sub->dirty = TRUE;
         if (sub->split) continue;
         if (!stage) {
@@ -1692,6 +1703,7 @@ static upload_batch *submit_upload(ID3D12Device *dev, upload_batch *prior, stagi
             ++images;
             s->texture->uploaded = TRUE;
         }
+        s->texture->storage_since_upload = FALSE;
         s->texture->last_change = submissions;
         ++uploads;
         for (UINT i = 0; i < s->count; ++i) {
@@ -2992,6 +3004,55 @@ static void report_reserved_mapping(void) {
            res_tiles[2] / 16.0, need_tiles / 16.0, need_resident / 16.0, (unsigned long long)subs_mapped,
            (unsigned long long)subs_total);
 }
+/* CPU-sourced textures by the provenance of their title bytes: distinct
+ * physical (xmem) pages and backend bytes per class (story-loading 12.25). */
+static void report_provenance(void) {
+    enum { NEVER, SAME, STORAGE, CPU, GPU, NCLASS };
+    static const char *const name[NCLASS] = {"never uploaded", "unchanged since upload", "changed by storage only",
+                                             "changed by CPU", "GPU-written"};
+    static uint64_t (WINAPI *distinct)(const void *const *, const uint64_t *, SIZE_T, uint64_t *);
+    if (!distinct) {
+        HMODULE xm = GetModuleHandleA("xmem.dll");
+        distinct = xm ? (void *)GetProcAddress(xm, "VispotXMemDistinctPages") : NULL;
+    }
+    tex_lock();
+    size_t n = 0;
+    for (placed_texture *t = textures; t; t = t->next) n++;
+    const void **va = n ? HeapAlloc(GetProcessHeap(), 0, n * sizeof *va) : NULL;
+    uint64_t *sz = n ? HeapAlloc(GetProcessHeap(), 0, n * sizeof *sz) : NULL;
+    BYTE *cls = n ? HeapAlloc(GetProcessHeap(), 0, n) : NULL;
+    uint64_t cnt[NCLASS] = {0}, gpu[NCLASS] = {0}, title[NCLASS] = {0};
+    size_t m = 0;
+    if (va && sz && cls)
+        for (placed_texture *t = textures; t; t = t->next) {
+            if (t->gpu_target || t->inactive) continue;
+            const int c = t->pinned ? GPU : !t->uploaded ? NEVER : t->changed_cpu ? CPU : t->changed_storage ? STORAGE : SAME;
+            va[m] = (const void *)t->va, sz[m] = t->size, cls[m++] = (BYTE)c;
+            cnt[c]++, gpu[c] += t->gpu_bytes, title[c] += t->size;
+        }
+    tex_unlock();
+    char line[768];
+    int at = 0;
+    const void **pv = m ? HeapAlloc(GetProcessHeap(), 0, m * sizeof *pv) : NULL;
+    uint64_t *ps = m ? HeapAlloc(GetProcessHeap(), 0, m * sizeof *ps) : NULL;
+    for (int c = 0; c < NCLASS && pv && ps; c++) {
+        size_t k = 0;
+        for (size_t i = 0; i < m; i++)
+            if (cls[i] == c) pv[k] = va[i], ps[k++] = sz[i];
+        const uint64_t pages = distinct && k ? distinct(pv, ps, k, NULL) : 0;
+        at += snprintf(line + at, sizeof line - at, "%s%s %llu = %.0f MiB title, %.0f MiB physical, %.0f MiB backend",
+                       c ? "; " : "", name[c], (unsigned long long)cnt[c], title[c] / 1048576.0, pages / 16.0,
+                       gpu[c] / 1048576.0);
+        if (at >= (int)sizeof line) break;
+    }
+    free_heap((void *)pv);
+    free_heap(ps);
+    free_heap((void *)va);
+    free_heap(sz);
+    free_heap(cls);
+    if (m) vs_log("d3d12_xs: CPU-sourced texture provenance: %s", line);
+}
+
 static void report_bindable(void) {
     tex_lock();
     size_t n = 0;
@@ -3184,6 +3245,7 @@ void tex_report(void) {
         mem_log_budget();
     }
     report_bindable();
+    report_provenance();
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
     tex_lock();
