@@ -2245,3 +2245,27 @@ Periodic telemetry reports raw Vulkan heaps alongside the existing owner
 ledger. Rev 17's deferred compute and backend store are integrated with the
 pipeline lifetime fix, including shared ownership of the single Vulkan
 pipeline when several wrappers join one deferred job.
+
+The first warm rerun (`hm11-budget`) passed 670 s without an access
+violation, an NVRM OOM, or an Xid. It stopped making visible progress at
+8,040 presents and produced black captures from 480 s onward. We stopped
+it by session after the 691 s sample. The quality report's stability
+check passed, but the run did not pass the story-progress criterion.
+The local heap plateau was 3,161 MiB usage against a 3,161 MiB budget.
+The last system heap reading was 6,877 of 11,747 MiB. The process continued
+to page heavily, with sampled host MemAvailable reaching zero.
+
+| Metric through 670 s | Rev 17 warm | Heap admission |
+|---|---:|---:|
+| Peak device-wide VRAM (MiB) | 5,855 | 5,857 |
+| Peak title RSS from proc status (MiB) | 11,012 | 9,799 |
+| Peak system swap in use (MiB) | 10,917 | 12,985 |
+| Increase in system swap-out pages | 2,552,705 | 11,180,735 |
+| NVRM OOM events | 6 | 0 |
+
+The physical VRAM samples include GPU allocations outside Vulkan's tracked
+heap allocations. The baseline and rerun also stopped at different frames.
+The drop in sampled RSS coincided with substantially more swap activity.
+Warm compute creation completed 2,607 store hits and still held active
+objects with a combined 1,187,436,174-byte serialized footprint. The run
+found no retained compute pipelines awaiting final retirement.
