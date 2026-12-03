@@ -39,6 +39,7 @@ run d3d12_smoke 'PASS d3d12 smoke' $R "$t/d3d12_smoke.exe"
 run d3d12_smoke_xbox 'PASS title-ABI' $R "$t/d3d12_smoke.exe" --xbox
 # Next-submission upload semantics; the default rescan rotation (8) would defer it.
 run d3d12_texture_upload 'PASS D3D12.X tiled BC3 upload' env VISPOT_TEX_SCAN_PERIOD=1 $R "$t/d3d12_texture_upload.exe"
+run d3d12_raw_uav 'PASS d3d12 raw UAV' $R "$t/d3d12_raw_uav.exe"
 # 3 MiB of uploads per pass through a fixed 1 MiB staging ring.
 run d3d12_staging_ring 'PASS d3d12 staging ring' env VISPOT_TEX_SCAN_PERIOD=1 VISPOT_TEX_RING_MIB=1 $R "$t/d3d12_staging_ring.exe"
 run residency_policy 'PASS residency policy' $R "$t/residency_policy.exe"

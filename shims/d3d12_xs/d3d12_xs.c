@@ -896,6 +896,67 @@ static ULONG WINAPI list_release(void *obj) {
     return refs;
 }
 
+/* Official list slots 28-30 are BeginQuery/EndQuery/ResolveQueryData
+ * (desktop 52-54). Desktop 28-30 (SetDescriptorHeaps, Set{Compute,Graphics}
+ * RootSignature) land on the same slots when VIspot's own tests record
+ * through desktop macros, so each call is told apart by its first argument:
+ * a query heap (QueryInterface) or, for 28, a heap count. Forwarded as
+ * desktop 28-30, the title's EndQuery set its query heap as the compute
+ * root signature and its timestamps were never written (story-loading 12.27). */
+static ID3D12QueryHeap *as_query_heap(void *p) {
+    if ((uintptr_t)p < 0x10000) return NULL;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(p, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        return NULL;
+    ID3D12QueryHeap *q = NULL;
+    if (FAILED(IUnknown_QueryInterface((IUnknown *)p, &IID_ID3D12QueryHeap, (void **)&q))) return NULL;
+    return q;
+}
+static BOOL query_type_ok(UINT type) { return type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3; }
+static void query_unsupported(const char *what, UINT type) {
+    static volatile LONG n;
+    if (vs_should_log(InterlockedIncrement(&n)))
+        vs_log("UNIMPL d3d12_xs.dll!ID3D12GraphicsCommandListX::%s query type %u (dropped)", what, type);
+}
+typedef void (WINAPI *fwd3_fn)(void *, uint64_t, uint64_t, uint64_t);
+typedef void (WINAPI *fwd6_fn)(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static void WINAPI list_slot28(void *obj, uint64_t a, uint64_t b, uint64_t c) {
+    ID3D12QueryHeap *q = a >= 0x10000 ? as_query_heap((void *)(uintptr_t)a) : NULL;
+    if (!q) { ((fwd3_fn)vs_fwd_table[28])(obj, a, b, c); return; } /* desktop SetDescriptorHeaps */
+    if (query_type_ok((UINT)b))
+        ID3D12GraphicsCommandList_BeginQuery((ID3D12GraphicsCommandList *)vs_real(obj), q, (D3D12_QUERY_TYPE)b, (UINT)c);
+    else query_unsupported("BeginQuery", (UINT)b);
+    ID3D12QueryHeap_Release(q);
+}
+static void WINAPI list_slot29(void *obj, uint64_t a, uint64_t b, uint64_t c) {
+    ID3D12QueryHeap *q = as_query_heap((void *)(uintptr_t)a);
+    if (!q) { ((fwd3_fn)vs_fwd_table[29])(obj, a, b, c); return; } /* desktop SetComputeRootSignature */
+    static volatile LONG n;
+    LONG k = InterlockedIncrement(&n);
+    if (k <= 4) vs_log("d3d12_xs: list EndQuery #%ld (heap %p type %u index %u)", k, (void *)q, (UINT)b, (UINT)c);
+    if (query_type_ok((UINT)b))
+        ID3D12GraphicsCommandList_EndQuery((ID3D12GraphicsCommandList *)vs_real(obj), q, (D3D12_QUERY_TYPE)b, (UINT)c);
+    else query_unsupported("EndQuery", (UINT)b);
+    ID3D12QueryHeap_Release(q);
+}
+static void WINAPI list_slot30(void *obj, uint64_t a, uint64_t b, uint64_t c, uint64_t count, uint64_t dst,
+                               uint64_t offset) {
+    ID3D12QueryHeap *q = as_query_heap((void *)(uintptr_t)a);
+    if (!q) { ((fwd6_fn)vs_fwd_table[30])(obj, a, b, c, count, dst, offset); return; } /* SetGraphicsRootSignature */
+    static volatile LONG n;
+    LONG k = InterlockedIncrement(&n);
+    if (k <= 4)
+        vs_log("d3d12_xs: list ResolveQueryData #%ld (heap %p type %u start %u count %u dst %p +%#llx)", k, (void *)q,
+               (UINT)b, (UINT)c, (UINT)count, (void *)(uintptr_t)dst, (unsigned long long)offset);
+    uint64_t delta = 0;
+    ID3D12Resource *buf = dst ? mem_buffer_backing((ID3D12Resource *)(uintptr_t)dst, &delta, NULL) : NULL;
+    if (buf && query_type_ok((UINT)b))
+        ID3D12GraphicsCommandList_ResolveQueryData((ID3D12GraphicsCommandList *)vs_real(obj), q, (D3D12_QUERY_TYPE)b,
+                                                   (UINT)c, (UINT)count, buf, offset + delta);
+    else query_unsupported("ResolveQueryData", (UINT)b);
+    ID3D12QueryHeap_Release(q);
+}
+
 static void *wrap_list(void *real, int type) {
     void *l = vs_xobj_new("d3d12_xs.dll", list_type_name(type), real, 26, LIST_BODY + sizeof(list_draw_state));
     if (l) {
@@ -922,9 +983,12 @@ static void *wrap_list(void *real, int type) {
          * analysis/d3d12x-command-list.md "Official slot map". */
         m->slots[26] = (void *)list_barrier;
         m->slots[27] = vs_fwd_table[27];
-        /* 28-31 (queries, predication) stay traced: the title never calls them,
-         * and VIspot's own tests record through desktop macros (desktop 28/29 =
-         * SetDescriptorHeaps/SetComputeRootSignature) on this wrapper. */
+        /* 28-30 (queries) are told apart from desktop 28-30, which VIspot's own
+         * tests record through desktop macros on this wrapper. 31 SetPredication
+         * stays forwarded as desktop 31 (the title has not called it). */
+        m->slots[28] = (void *)list_slot28;
+        m->slots[29] = (void *)list_slot29;
+        m->slots[30] = (void *)list_slot30;
         m->slots[55] = vs_fwd_table[51];
         for (unsigned x = 56; x <= 58; x++) m->slots[x] = vs_fwd_table[x];
         m->slots[28 + XL_SHIFT] = (void *)list_set_descriptor_heaps;
@@ -1082,6 +1146,68 @@ static void WINAPI dev_create_srv_x(void *obj, const D3D12_RESOURCE_DESC *rdesc,
         extra = off % stride;
     }
     desc_create_srv(res, &d, h.ptr, extra);
+}
+
+/* Device slot 71: CreatePlacedRawUnorderedAccessViewX(pResourceDesc,
+ * D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC*, DestDescriptor) (GDKX d3d12_xs.h:
+ * the desktop UAV desc followed by ResourceLocation, CounterResourceLocation
+ * and MemoryType). A UAV straight from a GPU VA, without a resource object.
+ * Unimplemented, the descriptor kept stale contents and the title's stores
+ * through it went elsewhere (story-loading 12.27). */
+typedef struct {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC view;
+    uint64_t location, counter_location;
+    UINT memory_type;
+} xbox_uav_desc;
+_Static_assert(sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC) == 40, "D3D12_UNORDERED_ACCESS_VIEW_DESC");
+_Static_assert(offsetof(xbox_uav_desc, location) == 40 && offsetof(xbox_uav_desc, counter_location) == 48 &&
+               offsetof(xbox_uav_desc, memory_type) == 56, "D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC");
+static volatile LONG raw_uav_calls;
+static void WINAPI dev_create_uav_x(void *obj, const D3D12_RESOURCE_DESC *rdesc, const xbox_uav_desc *x,
+                                    D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    if (!x) return;
+    xbox_uav_desc u = *x;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC d = u.view;
+    const uint64_t va = u.location, cva = u.counter_location;
+    const BOOL buffer = d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER;
+    const LONG k = InterlockedIncrement(&raw_uav_calls);
+    if (k <= 64 || vs_should_log(k))
+        vs_log("d3d12_xs: CreatePlacedRawUnorderedAccessViewX #%ld: dim %d fmt %d va %#llx counter %#llx memtype %u "
+               "first %llu num %u stride %u flags %#x -> %#llx", k, d.ViewDimension, d.Format,
+               (unsigned long long)va, (unsigned long long)cva, u.memory_type,
+               buffer ? (unsigned long long)d.Buffer.FirstElement : 0ull, buffer ? d.Buffer.NumElements : 0,
+               buffer ? d.Buffer.StructureByteStride : 0, buffer ? (unsigned)d.Buffer.Flags : 0u,
+               (unsigned long long)h.ptr);
+    uint64_t base = 0, extra = 0;
+    ID3D12Resource *res = buffer ? mem_resource_at(va, &base) : mem_texture_at(va);
+    if (!res && !buffer) res = mem_materialize_texture(obj, va, rdesc);
+    if (!res) {
+        static volatile LONG n;
+        if (InterlockedIncrement(&n) <= 8)
+            vs_log("d3d12_xs: CreatePlacedRawUnorderedAccessViewX: no resource at VA %#llx (view %d fmt %d, caller %p)",
+                   (unsigned long long)va, d.ViewDimension, d.Format, __builtin_return_address(0));
+        return;
+    }
+    ID3D12Resource *ctr = NULL;
+    if (buffer) {
+        UINT stride = buffer_view_stride(d.Buffer.StructureByteStride, !!(d.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW),
+                                         d.Format);
+        uint64_t delta = 0;
+        res = mem_buffer_backing(res, &delta, NULL);
+        uint64_t off = va - base + delta;
+        d.Buffer.FirstElement += off / stride;
+        extra = off % stride;
+        if (cva) {
+            uint64_t cbase = 0, cdelta = 0;
+            ctr = mem_resource_at(cva, &cbase);
+            if (ctr) {
+                ctr = mem_buffer_backing(ctr, &cdelta, NULL);
+                d.Buffer.CounterOffsetInBytes += cva - cbase + cdelta;
+            }
+        }
+        if (!ctr) d.Buffer.CounterOffsetInBytes = 0;
+    }
+    desc_create_uav(res, ctr, &d, h.ptr, extra);
 }
 
 /* ---- Argument probes for unidentified Xbox device slots ---------------- */
@@ -2927,6 +3053,7 @@ __declspec(dllexport) HRESULT D3D12XboxCreateDevice(void *adapter, const uint32_
     vs_meta(dev)->slots[23] = (void *)dev_copy_descriptors;
     vs_meta(dev)->slots[24] = (void *)dev_copy_descriptors_simple;
     vs_meta(dev)->slots[70] = (void *)dev_create_srv_x; /* +0x230 */
+    vs_meta(dev)->slots[71] = (void *)dev_create_uav_x; /* +0x238 CreatePlacedRawUnorderedAccessViewX */
     vs_meta(dev)->slots[62] = (void *)dev_create_compute_pso_x; /* +0x1f0 */
     vs_meta(dev)->slots[61] = (void *)dev_create_sampler_x;      /* +0x1e8 CreateSamplerX */
     vs_meta(dev)->slots[81] = (void *)dev_get_frame_statistics_x; /* +0x288 GetFrameStatisticsX */
