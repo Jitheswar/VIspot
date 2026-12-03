@@ -384,3 +384,35 @@ different translators only miss each other's entries. The vkd3d-proton
 monolithic cache and `.cache/driver` stay per checkout.
 `VISPOT_SHARED_PIPELINES=<dir>` points the stores elsewhere; `0` keeps them
 local.
+
+**Root cause of the giant compiles: case count, not size (emitter
+revision 16).**
+- In e15, each machine block was one case of the dispatch-loop `switch`.
+  Every case stored the registers it wrote and the next pc to `Function`
+  variables. After SSA promotion, each of the ~260 register variables got a
+  phi at the loop header with one operand per case. That is about 1,300 cases
+  for a typical giant.
+- `spirv_plan.rs` now gives one case to each of these:
+  - block chains;
+  - acyclic single-entry/single-exit selections;
+  - natural loops with one latch and one exit. These are emitted as
+    structured SPIR-V loops. Their continue block counts against the
+    dispatch-loop trip bound and runs the loop diagnostic.
+- Results:
+  - SPIR-V size is unchanged: 99 % of e15 over the 2,638 translatable corpus
+    records.
+  - Cases: 760243fd 1,270 → 43, 56ccb7da 1,368 → 55. 1e201eae, a93faed4 and
+    79a8848e go to 1 case each, with no pc dispatch left.
+  - NVIDIA compile time (`pipeline_time`, RTX 3050): 760243fd 95.5 s → 35.7 s
+    (chains and selections only) → 27.6 s (plus loops); 56ccb7da 98.1 → 41.1
+    → 29.7 s.
+- The 72 untranslated records are unchanged; all are BVH or other
+  unsupported ops.
+- The remaining cost is raw size: about 18 words per RDNA instruction, from
+  register `OpLoad`/`OpStore` and EXEC `OpSelect` predication.
+- The int8 `v_dot4` modules would shrink further with `OpSDot`. That needs
+  `shaderIntegerDotProduct` enabled in vkd3d-proton.
+
+Measure with `crates/vispot-rdna2-capi/examples/cjob_spv.rs`, which translates
+corpus records to SPIR-V and prints plan stats with
+`VISPOT_RDNA2_PLAN_STATS=1`. Then time with `vispot-rdna2`'s `pipeline_time`.
