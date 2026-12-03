@@ -9,11 +9,16 @@
  *    it exactly;
  *  - decommitting mip 0 again: its tiles are released, the rest stays exact.
  * --video-plane (run with the default re-check stagger): a Bink-style
- * single-mip R8 plane whose bytes start all zero (unbacked) is then written
- * with plain CPU stores only (no XG call, no page mapping change), in
- * unwatched and in write-watched memory. The very next submission must back
- * and upload it; zeroed and written again, likewise. Before the fix it read
- * zero for up to VISPOT_TEX_RECHECK_EVERY (256) submissions: the green intro.
+ * single-mip R8 plane gets a committed image, never a reserved one. Its bytes
+ * start all zero and are then written with plain CPU stores only (no XG call,
+ * no page mapping change), in unwatched and in write-watched memory. The very
+ * next submission must upload them; zeroed and written again, likewise. As a
+ * reserved image it read zero for up to VISPOT_TEX_RECHECK_EVERY (256)
+ * submissions, and for good once the VRAM admission gate refused its tile
+ * pool (run with VISPOT_TEX_VRAM_GATE_PCT=1): both were the green intro.
+ * Under VISPOT_TEX_VRAM_GATE_PCT=1 (every new tile pool over the admission
+ * line, nothing idle to evict) the texture in use is still backed at its
+ * first submission and reads exactly, never zero.
  * Every byte is checked through GPU readback. */
 #define COBJMACROS
 #include <windows.h>
@@ -148,7 +153,7 @@ static int verify_r8(ID3D12Resource *image, UINT w, UINT h, BYTE want, const cha
 
 /* --video-plane: see the header. hcpu/scpu: shader-visible and staging heaps. */
 static int video_plane_case(create_computer_fn layout, residency_fn residency, BYTE *hcpu, BYTE *scpu) {
-    enum { PW = 1024, PH = 512 }; /* 512 KiB: a reserved (residency-managed) image */
+    enum { PW = 1024, PH = 512 }; /* 512 KiB: above the reserved-image minimum */
     D3D12_RESOURCE_DESC pd = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = PW, .Height = PH,
         .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R8_UNORM, .SampleDesc.Count = 1,
         .Layout = 0x11a};
@@ -156,6 +161,8 @@ static int video_plane_case(create_computer_fn layout, residency_fn residency, B
     CHECK(layout(&pd, &pc));
     UINT64 plen = ((size_fn)(*(void ***)pc)[3])(pc);
     place_fn place = (place_fn)(*(void ***)dev)[133];
+    char gate[8];
+    const BOOL gated = GetEnvironmentVariableA("VISPOT_TEX_VRAM_GATE_PCT", gate, sizeof gate) && atoi(gate) == 1;
     for (UINT watched = 0; watched < 2; watched++) {
         const char *kind = watched ? "write-watched" : "unwatched";
         BYTE *pmem = VirtualAlloc(NULL, plen, MEM_RESERVE | MEM_COMMIT | (watched ? MEM_WRITE_WATCH : 0),
@@ -165,9 +172,9 @@ static int video_plane_case(create_computer_fn layout, residency_fn residency, B
         CHECK(place(dev, (UINT64)(uintptr_t)pmem, &pd, D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource,
                     (void **)&v));
         uint64_t c[5];
-        if (residency(v, c) < 0) {
-            printf("SKIP reserved textures unavailable on this device\nPASS d3d12 video plane residency (skipped)\n");
-            exit(0);
+        if (residency(v, c) >= 0) {
+            printf("FAIL %s video plane got a reserved image (its tiles can be refused or released)\n", kind);
+            return 1;
         }
         D3D12_CPU_DESCRIPTOR_HANDLE s = {(SIZE_T)scpu + (2 + watched) * 32};
         ID3D12Device_CreateShaderResourceView(dev, v, NULL, s);
@@ -176,29 +183,22 @@ static int video_plane_case(create_computer_fn layout, residency_fn residency, B
             .Transition = {v, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE}};
         ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);
         if (idle(3)) return 1;
-        residency(v, c);
-        if (c[3]) {
-            printf("FAIL %s all-zero plane backed: %llu of %llu tiles\n", kind, (unsigned long long)c[3],
-                   (unsigned long long)c[4]);
-            return 1;
-        }
         char what[96];
+        snprintf(what, sizeof what, "%s plane before its first frame", kind);
+        if (verify_r8(v, PW, PH, 0, what)) return 1;
         /* Bink decodes a frame: plain stores, nothing else. Neutral chroma. */
         memset(pmem, 0x80, plen);
         snprintf(what, sizeof what, "%s plane, next submission after its first frame", kind);
         if (verify_r8(v, PW, PH, 0x80, what)) return 1;
-        /* A black frame (all zero) for a while: its tiles go. */
+        /* A black frame (all zero) for a while. */
         memset(pmem, 0, plen);
         if (idle(8)) return 1;
-        residency(v, c);
-        if (c[3]) {
-            printf("FAIL %s zeroed plane kept %llu tiles\n", kind, (unsigned long long)c[3]);
-            return 1;
-        }
+        snprintf(what, sizeof what, "%s plane, black frame", kind);
+        if (verify_r8(v, PW, PH, 0, what)) return 1;
         memset(pmem, 0x5a, plen);
         snprintf(what, sizeof what, "%s plane, next submission after a black frame", kind);
         if (verify_r8(v, PW, PH, 0x5a, what)) return 1;
-        /* Zero, then content again before the release completes. */
+        /* Zero, then content again on the next frame. */
         memset(pmem, 0, plen);
         if (idle(1)) return 1;
         memset(pmem, 0x33, plen);
@@ -208,8 +208,8 @@ static int video_plane_case(create_computer_fn layout, residency_fn residency, B
         snprintf(what, sizeof what, "%s plane, settled after a zero frame", kind);
         if (verify_r8(v, PW, PH, 0x33, what)) return 1;
     }
-    printf("PASS d3d12 video plane residency (zero plane unbacked; plain CPU writes backed and uploaded by the next "
-           "submission, unwatched and write-watched)\n");
+    printf("PASS d3d12 video plane residency (committed plane%s; plain CPU writes uploaded by the next "
+           "submission, unwatched and write-watched)\n", gated ? " under a 1% VRAM admission gate" : "");
     return 0;
 }
 
@@ -291,13 +291,21 @@ int main(int argc, char **argv) {
     if (idle(2)) return 1;
     char gate[8];
     if (GetEnvironmentVariableA("VISPOT_TEX_VRAM_GATE_PCT", gate, sizeof gate) && atoi(gate) == 1) {
-        /* Admission gate at 1% of the budget: no tile pool may be created, so
-         * the texture stays unbacked (deferred) instead of spilling. */
-        if (residency(t, c) != 0 || c[3]) {
-            printf("FAIL gate: %llu tiles bound past the admission line\n", (unsigned long long)c[3]);
+        /* Admission gate at 1% of the budget: every new tile pool is over the
+         * line and nothing is idle to evict, yet the texture is in use (a view
+         * in a shader-visible slot). It must be backed by its first submission
+         * and read exactly: an unbacked texture reads zero (the missing menu
+         * glyphs and the green intro under a squeezed VRAM budget). */
+        if (residency(t, c) != 1 || !c[3]) {
+            printf("FAIL texture in use left unbacked under the VRAM admission gate: %llu of %llu tiles\n",
+                   (unsigned long long)c[3], (unsigned long long)c[4]);
             return 1;
         }
-        printf("PASS d3d12 residency gate (no pool past the line; texture deferred)\n");
+        for (UINT k = 1; k < MIPS; k++)
+            if (verify(t, k, 0x30, FALSE, "in use under the gate")) return 1;
+        if (verify(t, 0, 0, TRUE, "unmapped mip 0 under the gate")) return 1;
+        printf("PASS d3d12 residency gate (texture in use bound past the gate at once: %llu of %llu tiles, "
+               "mapped mips exact)\n", (unsigned long long)c[3], (unsigned long long)c[4]);
         return 0;
     }
     REQUIRE(residency(t, c) == 1);

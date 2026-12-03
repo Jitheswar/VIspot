@@ -1583,10 +1583,12 @@ HRESULT WINAPI dev_create_placed_resource_x(void *obj, uint64_t va, const D3D12_
         d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         d.Alignment = 0;
         /* CPU-sourced 2D textures: a reserved image that texture_upload.c backs
-         * while shaders can reach it (residency). Everything else, and any
-         * texture the backend cannot reserve, gets a committed image. */
+         * while shaders can reach it (residency). Everything else, video planes
+         * (tex_video_plane_desc) and any texture the backend cannot reserve get
+         * a committed image. */
         BOOL reserved = FALSE;
-        if (tex_residency_on() && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count == 1 &&
+        if (tex_residency_on() && !tex_video_plane_desc(desc) && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+            d.SampleDesc.Count == 1 &&
             !(d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)) &&
             va) {

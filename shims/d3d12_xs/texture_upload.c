@@ -378,6 +378,21 @@ int tex_residency_on(void) {
     if (on < 0) on = env_int("VISPOT_TEX_RESIDENCY", 1) != 0;
     return on;
 }
+/* A Bink-style video plane: a CPU-written single-subresource R8 2D texture,
+ * rewritten every frame. memory.c gives it a committed image, never a
+ * reserved one: a reserved plane whose tile pool the VRAM admission gate
+ * refuses stays unbacked and samples zero, and zero Y/U/V renders as solid
+ * green (G = 135). With a warm pipeline store the driver's pipeline memory
+ * takes about 2.5 GiB of the VRAM budget during the intro, so the gate
+ * refused every pool and the whole intro video was green. */
+BOOL tex_video_plane_desc(const D3D12_RESOURCE_DESC *desc) {
+    return desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc->MipLevels == 1 &&
+           desc->DepthOrArraySize == 1 &&
+           (desc->Format == DXGI_FORMAT_R8_UNORM || desc->Format == DXGI_FORMAT_R8_TYPELESS) &&
+           !(desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+                            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
+}
+
 /* Smallest backend allocation that gets a reserved image (tiles round up). */
 uint64_t tex_reserved_min(void) {
     static int64_t v = -1;
@@ -529,13 +544,15 @@ static HRESULT rz_queues(ID3D12Device *dev) {
     return hr;
 }
 
-static uint64_t rz_gate_hits, rz_deferred_units, rz_deferred_tiles;
+static uint64_t rz_gate_hits, rz_deferred_units, rz_deferred_tiles, rz_gate_over, rz_gate_over_tiles;
 static int rz_gate_pct(void) {
     static int v = -1;
     if (v < 0) v = env_int("VISPOT_TEX_VRAM_GATE_PCT", 90); /* 0: no gate */
     return v;
 }
-static BOOL rz_alloc_tiles(ID3D12Device *dev, UINT tiles, UINT *pool, UINT *first) {
+/* past_gate: the texture is used by the submission being made and eviction
+ * found no more room; reading unbacked tiles (zero) would corrupt the frame. */
+static BOOL rz_alloc_tiles(ID3D12Device *dev, UINT tiles, UINT *pool, UINT *first, BOOL past_gate) {
     for (UINT i = 0; i < rz_npools; i++) {
         if (!rz_pools[i].heap || rz_pools[i].tiles - rz_pools[i].used < tiles) continue;
         uint32_t f = rz_pool_alloc(&rz_pools[i], tiles);
@@ -548,10 +565,14 @@ static BOOL rz_alloc_tiles(ID3D12Device *dev, UINT tiles, UINT *pool, UINT *firs
     /* Admission gate: never create a pool past the line. The NVIDIA Linux
      * driver does not page device memory out gracefully: allocations past
      * VRAM land in pinned system memory and then fail. Counts real device
-     * allocations (VRAM plus what already spilled), never free tiles. */
+     * allocations (VRAM plus what already spilled), never free tiles.
+     * The gate only orders the work: a texture the frame uses that is refused
+     * here first gets room from eviction, then a pool past the line
+     * (rz_bind_units with past_gate), never left reading zeros. */
     uint64_t demand, budget;
-    if (rz_gate_pct() && mem_device_demand(&demand, &budget) &&
-        demand + (uint64_t)size * RZ_TILE > budget / 100 * rz_gate_pct()) {
+    BOOL over = rz_gate_pct() && mem_device_demand(&demand, &budget) &&
+                demand + (uint64_t)size * RZ_TILE > budget / 100 * rz_gate_pct();
+    if (over && !past_gate) {
         ++rz_gate_hits;
         return FALSE;
     }
@@ -568,6 +589,15 @@ static BOOL rz_alloc_tiles(ID3D12Device *dev, UINT tiles, UINT *pool, UINT *firs
         return FALSE;
     }
     mem_ledger_add(heap, MEM_TILE_POOL, hd.SizeInBytes);
+    if (over) {
+        static volatile LONG past;
+        ++rz_gate_over;
+        rz_gate_over_tiles += size;
+        VS_LOG_ONCE_PER_POW2(past, "d3d12_xs: residency: tile pool of %u tiles past the VRAM admission gate for a "
+                             "texture in use (demand %llu of budget %llu MiB, gate %d%%; nothing left to evict)",
+                             size, (unsigned long long)(demand >> 20), (unsigned long long)(budget >> 20),
+                             rz_gate_pct());
+    }
     if (slot == rz_npools) rz_npools++;
     rz_pool_empty[slot] = 0;
     *pool = slot;
@@ -745,7 +775,7 @@ static void rz_update_state(placed_texture *t) {
  * upload queue and marks them for a full upload from title memory. Returns
  * the units bound, -1 if tiles ran out. Caller holds upload_lock. */
 static uint64_t rz_want_tiles; /* deferred by the gate: eviction pressure for the next pass */
-static int rz_bind_units(placed_texture *t, BOOL all) {
+static int rz_bind_units(placed_texture *t, BOOL all, BOOL past_gate) {
     if (FAILED(rz_queues(t->device))) return -1;
     int bound = 0, deferred = 0;
     for (UINT i = 0; i < t->count; i++) {
@@ -754,13 +784,21 @@ static int rz_bind_units(placed_texture *t, BOOL all) {
         if (!all && !rz_unit_wanted(t, i)) continue;
         /* A pending unbind of t is earlier on the same queue: the bind follows it. */
         UINT pool, first;
-        if (!rz_alloc_tiles(t->device, u->rz_tiles, &pool, &first)) {
-            ++rz_bind_failures;
-            ++rz_deferred_units;
-            rz_deferred_tiles += u->rz_tiles;
+        if (!rz_alloc_tiles(t->device, u->rz_tiles, &pool, &first, past_gate)) {
+            if (past_gate) { /* no pool at all: the heap failed or every pool slot is taken */
+                static volatile LONG failed;
+                D3D12_RESOURCE_DESC d = ID3D12Resource_GetDesc(t->image);
+                ++rz_bind_failures;
+                VS_LOG_ONCE_PER_POW2(failed, "d3d12_xs: residency: texture in use left unbacked (%u tiles of unit "
+                                     "%u, %ux%u fmt %u): no tile pool could be created", u->rz_tiles, i,
+                                     (UINT)d.Width, d.Height, d.Format);
+            } else {
+                ++rz_deferred_units;
+                rz_deferred_tiles += u->rz_tiles;
+            }
             rz_want_tiles += u->rz_tiles;
             deferred++;
-            continue; /* retried next submission, after eviction */
+            continue; /* after eviction, past the gate in the same submission (else retried next one) */
         }
         D3D12_TILED_RESOURCE_COORDINATE at = {.Subresource = i};
         D3D12_TILE_REGION_SIZE size = {.NumTiles = u->rz_tiles};
@@ -1156,8 +1194,7 @@ BOOL tex_register(ID3D12Device *dev, ID3D12Resource *res, uint64_t va, const D3D
      * of 3); a plane picked up late shows an older frame or mixes Y/U/V from
      * different frames (intro flashes and colour fringing). These are always
      * rescanned at submission, outside the rescan rotation. */
-    t->video_plane = t->scan_unwatched && count == 1 && desc->MipLevels == 1 &&
-                     (desc->Format == DXGI_FORMAT_R8_UNORM || desc->Format == DXGI_FORMAT_R8_TYPELESS);
+    t->video_plane = t->scan_unwatched && count == 1 && tex_video_plane_desc(desc);
     if (reserved) {
         UINT tiles = 0, nsub = count;
         D3D12_PACKED_MIP_INFO packed = {0};
@@ -3083,25 +3120,38 @@ void tex_execute(ID3D12CommandQueue *queue, D3D12_COMMAND_LIST_TYPE type, UINT c
                     if (t->reserved && !t->inactive && t->device == dev && t->resident &&
                         (t->rz_gone_check || t->rz_gone_n || rz_stagger_due(t)))
                         bound |= rz_release_gone(t, safe);
-            AcquireSRWLockExclusive(&rz_lock);
-            for (placed_texture *t = textures; t; t = t->next) {
-                if (!t->reserved || t->inactive || t->device != dev) continue;
-                if (!(t->slot_refs > 0 || t->needed || t->pinned)) continue;
-                t->last_reach = rz_epoch;
-                BOOL all = t->pinned || !partial; /* GPU-written: backed in full */
-                if (!t->rz_full &&
-                    (all || !t->rz_checked || t->rz_recheck || rz_stagger_due(t) || rz_unbound_written(t))) {
-                    t->rz_recheck = FALSE;
-                    int r = rz_bind_units(t, all);
-                    t->rz_checked = rz_epoch;
-                    if (r > 0) bound = TRUE;
-                    if (r < 0) continue; /* stays needed; retried next submission */
+            /* Pass 1 binds within the VRAM admission gate. Units the gate
+             * refused are for textures this submission uses: eviction makes
+             * room (idle textures first), then pass 2 binds what is still
+             * unbacked, in existing pools or past the gate. */
+            BOOL gated = FALSE;
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass) {
+                    rz_evict_for_budget();
+                    if (!gated) break;
                 }
-                t->needed = FALSE;
+                AcquireSRWLockExclusive(&rz_lock);
+                for (placed_texture *t = textures; t; t = t->next) {
+                    if (!t->reserved || t->inactive || t->device != dev) continue;
+                    if (!(t->slot_refs > 0 || t->needed || t->pinned)) continue;
+                    t->last_reach = rz_epoch;
+                    BOOL all = t->pinned || !partial; /* GPU-written: backed in full */
+                    if (pass && !t->rz_recheck) continue; /* pass 2: only textures the gate deferred */
+                    if (!t->rz_full &&
+                        (all || !t->rz_checked || t->rz_recheck || rz_stagger_due(t) || rz_unbound_written(t))) {
+                        t->rz_recheck = FALSE;
+                        int r = rz_bind_units(t, all, pass == 1);
+                        t->rz_checked = rz_epoch;
+                        if (r > 0) bound = TRUE;
+                        gated |= t->rz_recheck;
+                        if (r < 0) continue; /* stays needed */
+                    }
+                    t->needed = FALSE;
+                }
+                ReleaseSRWLockExclusive(&rz_lock);
+                if (bound) ID3D12CommandQueue_Signal(upload_queue, bind_fence, ++bind_value);
+                bound = FALSE;
             }
-            ReleaseSRWLockExclusive(&rz_lock);
-            if (bound) ID3D12CommandQueue_Signal(upload_queue, bind_fence, ++bind_value);
-            rz_evict_for_budget();
         }
         BOOL reclaim = rc_enabled();
         if (reclaim) rc_before_submit();
@@ -3456,7 +3506,8 @@ static void report_bindable(void) {
                "%.0f MiB, pinned %llu, binds %llu, evictions %llu, bind failures %llu; units bound %llu, released "
                "(title unmapped or superseded) %llu; superseded units %llu (%.0f MiB; identical re-placements %llu); "
                "map changes %llu (overflows %llu); partial snapshots %llu; zero units skipped %llu of %llu checks (%.0f MiB "
-               "read); gate: new pools refused %llu, units deferred %llu (%.0f MiB)",
+               "read); gate: new pools refused %llu, units deferred %llu (%.0f MiB), pools past it for textures in use %llu "
+               "(%.0f MiB)",
                (unsigned long long)reserved, reserved_tiles / 16.0, rz_resident_tiles / 16.0, pool_tiles / 16.0,
                (unsigned long long)pinned, (unsigned long long)rz_binds, (unsigned long long)rz_evictions,
                (unsigned long long)rz_bind_failures, (unsigned long long)rz_unit_binds,
@@ -3464,7 +3515,8 @@ static void report_bindable(void) {
                (unsigned long long)rz_super_same, (unsigned long long)rz_change_ranges,
                (unsigned long long)rz_change_overflows, (unsigned long long)partial_snapshots,
                (unsigned long long)rz_zero_skips, (unsigned long long)rz_zero_checks, rz_zero_bytes_read / 1048576.0,
-               (unsigned long long)rz_gate_hits, (unsigned long long)rz_deferred_units, rz_deferred_tiles / 16.0);
+               (unsigned long long)rz_gate_hits, (unsigned long long)rz_deferred_units, rz_deferred_tiles / 16.0,
+               (unsigned long long)rz_gate_over, rz_gate_over_tiles / 16.0);
         tex_unlock();
     }
     if (tex_residency_on()) report_reserved_mapping();
@@ -3479,10 +3531,11 @@ void tex_residency_brief(void) {
     uint64_t pool_tiles = 0;
     for (UINT i = 0; i < rz_npools; i++) pool_tiles += rz_pools[i].heap ? rz_pools[i].tiles : 0;
     vs_log("d3d12_xs: residency (10 s): resident %.0f MiB in pools of %.0f MiB, binds %llu, units bound %llu, "
-           "released %llu, evictions %llu, deferred by gate %llu; staging live %.0f MiB",
+           "released %llu, evictions %llu, in use left unbacked %llu, pools past the gate %llu; staging live %.0f MiB",
            rz_resident_tiles / 16.0, pool_tiles / 16.0, (unsigned long long)rz_binds,
            (unsigned long long)rz_unit_binds, (unsigned long long)rz_unit_releases,
-           (unsigned long long)rz_evictions, (unsigned long long)rz_bind_failures, staging_live / 1048576.0);
+           (unsigned long long)rz_evictions, (unsigned long long)rz_bind_failures, (unsigned long long)rz_gate_over,
+           staging_live / 1048576.0);
     tex_unlock();
 }
 
