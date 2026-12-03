@@ -2197,3 +2197,13 @@ estimated driver bytes use the size of the accepted or written per-pipeline
 cache blob as a proxy. It reports coverage separately for pipelines without
 a blob, and reports any untracked submissions. The ledger adds no compiler
 or cache-serialization work to the recording path.
+
+The synthetic Windows test releases an unused PSO, re-creates it from the
+just-written driver cache, and releases it while it is still bound. It
+blocks GPU execution while resetting the submitted list and checks that
+the pipeline stays retained until completion. It also checks destruction
+of an unsubmitted recording. The first suite run exposed another unsafe
+backend PSO probe in the placeholder classifier. Both placeholder and
+backend graphics wrappers now use their shared vtables for type checks.
+The final priority-zero Windows suite returned 0 with 32 passes, including
+`d3d12_compute_lifetime` and `d3d12_backend_va`. No title run was launched.
