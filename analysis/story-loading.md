@@ -1752,3 +1752,48 @@ gives the GPU a path to both object addresses. The historical logs do
 not attribute a write to either object or establish that the table entries
 pointed to the intended objects at the time of the faults. A shared fault
 cause remains unconfirmed.
+
+### Host-memory-6 validation
+
+Deferred mesh jobs now use read-only corpus mappings when their shader bytes
+match the request. The job keeps the current pipeline descriptor and falls
+back to a private copy if it cannot validate a mapping. The queue also
+captures the values it logs before publishing a job to workers. At 193 s
+in hm6-retry, the queue held 11,704 jobs with 117.9 MiB of file-backed shader
+inputs and 0.0 MiB of private shader inputs at the logged precision.
+
+Both host-memory-6 title runs used the 256 KiB import override and warm cache
+snapshots. The first run reached the cutscene and later stopped on Xid 109,
+but its memory sampler stopped after 53 s. The retry bounded the external
+sampling probes and captured samples through cutscene entry.
+
+| MiB, near cutscene entry | hm5-ledger (392 s) | hm5-memory (392 s) | hm6-retry (393 s) |
+|---|---:|---:|---:|
+| Title RSS, smaps rollup | 9,066 | 7,787 | 9,525 |
+| Title PSS, smaps rollup | 6,885 | 5,698 | 7,470 |
+| Title swap, smaps rollup | 5,097 | 4,216 | 5,030 |
+
+Hm6-retry reported 0 MiB process swap at 196 s and 5,030 MiB at 393 s.
+System swap used rose from 1,210 to 5,882 MiB over the same interval. The
+runs differ in compiler progress and cache contents, so the process totals
+do not isolate the queue change. The queue telemetry confirms the private
+copy reduction, while process RSS and swap exceed the hm5-memory sample.
+The no-swap-growth target remains open.
+
+Near cutscene entry the device ledger recorded about 2.4 GiB of CPU-source
+texture images on the device and about 4 GiB of resident xmem backing.
+Staging rose and fell over the run. Those figures do not establish that
+the title's CPU pages can be dropped or that staging leaked. A later
+mapping sample attributed most proportional swap to unnamed pages, with
+another 661 MiB attributed to the brk heap. The unnamed pages include
+title, Wine and driver allocations.
+
+The retry passed both cutscene DSP activations and then stopped on NVIDIA
+Xid 109 near GPU breadcrumb frame 6,923. Neither hm6 run logged either of
+the two historical access violations before the GPU hang. The retry's peak
+rollup RSS was 9,827 MiB and its peak rollup swap was 7,712 MiB. The quality
+report flagged black captures and skipped work, so post-cutscene rendering
+and visual parity remain unverified.
+
+The Rust suite passed 98 tests with 15 ignored. The Windows suite passed
+all 31 tests after initializing the private Wine prefix's console profile.
