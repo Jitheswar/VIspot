@@ -1027,7 +1027,10 @@ static void init_unix_memory(void) {
         HMODULE m = LoadLibraryA("vispot_unix.dll");
         BOOL (WINAPI *ready)(void) = m ? (void *)GetProcAddress(m, "VispotUnixReady") : NULL;
         if (ready && ready()) {
-            unix_discard = (void *)GetProcAddress(m, "VispotUnixDiscardShared");
+            /* VISPOT_XMEM_PUNCH=0 (diagnostics): keep freed physical backing. */
+            char v[4];
+            if (!(GetEnvironmentVariableA("VISPOT_XMEM_PUNCH", v, sizeof v) == 1 && v[0] == '0'))
+                unix_discard = (void *)GetProcAddress(m, "VispotUnixDiscardShared");
             unix_resident = (void *)GetProcAddress(m, "VispotUnixResidentBytes");
         }
         InitOnceComplete(&once, 0, NULL);

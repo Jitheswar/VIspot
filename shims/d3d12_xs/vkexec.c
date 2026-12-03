@@ -2582,6 +2582,15 @@ static int vkx_heap_budget(VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget, Vk
  * when the local heap has reached the same reserve as the backend allocator.
  * Sample outside the queue lock so promotions and first use keep their path. */
 static int cs_background_has_room(void) {
+    /* VISPOT_CS_BACKGROUND_BUDGET=0: never pause. With the sysmem fallback the
+     * local heap sits at its budget, so the pause can last the whole run (int1c,
+     * story-loading 12.23). */
+    static int gate = -1;
+    if (gate < 0) {
+        char v[4];
+        gate = !(GetEnvironmentVariableA("VISPOT_CS_BACKGROUND_BUDGET", v, sizeof v) == 1 && v[0] == '0');
+    }
+    if (!gate) return 1;
     static SRWLOCK lock = SRWLOCK_INIT;
     static ULONGLONG next_sample;
     static int room = 1;
