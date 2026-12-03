@@ -639,3 +639,122 @@ index 1945f15..f4178b7 100644
  
          /* Budgets only apply to PCI-e BAR */
          rebar_budget = !!(memory_info->rebar_budget_mask & (1u << candidate_type_index));
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index c6f6ee8..be2b784 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -3061,16 +3061,41 @@ struct vkd3d_queue *d3d12_device_allocate_vkd3d_queue(struct vkd3d_queue_family_
+ 
+     /* Select the queue that has the lowest number of virtual queues mapped
+      * to it, in order to avoid situations where we map multiple queues to
+-     * the same vkd3d queue while others are unused */
+-    queue = queue_family->queues[0];
++     * the same vkd3d queue while others are unused.
++     * VIspot: an internal queue (command_queue NULL: memory transfers, sparse
++     * binding) is waited on by every queue, so a title queue never shares its
++     * VkQueue while another one exists: a title dispatch that spins on another
++     * queue's progress would block the clears that producer waits for. Title
++     * queues double up with each other first. */
++    queue = NULL;
+ 
+-    for (i = 1; i < queue_family->queue_count; i++)
++    for (i = 0; i < queue_family->queue_count; i++)
+     {
+-        if (queue_family->queues[i]->virtual_queue_count < queue->virtual_queue_count)
+-            queue = queue_family->queues[i];
++        struct vkd3d_queue *candidate = queue_family->queues[i];
++        uint64_t key = candidate->virtual_queue_count;
++        uint64_t best;
++
++        if (queue)
++        {
++            best = queue->virtual_queue_count;
++            if (command_queue && queue->vispot_internal_count)
++                best += 1u << 20;
++        }
++        if (command_queue && candidate->vispot_internal_count)
++            key += 1u << 20;
++        if (!queue || key < best)
++            queue = candidate;
+     }
+ 
+     queue->virtual_queue_count++;
++    if (!command_queue)
++        queue->vispot_internal_count++;
++
++    ERR("VIspot: queue map: %s on family %u queue %u/%u (%u mapped, %u internal)%s\n",
++            command_queue ? "D3D12 queue" : "internal queue", queue->vk_family_index, queue->vk_queue_index,
++            (unsigned int)queue_family->queue_count, queue->virtual_queue_count, queue->vispot_internal_count,
++            queue->vispot_internal_count && queue->virtual_queue_count > queue->vispot_internal_count ?
++                    " SHARED with an internal queue" : "");
+ 
+     if (command_queue)
+     {
+@@ -3092,6 +3117,8 @@ void d3d12_device_unmap_vkd3d_queue(struct vkd3d_queue *queue, struct d3d12_comm
+ 
+     pthread_mutex_lock(&queue->command_queue_mutex);
+     queue->virtual_queue_count--;
++    if (!command_queue && queue->vispot_internal_count)
++        queue->vispot_internal_count--;
+ 
+     if (command_queue)
+     {
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 14ed4f8..bc0e043 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -2950,12 +2950,31 @@ out_destroy_queues:
+     return hr;
+ }
+ 
+-#define VKD3D_MAX_QUEUE_COUNT_PER_FAMILY (4u)
++/* VIspot: upstream caps every family at 4 VkQueues, so with the title's four
++ * compute queues plus the internal memory-transfer queue two D3D12 queues
++ * share one VkQueue. A title dispatch that spins on another queue's progress
++ * then blocks the clears every queue waits for (vkd3d_add_wait_to_all_queues),
++ * and with it the producer: a GPU deadlock the console, where each queue is
++ * independent, never has. Use up to 16 per family (bounded by the device);
++ * VISPOT_VK_QUEUES_PER_FAMILY overrides (4 = upstream). */
++#define VKD3D_MAX_QUEUE_COUNT_PER_FAMILY (16u)
++
++static uint32_t vkd3d_max_queue_count_per_family(void)
++{
++    char env[16];
++    uint32_t n;
++
++    if (!vkd3d_get_env_var("VISPOT_VK_QUEUES_PER_FAMILY", env, sizeof(env)))
++        return VKD3D_MAX_QUEUE_COUNT_PER_FAMILY;
++    n = strtoul(env, NULL, 0);
++    return n ? min(n, VKD3D_MAX_QUEUE_COUNT_PER_FAMILY) : VKD3D_MAX_QUEUE_COUNT_PER_FAMILY;
++}
+ 
+ /* The queue priorities list contains VKD3D_MAX_QUEUE_COUNT_PER_FAMILY + 1 priorities
+  * because it is possible for low latency to add an additional queue for out of band work
+  * submission. */
+-static float queue_priorities[] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
++static float queue_priorities[] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
++        1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+ 
+ static uint32_t vkd3d_find_queue(unsigned int count, const VkQueueFamilyProperties *properties,
+         VkQueueFlags mask, VkQueueFlags flags)
+@@ -3082,7 +3101,7 @@ static HRESULT vkd3d_select_queues(const struct d3d12_device *device,
+         queue_info->pNext = NULL;
+         queue_info->flags = 0;
+         queue_info->queueFamilyIndex = info->family_index[i];
+-        queue_info->queueCount = min(info->vk_properties[i].queueCount, VKD3D_MAX_QUEUE_COUNT_PER_FAMILY);
++        queue_info->queueCount = min(info->vk_properties[i].queueCount, vkd3d_max_queue_count_per_family());
+         queue_info->pQueuePriorities = queue_priorities;
+ 
+         if (single_queue)
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 8024485..8fdad71 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -3689,6 +3689,7 @@ struct vkd3d_queue
+     VkQueueFlags vk_queue_flags;
+     uint32_t timestamp_bits;
+     uint32_t virtual_queue_count;
++    uint32_t vispot_internal_count; /* VIspot: internal (memory transfer, sparse) users */
+ 
+     pthread_mutex_t command_queue_mutex;
+     struct d3d12_command_queue **command_queues;
