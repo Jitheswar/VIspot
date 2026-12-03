@@ -2269,3 +2269,34 @@ The drop in sampled RSS coincided with substantially more swap activity.
 Warm compute creation completed 2,607 store hits and still held active
 objects with a combined 1,187,436,174-byte serialized footprint. The run
 found no retained compute pipelines awaiting final retirement.
+
+The second change pauses speculative native compute jobs while the local heap
+is in the allocator's reserve. Warm store hits still create driver objects.
+Those jobs keep their input and store key while queued. Binding promotes them
+through the existing urgent queue, and first dispatch can still take and run
+its job directly. The heap query runs outside the queue lock.
+
+`hm11-gated` paused speculative creation around 28 s with about 1,900 jobs
+queued. The serialized footprint of created compute pipelines held near
+190 MiB until the story phase began using more of them. It reached 385 MiB
+at the last sample, compared with 1,132 MiB in `hm11-budget`. This is a
+cache-size proxy. At the last ledger sample the driver reported local heap
+usage and budget both at 3,198 MiB and system heap usage of 3,629 MiB.
+The kernel recorded an Xid 109 for the title at approximately 427 s,
+after the last periodic counter of 6,360 presents. We stopped the run by
+session. There were zero NVRM OOM events and no allocation exception.
+
+| Metric through 430 s | Rev 17 warm | Heap admission | Admission and deferral |
+|---|---:|---:|---:|
+| Peak title RSS from proc status (MiB) | 11,012 | 9,799 | 11,067 |
+| Peak system swap in use (MiB) | 5,967 | 12,985 | 7,089 |
+| Lowest host MemAvailable (MiB) | 381 | 148 | 755 |
+| Increase in system swap-out pages | 1,160,283 | 3,979,385 | 1,613,440 |
+
+The deferral reduced swap writes by about 59% in this window relative to
+heap admission alone. The revision 17 baseline still had the fewest swap
+writes. The runs started with different system swap occupancy (1,335,
+1,306 and 2,178 MiB) and reached different stages by 430 s. The owner saw
+missing text glyphs on the first-run setup and legal notices, a symptom
+previously documented in the boot trace. These images do not establish the
+cause of the glyphs or verify rendering parity.
