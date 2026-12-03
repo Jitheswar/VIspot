@@ -2001,3 +2001,22 @@ range. The largest source of demonstrably avoidable backing identified by
 this run was the eager initialization of that heap. The fix explicitly
 clears only previously allocated bytes and preserves the returned contents
 on mixed fresh and reused ranges.
+
+The APU initialization experiment did not reduce the title's backing. The
+same pipeline, shader, driver and save snapshots were restored for each arm.
+Both arms faulted 251.6 MiB of the cached heap into RAM by the first
+stable heap sample, even when the shim skipped its own eager zeroing. The
+caller touches the block independently. The two arms had no title swap in
+the common 86 s window, and peak RSS was 5,380 MiB with eager zeroing and
+5,371 MiB with demand zero. The difference is small relative to run variation.
+The candidate passed a focused test covering fresh memory, dirty reuse,
+and neighboring live allocations. It was reverted because it did not solve
+the observed RAM problem.
+
+The eager run's watchdog falsely reported a freeze despite logged presents.
+Under `pipefail`, the previous `grep -q` pipeline produced status 141 when
+the log reader received SIGPIPE after a successful match. The corrected
+watchdog reads the complete byte range and returned status zero on the
+same log. We stopped the other arm once its exact APU backing matched the
+first arm. These runs establish the startup heap result. Neither is a
+cutscene comparison of the APU change.
