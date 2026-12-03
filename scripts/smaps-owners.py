@@ -57,9 +57,9 @@ with Path(f"/proc/{pid}/smaps").open() as stream:
             elif "d3d12core.dll" in path or "libnvidia-" in path:
                 owner = "vkd3d_driver_images"
             elif path.startswith("[anon:vispot-native-"):
-            owner = path.removeprefix("[anon:vispot-native-").removesuffix("]").replace("-", "_")
-            owner = "native_mmap_" + owner
-        elif not path or path.startswith("[anon:"):
+                owner = path.removeprefix("[anon:vispot-native-").removesuffix("]").replace("-", "_")
+                owner = "native_mmap_" + owner
+            elif not path or path.startswith("[anon:"):
                 owner = "anonymous_unattributed"
             else:
                 owner = "other"
