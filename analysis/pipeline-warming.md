@@ -434,6 +434,32 @@ revision 16).**
     | --- | --- | --- |
     | SGPRs by pointer | 65 s | 140 s |
     | SGPRs by value | 67 s | 137 s |
+  - Shared-store precompile at e17 (2026-12-03):
+    - Compute: 3,454 records, 1,204 compiled (957 MiB), 0 failed, 72
+      untranslated. Giants: 555 compiles of ≥ 20 s, mean 23.1 s, max 37.2 s,
+      2–3 in parallel under the MemAvailable gate. Total 7,805 s.
+    - Mesh: 13,803 records, 8,165 compiled (rev 17 re-keys pixel shaders),
+      0 failed, 3,816 s.
+    - Untranslated compute (coverage gaps):
+      - `image_bvh_intersect_ray` and `image_bvh64_intersect_ray` (31 keys);
+        7d5f72971c898c6e is created in title runs.
+      - `image_sample_lz` with a non-immediate SGPR sampler (5 keys).
+    - Run precompiles as their own systemd user unit (`systemd-run --user
+      --unit=...`). Started from an agent shell, even under `setsid`, the
+      process stays in the agent's cgroup scope. It is killed when that agent
+      session ends; two runs died this way at 13:33 and 14:33.
+  - Warm quality run `e17warm` (1200 s budget):
+    - Boot: 0 cold compute pipelines, 891 store hits, longest dispatch wait
+      62 ms.
+    - Progress: passed the hang-5 stall at 6,840 presents and reached 11,400
+      presents (~20/s on loading screens). First content (the brightness
+      screen) was in the 180 s shot, legal terms in the 240 s shot, then the
+      loading spinner until the end.
+    - No Xid.
+    - End: at ~670 s the run died with `vkAllocateMemory` access violation in
+      the Unix call. The kernel logged 6 NVRM `NV_ERR_NO_MEMORY` and
+      `dma.c:159` assertions. VRAM was at 5,855 of 6,144 MiB from 143 s on,
+      and host MemAvailable was about 1 GiB.
 - The remaining cost is raw size: about 18 words per RDNA instruction, from
   register `OpLoad`/`OpStore` and EXEC `OpSelect` predication.
 - The int8 `v_dot4` modules would shrink further with `OpSDot`. That needs
