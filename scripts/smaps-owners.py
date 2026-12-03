@@ -44,7 +44,7 @@ with Path(f"/proc/{pid}/smaps").open() as stream:
                 owner = "xmem_physical_sections"
             elif path.startswith("/memfd:wine-mapping"):
                 owner = "wine_shared_sections"
-            elif not path and any(a <= lo and hi <= b for a, b in arenas):
+            elif (not path or path.startswith("[anon:")) and any(a <= lo and hi <= b for a, b in arenas):
                 owner = "title_xmem_private_arenas"
             elif path == "[heap]":
                 owner = "native_brk_heap_unattributed"
@@ -56,7 +56,10 @@ with Path(f"/proc/{pid}/smaps").open() as stream:
                 owner = "wine_images"
             elif "d3d12core.dll" in path or "libnvidia-" in path:
                 owner = "vkd3d_driver_images"
-            elif not path or path.startswith("[anon:"):
+            elif path.startswith("[anon:vispot-native-"):
+            owner = path.removeprefix("[anon:vispot-native-").removesuffix("]").replace("-", "_")
+            owner = "native_mmap_" + owner
+        elif not path or path.startswith("[anon:"):
                 owner = "anonymous_unattributed"
             else:
                 owner = "other"

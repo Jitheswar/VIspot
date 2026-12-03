@@ -204,7 +204,10 @@ if [ "${VISPOT_XID_STOP:-1}" = 1 ] && command -v journalctl >/dev/null; then
     done
   ) 9>&- &
 fi
-cmd=(bwrap --dev-bind / / --ro-bind "$game" "$game" --unshare-net --die-with-parent
-     --chdir "$c/run" wine "$@")
+cmd=(bwrap --dev-bind / / --ro-bind "$game" "$game" --unshare-net --die-with-parent)
+if [ -n "${VISPOT_MMAP_OWNERS:-}" ]; then
+  cmd+=(--setenv LD_PRELOAD "$VISPOT_MMAP_OWNERS${LD_PRELOAD:+:$LD_PRELOAD}")
+fi
+cmd+=(--chdir "$c/run" wine "$@")
 if [ "$timeout_s" != 0 ]; then cmd=(timeout -k 5 "$timeout_s" "${cmd[@]}"); fi
 "${cmd[@]}" 9>&-
