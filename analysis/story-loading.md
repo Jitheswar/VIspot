@@ -1676,6 +1676,8 @@ file-mapped `vkx_pipeline_cache_store`; title threads keep the async writer.
 | h5e | warm (2,050, copied from the defer worktree) | ~6,600 frames, 352 s | **AV in the xmem stall dump** | none |
 | h5g | warm + xmem fix | ~6,480 frames | 600 s without presents (stall-stop): serial 44-84 s cold giant compiles | none |
 | h5h | h5g's new entries | ~6,840 frames, 330 s | killed (rc 137): host memory exhausted, NVRM `system_mem.c` OOM, exception inside `vkAllocateMemory` | none |
+| h5i | + 1 h precompile (91 giants) | ~6,840 frames | 600 s without presents: 110+ cold giants queued, 60-68 s each | none |
+| h5k | + 2 h first-use-order precompile, shared stores (27df901) | ~6,840 frames | 600 s without presents: 176 giants queued, cold ones 54-92 s | none |
 
 **xmem stall-dump crash (6c1353b).** A present gap over 8 s makes `stall_monitor` unwind every
 thread from a stack copy. A `vispot_rdna2` frame unwinds from a frame register that held ~0x30,
@@ -1691,6 +1693,21 @@ second limit: the title's RSS reaches 9-13 GiB and available memory falls to 240
 compiles run, and h5h died from a driver system-memory allocation failure. Next: precompile the
 recorded corpus (`scripts/precompile.sh`) before title runs so the wall disappears, and reduce
 compile-time host memory.
+
+**After 27df901** (defer branch up to 98985f2: giants precompiled last in title first-use order;
+`store`, `compute-store` and `corpus` shared from the main checkout so every worktree's warming
+counts). Every run reaches the same point, about 6,840 frames, where the story asks for ~120-176
+giant compute pipelines at once. Each run stores the giants it reached, and the next run meets
+giants it never reached before, so the wall moves only slowly. A 2 h precompile finished the small
+modules and 105+ giants (77 s mean, three at a time) and still did not cover the burst. Emitter
+revision 16 on `t3/defer-compute-pipeline-3` (3c6e8f1: structured loops, ~1,300 dispatch cases ->
+~50; giant compiles 96 s -> 28 s) addresses the cost itself, but it changes every compute key, so
+adopting it means re-warming the shared store. Until the burst is warm, runs cannot reach frame
+10,000 and the `694fe11e` hang window beyond ~6,900 cannot be tested.
+
+`tests/win` `d3d12_residency_gate` failed once with rc 137 in the 07:52 suite. Rerun alone it
+printed `PASS` both times; one try still exited 137 after 5 s, so this is an exit-time kill, not
+a test failure.
 
 ## 13. Host memory and the story-cutscene object fault
 
