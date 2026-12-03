@@ -2915,3 +2915,68 @@ comparison establishes a memory saving. The 1,323 MiB decrease in
 reported small-image bytes corrects the accounting basis. The current
 allocator already packs these images, so changing it to a minimum
 4 KiB stride would increase the memory required for the 1 KiB spans.
+
+### Small-pack device loss and title watchdog
+
+The 3,240 figure is the last periodic PresentX total. The last breadcrumb
+snapshot was at frame 3,249, after 3.5 s without completion. Four lists
+had a start marker, an earlier-work-complete marker, and no end marker.
+
+| List | Crumb | Kind | PSO key | Recorded arguments | Recording thread |
+|---|---:|---|---|---|---|
+| `F616C980` | 40004 | Compute | `e24ef9a85ad032b4` | 458 × 1 × 1 groups | `0200` |
+| `F6175180` | 40321 | Indirect | `694fe11e60e62233` | 1 command, dispatch groups unavailable | `01f4` |
+| `F6170D80` | 40325 | Compute | `2ba584894ee5ac52` | 1 × 1 × 1 groups | `0200` |
+| `F6168580` | 40334 | Compute | `2ba584894ee5ac52` | 1 × 1 × 1 groups | `01fc` |
+
+These are the oldest unfinished markers per list in the saved snapshot.
+The recording thread is captured when the marker is inserted. It does
+not identify the submitting queue or its physical Vulkan index. The
+first loss at Wine time 120442.214 was reported by a shared-fence
+counter query and timeline waits on several workers in the same
+millisecond. No queue submission in the log identifies a faulting
+VkQueue. The direct queue (`79081F00`, title thread `0168`) was in
+`queue_execute` at the texture lock before the loss. Worker `01fc`
+was in `vkAllocateMemory` through
+`OpenExistingHeapFromAddress1` and `import_heap` while translating a
+raw descriptor, and worker `0200` was waiting in
+`translate_buffer_range`. Those are symbolized host stacks, separate
+from the GPU work named by the crumbs.
+
+Vulkan returned `VK_ERROR_DEVICE_LOST` without a kernel Xid. The kernel
+did log NVIDIA DMA address-range assertions at 23:37:18–23 and a burst
+of memory mapping failures at 23:39:59, before the first loss at about
+23:40:37. These kernel messages supply no queue, shader, or per-process
+attribution. The quality report counted zero NVRM OOMs. The kernel
+journal has one `NV_ERR_NO_MEMORY` at 23:41:14, after the title fault and
+after the sample window. Its origin is unknown.
+
+Read-only REA/Ghidra evidence for `0x142215c35`,
+`0x1423cf6f7`, and `0x1423cf683` identifies an intentional watchdog
+crash. The watchdog polls once a second with a 30-tick countdown and
+calls a registered callback on expiry. The initializer registers the
+routine at `0x1423cf620`, which records the failure and stores a constant
+through address zero at `0x1423cf683`. Thread `0130` was in the
+watchdog sleep loop before loss and reached the null store about 14.3 s
+after the first loss report. The null comes from the crash routine
+itself. The loss followed an already stalled frame, so the watchdog
+can explain the title exit without identifying the trigger of the stall.
+
+The later int1g wall and this early loss share more than the final
+exception. In the saved int1g log, at frame 6,378 the crumb snapshot also
+has indirect PSO `694fe11e60e62233` running. Memory wait overrides
+precede the int1g loss at Wine time 117324.364, followed by the same
+watchdog AV. In small-pack the first unfinished wait generation was
+`0xcb5` with progress at `0xcb4`; the guard released two GPU waits after
+about 2 s and a CPU wait also timed out. At least one worker was still
+inside Vulkan and other submission workers were blocked in vkd3d.
+The pinned backend caps the compute family at four queues and the
+internal clear queue uses the same queue family as the four title
+compute queues. This allows the proposed queue-sharing cycle. The run
+did not record the queue indices and semaphore dependency graph needed
+to establish it. Earlier runs also stalled with these PSOs (the
+458-group `e24ef9a85ad032b4` dispatch in aa2a2 and
+`694fe11e60e62233` with bad indirect arguments in §12.19), but the
+small-pack run did not capture the indirect argument bytes. Queue
+sharing, bad inputs, and the import/mapping trouble remain possible
+contributors. No independent runtime fix was established.
