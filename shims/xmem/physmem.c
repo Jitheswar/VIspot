@@ -228,6 +228,8 @@ static chunk_t *new_chunk(void) {
     }
     c->nfree = CHUNK_PAGES;
     chunks[nchunks++] = c;
+    if (GetEnvironmentVariableA("VISPOT_SMAPS_OWNERS", NULL, 0))
+        vs_log("xmem: physical backing view %p", (void *)c->view);
     return c;
 }
 
