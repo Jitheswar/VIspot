@@ -21,7 +21,14 @@ run() { # name expected-pass-regex cmd...
     echo "FAIL $name (rc=$rc)"; grep -E 'FAIL|Assertion|fault:' <<<"$out" | head -5; fail=1
   fi
 }
-R="$root/scripts/run.sh --headless --timeout 90 --"
+# Report the test's Windows exit code, not the Unix status of its process.
+# After the last Windows thread ends, the NVIDIA driver's EGL atexit handler
+# (loaded by its Vulkan ICD) tears down its GPU state from exit(). Under Wine
+# that usually takes ~100 ms, sometimes over 0.5 s. wineserver then SIGKILLs
+# the process, and a test that printed PASS and returned 0 exits 137.
+# `start /wait` returns the code the program passed to ExitProcess, including
+# crash codes. /d . keeps the working directory run.sh set (.cache/run).
+R="$root/scripts/run.sh --headless --timeout 90 -- start /d . /wait /b /unix"
 run placeholder_probe 'PASS placeholder probe' $R "$t/placeholder_probe.exe"
 run xmem_phys 'PASS xmem physical pages' $R "$t/xmem_phys.exe"
 run xmem_sse4a 'PASS xmem sse4a' $R "$t/xmem_sse4a.exe"
