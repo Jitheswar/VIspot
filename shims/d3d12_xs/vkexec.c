@@ -1832,15 +1832,14 @@ typedef struct {
     uint16_t table_slots[MAX_ROOT]; /* raw-table copy slots per root parameter (pso_stream.h) */
 } vpso;
 
-static const char pso_tag[] = "rdna2-pso";
+static void *rdna2_pso_slots[VS_XSLOTS];
 static HRESULT WINAPI pso_qi(void *o, const GUID *iid, void **out) { *out = o; InterlockedIncrement(&vs_meta(o)->refs); return S_OK; }
 static ULONG WINAPI pso_addref(void *o) { return (ULONG)InterlockedIncrement(&vs_meta(o)->refs); }
 static ULONG WINAPI pso_release(void *o) { LONG r = InterlockedDecrement(&vs_meta(o)->refs); return r > 0 ? (ULONG)r : 0; }
 
 int vkx_is_pso(void *o) {
-    if (!o) return 0;
-    vs_xmeta *m = vs_meta(o);
-    return *(void ***)o == m->slots && m->user == (void *)pso_tag;
+    /* Backend COM objects have no shim header before their vtable pointer. */
+    return o && *(void ***)o == rdna2_pso_slots;
 }
 
 static _Thread_local char last_reject[160];
@@ -2134,7 +2133,6 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
         HeapFree(GetProcessHeap(), 0, p);
         return reject(buf, len, &info, 0);
     }
-    static void *rdna2_pso_slots[VS_XSLOTS];
     static INIT_ONCE rdna2_pso_once = INIT_ONCE_STATIC_INIT;
     BOOL pending_init = FALSE;
     if (InitOnceBeginInitialize(&rdna2_pso_once, 0, &pending_init, NULL) && pending_init) {
@@ -2147,7 +2145,6 @@ static void *make_pso(vr2_module *m, size_t len, const char *origin, uint64_t co
     void *o = vs_xobj_new_shared("d3d12_xs.dll", "ID3D12PipelineStateX(rdna2)", NULL, rdna2_pso_slots, 0x100);
     if (!o) return NULL;
     vs_xmeta *xm = vs_meta(o);
-    xm->user = (void *)pso_tag;
     xm->flags = (uint64_t)(uintptr_t)p;
     xm->def_ret = S_OK;
     xm->refs = 1;

@@ -30,6 +30,8 @@ static HRESULT WINAPI check_aliases(void *context, void *const *pages,
     return S_OK;
 }
 
+static HRESULT WINAPI test_import(void *context) { return *(HRESULT *)context; }
+
 int main(void) {
     HMODULE x = LoadLibraryA("xmem.dll");
     CHECK(x, "load xmem");
@@ -42,7 +44,8 @@ int main(void) {
     vispot_xmem_access_pages_fn access_pages =
         (vispot_xmem_access_pages_fn)(void *)GetProcAddress(x, "VispotXMemAccessPages");
     BOOL (WINAPI *resident)(uint64_t *) = (void *)GetProcAddress(x, "VispotXMemResidentBytes");
-    CHECK(va && al && fr && map && sc && access_pages && resident, "exports");
+    vispot_xmem_import_fn import = (void *)GetProcAddress(x, "VispotXMemImport");
+    CHECK(va && al && fr && map && sc && access_pages && resident && import, "exports");
     uint64_t empty, mapped, aliased;
     CHECK(resident(&empty), "sample empty physical backing");
     char *r = va(NULL, (uint64_t)24 << 30, 0x20402000, 0x21, 4);
@@ -68,14 +71,15 @@ int main(void) {
     CHECK(map(r, 8, NULL), "unmap 8 pages");
     CHECK(sc(&alias, 1, NULL), "unmap alias");
     uint64_t unmapped, freed;
-    CHECK(resident(&unmapped), "sample backing after unmap");
+    CHECK(resident(&unmapped) && unmapped == mapped, "unmap keeps owned physical backing");
     CHECK(fr(n, p), "free pages");
-    CHECK(resident(&freed), "sample backing after physical free");
+    CHECK(resident(&freed) && freed == empty, "free punches unmapped physical backing");
     printf("xmem backing bytes: empty %llu, mapped %llu, aliased %llu, unmapped %llu, freed %llu\n",
            (unsigned long long)empty, (unsigned long long)mapped, (unsigned long long)aliased,
            (unsigned long long)unmapped, (unsigned long long)freed);
     uint64_t m = 8, q[8];
     CHECK(al(0x280, &m, q) && m == 8, "reallocate");
+    CHECK(resident(&freed) && freed == empty, "hole reuse stays demand-zero");
     CHECK(map(r, 8, q), "map reused pages");
     for (int i = 0; i < 8 * PG; i += 512) CHECK(r[i] == 0, "reused pages zeroed");
     char *c = va(NULL, 320 * (uint64_t)PG, 0x20403000, 0x181, 4);
@@ -91,6 +95,27 @@ int main(void) {
     CHECK(map(r, 8, NULL), "unmap fragmented range");
     CHECK(map(r, 8, q), "remap run over leftover single placeholders");
     CHECK(r[3 * PG] == 0x13, "data follows pages, not addresses");
+    /* Free a page with two aliases, then fragment the main view elsewhere.
+     * Neither the transient remap nor the first alias removal can punch it. */
+    CHECK(sc(&alias, 1, &q[3]), "make a second alias for deferred free");
+    CHECK(fr(1, &q[3]), "defer free of twice-mapped page");
+    CHECK(map(r + 2 * PG, 1, NULL), "fragment view containing a pending free");
+    CHECK(r[3 * PG] == 0x13 && ((char *)alias)[0] == 0x13, "fragmentation preserves pending backing");
+    CHECK(sc(&alias, 1, NULL), "remove one alias");
+    CHECK(r[3 * PG] == 0x13, "last alias still sees its bytes");
+    uint64_t before_last, after_last;
+    CHECK(resident(&before_last), "sample before final alias removal");
+    CHECK(map(r + 3 * PG, 1, NULL), "remove last alias");
+    CHECK(resident(&after_last) && after_last + PG == before_last, "last alias removal punches backing");
+
+    /* Cached host imports can retain backing after their guest aliases go. */
+    HRESULT success = S_OK, failure = E_FAIL;
+    CHECK(import(r, PG, test_import, &success) == S_OK, "register successful host import");
+    CHECK(import(r + PG, PG, test_import, &failure) == E_FAIL, "failed import does not retain backing");
+    CHECK(map(r, 2, NULL), "unmap the two import candidates");
+    CHECK(resident(&before_last), "sample before freeing import candidates");
+    CHECK(fr(2, q), "free import candidates");
+    CHECK(resident(&after_last) && after_last + PG == before_last, "punch only the page without an import");
     /* Performance bound: large consecutive maps must not be per-page. */
     static uint64_t big[32768];
     uint64_t nb = 32768;

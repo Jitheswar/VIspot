@@ -2089,3 +2089,87 @@ post-cutscene rendering and frame pacing unverified.
 Windows suite returned 0 with 31 passes under both the adaptive policy
 and the launcher override. The test process environment confirmed that
 Wine received `MALLOC_MMAP_THRESHOLD_=131072` under the override.
+
+#### Transient NVIDIA allocations and the post-compile floor
+
+The existing `hm8-allocator-adaptive` and `hm8-allocator-fixed` logs contain
+51 and 47 NVIDIA allocation snapshots. Each snapshot counts live usable
+bytes in intercepted allocations of at least 64 KiB. The probe emits on
+allocator activity at intervals of at least ten seconds. To compare it with
+pipeline work, use the surrounding queue counters and slow-create completion
+lines in log order. These quantities are allocator bytes, so they cannot be
+interpreted as resident pages or added to smaps.
+
+| Phase | Adaptive (GiB) | Fixed threshold (GiB) |
+|---|---:|---:|
+| After the initial mesh queue emptied, around 54–58 s | 0.454 | 0.455 |
+| Around the 8,192-job report, at 221–230 s | 1.72 | 1.77 |
+| Peak during the first giant mesh pipeline wave | 4.373 | 4.377 |
+| First low sample around that wave's completion | 1.974 | 2.014 |
+| Later troughs with the queue still active | about 2.0–2.1 | about 2.2–2.3 |
+
+The first two slow mesh creations completed at 299–300 s in the adaptive
+run and 302–303 s in the fixed run. The reported backend create durations
+were 74.6–75.3 s and 68.6–69.6 s, respectively. The immediately surrounding
+allocation samples dropped by 2.40 and 2.36 GiB. A later wave repeated the
+pattern, dropping from 4.26 to 2.51 GiB near 417 s and from 4.23 to 2.26 GiB
+near 422 s, respectively. The repeated drops place a large portion of the
+4.37 GiB high-water mark in transient compiler work. These logs predate
+rev 17 and cannot quantify its effect.
+
+The early idle floor includes all allocations observed at that stage. The
+roughly 2 GiB later trough bounds what might persist at that stage because
+other compiles were still running. Neither title log contains a late sample
+with the mesh queue drained. The probe also lacks Vulkan or D3D object IDs,
+so the later trough cannot be apportioned among individual driver objects.
+Texture staging reported 26 and 234 MiB peaks, respectively, and fell to
+1 MiB by the last staging reports. These are separate staging counters.
+Descriptor heap destruction releases its Vulkan pool in the backend, but
+these runs contain no per-pool sizes for the native allocation probe.
+
+The cache lifetime audit does not show a disk-cache PSO reference leak.
+The backend stream archive stores serialized blobs with `state = NULL`.
+The public `ID3D12PipelineLibrary::StorePipeline` path deliberately keeps
+an internal reference to return the same state on subsequent library loads.
+VIspot's serialized-blob path releases its temporary `ID3DBlob`, and its
+per-pipeline store destroys the temporary `VkPipelineCache` at the end of
+creation. Its synchronous graphics reuse cache owns up to 1,024 entries
+and releases replaced entries. Live native graphics variants also retain
+pipeline objects for reuse. Their memory, the public library references,
+and driver-side compilation state are plausible contributors to the late
+trough. The logs do not identify their byte counts or show a leaked duplicate.
+
+The native Vulkan compute path has a narrower lifetime gap in
+`vkexec.c`. Its wrapper `pso_release` decrements the COM counter but never
+destroys the associated `VkPipeline` or frees the wrapper at zero. The
+adaptive log reached 1,230 translated compute PSOs. The log does not record
+how many wrappers reached zero, so it cannot assign a byte total to this
+retention. These objects sit outside vkd3d's pipeline library. Destroying
+them safely requires accounting for recorded and submitted work that can
+still use their pipelines.
+
+### Host-memory-9 physical backing release
+
+The physical-page free path now punches unaliased Wine memfd backing through
+its permanent shared view. Linux implements `MADV_REMOVE` as a hole punch
+with `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`. A free with surviving
+aliases remains pending. It completes after the mapping operation that
+removes the last alias, so transient unmaps while splitting a view leave
+backing intact. A successful punch clears the dirty flag, so reuse leaves
+those pages demand-zero. A kernel error leaves the ordinary zero-on-reuse
+fallback in place.
+
+Successful GPU host-pointer imports can remain cached after a guest unmap.
+The import runs with physical mappings held stable, and xmem records the
+imported offsets. Those offsets keep their backing while the cached imports
+can still access it. The Windows regression checks direct release, reuse,
+view fragmentation with a pending free, release after the final alias,
+and preservation of GPU-imported offsets. No new title run was needed.
+
+The first priority-zero Windows run passed `xmem_phys` and failed
+`d3d12_backend_va`. Symbolization located the fault in `vkx_is_pso`, which
+read a private header before a backend COM object on the first page of a
+heap region. PSO detection now compares the vtable pointer with the native
+compute wrapper's shared vtable. The complete rerun returned 0 with all 31
+Windows tests passing, including both regressions. No title runs were
+queued or launched.
