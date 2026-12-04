@@ -573,6 +573,50 @@ static HRESULT create_cached(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE
     }
     return hr;
 }
+/* NVIDIA refuses new pipeline code once the device's code region is full
+ * (vkd3d: vr -13, E_OUTOFMEMORY; kernel: "NVRM: ... vaddr < (baseVirtAddr +
+ * virtSize) @ dma.c:159"; story-loading 12.29). That is not the pipeline's
+ * fault: free room by evicting idle compute pipelines (re-created from the
+ * store on their next dispatch) and create it again, asking for more each
+ * time, until it succeeds or nothing is left to evict. */
+typedef HRESULT (*pso_create_fn)(void *ctx);
+static volatile LONG relief_retries, relief_recovered;
+static HRESULT create_relieved(HRESULT hr, pso_create_fn create, void *ctx, const char *what, size_t vs, size_t ps) {
+    for (int attempt = 1; hr == E_OUTOFMEMORY && attempt <= 4; attempt++) {
+        const uint64_t freed = vkx_pipeline_relieve((uint64_t)attempt << 27); /* 128, 256, 384, 512 MiB */
+        hr = create(ctx);
+        const LONG k = InterlockedIncrement(&relief_retries);
+        if (SUCCEEDED(hr)) InterlockedIncrement(&relief_recovered);
+        if (k <= 16 || vs_should_log(k))
+            vs_log("d3d12_xs: %s PSO creation out of memory: retry %d after freeing %.1f MiB %s (%ld retries, %ld "
+                   "recovered; VS/MS %zu B, PS %zu B)", what, attempt, freed / 1048576.0,
+                   SUCCEEDED(hr) ? "succeeded" : "failed", (long)k, (long)relief_recovered, vs, ps);
+        if (FAILED(hr) && !freed) break; /* nothing left to evict */
+    }
+    return hr;
+}
+typedef struct {
+    ID3D12Device *device;
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC *g;
+    BOOL mesh;
+    ID3D12PipelineState **out;
+} backend_create_ctx;
+static HRESULT backend_create(void *ctx) {
+    backend_create_ctx *c = ctx;
+    return c->mesh ? create_mesh_pipeline(c->device, c->g, c->out)
+                   : ID3D12Device_CreateGraphicsPipelineState(c->device, c->g, &IID_ID3D12PipelineState,
+                                                              (void **)c->out);
+}
+/* Test hook (tests/win d3d12_compute_lru): runs the retry policy against a
+ * creation that fails `failures` times with E_OUTOFMEMORY before succeeding. */
+static HRESULT fake_create(void *ctx) {
+    LONG *left = ctx;
+    return (*left)-- > 0 ? E_OUTOFMEMORY : S_OK;
+}
+__declspec(dllexport) HRESULT WINAPI VispotTestPsoRelief(LONG failures) {
+    LONG left = failures;
+    return create_relieved(fake_create(&left), fake_create, &left, "test", 0, 0);
+}
 static HRESULT create_cached_inner(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, BOOL mesh,
                                    ID3D12PipelineState **out) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC g = *desc;
@@ -633,6 +677,11 @@ static HRESULT create_cached_inner(ID3D12Device *device, const D3D12_GRAPHICS_PI
         if (FAILED(hr)) /* never lose a pipeline to the store: once more without it */
             hr = mesh ? create_mesh_pipeline(device, &g, out)
                       : ID3D12Device_CreateGraphicsPipelineState(device, &g, &IID_ID3D12PipelineState, (void **)out);
+    }
+    if (hr == E_OUTOFMEMORY) {
+        backend_create_ctx bc = {device, &g, mesh, out};
+        hr = create_relieved(hr, backend_create, &bc, mesh ? "mesh" : "graphics", (size_t)g.VS.BytecodeLength,
+                             (size_t)g.PS.BytecodeLength);
     }
     if (!in_mesh_worker) title_hold_end();
     if (SUCCEEDED(hr) && pcache_enabled()) pcache_store(key, *out, GetTickCount64() - t0);
@@ -1513,7 +1562,27 @@ typedef struct {
     volatile LONG next, done, present, compiled, failed, untranslated;
     volatile LONG64 compile_ms;
     ULONGLONG t0;
+    BOOL no_store; /* VISPOT_PRECOMPILE_NOSTORE=1: create every record without the store */
+    char spv_dir[MAX_PATH]; /* VISPOT_PRECOMPILE_SPV=<dir>: translated stages of failures */
 } precompile_ctx;
+/* Diagnostics: writes the translated MS/PS of a failing record to
+ * <dir>/<record>-{ms,ps}.spv (game-derived: under .cache only). */
+static void precompile_dump(const precompile_ctx *c, const char *path, const void *const bc[2], const size_t sz[2]) {
+    if (!c->spv_dir[0]) return;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    for (int i = 0; i < 2; i++) {
+        if (!bc[i] || !sz[i]) continue;
+        char out[MAX_PATH + 96];
+        snprintf(out, sizeof out, "%s/%.16s-%s.spv", c->spv_dir, base, i ? "ps" : "ms");
+        HANDLE f = CreateFileA(out, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD w = 0;
+        if (f != INVALID_HANDLE_VALUE) {
+            WriteFile(f, bc[i], (DWORD)sz[i], &w, NULL);
+            CloseHandle(f);
+        }
+    }
+}
 static int precompile_one(precompile_ctx *c, const char *path) {
     HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) return -1;
@@ -1546,7 +1615,15 @@ static int precompile_one(precompile_ctx *c, const char *path) {
     } else {
         uint64_t key[2];
         gfx_key(&g, TRUE, key);
-        if (pstore_exists(key)) {
+        if (c->no_store) {
+            ULONGLONG t = GetTickCount64();
+            ID3D12PipelineState *pso = NULL;
+            hr = create_mesh_pipeline(c->device, &g, &pso);
+            InterlockedAdd64(&c->compile_ms, (LONG64)(GetTickCount64() - t));
+            if (pso) ID3D12PipelineState_Release(pso);
+            InterlockedIncrement(SUCCEEDED(hr) ? &c->compiled : &c->failed);
+            rc = SUCCEEDED(hr) ? 0 : -1;
+        } else if (pstore_exists(key)) {
             InterlockedIncrement(&c->present);
             rc = 0;
         } else {
@@ -1562,6 +1639,10 @@ static int precompile_one(precompile_ctx *c, const char *path) {
             if (pso) ID3D12PipelineState_Release(pso);
             InterlockedIncrement(SUCCEEDED(hr) ? &c->compiled : &c->failed);
             rc = SUCCEEDED(hr) ? 0 : -1;
+        }
+        if (rc) {
+            vs_log("vispot precompile: FAILED %s: %#lx (MS %zu B, PS %zu B)", path, (unsigned long)hr, sz[0], sz[1]);
+            precompile_dump(c, path, (const void *const[]){bytecode[0], bytecode[1]}, sz);
         }
         if (hybrid.root) ID3D12RootSignature_Release(hybrid.root);
         free_vspv(bytecode[0], sz[0]);
@@ -1600,6 +1681,33 @@ int pso_stream_precompile(ID3D12Device *device, int threads) {
         vs_log("vispot precompile: cannot enumerate corpus (Win32 error %lu)", (unsigned long)enum_error);
         return -1;
     }
+    /* VISPOT_PRECOMPILE_RECORDS=<file>: only the records whose names (dkey,
+     * one per line) the file lists (diagnosing a set of failing pipelines). */
+    char lpath[MAX_PATH], e[8];
+    if (GetEnvironmentVariableA("VISPOT_PRECOMPILE_RECORDS", lpath, sizeof lpath) - 1u < sizeof lpath - 1) {
+        HANDLE f = CreateFileA(lpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        LARGE_INTEGER size = {0};
+        char *list = NULL;
+        DWORD got = 0;
+        if (f != INVALID_HANDLE_VALUE && GetFileSizeEx(f, &size) && size.QuadPart < (1 << 24) &&
+            (list = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)size.QuadPart + 1)))
+            ReadFile(f, list, (DWORD)size.QuadPart, &got, NULL);
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        LONG kept = 0;
+        for (LONG i = 0; list && i < c.n; i++) {
+            const char *base = strrchr(c.paths[i], '/');
+            base = base ? base + 1 : c.paths[i];
+            char k[17] = {0};
+            if (strlen(base) >= 16 && (memcpy(k, base, 16), strstr(list, k)))
+                memmove(c.paths[kept++], c.paths[i], sizeof *c.paths);
+        }
+        vs_log("vispot precompile: %ld of %ld records listed in %s", (long)kept, (long)c.n, lpath);
+        c.n = kept;
+        if (list) HeapFree(GetProcessHeap(), 0, list);
+    }
+    c.no_store = GetEnvironmentVariableA("VISPOT_PRECOMPILE_NOSTORE", e, sizeof e) == 1 && e[0] == '1';
+    if (GetEnvironmentVariableA("VISPOT_PRECOMPILE_SPV", c.spv_dir, sizeof c.spv_dir) >= sizeof c.spv_dir)
+        c.spv_dir[0] = 0;
     if (threads < 1) {
         SYSTEM_INFO si;
         GetSystemInfo(&si);

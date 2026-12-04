@@ -3214,8 +3214,13 @@ static int pso_try_hold(vpso *p) {
 }
 
 /* One sweep. force: ignore pressure and idleness, evict every unused
- * pipeline (tests). Returns the number evicted. */
-static int lru_sweep(int force) {
+ * pipeline (tests). relieve > 0: ignore heap pressure, evict unused
+ * pipelines idle for 1 s or more, oldest first, until about relieve bytes
+ * are freed (a pipeline creation failed for lack of driver resources).
+ * Returns the number evicted; *freed_out (optional) gets the bytes. */
+static int lru_sweep_ex(int force, uint64_t relieve, uint64_t *freed_out);
+static int lru_sweep(int force) { return lru_sweep_ex(force, 0, NULL); }
+static int lru_sweep_ex(int force, uint64_t relieve, uint64_t *freed_out) {
     static LONG64 share = 0, idle_ms = 0;
     if (!share) {
         char v[16];
@@ -3225,7 +3230,8 @@ static int lru_sweep(int force) {
         idle_ms = n && n < sizeof v ? atoi(v) : 5000;
     }
     uint64_t cap = 0;
-    if (!force) {
+    if (freed_out) *freed_out = 0;
+    if (!force && !relieve) {
         VkPhysicalDeviceMemoryBudgetPropertiesEXT budget;
         VkPhysicalDeviceMemoryProperties2 props;
         if (!vkx_heap_budget(&budget, &props)) return 0;
@@ -3252,7 +3258,7 @@ static int lru_sweep(int force) {
     for (vpso *o = lru_head; o; o = o->lru_next) {
         if (!o->pipe) continue;
         resident += lru_bytes(o);
-        if (n == cap_n || o->uses || (!force && now - o->last_use < idle_ms)) continue;
+        if (n == cap_n || o->uses || (!force && now - o->last_use < (relieve ? 1000 : idle_ms))) continue;
         if (!pso_try_hold(o)) continue;
         c[n++] = (lru_cand){o, o->last_use, lru_bytes(o)};
     }
@@ -3262,7 +3268,7 @@ static int lru_sweep(int force) {
     uint64_t freed = 0;
     for (size_t i = 0; i < n; i++) {
         vpso *o = c[i].o;
-        if (resident - freed > cap) {
+        if (relieve ? freed < relieve : resident - freed > cap) {
             char path[MAX_PATH + 64];
             lru_cjob_path(o->dkey64, path, sizeof path);
             AcquireSRWLockExclusive(&o->pipe_lock);
@@ -3277,11 +3283,12 @@ static int lru_sweep(int force) {
         pso_put(o);
     }
     HeapFree(GetProcessHeap(), 0, c);
+    if (freed_out) *freed_out = freed;
     if (evicted) {
         InterlockedAdd64(&lru_evicted, evicted);
         InterlockedAdd64(&lru_evicted_bytes, (LONG64)freed);
         static volatile LONG64 last_log;
-        if (force || now - last_log >= 10000) {
+        if (force || relieve || now - last_log >= 10000) {
             InterlockedExchange64(&last_log, now);
             const LONG64 r = lru_restored;
             vs_log("d3d12_xs: pipeline LRU: evicted %d (%.1f MiB), resident %.1f MiB, cap %.1f MiB; totals evicted %lld "
@@ -3302,6 +3309,34 @@ static DWORD WINAPI lru_sweeper(void *arg) {
         lru_sweep(0);
     }
     return 0;
+}
+
+/* A pipeline creation failed with an out-of-memory result while device
+ * memory was within budget: NVIDIA keeps every live pipeline's code in a
+ * bounded per-device region and refuses new code once it is full (kernel:
+ * "NVRM: ... vaddr < (baseVirtAddr + virtSize) @ dma.c:159"; story-loading
+ * 12.29). Evicts idle compute pipelines (re-created from the store on their
+ * next dispatch) until about `bytes` are freed. One caller at a time; a
+ * caller that waited for another one's sweep returns that sweep's result.
+ * Returns the bytes freed (0: nothing left to evict). */
+uint64_t vkx_pipeline_relieve(uint64_t bytes) {
+    static SRWLOCK relieve_lock = SRWLOCK_INIT;
+    static volatile LONG64 last_done, last_freed;
+    if (!lru_enabled()) return 0;
+    const LONG64 asked = (LONG64)GetTickCount64();
+    AcquireSRWLockExclusive(&relieve_lock);
+    uint64_t freed = 0;
+    if (last_done >= asked) freed = (uint64_t)last_freed; /* someone just freed room */
+    else {
+        vkx_reap_pipelines();
+        const int n = lru_sweep_ex(0, bytes, &freed);
+        last_freed = (LONG64)freed;
+        last_done = (LONG64)GetTickCount64();
+        vs_log("d3d12_xs: pipeline creation out of driver resources: evicted %d idle compute pipelines (%.1f MiB, "
+               "asked %.0f MiB)", n, freed / 1048576.0, bytes / 1048576.0);
+    }
+    ReleaseSRWLockExclusive(&relieve_lock);
+    return freed;
 }
 
 /* Test hook: one forced sweep (every unused pipeline). Returns the number evicted. */

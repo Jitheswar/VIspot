@@ -2,7 +2,8 @@
 /* Bounded pipeline LRU (story-loading 12.25): a compute pipeline that a
  * recorded list or an in-flight submission still uses is never evicted; an
  * unused one is, and the next dispatch re-creates it from its corpus record
- * and the pipeline store, then runs. */
+ * and the pipeline store, then runs. A graphics/mesh PSO creation out of
+ * driver resources evicts idle pipelines and is retried (12.29). */
 #define COBJMACROS
 #include <windows.h>
 #include <d3d12.h>
@@ -19,6 +20,7 @@ typedef HRESULT (WINAPI *create_pso_fn)(ID3D12Device *, const uint64_t *, REFIID
 typedef void (WINAPI *stats_fn)(vkx_compute_stats *);
 typedef int (WINAPI *sweep_fn)(void);
 typedef HRESULT (WINAPI *queue_fence_fn)(void *, ID3D12Fence *, UINT64);
+typedef HRESULT (WINAPI *relief_fn)(LONG);
 
 static HRESULT create_pso(ID3D12Device *dev, ID3D12PipelineState **out) {
     /* The d3d12_compute_lifetime fixture: s_mov_b32 s0, 0; s_endpgm. */
@@ -48,7 +50,8 @@ int main(void) {
     create_device_fn create = (void *)GetProcAddress(dll, "D3D12XboxCreateDevice");
     stats_fn stats = (void *)GetProcAddress(dll, "VispotD3D12ComputePipelineStats");
     sweep_fn sweep = (void *)GetProcAddress(dll, "VispotPipelineLruSweep");
-    CHECK(create && stats && sweep);
+    relief_fn relief = (void *)GetProcAddress(dll, "VispotTestPsoRelief");
+    CHECK(create && stats && sweep && relief);
     uint32_t params[20] = {0x00020004, 0, 0x00100000};
     ID3D12Device *dev = NULL;
     CHECK(SUCCEEDED(create(NULL, params, &IID_ID3D12Device, (void **)&dev)));
@@ -114,6 +117,25 @@ int main(void) {
     while (!(evicted = sweep()) && GetTickCount64() < deadline) Sleep(1);
     CHECK(evicted == 1);
 
+    /* A graphics/mesh creation out of driver resources (story-loading 12.29)
+     * evicts the idle pipeline and is retried; with nothing left to evict it
+     * gives up. */
+    ID3D12GraphicsCommandList_SetPipelineState(list, pso);
+    ID3D12GraphicsCommandList_Dispatch(list, 1, 1, 1);
+    CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(list)));
+    ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
+    CHECK(SUCCEEDED(((queue_fence_fn)(*(void ***)queue)[16])(queue, done, 3)));
+    CHECK(wait_fence(done, 3, ev));
+    CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Reset(list, next, NULL)));
+    stats(&base);
+    Sleep(1200); /* idle for 1 s or more */
+    CHECK(relief(1) == S_OK);
+    stats(&st);
+    CHECK(st.lru_evicted == base.lru_evicted + 1);
+    CHECK(relief(5) == E_OUTOFMEMORY);
+    stats(&st);
+    CHECK(st.lru_evicted == base.lru_evicted + 1);
+
     CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(list)));
     ID3D12GraphicsCommandList_Release(list);
     CHECK(ID3D12PipelineState_Release(pso) == 0);
@@ -126,6 +148,6 @@ int main(void) {
     ID3D12CommandQueue_Release(queue);
     CloseHandle(ev);
     ID3D12Device_Release(dev);
-    puts("PASS d3d12 compute pipeline LRU: fenced eviction, re-creation from corpus and store");
+    puts("PASS d3d12 compute pipeline LRU: fenced eviction, re-creation from corpus and store, relief of failed PSO creation");
     return 0;
 }
