@@ -904,12 +904,24 @@ static void *WINAPI list_allocate_from_allocator_x(void *obj, UINT size, UINT al
     return p;
 }
 
-static BOOL list_dispatch_builder(void *obj, UINT x, UINT y, UINT z, BOOL thread_counts) {
+static BOOL list_dispatch_builder(void *obj, UINT x, UINT y, UINT z, UINT flags) {
     const bvh_builder_pso *pso = &draw_state(obj)->builder;
     UINT index = pso->root;
     if (!index) return FALSE;
     if (!d3d12_bvh_builder_ready()) return TRUE;
     if (!x || !y || !z) return TRUE;
+    /* The current converter implements 32-lane collectives. Without W32,
+     * a larger group can require cross-subgroup exchange. */
+    if (!(flags & XBOX_DISPATCH_FLAG_W32) && pso->group[0] * pso->group[1] * pso->group[2] > 32) {
+        AcquireSRWLockExclusive(&builder_lock);
+        const BOOL report = !builder_batch.failed;
+        builder_batch.failed = 1;
+        ReleaseSRWLockExclusive(&builder_lock);
+        if (report)
+            vs_log("d3d12_xs: Xbox BVH builder disabled: unsupported wave mode for group %ux%ux%u, flags %#x",
+                   pso->group[0], pso->group[1], pso->group[2], flags);
+        return TRUE;
+    }
     uint64_t cell = vkx_builder_va_cell(obj);
     if (!cell) {
         AcquireSRWLockExclusive(&builder_lock);
@@ -922,7 +934,7 @@ static BOOL list_dispatch_builder(void *obj, UINT x, UINT y, UINT z, BOOL thread
     ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(real, index - 1, cell);
     UINT limits[3] = {0};
     UINT groups[3] = {x, y, z};
-    if (thread_counts) {
+    if (flags & XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS) {
         for (unsigned i = 0; i < ARRAYSIZE(groups); ++i) {
             limits[i] = groups[i];
             groups[i] = bvh_group_count(groups[i], pso->group[i]);
@@ -971,7 +983,7 @@ static void WINAPI list_dispatch_x(void *obj, UINT x, UINT y, UINT z, UINT flags
         if (vs_should_log(t)) vs_log("d3d12_xs: DispatchX ENABLE_ORDERED_APPEND (no GDS ordering) #%ld", (long)t);
     }
     trace_builder_wave(obj, flags);
-    if (list_dispatch_builder(obj, x, y, z, !!(flags & XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS))) return;
+    if (list_dispatch_builder(obj, x, y, z, flags)) return;
     if (flags & XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS) {
         /* GDKX: x/y/z are total thread counts per dimension. */
         if (!x || !y || !z) return; /* no thread: the console launches nothing */
@@ -2952,7 +2964,7 @@ static void WINAPI list_dispatch_mesh(void *obj, UINT x, UINT y, UINT z) {
     vkx_graphics_end(obj, vs_real(obj));
 }
 static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
-    if (list_dispatch_builder(obj, x, y, z, FALSE)) return;
+    if (list_dispatch_builder(obj, x, y, z, 0)) return;
     if (vs_meta(obj)->flags & LIST_FLAG_RDNA2_PSO) {
         int rc = vkx_dispatch(obj, vs_real(obj), x, y, z);
         if (rc > 0) InterlockedIncrement(&st[ST_DISP_RDNA2]);
