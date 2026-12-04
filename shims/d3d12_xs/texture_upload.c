@@ -1735,7 +1735,11 @@ static uint64_t linear_digest(const struct upload_subresource *job, const BYTE *
 
 static staging *stage_texture(placed_texture *t) {
     UINT first = 0;
-    while (first < t->count && !inspect_subresource(t, &t->sub[first])) ++first;
+    /* Unbound units are refreshed when they acquire backing. Do not read a
+     * title texture just because one of those units was selected for a scan. */
+    while (first < t->count &&
+           ((t->reserved && !rz_unit_bound(t, first)) || !inspect_subresource(t, &t->sub[first])))
+        ++first;
     if (first == t->count) return NULL;
     if (storage_overlaps(t) || !snapshot_texture(t)) {
         /* A placement can precede the title committing its backing pages.
@@ -1750,8 +1754,8 @@ static staging *stage_texture(placed_texture *t) {
     D3D12_RESOURCE_DESC desc = ID3D12Resource_GetDesc(t->image);
     for (UINT i = first; i < t->count; ++i) {
         texture_subresource *sub = &t->sub[i];
-        if (!inspect_subresource(t, sub)) continue;
         if (t->reserved && !rz_unit_bound(t, i)) continue; /* uploaded in full when bound */
+        if (!inspect_subresource(t, sub)) continue;
         uint64_t hash = digest(snapshot + sub->offset, sub->size);
         if (t->reserved && sub->rz_tiles && !sub->rz_packed && rz_zero_backing_on()) {
             /* Exact: a bound unit whose bytes are now all zero is released
