@@ -1646,3 +1646,34 @@ are call sites over the 47 containers that parse.
 **Alternative.** Replacing the builder with our own BVH build does not remove item 2. The
 title's traversal reads AMD-format nodes through raw pointers, so our build would have to emit
 the same node format at title VAs. Running the original builder shaders stays the exact route.
+
+### Builder VA-map interface (shim and DXIL converter)
+
+The shim appends a hidden compute-visible root SRV at `t0, space0x56535054`
+to the builder's desktop root signature. Existing parameter indices and
+registers retain their order. The shim preserves the spilled user-data
+buffer and its contents: embedded resource addresses stay in title space.
+The compiler resolves the hidden SRV through vkd3d-proton's shader interface
+as a raw root VA. Its Vulkan push-constant byte offset is assigned by the
+backend root layout. The native RDNA2 offset (144) applies only to that
+executor.
+
+The hidden root SRV is a BDA to a control cell. Word 0 (`u64`, offset 0)
+points to the ABI 11 submission range table. Word 1 (`u64`, offset 8)
+optionally points to the debug record described below. A zero cell or
+zero table pointer represents an empty map. Tables are immutable until the
+queue fence. The converter lowers raw memory intrinsics through
+`u64 translate_va(u64 cell_bda, u64 title_va, u32 access_bytes)`.
+Search increasing exclusive ends for the first range whose end covers
+the entire access, then check its start. Reject zero length and overflow.
+A zero result suppresses any physical load, store or atomic. Loaded titles'
+pointer values remain in title space. Access alignment is checked by the
+caller according to the actual Vulkan instruction's alignment.
+
+With VA diagnostics enabled, a failed active lookup can claim a record
+with an atomic increment at debug offset 0 (`u32 miss_count`). The caller
+that sees old count zero writes `u32 access_bytes` at offset 4 and
+`u64 title_va` at offset 8. The shim reads the record after its queue
+fence. An absent debug BDA incurs no writes. The converter should provide
+a positive backend feature handshake for builder VA lookup and thread-count
+dispatch support before the shim attempts to compile or enable the group.
