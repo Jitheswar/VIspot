@@ -2411,19 +2411,36 @@ static void ui_probe_before_composite(void *obj) {
         vs_log("d3d12_xs: UI probe frames: A=present %lld with %ld UI draws, B with %ld", (long long)a,
                (long)uip_count_a, (long)uip_count_b);
 }
-static int draw_fp_window(void) {
+static int draw_fp_window(void *obj) {
     static LONG64 from = -2;
+    static uint64_t target;
     if (from == -2) {
         char v[24];
         DWORD n = GetEnvironmentVariableA("VISPOT_DRAW_FP", v, sizeof v);
-        from = n && n < sizeof v ? _atoi64(v) : -1;
+        LONG64 first = n && n < sizeof v ? _atoi64(v) : -1;
+        n = GetEnvironmentVariableA("VISPOT_DRAW_FP_ID", v, sizeof v);
+        target = n && n < sizeof v ? strtoull(v, NULL, 16) : 0;
+        from = first;
     }
+    if (target && (vs_meta(obj)->flags & (LIST_FLAG_NATIVE57 | LIST_FLAG_GRAPHICS_PSO)) == LIST_FLAG_GRAPHICS_PSO &&
+        draw_state(obj)->slot86_id == target) return 3;
     LONG64 p = d3d12_present_count;
     /* 2 = also list each draw's table views (first frame of the window). */
     return from >= 0 && p >= from && p < from + 3 ? (p == from ? 2 : 1) : 0;
 }
-static void draw_fp_log(void *obj, const char *kind, UINT count, UINT inst, UINT first, INT base, UINT first_instance) {
+static void draw_fp_log(void *obj, const char *kind, UINT count, UINT inst, UINT first, INT base, UINT first_instance, uint32_t crumb) {
     if (!fp_draw) return;
+    if (fp_draw == 3) {
+        list_draw_state *state = draw_state(obj);
+        vs_log("d3d12_xs: draw state crumb=%u id=%016llx list=%p %s vertices=%u instances=%u first=%u base=%d "
+               "first_instance=%u rt=%p ds=%p tables=%016llx constants=%016llx vb=%#llx ib=%#llx",
+               crumb, (unsigned long long)state->slot86_id, vs_real(obj), kind, count, inst, first, base,
+               first_instance, state->rt0, state->ds, (unsigned long long)fp_tables_h,
+               (unsigned long long)fp_consts_h, (unsigned long long)state->vb_backend.BufferLocation,
+               (unsigned long long)state->ib.BufferLocation);
+        fp_draw = 0;
+        return;
+    }
     fp_draw = 0;
     list_draw_state *st = draw_state(obj);
     uint64_t f = vs_meta(obj)->flags, vb = 1469598103934665603ull, id = 0;
@@ -2589,9 +2606,9 @@ static int skip_draw_inner(void *obj) {
     }
     vkx_trace_tables(trace_t);
     vkx_probe_tables(!!(vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT));
-    fp_draw = fp_force ? 2 : draw_fp_window();
+    fp_draw = fp_force ? 2 : draw_fp_window(obj);
     fp_force = 0;
-    vkx_fp_begin(fp_draw);
+    vkx_fp_begin(fp_draw == 3 ? 1 : fp_draw);
     int began = !skip_work(obj) && vkx_graphics_begin(obj, vs_real(obj));
     vkx_fp_end(&fp_tables_h, &fp_consts_h);
     vkx_trace_tables(0);
@@ -2673,8 +2690,8 @@ static void WINAPI list_draw(void *obj, UINT a, UINT b, UINT c, UINT d) {
     trace_present_draw(obj, "DrawInstanced", a, c);
     if (skip_draw(obj)) return;
     if (vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT) ui_probe_before_composite(obj);
-    draw_fp_log(obj, "draw", a, b, c, 0, d);
     uint32_t crumb = draw_crumb(obj, 5, a, b, 0);
+    draw_fp_log(obj, "draw", a, b, c, 0, d, crumb);
     if (rectlist_draw(obj, NULL, a, c, 0, b, d)) {
         vkx_crumb_end(vs_real(obj), crumb);
         ui_probe_after_draw(obj, a, c, INT_MIN);
@@ -2688,8 +2705,8 @@ static void WINAPI list_draw(void *obj, UINT a, UINT b, UINT c, UINT d) {
 static void WINAPI list_draw_indexed(void *obj, UINT a, UINT b, UINT c, INT d, UINT e) {
     trace_present_draw(obj, "DrawIndexedInstanced", a, (UINT)d);
     if (skip_draw(obj)) return;
-    draw_fp_log(obj, "indexed", a, b, c, d, e);
     uint32_t crumb = draw_crumb(obj, 5, a, b, 1);
+    draw_fp_log(obj, "indexed", a, b, c, d, e, crumb);
     if (rectlist_draw(obj, &draw_state(obj)->ib, a, c, d, b, e)) {
         vkx_crumb_end(vs_real(obj), crumb);
         ui_probe_after_draw(obj, a, c, d);
