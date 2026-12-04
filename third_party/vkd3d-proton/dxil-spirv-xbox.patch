@@ -1,0 +1,1492 @@
+diff --git i/CMakeLists.txt w/CMakeLists.txt
+index d04c0b85..a4c3fad2 100644
+--- i/CMakeLists.txt
++++ w/CMakeLists.txt
+@@ -90,6 +90,7 @@ add_library(dxil-converter STATIC
+         opcodes/dxil/dxil_ags.hpp opcodes/dxil/dxil_ags.cpp
+         opcodes/dxil/dxil_nvapi.hpp opcodes/dxil/dxil_nvapi.cpp
+         opcodes/opcodes_llvm_builtins.hpp opcodes/opcodes_llvm_builtins.cpp
++        opcodes/opcodes_xbox.hpp opcodes/opcodes_xbox.cpp
+         opcodes/opcodes_dxil_builtins.hpp opcodes/opcodes_dxil_builtins.cpp)
+ set_target_properties(dxil-converter PROPERTIES POSITION_INDEPENDENT_CODE ON)
+ target_include_directories(dxil-converter PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+diff --git i/bc/disassembler.cpp w/bc/disassembler.cpp
+index 6c286d70..70081f57 100644
+--- i/bc/disassembler.cpp
++++ w/bc/disassembler.cpp
+@@ -75,6 +75,7 @@ struct StreamState
+ 	void append(CastInst *value, bool decl = false);
+ 	void append(SelectInst *value, bool decl = false);
+ 	void append(ExtractValueInst *value, bool decl = false);
++	void append(InsertValueInst *value, bool decl = false);
+ 	void append(AllocaInst *value, bool decl = false);
+ 	void append(GetElementPtrInst *value, bool decl = false);
+ 	void append(LoadInst *value, bool decl = false);
+@@ -652,6 +653,24 @@ void StreamState::append(ExtractValueInst *ext, bool decl)
+ 	}
+ }
+ 
++void StreamState::append(InsertValueInst *ins, bool decl)
++{
++	if (decl)
++	{
++		append("%", ins->get_tween_id(), " = ", "insertvalue ", ins->getType(), " ", ins->getAggregateOperand(), ", ",
++		       ins->getInsertedValueOperand());
++		for (unsigned i = 0; i < ins->getNumIndices(); i++)
++		{
++			append(", ");
++			append(ins->getIndices()[i]);
++		}
++	}
++	else
++	{
++		append("%", ins->get_tween_id());
++	}
++}
++
+ void StreamState::append(AllocaInst *alloca, bool decl)
+ {
+ 	if (decl)
+@@ -931,6 +950,8 @@ void StreamState::append(Value *value, bool decl)
+ 		return append(cast<SelectInst>(value), decl);
+ 	case ValueKind::ExtractValue:
+ 		return append(cast<ExtractValueInst>(value), decl);
++	case ValueKind::InsertValue:
++		return append(cast<InsertValueInst>(value), decl);
+ 	case ValueKind::Alloca:
+ 		return append(cast<AllocaInst>(value), decl);
+ 	case ValueKind::GetElementPtr:
+diff --git i/bc/instruction.cpp w/bc/instruction.cpp
+index cfab2a76..d198c713 100644
+--- i/bc/instruction.cpp
++++ w/bc/instruction.cpp
+@@ -120,6 +120,7 @@ bool Instruction::is_base_of_value_kind(ValueKind kind)
+ 	case ValueKind::Cast:
+ 	case ValueKind::Select:
+ 	case ValueKind::ExtractValue:
++	case ValueKind::InsertValue:
+ 	case ValueKind::Alloca:
+ 	case ValueKind::GetElementPtr:
+ 	case ValueKind::Load:
+@@ -258,6 +259,33 @@ const unsigned *ExtractValueInst::getIndices() const
+ 	return indices.data();
+ }
+ 
++InsertValueInst::InsertValueInst(Type *type, Value *aggregate, Value *value, Vector<unsigned> indices_)
++    : Instruction(type, ValueKind::InsertValue)
++    , indices(std::move(indices_))
++{
++	set_operands({ aggregate, value });
++}
++
++Value *InsertValueInst::getAggregateOperand() const
++{
++	return Internal::resolve_proxy(operands[0]);
++}
++
++Value *InsertValueInst::getInsertedValueOperand() const
++{
++	return Internal::resolve_proxy(operands[1]);
++}
++
++unsigned InsertValueInst::getNumIndices() const
++{
++	return indices.size();
++}
++
++const unsigned *InsertValueInst::getIndices() const
++{
++	return indices.data();
++}
++
+ Instruction::CastOps CastInst::getOpcode() const
+ {
+ 	return op;
+diff --git i/bc/instruction.hpp w/bc/instruction.hpp
+index f464cd5e..09542575 100644
+--- i/bc/instruction.hpp
++++ w/bc/instruction.hpp
+@@ -280,6 +280,25 @@ private:
+ 	Vector<unsigned> indices;
+ };
+ 
++class InsertValueInst : public Instruction
++{
++public:
++	static constexpr ValueKind get_value_kind()
++	{
++		return ValueKind::InsertValue;
++	}
++	InsertValueInst(Type *type, Value *aggregate, Value *value, Vector<unsigned> indices);
++	Value *getAggregateOperand() const;
++	Value *getInsertedValueOperand() const;
++	unsigned getNumIndices() const;
++	const unsigned *getIndices() const;
++
++	LLVMBC_DEFAULT_VALUE_KIND_IMPL
++
++private:
++	Vector<unsigned> indices;
++};
++
+ class AllocaInst : public Instruction
+ {
+ public:
+diff --git i/bc/module.cpp w/bc/module.cpp
+index 0f5d52c3..f50b773b 100644
+--- i/bc/module.cpp
++++ w/bc/module.cpp
+@@ -1615,6 +1615,62 @@ bool ModuleParseContext::parse_record(const BlockOrRecord &entry)
+ 		break;
+ 	}
+ 
++	case FunctionRecord::INST_INSERTVAL:
++	{
++		unsigned index = 0;
++		auto aggregate = get_value_and_type(entry.ops, index);
++		if (!aggregate.first)
++			return false;
++		auto inserted = get_value_and_type(entry.ops, index);
++		if (!inserted.first)
++			return false;
++
++		if (index == entry.ops.size())
++			return false;
++
++		Vector<unsigned> indices;
++		indices.reserve(entry.ops.size() - index);
++
++		Type *type = aggregate.second;
++		for (; index < entry.ops.size(); index++)
++		{
++			auto element = unsigned(entry.ops[index]);
++			if (type->getTypeID() == Type::TypeID::StructTyID)
++			{
++				if (element >= cast<StructType>(type)->getNumElements())
++				{
++					LOGE("Struct element index out of range.\n");
++					return false;
++				}
++				type = cast<StructType>(type)->getElementType(element);
++			}
++			else if (type->getTypeID() == Type::TypeID::ArrayTyID)
++			{
++				if (element >= type->getArrayNumElements())
++				{
++					LOGE("Array element index out of range.\n");
++					return false;
++				}
++				type = type->getArrayElementType();
++			}
++			else
++				return false;
++			indices.push_back(element);
++		}
++
++		if (type != inserted.second)
++		{
++			LOGE("insertvalue type mismatch.\n");
++			return false;
++		}
++
++		auto *value = context->construct<InsertValueInst>(aggregate.second, aggregate.first, inserted.first,
++		                                                  std::move(indices));
++		if (!add_instruction(value))
++			return false;
++		break;
++	}
++
+ 	case FunctionRecord::INST_BR:
+ 	{
+ 		if (entry.ops.size() < 1)
+diff --git i/bc/value.hpp w/bc/value.hpp
+index 8e4fac4b..e6d29fb1 100644
+--- i/bc/value.hpp
++++ w/bc/value.hpp
+@@ -57,6 +57,7 @@ enum class ValueKind
+ 	Cast,
+ 	Select,
+ 	ExtractValue,
++	InsertValue,
+ 	Alloca,
+ 	GetElementPtr,
+ 	Load,
+diff --git i/dxil_converter.cpp w/dxil_converter.cpp
+index 90f963ec..dcdcc557 100644
+--- i/dxil_converter.cpp
++++ w/dxil_converter.cpp
+@@ -25,6 +25,7 @@
+ #include "opcodes/converter_impl.hpp"
+ #include "opcodes/opcodes_dxil_builtins.hpp"
+ #include "opcodes/opcodes_llvm_builtins.hpp"
++#include "opcodes/opcodes_xbox.hpp"
+ #include "opcodes/dxil/dxil_common.hpp"
+ #include "opcodes/dxil/dxil_workgraph.hpp"
+ #include "opcodes/dxil/dxil_geometry.hpp"
+@@ -6414,10 +6415,24 @@ bool Converter::Impl::emit_instruction(CFGNode *block, const llvm::Instruction &
+ 		{
+ 			return emit_dxil_instruction(*this, call_inst);
+ 		}
++		else if (function_is_xbox_intrinsic(called_function))
++		{
++			return emit_xbox_instruction(*this, call_inst);
++		}
++		else if (strncmp(called_function->getName().data(), "llvm.copysign.", 14) == 0)
++		{
++			return emit_llvm_copysign_instruction(*this, call_inst);
++		}
+ 		else if (strncmp(called_function->getName().data(), "llvm.", 5) == 0)
+ 		{
+ 			// lib_6_6 sometimes emits llvm.lifetime.begin/end for some bizarre reason.
+ 			// Just ignore ...
++			// VIspot: an ignored intrinsic must not produce a value, or its uses reference an undefined id.
++			if (call_inst->getType()->getTypeID() != llvm::Type::TypeID::VoidTyID)
++			{
++				LOGE("Unimplemented LLVM intrinsic %s.\n", called_function->getName().data());
++				return false;
++			}
+ 			return true;
+ 		}
+ 		else
+@@ -8390,7 +8405,8 @@ void Converter::Impl::gather_function_dependencies(llvm::Function *caller, Vecto
+ 			{
+ 				auto *fn = call_inst->getCalledFunction();
+ 				if (strncmp(fn->getName().data(), "dx.op", 5) != 0 &&
+-				    strncmp(fn->getName().data(), "llvm.", 5) != 0)
++				    strncmp(fn->getName().data(), "llvm.", 5) != 0 &&
++				    !function_is_xbox_intrinsic(fn))
+ 				{
+ 					gather_function_dependencies(fn, funcs);
+ 				}
+@@ -8963,6 +8979,8 @@ bool Converter::Impl::analyze_instructions(llvm::Function *func)
+ 					if (!analyze_dxil_instruction_secondary_pass(*this, call_inst))
+ 						return false;
+ 				}
++				else if (function_is_xbox_intrinsic(called_function))
++					analyze_xbox_instruction(*this, call_inst);
+ 			}
+ 		}
+ 
+@@ -9048,7 +9066,8 @@ ConvertedFunction Converter::Impl::convert_entry_point()
+ 	bool need_bda =
+ 		options.physical_storage_buffer ||
+ 		(execution_model_lib_target &&
+-		 execution_model == spv::ExecutionModelGLCompute);
++		 execution_model == spv::ExecutionModelGLCompute) ||
++		module_uses_xbox_memory_intrinsics(module);
+ 
+ 	spirv_module.set_descriptor_qa_info(options.descriptor_qa);
+ 	spirv_module.set_instruction_instrumentation_info(options.instruction_instrumentation);
+diff --git i/meson.build w/meson.build
+index e7e1c51f..0c5d7436 100644
+--- i/meson.build
++++ w/meson.build
+@@ -81,6 +81,7 @@ dxil_spirv_src = [
+   'opcodes/dxil/dxil_mesh.cpp',
+   'opcodes/dxil/dxil_workgraph.cpp',
+   'opcodes/opcodes_llvm_builtins.cpp',
++  'opcodes/opcodes_xbox.cpp',
+   'opcodes/opcodes_dxil_builtins.cpp',
+ 
+   # dxil-utils
+diff --git i/opcodes/converter_impl.hpp w/opcodes/converter_impl.hpp
+index b16dc421..67a40e56 100644
+--- i/opcodes/converter_impl.hpp
++++ w/opcodes/converter_impl.hpp
+@@ -330,6 +330,14 @@ struct Converter::Impl
+ 	AGSState ags;
+ 	NVAPIState nvapi;
+ 
++	// VIspot: helper functions for Xbox GDK xbox.* intrinsics (opcodes_xbox.cpp).
++	struct XboxState
++	{
++		spv::Id va_to_device_fn = 0;
++		spv::Id atomic_fmin_fn = 0;
++		spv::Id atomic_fmax_fn = 0;
++	} xbox;
++
+ 	// DXIL has no storage class concept for hit/callable/payload types.
+ 	const llvm::Type *llvm_hit_attribute_output_type = nullptr;
+ 	spv::Id llvm_hit_attribute_output_value = 0;
+diff --git i/opcodes/dxil/dxil_buffer.cpp w/opcodes/dxil/dxil_buffer.cpp
+index d10cc82d..fd51c216 100644
+--- i/opcodes/dxil/dxil_buffer.cpp
++++ w/opcodes/dxil/dxil_buffer.cpp
+@@ -2157,4 +2157,156 @@ bool emit_buffer_update_counter_instruction(Converter::Impl &impl, const llvm::C
+ 	return true;
+ }
+ 
++
++// VIspot: Xbox GDK TypedLoad on a ByteAddressBuffer (xbox.TypedLoad.*(i32 op, handle, byteOffset, typemask)).
++// The typemask imposes an 8/16/32-bit integer format on the access at an arbitrary byte address.
++// Load the dword that contains the element through the same descriptor path as RawBufferLoad,
++// then extract and zero- or sign-extend it.
++bool emit_xbox_typed_load_instruction(Converter::Impl &impl, const llvm::CallInst *instruction,
++                                      unsigned data_bits, bool is_signed)
++{
++	auto &builder = impl.builder();
++	spv::Id u32_type = builder.makeUintType(32);
++	spv::Id image_id = impl.get_id_for_value(instruction->getOperand(1));
++	spv::Id image_type_id = impl.get_type_id(image_id);
++	const auto meta = impl.handle_to_resource_meta[image_id];
++
++	if (meta.kind != DXIL::ResourceKind::RawBuffer)
++	{
++		LOGE("xbox.TypedLoad: only ByteAddressBuffer resources are implemented.\n");
++		return false;
++	}
++
++	if (data_bits != 8 && data_bits != 16 && data_bits != 32)
++		return false;
++
++	spv::Id byte_offset_id = impl.get_id_for_value(instruction->getOperand(2));
++	auto *aligned_op = impl.allocate(spv::OpBitwiseAnd, u32_type);
++	aligned_op->add_id(byte_offset_id);
++	aligned_op->add_id(builder.makeUintConstant(~3u));
++	impl.add(aligned_op);
++
++	auto *element_type = get_composite_element_type(instruction->getType());
++	spv::Id word_id;
++
++	if (meta.storage == spv::StorageClassPhysicalStorageBuffer)
++	{
++		spv::Id addr_id = emit_u32x2_u32_add(impl, image_id, aligned_op->id);
++		auto ptr_meta = meta.physical_pointer_meta;
++		ptr_meta.stride = 0;
++		spv::Id ptr_type_id = impl.get_physical_pointer_block_type(u32_type, ptr_meta);
++
++		auto *ptr_bitcast_op = impl.allocate(spv::OpBitcast, ptr_type_id);
++		ptr_bitcast_op->add_id(addr_id);
++		impl.add(ptr_bitcast_op);
++
++		auto *chain_op = impl.allocate(spv::OpInBoundsAccessChain,
++		                               builder.makePointer(spv::StorageClassPhysicalStorageBuffer, u32_type));
++		chain_op->add_id(ptr_bitcast_op->id);
++		chain_op->add_id(builder.makeUintConstant(0));
++		impl.add(chain_op);
++
++		auto *load_op = impl.allocate(spv::OpLoad, u32_type);
++		load_op->add_id(chain_op->id);
++		load_op->add_literal(spv::MemoryAccessAlignedMask);
++		load_op->add_literal(4);
++		add_vkmm_access_qualifiers(impl, load_op, meta.vkmm);
++		impl.add(load_op, meta.physical_pointer_meta.rov);
++		word_id = load_op->id;
++	}
++	else if (buffer_access_is_raw_access_chain(impl, meta))
++	{
++		builder.addCapability(spv::CapabilityRawAccessChainsNV);
++		builder.addExtension("SPV_NV_raw_access_chains");
++		auto *op = impl.allocate(spv::OpRawAccessChainNV, builder.makePointer(spv::StorageClassStorageBuffer, u32_type));
++		op->add_id(image_id);
++		op->add_id(builder.makeUintConstant(0));
++		op->add_id(builder.makeUintConstant(0));
++		op->add_id(aligned_op->id);
++		op->add_literal(spv::RawAccessChainOperandsRobustnessPerComponentNVMask);
++		impl.add(op);
++		if (meta.non_uniform)
++			builder.addDecoration(op->id, spv::DecorationNonUniform);
++
++		auto *load_op = impl.allocate(spv::OpLoad, u32_type);
++		load_op->add_id(op->id);
++		load_op->add_literal(spv::MemoryAccessAlignedMask);
++		load_op->add_literal(4);
++		add_vkmm_access_qualifiers(impl, load_op, meta.vkmm);
++		impl.add(load_op, meta.rov);
++		word_id = load_op->id;
++	}
++	else
++	{
++		// Operand 2 is the byte offset, as for RawBufferLoad, so the index divider yields the containing dword.
++		auto access = build_buffer_access(impl, instruction, 0, meta.index_offset_id, element_type, 1, false);
++		auto width = get_buffer_access_bits_per_component(impl, meta.storage, element_type);
++		spv::Id handle_id = get_buffer_alias_handle(impl, meta, image_id, RawType::Integer, width, access.raw_vec_size);
++
++		if (meta.storage == spv::StorageClassStorageBuffer)
++		{
++			auto *chain_op = impl.allocate(spv::OpAccessChain, builder.makePointer(spv::StorageClassStorageBuffer, u32_type));
++			chain_op->add_id(handle_id);
++			chain_op->add_id(builder.makeUintConstant(0));
++			chain_op->add_id(access.index_id);
++			impl.add(chain_op);
++			if (meta.non_uniform)
++				builder.addDecoration(chain_op->id, spv::DecorationNonUniform);
++
++			auto *load_op = impl.allocate(spv::OpLoad, u32_type);
++			load_op->add_id(chain_op->id);
++			add_vkmm_access_qualifiers(impl, load_op, meta.vkmm);
++			impl.add(load_op, meta.rov);
++			word_id = load_op->id;
++		}
++		else
++		{
++			bool is_uav = builder.isStorageImageType(image_type_id);
++			auto *loaded_op = impl.allocate(is_uav ? spv::OpImageRead : spv::OpImageFetch,
++			                                builder.makeVectorType(u32_type, 4));
++			loaded_op->add_ids({ handle_id, access.index_id });
++			add_vkmm_access_qualifiers(impl, loaded_op, meta.vkmm);
++			impl.add(loaded_op, meta.rov);
++
++			auto *extract_op = impl.allocate(spv::OpCompositeExtract, u32_type);
++			extract_op->add_id(loaded_op->id);
++			extract_op->add_literal(0);
++			impl.add(extract_op);
++			word_id = extract_op->id;
++		}
++	}
++
++	spv::Id value_id = word_id;
++	if (data_bits != 32)
++	{
++		// Bit position of the element inside its dword: (byteOffset & (4 - size)) * 8.
++		auto *sub_op = impl.allocate(spv::OpBitwiseAnd, u32_type);
++		sub_op->add_id(byte_offset_id);
++		sub_op->add_id(builder.makeUintConstant(data_bits == 8 ? 3u : 2u));
++		impl.add(sub_op);
++
++		auto *shamt_op = impl.allocate(spv::OpShiftLeftLogical, u32_type);
++		shamt_op->add_id(sub_op->id);
++		shamt_op->add_id(builder.makeUintConstant(3));
++		impl.add(shamt_op);
++
++		auto *extract_op = impl.allocate(is_signed ? spv::OpBitFieldSExtract : spv::OpBitFieldUExtract, u32_type);
++		extract_op->add_id(word_id);
++		extract_op->add_id(shamt_op->id);
++		extract_op->add_id(builder.makeUintConstant(data_bits));
++		impl.add(extract_op);
++		value_id = extract_op->id;
++	}
++
++	// Single-channel format: .yzw read as (0, 0, 1); the fifth (status) member is unused by the Xbox intrinsic.
++	spv::Id zero = builder.makeUintConstant(0);
++	spv::Id elems[5] = { value_id, zero, zero, builder.makeUintConstant(1), zero };
++	unsigned count = std::min<unsigned>(5, instruction->getType()->getStructNumElements());
++	auto *construct_op = impl.allocate(spv::OpCompositeConstruct, instruction);
++	for (unsigned i = 0; i < count; i++)
++		construct_op->add_id(elems[i]);
++	impl.add(construct_op);
++	impl.llvm_composite_meta[instruction].forced_composite = true;
++	return true;
++}
+ } // namespace dxil_spv
+diff --git i/opcodes/dxil/dxil_buffer.hpp w/opcodes/dxil/dxil_buffer.hpp
+index 36cd3800..03d7b6e0 100644
+--- i/opcodes/dxil/dxil_buffer.hpp
++++ w/opcodes/dxil/dxil_buffer.hpp
+@@ -42,6 +42,9 @@ inline bool emit_buffer_load_instruction(Converter::Impl &impl, const llvm::Call
+ }
+ 
+ bool emit_raw_buffer_load_instruction(Converter::Impl &impl, const llvm::CallInst *instruction, bool is_vector);
++// VIspot: Xbox GDK ByteAddressBuffer.XB_TypedLoad.
++bool emit_xbox_typed_load_instruction(Converter::Impl &impl, const llvm::CallInst *instruction,
++                                      unsigned data_bits, bool is_signed);
+ template <bool is_vector>
+ inline bool emit_raw_buffer_load_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
+ {
+diff --git i/opcodes/opcodes_dxil_builtins.cpp w/opcodes/opcodes_dxil_builtins.cpp
+index 97a27c49..1dba6234 100644
+--- i/opcodes/opcodes_dxil_builtins.cpp
++++ w/opcodes/opcodes_dxil_builtins.cpp
+@@ -1062,6 +1062,41 @@ static void update_storage_class(Converter::Impl &impl, const llvm::Value *value
+ 	}
+ }
+ 
++// VIspot: an Xbox GDK TypedLoad on a ByteAddressBuffer reads one dword through the raw buffer path.
++void analyze_xbox_typed_load(Converter::Impl &impl, const llvm::CallInst *instruction)
++{
++	AccessTracking *tracking = nullptr;
++	auto itr = impl.llvm_value_to_uav_resource_index_map.find(instruction->getOperand(1));
++	if (itr != impl.llvm_value_to_uav_resource_index_map.end())
++		tracking = &impl.uav_access_tracking[itr->second];
++
++	if (!tracking)
++	{
++		itr = impl.llvm_value_to_srv_resource_index_map.find(instruction->getOperand(1));
++		if (itr != impl.llvm_value_to_srv_resource_index_map.end())
++			tracking = &impl.srv_access_tracking[itr->second];
++	}
++
++	if (!tracking)
++	{
++		auto annotate_itr = impl.llvm_annotate_handle_uses.find(instruction->getOperand(1));
++		if (annotate_itr != impl.llvm_annotate_handle_uses.end())
++			tracking = &annotate_itr->second.tracking;
++	}
++
++	if (!tracking)
++		return;
++
++	tracking->has_read = true;
++	auto meta = get_resource_meta_from_buffer_op(impl, instruction);
++	if (meta.kind == DXIL::ResourceKind::RawBuffer)
++	{
++		update_raw_access_tracking_for_byte_address(impl, *tracking,
++		                                            get_composite_element_type(instruction->getType()),
++		                                            instruction->getOperand(2), 1);
++	}
++}
++
+ bool analyze_dxil_instruction_secondary_pass(Converter::Impl &impl, const llvm::CallInst *instruction)
+ {
+ 	// The opcode is encoded as a constant integer.
+diff --git i/opcodes/opcodes_dxil_builtins.hpp w/opcodes/opcodes_dxil_builtins.hpp
+index 364f6178..9d5dbfec 100644
+--- i/opcodes/opcodes_dxil_builtins.hpp
++++ w/opcodes/opcodes_dxil_builtins.hpp
+@@ -34,6 +34,7 @@ bool dxil_instruction_has_side_effects(const llvm::CallInst *instruction);
+ 
+ bool analyze_dxil_instruction_primary_pass(Converter::Impl &impl, const llvm::CallInst *instruction, const llvm::BasicBlock *bb);
+ bool analyze_dxil_instruction_secondary_pass(Converter::Impl &impl, const llvm::CallInst *instruction);
++void analyze_xbox_typed_load(Converter::Impl &impl, const llvm::CallInst *instruction);
+ 
+ struct AllocaCBVForwardingTracking;
+ bool analyze_alloca_cbv_forwarding_pre_resource_emit(Converter::Impl &impl,
+diff --git i/opcodes/opcodes_llvm_builtins.cpp w/opcodes/opcodes_llvm_builtins.cpp
+index 927df5ee..147419c1 100644
+--- i/opcodes/opcodes_llvm_builtins.cpp
++++ w/opcodes/opcodes_llvm_builtins.cpp
+@@ -2214,6 +2214,17 @@ bool emit_extract_value_instruction(Converter::Impl &impl, const llvm::ExtractVa
+ 	return true;
+ }
+ 
++bool emit_insert_value_instruction(Converter::Impl &impl, const llvm::InsertValueInst *instruction)
++{
++	Operation *op = impl.allocate(spv::OpCompositeInsert, instruction);
++	op->add_id(impl.get_id_for_value(instruction->getInsertedValueOperand()));
++	op->add_id(impl.get_id_for_value(instruction->getAggregateOperand()));
++	for (unsigned i = 0; i < instruction->getNumIndices(); i++)
++		op->add_literal(instruction->getIndices()[i]);
++	impl.add(op);
++	return true;
++}
++
+ bool emit_alloca_instruction(Converter::Impl &impl, const llvm::AllocaInst *instruction)
+ {
+ 	// Remapped. Ignore.
+@@ -2992,6 +3003,8 @@ bool emit_llvm_instruction(Converter::Impl &impl, const llvm::Instruction &instr
+ 		return emit_compare_instruction(impl, compare_inst);
+ 	else if (auto *extract_inst = llvm::dyn_cast<llvm::ExtractValueInst>(&instruction))
+ 		return emit_extract_value_instruction(impl, extract_inst);
++	else if (auto *insert_inst = llvm::dyn_cast<llvm::InsertValueInst>(&instruction))
++		return emit_insert_value_instruction(impl, insert_inst);
+ 	else if (auto *alloca_inst = llvm::dyn_cast<llvm::AllocaInst>(&instruction))
+ 		return emit_alloca_instruction(impl, alloca_inst);
+ 	else if (auto *select_inst = llvm::dyn_cast<llvm::SelectInst>(&instruction))
+diff --git i/opcodes/opcodes_xbox.cpp w/opcodes/opcodes_xbox.cpp
+new file mode 100644
+index 00000000..d5fe596c
+--- /dev/null
++++ w/opcodes/opcodes_xbox.cpp
+@@ -0,0 +1,886 @@
++/* Copyright (c) 2026 VIspot contributors
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining
++ * a copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be
++ * included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++ * CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++ * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++ */
++
++// Xbox GDK xbox.* intrinsics: xbox.NAME(i32 opcode, args...).
++// Semantics follow the GDKX "DXC Xbox intrinsics" reference and the RDNA2 ISA.
++// Lane operations are lowered for wave32 (the subgroup is 32 lanes wide).
++// Raw-address memory goes through vispot_title_va_to_device(), which maps a title
++// virtual address to a Vulkan device address.
++
++#include "opcodes_xbox.hpp"
++#include "converter_impl.hpp"
++#include "logging.hpp"
++#include "spirv_module.hpp"
++#include "dxil/dxil_common.hpp"
++#include "dxil/dxil_buffer.hpp"
++#include "dxil/dxil_resources.hpp"
++#include "opcodes_dxil_builtins.hpp"
++#include "GLSL.std.450.h"
++#include <string.h>
++
++namespace dxil_spv
++{
++static const char xbox_prefix[] = "xbox.";
++
++bool function_is_xbox_intrinsic(const llvm::Function *func)
++{
++	return func && strncmp(func->getName().data(), xbox_prefix, sizeof(xbox_prefix) - 1) == 0;
++}
++
++// Name without the "xbox." prefix and without an overload suffix (".i32", ".i64", ...).
++static String xbox_base_name(const llvm::CallInst *inst)
++{
++	String name = inst->getCalledFunction()->getName().data() + (sizeof(xbox_prefix) - 1);
++	auto dot = name.find('.');
++	if (dot != String::npos)
++		name.resize(dot);
++	return name;
++}
++
++namespace
++{
++struct XboxEmitter
++{
++	Converter::Impl &impl;
++	const llvm::CallInst *inst;
++	spv::Builder &b;
++
++	XboxEmitter(Converter::Impl &impl_, const llvm::CallInst *inst_)
++	    : impl(impl_), inst(inst_), b(impl_.builder())
++	{
++	}
++
++	spv::Id u32() { return b.makeUintType(32); }
++	spv::Id u64() { return b.makeUintType(64); }
++	spv::Id f32() { return b.makeFloatType(32); }
++	spv::Id boolean() { return b.makeBoolType(); }
++	spv::Id uc(uint32_t v) { return b.makeUintConstant(v); }
++
++	spv::Id arg(unsigned i) { return impl.get_id_for_value(inst->getOperand(i)); }
++
++	spv::Id op(spv::Op opcode, spv::Id type, std::initializer_list<spv::Id> ids)
++	{
++		auto *o = impl.allocate(opcode, type);
++		for (auto id : ids)
++			o->add_id(id);
++		impl.add(o);
++		return o->id;
++	}
++
++	spv::Id glsl(GLSLstd450 ext_op, spv::Id type, std::initializer_list<spv::Id> ids)
++	{
++		if (!impl.glsl_std450_ext)
++			impl.glsl_std450_ext = b.import("GLSL.std.450");
++		auto *o = impl.allocate(spv::OpExtInst, type);
++		o->add_id(impl.glsl_std450_ext);
++		o->add_literal(ext_op);
++		for (auto id : ids)
++			o->add_id(id);
++		impl.add(o);
++		return o->id;
++	}
++
++	spv::Id lane_id()
++	{
++		spv::Id var = impl.spirv_module.get_builtin_shader_input(spv::BuiltInSubgroupLocalInvocationId);
++		auto *load = impl.allocate(spv::OpLoad, u32());
++		load->add_id(var);
++		impl.add(load);
++		return load->id;
++	}
++
++	spv::Id subgroup_scope() { return uc(spv::ScopeSubgroup); }
++
++	bool finish(spv::Id id)
++	{
++		impl.rewrite_value(inst, id);
++		return true;
++	}
++
++	bool finish_struct(std::initializer_list<spv::Id> ids)
++	{
++		auto *o = impl.allocate(spv::OpCompositeConstruct, inst);
++		for (auto id : ids)
++			o->add_id(id);
++		impl.add(o);
++		impl.llvm_composite_meta[inst].forced_composite = true;
++		return true;
++	}
++
++	bool constant_or_undef(unsigned i, uint32_t &value)
++	{
++		auto *v = inst->getOperand(i);
++		if (llvm::isa<llvm::UndefValue>(v))
++		{
++			value = 0;
++			return true;
++		}
++		if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(v))
++		{
++			value = uint32_t(c->getUniqueInteger().getZExtValue());
++			return true;
++		}
++		return false;
++	}
++};
++} // namespace
++
++static bool check_opcode(const llvm::CallInst *inst, const String &name, uint32_t expected)
++{
++	uint32_t opcode;
++	if (!get_constant_operand(inst, 0, &opcode) || opcode != expected)
++	{
++		LOGE("xbox.%s: unexpected opcode id (expected %u).\n", name.c_str(), expected);
++		return false;
++	}
++	return true;
++}
++
++// Hook for codex's va_map: title virtual address -> Vulkan device address.
++// Identity until the va_map translation lands; every raw-address access calls it.
++static spv::Id get_title_va_to_device_function(Converter::Impl &impl)
++{
++	if (impl.xbox.va_to_device_fn)
++		return impl.xbox.va_to_device_fn;
++
++	auto &b = impl.builder();
++	auto *current_build_point = b.getBuildPoint();
++	spv::Block *entry = nullptr;
++	spv::Id u64_type = b.makeUintType(64);
++	auto *func = b.makeFunctionEntry(spv::NoPrecision, u64_type, "vispot_title_va_to_device", { u64_type }, {}, &entry);
++	b.addName(func->getParamId(0), "title_va");
++	b.makeReturn(false, func->getParamId(0));
++	b.setBuildPoint(current_build_point);
++	impl.xbox.va_to_device_fn = func->getId();
++	return func->getId();
++}
++
++// Exact ordered float compare (a < b) on IEEE bit patterns: false if either is NaN, -0 == +0,
++// and denormals compare exactly (no flush).
++static spv::Id build_float_bits_less_than(spv::Builder &b, spv::Id a, spv::Id bb)
++{
++	spv::Id u32_type = b.makeUintType(32);
++	spv::Id bool_type = b.makeBoolType();
++	auto abs_of = [&](spv::Id x) { return b.createBinOp(spv::OpBitwiseAnd, u32_type, x, b.makeUintConstant(0x7fffffffu)); };
++	auto is_nan = [&](spv::Id x) { return b.createBinOp(spv::OpUGreaterThan, bool_type, abs_of(x), b.makeUintConstant(0x7f800000u)); };
++	auto key = [&](spv::Id x) {
++		spv::Id neg = b.createBinOp(spv::OpUGreaterThanEqual, bool_type, x, b.makeUintConstant(0x80000000u));
++		spv::Id inv = b.createUnaryOp(spv::OpNot, u32_type, x);
++		spv::Id pos = b.createBinOp(spv::OpBitwiseOr, u32_type, x, b.makeUintConstant(0x80000000u));
++		return b.createTriOp(spv::OpSelect, u32_type, neg, inv, pos);
++	};
++
++	spv::Id lt = b.createBinOp(spv::OpULessThan, bool_type, key(a), key(bb));
++	spv::Id both_zero = b.createBinOp(spv::OpIEqual, bool_type,
++	                                  abs_of(b.createBinOp(spv::OpBitwiseOr, u32_type, a, bb)),
++	                                  b.makeUintConstant(0));
++	spv::Id any_nan = b.createBinOp(spv::OpLogicalOr, bool_type, is_nan(a), is_nan(bb));
++	spv::Id excluded = b.createBinOp(spv::OpLogicalOr, bool_type, both_zero, any_nan);
++	return b.createBinOp(spv::OpLogicalAnd, bool_type, lt, b.createUnaryOp(spv::OpLogicalNot, bool_type, excluded));
++}
++
++// global_atomic_fmin / fmax (RDNA2): tmp = MEM; MEM = (src < tmp) ? src : tmp (fmin) or
++// (src > tmp) ? src : tmp (fmax); return tmp. Implemented as a device-scope CAS loop on the bits.
++static spv::Id get_atomic_fminmax_function(Converter::Impl &impl, bool is_max)
++{
++	spv::Id &fn = is_max ? impl.xbox.atomic_fmax_fn : impl.xbox.atomic_fmin_fn;
++	if (fn)
++		return fn;
++
++	auto &b = impl.builder();
++	auto *current_build_point = b.getBuildPoint();
++	spv::Id u32_type = b.makeUintType(32);
++	spv::Id u64_type = b.makeUintType(64);
++	spv::Id bool_type = b.makeBoolType();
++	spv::Id ptr_type = b.makePointer(spv::StorageClassPhysicalStorageBuffer, u32_type);
++	spv::Id scope = b.getAtomicDeviceScopeId();
++	spv::Id relaxed = b.makeUintConstant(0);
++
++	spv::Block *entry = nullptr;
++	auto *func = b.makeFunctionEntry(spv::NoPrecision, u32_type,
++	                                 is_max ? "vispot_xbox_atomic_fmax" : "vispot_xbox_atomic_fmin",
++	                                 { u64_type, u32_type }, {}, &entry);
++	spv::Id addr = func->getParamId(0);
++	spv::Id src = func->getParamId(1);
++
++	auto *header = new spv::Block(b.getUniqueId(), *func);
++	auto *body = new spv::Block(b.getUniqueId(), *func);
++	auto *cont = new spv::Block(b.getUniqueId(), *func);
++	auto *merge = new spv::Block(b.getUniqueId(), *func);
++
++	b.setBuildPoint(entry);
++	spv::Id ptr = b.createUnaryOp(spv::OpConvertUToPtr, ptr_type, addr);
++	spv::Id init = b.createOp(spv::OpAtomicLoad, u32_type, { ptr, scope, relaxed });
++	b.createBranch(header);
++
++	func->addBlock(header);
++	b.setBuildPoint(header);
++	spv::Id res_id = b.getUniqueId();
++	auto phi = std::make_unique<spv::Instruction>(b.getUniqueId(), u32_type, spv::OpPhi);
++	spv::Id cur = phi->getResultId();
++	phi->addIdOperand(init);
++	phi->addIdOperand(entry->getId());
++	phi->addIdOperand(res_id);
++	phi->addIdOperand(cont->getId());
++	header->addInstruction(std::move(phi));
++	b.createLoopMerge(merge, cont, 0);
++	b.createBranch(body);
++
++	func->addBlock(body);
++	b.setBuildPoint(body);
++	spv::Id take_src = is_max ? build_float_bits_less_than(b, cur, src) : build_float_bits_less_than(b, src, cur);
++	spv::Id desired = b.createTriOp(spv::OpSelect, u32_type, take_src, src, cur);
++	auto cas = std::make_unique<spv::Instruction>(res_id, u32_type, spv::OpAtomicCompareExchange);
++	cas->addIdOperand(ptr);
++	cas->addIdOperand(scope);
++	cas->addIdOperand(relaxed);
++	cas->addIdOperand(relaxed);
++	cas->addIdOperand(desired);
++	cas->addIdOperand(cur);
++	body->addInstruction(std::move(cas));
++	spv::Id done = b.createBinOp(spv::OpIEqual, bool_type, res_id, cur);
++	b.createConditionalBranch(done, merge, cont);
++
++	func->addBlock(cont);
++	b.setBuildPoint(cont);
++	b.createBranch(header);
++
++	func->addBlock(merge);
++	b.setBuildPoint(merge);
++	b.makeReturn(false, cur);
++
++	b.setBuildPoint(current_build_point);
++	fn = func->getId();
++	return fn;
++}
++
++namespace
++{
++struct XboxMemory : XboxEmitter
++{
++	using XboxEmitter::XboxEmitter;
++	uint32_t access_mask = 0;
++
++	// Device address of (va + sext(imm, imm_bits)), with the cache-policy bits in 'flags'.
++	bool address(unsigned addr_index, int offset_index, unsigned imm_bits, int flags_index, spv::Id &device)
++	{
++		spv::Id va = arg(addr_index);
++		if (offset_index >= 0)
++		{
++			uint32_t imm;
++			if (!constant_or_undef(unsigned(offset_index), imm))
++			{
++				LOGE("%s: immediate offset must be a constant.\n", inst->getCalledFunction()->getName().data());
++				return false;
++			}
++			int64_t sext = int64_t(uint64_t(imm) << (64 - imm_bits)) >> (64 - imm_bits);
++			if (sext != 0)
++				va = op(spv::OpIAdd, u64(), { va, b.makeUint64Constant(uint64_t(sext)) });
++		}
++
++		if (flags_index >= 0)
++		{
++			uint32_t flags;
++			if (!constant_or_undef(unsigned(flags_index), flags))
++			{
++				LOGE("%s: cache flags must be a constant.\n", inst->getCalledFunction()->getName().data());
++				return false;
++			}
++			// SLC=1, DLC=2, GLC=4: any of them bypasses a non-coherent cache level.
++			if (flags & 7u)
++				access_mask |= spv::MemoryAccessVolatileMask;
++		}
++
++		auto *call = impl.allocate(spv::OpFunctionCall, u64());
++		call->add_id(get_title_va_to_device_function(impl));
++		call->add_id(va);
++		impl.add(call);
++		device = call->id;
++		return true;
++	}
++
++	spv::Id ptr(spv::Id device, unsigned dword)
++	{
++		if (dword)
++			device = op(spv::OpIAdd, u64(), { device, b.makeUint64Constant(4ull * dword) });
++		return op(spv::OpConvertUToPtr, b.makePointer(spv::StorageClassPhysicalStorageBuffer, u32()), { device });
++	}
++
++	spv::Id load(spv::Id device, unsigned dword)
++	{
++		auto *o = impl.allocate(spv::OpLoad, u32());
++		o->add_id(ptr(device, dword));
++		o->add_literal(access_mask | spv::MemoryAccessAlignedMask);
++		o->add_literal(4);
++		impl.add(o);
++		return o->id;
++	}
++
++	void store(spv::Id device, unsigned dword, spv::Id value)
++	{
++		auto *o = impl.allocate(spv::OpStore);
++		o->add_id(ptr(device, dword));
++		o->add_id(value);
++		o->add_literal(access_mask | spv::MemoryAccessAlignedMask);
++		o->add_literal(4);
++		impl.add(o);
++	}
++};
++} // namespace
++
++static spv::Id bitcast_to_u32(XboxEmitter &e, const llvm::Value *v, spv::Id id)
++{
++	if (v->getType()->getTypeID() == llvm::Type::TypeID::FloatTyID)
++		return e.op(spv::OpBitcast, e.u32(), { id });
++	return id;
++}
++
++static bool emit_xbox_global_load(Converter::Impl &impl, const llvm::CallInst *inst, unsigned dwords, unsigned imm_bits)
++{
++	XboxMemory m(impl, inst);
++	spv::Id device;
++	if (!m.address(1, 2, imm_bits, 3, device))
++		return false;
++
++	if (dwords == 1)
++	{
++		spv::Id v = m.load(device, 0);
++		if (inst->getType()->getTypeID() == llvm::Type::TypeID::FloatTyID)
++			v = m.op(spv::OpBitcast, m.f32(), { v });
++		return m.finish(v);
++	}
++
++	spv::Id v[4] = {};
++	for (unsigned i = 0; i < dwords; i++)
++		v[i] = m.load(device, i);
++
++	auto *type = inst->getType();
++	if (type->getTypeID() != llvm::Type::TypeID::StructTyID || type->getStructNumElements() != dwords)
++	{
++		LOGE("%s: unexpected result type.\n", inst->getCalledFunction()->getName().data());
++		return false;
++	}
++	for (unsigned i = 0; i < dwords; i++)
++		if (type->getStructElementType(i)->getTypeID() == llvm::Type::TypeID::FloatTyID)
++			v[i] = m.op(spv::OpBitcast, m.f32(), { v[i] });
++
++	auto *o = impl.allocate(spv::OpCompositeConstruct, inst);
++	for (unsigned i = 0; i < dwords; i++)
++		o->add_id(v[i]);
++	impl.add(o);
++	impl.llvm_composite_meta[inst].forced_composite = true;
++	return true;
++}
++
++static bool emit_xbox_global_store(Converter::Impl &impl, const llvm::CallInst *inst, unsigned dwords)
++{
++	XboxMemory m(impl, inst);
++	spv::Id device;
++	if (!m.address(1, 3, 12, 4, device))
++		return false;
++
++	auto *value = inst->getOperand(2);
++	auto *type = value->getType();
++	spv::Id value_id = m.arg(2);
++
++	if (dwords == 1)
++	{
++		m.store(device, 0, bitcast_to_u32(m, value, value_id));
++		return true;
++	}
++
++	bool is_array = type->getTypeID() == llvm::Type::TypeID::ArrayTyID && type->getArrayNumElements() == dwords;
++	bool is_struct = type->getTypeID() == llvm::Type::TypeID::StructTyID && type->getStructNumElements() == dwords;
++	if (!is_array && !is_struct)
++	{
++		LOGE("%s: unexpected value type.\n", inst->getCalledFunction()->getName().data());
++		return false;
++	}
++
++	for (unsigned i = 0; i < dwords; i++)
++	{
++		auto *elem_type = is_array ? type->getArrayElementType() : type->getStructElementType(i);
++		if (elem_type->getTypeID() != llvm::Type::TypeID::FloatTyID &&
++		    !(elem_type->getTypeID() == llvm::Type::TypeID::IntegerTyID && elem_type->getIntegerBitWidth() == 32))
++		{
++			LOGE("%s: elements must be 32-bit.\n", inst->getCalledFunction()->getName().data());
++			return false;
++		}
++		spv::Id elem_type_id = impl.get_type_id(elem_type);
++		auto *ext = impl.allocate(spv::OpCompositeExtract, elem_type_id);
++		ext->add_id(value_id);
++		ext->add_literal(i);
++		impl.add(ext);
++		spv::Id e = ext->id;
++		if (elem_type->getTypeID() == llvm::Type::TypeID::FloatTyID)
++			e = m.op(spv::OpBitcast, m.u32(), { e });
++		m.store(device, i, e);
++	}
++	return true;
++}
++
++static bool emit_xbox_global_atomic(Converter::Impl &impl, const llvm::CallInst *inst, spv::Op atomic_op)
++{
++	// (i32 op, i64 addr, data): returning, device-scope, relaxed.
++	XboxMemory m(impl, inst);
++	spv::Id device;
++	if (!m.address(1, -1, 0, -1, device))
++		return false;
++
++	spv::Id p = m.ptr(device, 0);
++	auto *o = impl.allocate(atomic_op, inst);
++	o->add_id(p);
++	o->add_id(m.b.getAtomicDeviceScopeId());
++	o->add_id(m.uc(0));
++	o->add_id(m.arg(2));
++	impl.add(o);
++	return true;
++}
++
++static bool emit_xbox_global_atomic_fminmax(Converter::Impl &impl, const llvm::CallInst *inst, bool is_max)
++{
++	XboxMemory m(impl, inst);
++	spv::Id device;
++	if (!m.address(1, -1, 0, -1, device))
++		return false;
++
++	auto *call = impl.allocate(spv::OpFunctionCall, m.u32());
++	call->add_id(get_atomic_fminmax_function(impl, is_max));
++	call->add_id(device);
++	call->add_id(bitcast_to_u32(m, inst->getOperand(2), m.arg(2)));
++	impl.add(call);
++
++	spv::Id r = call->id;
++	if (inst->getType()->getTypeID() == llvm::Type::TypeID::FloatTyID)
++		r = m.op(spv::OpBitcast, m.f32(), { r });
++	return m.finish(r);
++}
++
++static bool emit_xbox_minmax3(Converter::Impl &impl, const llvm::CallInst *inst, int kind, bool is_float)
++{
++	// kind: 0 = min3, 1 = max3, 2 = med3.
++	XboxEmitter e(impl, inst);
++	spv::Id t = is_float ? e.f32() : e.u32();
++	GLSLstd450 mn = is_float ? GLSLstd450NMin : GLSLstd450UMin;
++	GLSLstd450 mx = is_float ? GLSLstd450NMax : GLSLstd450UMax;
++	spv::Id a = e.arg(1), b = e.arg(2), c = e.arg(3);
++
++	if (kind == 0)
++		return e.finish(e.glsl(mn, t, { e.glsl(mn, t, { a, b }), c }));
++	if (kind == 1)
++		return e.finish(e.glsl(mx, t, { e.glsl(mx, t, { a, b }), c }));
++
++	if (!is_float)
++	{
++		// v_med3_u32: max(min(a, b), min(max(a, b), c)).
++		spv::Id lo = e.glsl(GLSLstd450UMin, t, { a, b });
++		spv::Id hi = e.glsl(GLSLstd450UMax, t, { a, b });
++		return e.finish(e.glsl(GLSLstd450UMax, t, { lo, e.glsl(GLSLstd450UMin, t, { hi, c }) }));
++	}
++
++	// v_med3_f32 (RDNA2 ISA):
++	// if any NaN: min3(a, b, c)
++	// elif max3 == a: max(b, c)  elif max3 == b: max(a, c)  else: max(a, b)
++	spv::Id bool_type = e.boolean();
++	spv::Id nan = e.op(spv::OpLogicalOr, bool_type,
++	                   { e.op(spv::OpIsNan, bool_type, { a }),
++	                     e.op(spv::OpLogicalOr, bool_type,
++	                          { e.op(spv::OpIsNan, bool_type, { b }), e.op(spv::OpIsNan, bool_type, { c }) }) });
++	spv::Id min3 = e.glsl(GLSLstd450NMin, t, { e.glsl(GLSLstd450NMin, t, { a, b }), c });
++	spv::Id max3 = e.glsl(GLSLstd450NMax, t, { e.glsl(GLSLstd450NMax, t, { a, b }), c });
++	spv::Id is_a = e.op(spv::OpFOrdEqual, bool_type, { max3, a });
++	spv::Id is_b = e.op(spv::OpFOrdEqual, bool_type, { max3, b });
++	spv::Id r = e.op(spv::OpSelect, t,
++	                 { is_a, e.glsl(GLSLstd450NMax, t, { b, c }),
++	                   e.op(spv::OpSelect, t,
++	                        { is_b, e.glsl(GLSLstd450NMax, t, { a, c }), e.glsl(GLSLstd450NMax, t, { a, b }) }) });
++	return e.finish(e.op(spv::OpSelect, t, { nan, min3, r }));
++}
++
++static bool emit_xbox_lane_swizzle(Converter::Impl &impl, const llvm::CallInst *inst)
++{
++	// ds_swizzle within 32-lane groups.
++	XboxEmitter e(impl, inst);
++	uint32_t offset;
++	if (!get_constant_operand(inst, 2, &offset))
++	{
++		LOGE("xbox.LaneSwizzle: offset must be a constant.\n");
++		return false;
++	}
++
++	spv::Id lane = e.lane_id();
++	spv::Id group_lane = e.op(spv::OpBitwiseAnd, e.u32(), { lane, e.uc(31) });
++	spv::Id src;
++	if (offset & 0x8000u)
++	{
++		// Quad permute: out[i] = in[(i & ~3) + offset[2*(i&3)+1 : 2*(i&3)]].
++		spv::Id quad_base = e.op(spv::OpBitwiseAnd, e.u32(), { lane, e.uc(~3u) });
++		spv::Id shift = e.op(spv::OpShiftLeftLogical, e.u32(), { e.op(spv::OpBitwiseAnd, e.u32(), { lane, e.uc(3) }), e.uc(1) });
++		spv::Id sel = e.op(spv::OpBitwiseAnd, e.u32(), { e.op(spv::OpShiftRightLogical, e.u32(), { e.uc(offset & 0xffu), shift }), e.uc(3) });
++		src = e.op(spv::OpBitwiseOr, e.u32(), { quad_base, sel });
++	}
++	else
++	{
++		// Bit mode: j = ((i & and_mask) | or_mask) ^ xor_mask within the 32-lane group.
++		uint32_t and_mask = offset & 31u, or_mask = (offset >> 5) & 31u, xor_mask = (offset >> 10) & 31u;
++		spv::Id j = e.op(spv::OpBitwiseAnd, e.u32(), { group_lane, e.uc(and_mask) });
++		if (or_mask)
++			j = e.op(spv::OpBitwiseOr, e.u32(), { j, e.uc(or_mask) });
++		if (xor_mask)
++			j = e.op(spv::OpBitwiseXor, e.u32(), { j, e.uc(xor_mask) });
++		spv::Id group_base = e.op(spv::OpBitwiseAnd, e.u32(), { lane, e.uc(~31u) });
++		src = e.op(spv::OpBitwiseOr, e.u32(), { group_base, j });
++	}
++
++	e.b.addCapability(spv::CapabilityGroupNonUniformShuffle);
++	return e.finish(e.op(spv::OpGroupNonUniformShuffle, impl.get_type_id(inst->getType()),
++	                     { e.subgroup_scope(), e.arg(1), src }));
++}
++
++static bool emit_xbox_read_lane(Converter::Impl &impl, const llvm::CallInst *inst)
++{
++	// v_readlane_b32: the lane select is uniform; wave32 uses bits [4:0].
++	XboxEmitter e(impl, inst);
++	spv::Id type = impl.get_type_id(inst->getType());
++	uint32_t lane;
++	if (get_constant_operand(inst, 2, &lane))
++	{
++		e.b.addCapability(spv::CapabilityGroupNonUniformBallot);
++		return e.finish(e.op(spv::OpGroupNonUniformBroadcast, type, { e.subgroup_scope(), e.arg(1), e.uc(lane & 31u) }));
++	}
++
++	spv::Id l = e.op(spv::OpBitwiseAnd, e.u32(), { e.arg(2), e.uc(31) });
++	e.b.addCapability(spv::CapabilityGroupNonUniformShuffle);
++	return e.finish(e.op(spv::OpGroupNonUniformShuffle, type, { e.subgroup_scope(), e.arg(1), l }));
++}
++
++static bool emit_xbox_make_uniform(Converter::Impl &impl, const llvm::CallInst *inst)
++{
++	// v_readfirstlane_b32.
++	XboxEmitter e(impl, inst);
++	if (llvm::isa<llvm::Constant>(inst->getOperand(1)))
++		return e.finish(e.arg(1));
++	e.b.addCapability(spv::CapabilityGroupNonUniformBallot);
++	return e.finish(e.op(spv::OpGroupNonUniformBroadcastFirst, impl.get_type_id(inst->getType()),
++	                     { e.subgroup_scope(), e.arg(1) }));
++}
++
++static bool emit_xbox_ballot64(Converter::Impl &impl, const llvm::CallInst *inst)
++{
++	XboxEmitter e(impl, inst);
++	spv::Id cond = e.arg(1);
++	auto *type = inst->getOperand(1)->getType();
++	if (type->getTypeID() == llvm::Type::TypeID::IntegerTyID && type->getIntegerBitWidth() != 1)
++		cond = e.op(spv::OpINotEqual, e.boolean(), { cond, e.uc(0) });
++
++	e.b.addCapability(spv::CapabilityGroupNonUniformBallot);
++	spv::Id ballot = e.op(spv::OpGroupNonUniformBallot, e.b.makeVectorType(e.u32(), 4), { e.subgroup_scope(), cond });
++	auto *lo = impl.allocate(spv::OpCompositeExtract, e.u32());
++	lo->add_id(ballot);
++	lo->add_literal(0);
++	impl.add(lo);
++	auto *hi = impl.allocate(spv::OpCompositeExtract, e.u32());
++	hi->add_id(ballot);
++	hi->add_literal(1);
++	impl.add(hi);
++	return e.finish_struct({ lo->id, hi->id });
++}
++
++static spv::Id extract_u32(XboxEmitter &e, spv::Id composite, unsigned index)
++{
++	auto *o = e.impl.allocate(spv::OpCompositeExtract, e.u32());
++	o->add_id(composite);
++	o->add_literal(index);
++	e.impl.add(o);
++	return o->id;
++}
++
++static bool emit_xbox_cndmask(Converter::Impl &impl, const llvm::CallInst *inst)
++{
++	// ((m >> laneid) & 1) ? r.y : r.x, m 64-bit.
++	XboxEmitter e(impl, inst);
++	spv::Id m = e.arg(1), r = e.arg(2);
++	spv::Id lane = e.lane_id();
++	spv::Id hi_half = e.op(spv::OpUGreaterThanEqual, e.boolean(), { lane, e.uc(32) });
++	spv::Id word = e.op(spv::OpSelect, e.u32(), { hi_half, extract_u32(e, m, 1), extract_u32(e, m, 0) });
++	spv::Id bit = e.op(spv::OpBitwiseAnd, e.u32(),
++	                   { e.op(spv::OpShiftRightLogical, e.u32(), { word, e.op(spv::OpBitwiseAnd, e.u32(), { lane, e.uc(31) }) }),
++	                     e.uc(1) });
++	spv::Id set = e.op(spv::OpINotEqual, e.boolean(), { bit, e.uc(0) });
++	return e.finish(e.op(spv::OpSelect, e.u32(), { set, extract_u32(e, r, 1), extract_u32(e, r, 0) }));
++}
++
++bool emit_xbox_instruction(Converter::Impl &impl, const llvm::CallInst *inst)
++{
++	String name = xbox_base_name(inst);
++	XboxEmitter e(impl, inst);
++
++	struct MemOp
++	{
++		const char *name;
++		uint32_t opcode;
++		unsigned dwords;
++		bool store;
++		unsigned imm_bits;
++	};
++	static const MemOp mem_ops[] = {
++		{ "global_load_dword_with_cache", 356, 1, false, 12 },
++		{ "global_load_dwordx2_with_cache", 357, 2, false, 12 },
++		{ "global_load_dwordx3_with_cache", 358, 3, false, 12 },
++		{ "global_load_dwordx4_with_cache", 359, 4, false, 12 },
++		{ "global_store_dword_with_cache", 360, 1, true, 12 },
++		{ "global_store_dwordx2_with_cache", 361, 2, true, 12 },
++		{ "global_store_dwordx3_with_cache", 362, 3, true, 12 },
++		{ "global_store_dwordx4_with_cache", 363, 4, true, 12 },
++		{ "s_load_dword_with_cache", 364, 1, false, 21 },
++	};
++
++	for (auto &m : mem_ops)
++	{
++		if (name == m.name)
++		{
++			if (!check_opcode(inst, name, m.opcode))
++				return false;
++			return m.store ? emit_xbox_global_store(impl, inst, m.dwords) :
++			                 emit_xbox_global_load(impl, inst, m.dwords, m.imm_bits);
++		}
++	}
++
++	if (name == "global_atomic_add")
++		return check_opcode(inst, name, 355) && emit_xbox_global_atomic(impl, inst, spv::OpAtomicIAdd);
++	if (name == "global_atomic_sub")
++		return check_opcode(inst, name, 367) && emit_xbox_global_atomic(impl, inst, spv::OpAtomicISub);
++	if (name == "global_atomic_fmin")
++		return check_opcode(inst, name, 368) && emit_xbox_global_atomic_fminmax(impl, inst, false);
++	if (name == "global_atomic_fmax")
++		return check_opcode(inst, name, 369) && emit_xbox_global_atomic_fminmax(impl, inst, true);
++
++	if (name == "Min3_F32")
++		return check_opcode(inst, name, 8) && emit_xbox_minmax3(impl, inst, 0, true);
++	if (name == "Max3_F32")
++		return check_opcode(inst, name, 9) && emit_xbox_minmax3(impl, inst, 1, true);
++	if (name == "Med3_F32")
++		return check_opcode(inst, name, 10) && emit_xbox_minmax3(impl, inst, 2, true);
++	if (name == "Min3_U32")
++		return check_opcode(inst, name, 14) && emit_xbox_minmax3(impl, inst, 0, false);
++	if (name == "Max3_U32")
++		return check_opcode(inst, name, 15) && emit_xbox_minmax3(impl, inst, 1, false);
++	if (name == "Med3_U32")
++		return check_opcode(inst, name, 16) && emit_xbox_minmax3(impl, inst, 2, false);
++
++	if (name == "BFI")
++	{
++		// v_bfi_b32: (S0 & S1) | (~S0 & S2).
++		if (!check_opcode(inst, name, 23))
++			return false;
++		spv::Id m = e.arg(1);
++		spv::Id lhs = e.op(spv::OpBitwiseAnd, e.u32(), { m, e.arg(2) });
++		spv::Id rhs = e.op(spv::OpBitwiseAnd, e.u32(), { e.op(spv::OpNot, e.u32(), { m }), e.arg(3) });
++		return e.finish(e.op(spv::OpBitwiseOr, e.u32(), { lhs, rhs }));
++	}
++
++	if (name == "V_ALIGNBYTE_B32")
++	{
++		// ({S0, S1} >> (8 * S2[1:0]))[31:0].
++		if (!check_opcode(inst, name, 332))
++			return false;
++		spv::Id s0 = e.arg(1), s1 = e.arg(2);
++		spv::Id shift = e.op(spv::OpShiftLeftLogical, e.u32(), { e.op(spv::OpBitwiseAnd, e.u32(), { e.arg(3), e.uc(3) }), e.uc(3) });
++		spv::Id lo = e.op(spv::OpShiftRightLogical, e.u32(), { s1, shift });
++		// S0 << (32 - shift) with shift == 0 contributing nothing: (S0 << 1) << (31 - shift).
++		spv::Id hi = e.op(spv::OpShiftLeftLogical, e.u32(),
++		                  { e.op(spv::OpShiftLeftLogical, e.u32(), { s0, e.uc(1) }),
++		                    e.op(spv::OpISub, e.u32(), { e.uc(31), shift }) });
++		return e.finish(e.op(spv::OpBitwiseOr, e.u32(), { hi, lo }));
++	}
++
++	if (name == "V_CNDMASK_B32")
++		return check_opcode(inst, name, 170) && emit_xbox_cndmask(impl, inst);
++	if (name == "Ballot64")
++		return check_opcode(inst, name, 25) && emit_xbox_ballot64(impl, inst);
++	if (name == "LaneSwizzle")
++		return check_opcode(inst, name, 53) && emit_xbox_lane_swizzle(impl, inst);
++	if (name == "ReadLane")
++		return check_opcode(inst, name, 51) && emit_xbox_read_lane(impl, inst);
++	if (name == "MakeUniform")
++		return check_opcode(inst, name, 50) && emit_xbox_make_uniform(impl, inst);
++
++	if (name == "MBCNT64")
++	{
++		// v_mbcnt_lo/hi: number of set bits of the 64-bit mask below this lane.
++		if (!check_opcode(inst, name, 107))
++			return false;
++		spv::Id m = e.arg(1);
++		spv::Id lo = extract_u32(e, m, 0), hi = extract_u32(e, m, 1);
++		spv::Id lane = e.lane_id();
++		spv::Id hi_half = e.op(spv::OpUGreaterThanEqual, e.boolean(), { lane, e.uc(32) });
++		spv::Id bit = e.op(spv::OpShiftLeftLogical, e.u32(), { e.uc(1), e.op(spv::OpBitwiseAnd, e.u32(), { lane, e.uc(31) }) });
++		spv::Id below = e.op(spv::OpISub, e.u32(), { bit, e.uc(1) });
++		spv::Id lo_mask = e.op(spv::OpSelect, e.u32(), { hi_half, e.uc(~0u), below });
++		spv::Id hi_mask = e.op(spv::OpSelect, e.u32(), { hi_half, below, e.uc(0) });
++		spv::Id lo_count = e.op(spv::OpBitCount, e.u32(), { e.op(spv::OpBitwiseAnd, e.u32(), { lo, lo_mask }) });
++		spv::Id hi_count = e.op(spv::OpBitCount, e.u32(), { e.op(spv::OpBitwiseAnd, e.u32(), { hi, hi_mask }) });
++		return e.finish(e.op(spv::OpIAdd, e.u32(), { lo_count, hi_count }));
++	}
++
++	if (name == "S_BCNT1_U64")
++	{
++		if (!check_opcode(inst, name, 130))
++			return false;
++		spv::Id m = e.arg(1);
++		return e.finish(e.op(spv::OpIAdd, e.u32(),
++		                     { e.op(spv::OpBitCount, e.u32(), { extract_u32(e, m, 0) }),
++		                       e.op(spv::OpBitCount, e.u32(), { extract_u32(e, m, 1) }) }));
++	}
++
++	if (name == "V_PK_MIN_F16" || name == "V_PK_MAX_F16")
++	{
++		// Per-half IEEE min/max (non-NaN operand wins).
++		bool is_max = name == "V_PK_MAX_F16";
++		if (!check_opcode(inst, name, is_max ? 224 : 223))
++			return false;
++		auto *type = inst->getType();
++		if (type->getTypeID() != llvm::Type::TypeID::StructTyID || type->getStructNumElements() != 2)
++			return false;
++		spv::Id elem = impl.get_type_id(type->getStructElementType(0));
++		spv::Id a = e.arg(1), bb = e.arg(2);
++		spv::Id r[2];
++		for (unsigned i = 0; i < 2; i++)
++		{
++			auto *ea = impl.allocate(spv::OpCompositeExtract, elem);
++			ea->add_id(a);
++			ea->add_literal(i);
++			impl.add(ea);
++			auto *eb = impl.allocate(spv::OpCompositeExtract, elem);
++			eb->add_id(bb);
++			eb->add_literal(i);
++			impl.add(eb);
++			r[i] = e.glsl(is_max ? GLSLstd450NMax : GLSLstd450NMin, elem, { ea->id, eb->id });
++		}
++		return e.finish_struct({ r[0], r[1] });
++	}
++
++	if (name == "GetLaneID")
++		return check_opcode(inst, name, 64) && e.finish(e.lane_id());
++
++	if (name == "WaveMin_U32")
++	{
++		if (!check_opcode(inst, name, 113))
++			return false;
++		e.b.addCapability(spv::CapabilityGroupNonUniformArithmetic);
++		auto *o = impl.allocate(spv::OpGroupNonUniformUMin, inst);
++		o->add_id(e.subgroup_scope());
++		o->add_literal(spv::GroupOperationReduce);
++		o->add_id(e.arg(1));
++		impl.add(o);
++		return true;
++	}
++
++	if (name == "TypedLoad")
++	{
++		if (!check_opcode(inst, name, 138))
++			return false;
++		uint32_t typemask;
++		if (!get_constant_operand(inst, 3, &typemask))
++		{
++			LOGE("xbox.TypedLoad: typemask must be a constant.\n");
++			return false;
++		}
++		unsigned data = typemask & 0xfu, numeric = (typemask >> 4) & 7u;
++		unsigned bits = data == 1 ? 8 : data == 2 ? 16 : data == 4 ? 32 : 0;
++		if (!bits || (numeric != 4 && numeric != 5))
++		{
++			LOGE("xbox.TypedLoad: typemask 0x%x is not implemented (only 8/16/32-bit uint/sint).\n", typemask);
++			return false;
++		}
++		return emit_xbox_typed_load_instruction(impl, inst, bits, numeric == 5);
++	}
++
++	LOGE("Unimplemented Xbox intrinsic %s.\n", inst->getCalledFunction()->getName().data());
++	return false;
++}
++
++// llvm.copysign.f16/f32/f64 (left in by the Xbox dxc): magnitude of operand 0, sign of operand 1.
++bool emit_llvm_copysign_instruction(Converter::Impl &impl, const llvm::CallInst *inst)
++{
++	XboxEmitter e(impl, inst);
++	auto *type = inst->getType();
++	unsigned bits;
++	switch (type->getTypeID())
++	{
++	case llvm::Type::TypeID::HalfTyID:
++		bits = 16;
++		break;
++	case llvm::Type::TypeID::FloatTyID:
++		bits = 32;
++		break;
++	case llvm::Type::TypeID::DoubleTyID:
++		bits = 64;
++		break;
++	default:
++		LOGE("llvm.copysign: unsupported type.\n");
++		return false;
++	}
++
++	spv::Id int_type = e.b.makeUintType(bits);
++	uint64_t sign = 1ull << (bits - 1);
++	auto constant = [&](uint64_t v) {
++		return bits == 64 ? e.b.makeUint64Constant(v) :
++		       bits == 16 ? e.b.makeUint16Constant(uint16_t(v)) : e.b.makeUintConstant(uint32_t(v));
++	};
++
++	spv::Id mag = e.op(spv::OpBitcast, int_type, { e.arg(0) });
++	spv::Id sgn = e.op(spv::OpBitcast, int_type, { e.arg(1) });
++	spv::Id r = e.op(spv::OpBitwiseOr, int_type,
++	                 { e.op(spv::OpBitwiseAnd, int_type, { mag, constant(sign - 1) }),
++	                   e.op(spv::OpBitwiseAnd, int_type, { sgn, constant(sign) }) });
++	return e.finish(e.op(spv::OpBitcast, impl.get_type_id(type), { r }));
++}
++
++void analyze_xbox_instruction(Converter::Impl &impl, const llvm::CallInst *inst)
++{
++	if (xbox_base_name(inst) == "TypedLoad")
++		analyze_xbox_typed_load(impl, inst);
++}
++
++bool module_uses_xbox_memory_intrinsics(const llvm::Module &module)
++{
++	for (auto *func : module)
++	{
++		for (auto &bb : *func)
++		{
++			for (auto &inst : bb)
++			{
++				auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
++				if (!call || !function_is_xbox_intrinsic(call->getCalledFunction()))
++					continue;
++				const char *name = call->getCalledFunction()->getName().data() + (sizeof(xbox_prefix) - 1);
++				if (strncmp(name, "global_", 7) == 0 || strncmp(name, "s_load_", 7) == 0)
++					return true;
++			}
++		}
++	}
++	return false;
++}
++} // namespace dxil_spv
+diff --git i/opcodes/opcodes_xbox.hpp w/opcodes/opcodes_xbox.hpp
+new file mode 100644
+index 00000000..b29f170b
+--- /dev/null
++++ w/opcodes/opcodes_xbox.hpp
+@@ -0,0 +1,20 @@
++/* Copyright (c) 2026 VIspot contributors
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ * Lowering of the Xbox GDK (Scarlett) xbox.* DXIL intrinsics emitted by the
++ * GDKX dxc for __XB_* HLSL intrinsics.
++ */
++
++#pragma once
++
++#include "opcodes.hpp"
++
++namespace dxil_spv
++{
++bool function_is_xbox_intrinsic(const llvm::Function *func);
++bool emit_xbox_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
++bool emit_llvm_copysign_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
++void analyze_xbox_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
++bool module_uses_xbox_memory_intrinsics(const llvm::Module &module);
++} // namespace dxil_spv
