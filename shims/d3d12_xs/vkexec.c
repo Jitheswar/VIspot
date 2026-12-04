@@ -3380,14 +3380,14 @@ __declspec(dllexport) int WINAPI VispotPipelineLruSweep(void) {
     return lru_sweep(1);
 }
 
-static void cs_precompile_one_cjob(cs_precompile_ctx *c, LONG idx) {
+static BOOL cs_precompile_one_cjob(cs_precompile_ctx *c, LONG idx) {
     vr2_module *m = NULL;
     uint64_t cid = 0;
     size_t clen = 0;
     int is_parts = 0;
     const int lr = cjob_load(c->paths[idx], &m, &cid, &clen, &is_parts);
-    if (lr == 0) { InterlockedIncrement(&c->failed); return; }
-    if (lr < 0) { InterlockedIncrement(&c->untranslated); return; }
+    if (lr == 0) { InterlockedIncrement(&c->failed); return TRUE; }
+    if (lr < 0) { InterlockedIncrement(&c->untranslated); return TRUE; }
     vpso tmp = {0};
     char err[160] = "";
     LONG64 cms = 0;
@@ -3397,12 +3397,15 @@ static void cs_precompile_one_cjob(cs_precompile_ctx *c, LONG idx) {
     if (skipped == 2) {
         if (c->cids) c->cids[idx] = cid;
         if (c->giants) c->giants[InterlockedIncrement(&c->n_giants) - 1] = idx;
-    } else if (skipped) InterlockedIncrement(&c->present);
+        return FALSE; /* The second pass still owes this job. */
+    }
+    if (skipped) InterlockedIncrement(&c->present);
     else if (cok) { InterlockedIncrement(&c->compiled); InterlockedAdd64(&c->compile_ms, cms); }
     else {
         InterlockedIncrement(&c->failed);
         vs_log("vispot precompile (compute): cjob %016llx failed: %s", (unsigned long long)cid, err);
     }
+    return TRUE;
 }
 
 static DWORD WINAPI cs_precompile_worker(void *arg) {
@@ -3410,8 +3413,8 @@ static DWORD WINAPI cs_precompile_worker(void *arg) {
     title_hold_worker();
     const LONG total = c->order ? c->n_giants : c->n_cjob;
     for (LONG i; (i = InterlockedIncrement(&c->next) - 1) < total;) {
-        cs_precompile_one_cjob(c, c->order ? c->order[i] : i);
-        if (InterlockedIncrement(&c->done) % 128 == 0) cs_precompile_progress(c, "progress");
+        if (cs_precompile_one_cjob(c, c->order ? c->order[i] : i) &&
+            InterlockedIncrement(&c->done) % 128 == 0) cs_precompile_progress(c, "progress");
     }
     return 0;
 }
