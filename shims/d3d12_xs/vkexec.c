@@ -2349,9 +2349,15 @@ static int compile_module(vr2_module *m, size_t len, const char *origin, uint64_
             ms += GetTickCount64() - t0;
             if (cached && r != VK_SUCCESS) {
                 pstore_cs_end(key, pcache_h, hit, 0, refresh, ms, &p->driver_bytes);
+                /* Retry with a fresh cache so successful recovery also
+                 * replaces the rejected artifact for the next launch. */
+                uint64_t retry_cache = 0;
+                vkx_pipeline_cache_create(NULL, 0, &retry_cache);
                 const ULONGLONG retry_start = GetTickCount64();
-                r = g.vkCreateComputePipelines(g.vk, VK_NULL_HANDLE, 1, &ci, NULL, &p->pipe);
-                ms += GetTickCount64() - retry_start;
+                r = g.vkCreateComputePipelines(g.vk, (VkPipelineCache)retry_cache, 1, &ci, NULL, &p->pipe);
+                const ULONGLONG retry_ms = GetTickCount64() - retry_start;
+                ms += retry_ms;
+                pstore_cs_end(key, retry_cache, 0, r == VK_SUCCESS, 0, retry_ms, &p->driver_bytes);
             } else if (cached) {
                 pstore_cs_end(key, pcache_h, hit, 1, refresh, ms, &p->driver_bytes);
             }
