@@ -428,7 +428,14 @@ impl Gpu {
             let qci = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(qfam)
                 .queue_priorities(&prio)];
+            // 16-bit arithmetic for the DXIL (dxil-spirv) tests, where the device has it.
+            let mut q12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut qf2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q12);
+            instance.get_physical_device_features2(pdev, &mut qf2);
+            let int16 = qf2.features.shader_int16 == vk::TRUE;
+            let float16 = q12.shader_float16 == vk::TRUE;
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+                .shader_float16(float16)
                 .buffer_device_address(true)
                 .descriptor_indexing(true)
                 .runtime_descriptor_array(true)
@@ -440,6 +447,7 @@ impl Gpu {
                 .compute_full_subgroups(true);
             let core = vk::PhysicalDeviceFeatures::default()
                 .shader_int64(true)
+                .shader_int16(int16)
                 .shader_storage_image_read_without_format(true)
                 .shader_storage_image_write_without_format(true);
             let dci = vk::DeviceCreateInfo::default()
@@ -523,12 +531,53 @@ impl Gpu {
         groups: [u32; 3],
         thread_limit: [u32; 3],
     ) -> Result<Vec<u8>, String> {
+        self.run_with_va_map(m, input, groups, thread_limit, &[])
+    }
+
+    /// Each synthetic range maps a title VA to an offset in the input buffer.
+    pub fn run_with_va_map(
+        &self,
+        m: &Emitted,
+        input: &[u8],
+        groups: [u32; 3],
+        thread_limit: [u32; 3],
+        ranges: &[(u64, u64, u64)],
+    ) -> Result<Vec<u8>, String> {
+        self.run_with_va_map_at(m, input, groups, thread_limit, ranges, abi::PC_VA_MAP, None)
+    }
+
+    /// As [`Gpu::run_with_va_map`], with the control-cell BDA pushed at byte
+    /// `cell_at` (the DXIL converter's root-descriptor slot). The cell is
+    /// `{u64 table, u64 debug}`; `debug` is the output buffer at byte offset
+    /// `miss_record`, or 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_va_map_at(
+        &self,
+        m: &Emitted,
+        input: &[u8],
+        groups: [u32; 3],
+        thread_limit: [u32; 3],
+        ranges: &[(u64, u64, u64)],
+        cell_at: u32,
+        miss_record: Option<u64>,
+    ) -> Result<Vec<u8>, String> {
         unsafe {
             let d = &self.dev;
             let (ib, im, ia, ip) = self.buffer(input.len());
             std::ptr::copy_nonoverlapping(input.as_ptr(), ip, input.len());
             let (ob, om, oa, op) = self.buffer(OUT_BYTES);
             std::ptr::write_bytes(op, 0, OUT_BYTES);
+            let va_map = (!ranges.is_empty()).then(|| {
+                let (b, mem, va, map) = self.buffer(24 + 24 * ranges.len());
+                let debug = miss_record.map_or(0, |off| oa + off);
+                let mut words = vec![va + 16, debug, ranges.len() as u64];
+                for &(lo, hi, off) in ranges {
+                    assert!(lo < hi && off + (hi - lo) <= input.len() as u64);
+                    words.extend([lo, hi, ia + off]);
+                }
+                std::ptr::copy_nonoverlapping(words.as_ptr(), map.cast(), words.len());
+                (b, mem, va)
+            });
             let n = 16u32;
             let lb: Vec<vk::DescriptorSetLayoutBinding> = [
                 (abi::BINDING_SAMPLED, vk::DescriptorType::SAMPLED_IMAGE),
@@ -648,6 +697,10 @@ impl Gpu {
             {
                 pc[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
             }
+            if let Some((_, _, va)) = va_map {
+                let at = cell_at as usize;
+                pc[at..at + 8].copy_from_slice(&va.to_le_bytes());
+            }
             let diag = oa + DIAG_AT as u64;
             pc[abi::PC_DIAG as usize..abi::PC_DIAG as usize + 8]
                 .copy_from_slice(&diag.to_le_bytes());
@@ -692,7 +745,10 @@ impl Gpu {
             d.destroy_descriptor_pool(pool, None);
             d.destroy_descriptor_set_layout(dsl, None);
             d.destroy_descriptor_set_layout(sdsl, None);
-            for (b, mm) in [(ib, im), (ob, om)] {
+            for (b, mm) in [(ib, im), (ob, om)]
+                .into_iter()
+                .chain(va_map.map(|(b, m, _)| (b, m)))
+            {
                 d.destroy_buffer(b, None);
                 d.free_memory(mm, None);
             }

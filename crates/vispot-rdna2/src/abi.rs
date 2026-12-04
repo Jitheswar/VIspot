@@ -7,7 +7,8 @@
 //!     *already translated* to Vulkan buffer device addresses by the host:
 //!     root CBV/SRV/UAV VAs are BDAs; descriptor-table pointers are byte
 //!     offsets into the shadow descriptor heap (`table_ptr = gpu_handle -
-//!     heap_gpu_start`).
+//!     heap_gpu_start`). Traversal modules keep 4-SGPR root V# addresses in
+//!     title space because those SGPRs can also be supplied as root constants.
 //!   * `table_window` (u64 at offset 64): buffer device address of the
 //!     shader-visible shadow descriptor heap. Scalar loads whose base is a
 //!     32-bit descriptor-table pointer (proven by the resource analysis) read
@@ -104,7 +105,7 @@
 //!   `vsharp.root_cbv2` and `vsharp.root_srv_uav2` unbounded access classes.
 //! * **Thread-count dispatches** (ABI 10): compute push constants add
 //!   `thread_limit[3]` (`u32` at [`PC_THREAD_LIMIT`], bytes `128..140`, total
-//!   [`PC_SIZE`] = 144). `DispatchX` with
+//!   compute push size was 144). `DispatchX` with
 //!   `D3D12XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS` gives total thread
 //!   counts per dimension (GDKX `D3D12XBOX_DISPATCH_FLAGS`); the console
 //!   launches `ceil(n / group)` groups whose last group per dimension is
@@ -115,13 +116,19 @@
 //!   them), while barriers stay uniform. `0` = unbounded (ordinary dispatches).
 //!   [`crate::spirv::Emitted::group_threads`] (C API `vr2_info.group_threads`)
 //!   reports the console group size the host divides by.
-//! * **Address translation hook**: addresses read from title memory (not from
-//!   user SGPRs or V# words) would still be title VAs. None occur in the
-//!   FidelityFX corpus; the emitter rejects nothing on that basis, but the
-//!   contract reserves push-constant bytes 72..80 for a future
-//!   translation-table BDA (`va_map`, sorted `{title_va, size, device_addr}`).
+//! * **Title VA map** (ABI 11): BVH compute modules use a per-recording
+//!   control cell whose u64 points to the submission's immutable range table.
+//!   Both pointers are Vulkan buffer device addresses. The table contains
+//!   a u32 count, 4 bytes of padding, and
+//!   `{title_lo: u64, title_hi: u64, device_base: u64}` records with increasing
+//!   starts and exclusive ends. The end can extend into the next record.
+//!   A null pointer or a request outside one range is an unmapped access.
+//! * **VA diagnostics** (ABI 12): control-cell byte 8 holds an optional
+//!   debug-record BDA. On a miss the GPU atomically increments its u32 count
+//!   at offset 0. The first invocation writes the access size (u32 at 4)
+//!   and title VA (u64 at 8). The host reads this after the queue fence.
 
-pub const TRANSLATOR_ABI: u32 = 10;
+pub const TRANSLATOR_ABI: u32 = 12;
 
 /// Device address `s_getpc_b64` reports for byte 0 of a program's code image
 /// (within the 48-bit V# base range, far from any real allocation). Loads
@@ -132,14 +139,12 @@ pub const CODE_VA_BASE: u64 = 0xc0de_0000_0000;
 pub const PC_USER_SGPRS: u32 = 0;
 pub const MAX_USER_SGPRS: usize = 16;
 pub const PC_TABLE_WINDOW: u32 = 64;
-pub const PC_VA_MAP: u32 = 72;
-/// Compute loop diagnostics (diagnostics only, 0 = off): the reserved
-/// `va_map` u64 is the device address of a record that the first
+/// Compute loop diagnostics (0 = off): device address of a record that the first
 /// invocation reaching 2^16 dispatch-loop trips fills: dword 0 = number of
 /// invocations that reached it (atomic), 1 = host tag, 2 = [`DIAG_MAGIC`],
 /// 3 = block (pc), 4 = trips, from [`DIAG_SGPR_DWORD`] s0..s103. Results
 /// never change; a loop that ends by itself is only recorded.
-pub const PC_DIAG: u32 = PC_VA_MAP;
+pub const PC_DIAG: u32 = 72;
 pub const DIAG_MAGIC: u32 = 0x4744_4956; // "VIDG"
 /// Dwords `6..8` (byte offset 24, 8-byte aligned) of the compute `PC_DIAG`
 /// record hold an optional `u64` BDA of the `VISPOT_ADDR_CHECK=1` control
@@ -193,7 +198,11 @@ pub const ROOT_SIZE_SLOTS: usize = MAX_USER_SGPRS / 2;
 /// global thread id reaches `thread_limit[d]` in any dimension `d` start with
 /// EXEC clear (`0` = unbounded).
 pub const PC_THREAD_LIMIT: u32 = 128;
-pub const PC_SIZE: u32 = 144;
+/// BDA of the submission table pointer, consumed by traversal modules.
+pub const PC_VA_MAP: u32 = 144;
+pub const VA_MAP_HEADER_BYTES: u32 = 8;
+pub const VA_MAP_ENTRY_BYTES: u32 = 24;
+pub const PC_SIZE: u32 = 152;
 /// Sampler-window slot size: the console S# stride the title's ISA uses.
 pub const SAMPLER_SLOT_BYTES: u32 = 16;
 /// Compute sampler heap: set 2 binding 0 `sampler[SAMPLER_HEAP_SLOTS]`

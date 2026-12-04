@@ -1159,6 +1159,65 @@ static void sync_maps(const char *where) {
     ReleaseSRWLockExclusive(&lock);
 }
 
+/* Keep the ranges that extend the furthest in start order. An enclosed
+ * alias cannot cover any span the outer range cannot already serve. Remaining
+ * starts and ends both increase, so a shader can search for a single backing
+ * that covers the entire access even when two title placements overlap. */
+BOOL mem_snapshot_title_va(mem_va_snapshot *snapshot) {
+    *snapshot = (mem_va_snapshot){0};
+    HANDLE heap = GetProcessHeap();
+    AcquireSRWLockExclusive(&lock);
+    if (map_generation && map_changes && pages_of) sync_maps_locked("shader VA snapshot");
+    for (uint32_t i = 0; i < pcap; ++i)
+        if (ptab[i].res && ptab[i].res != PLACED_TOMB && ptab[i].stale)
+            replace_locked(&ptab[i]);
+    if (!nranges) {
+        ReleaseSRWLockExclusive(&lock);
+        return TRUE;
+    }
+    snapshot->ranges = HeapAlloc(heap, 0, nranges * sizeof *snapshot->ranges);
+    snapshot->refs = HeapAlloc(heap, 0, nranges * sizeof *snapshot->refs);
+    if (!snapshot->ranges || !snapshot->refs) {
+        ReleaseSRWLockExclusive(&lock);
+        mem_release_title_va(snapshot);
+        *snapshot = (mem_va_snapshot){0};
+        return FALSE;
+    }
+    uint64_t last_end = 0;
+    for (unsigned i = 0; i < nranges;) {
+        /* Within an equal-start group, prefer the longest range, then
+         * the newest (as in the CPU interval map's predecessor search). */
+        const range_ent *best = NULL;
+        const uint64_t lo = ranges[i].va;
+        do {
+            const range_ent *r = &ranges[i++];
+            if (r->buffer && r->res && lo && r->gpu && r->size &&
+                r->size <= UINT64_MAX - lo && r->size <= UINT64_MAX - r->gpu &&
+                (!best || r->size >= best->size))
+                best = r;
+        } while (i < nranges && ranges[i].va == lo);
+        if (!best || lo + best->size <= last_end) continue;
+        last_end = lo + best->size;
+        snapshot->ranges[snapshot->count++] = (mem_va_range){lo, last_end, best->gpu};
+        placed_ent *placed = best->kind == RK_PLACED ? placed_find(best->res) : NULL;
+        /* The application owns ordinary resource lifetimes. Keep shim-owned
+         * replacements alive across later submissions that re-place them. */
+        if (placed && placed->cur != placed->res) {
+            ID3D12Resource_AddRef(placed->cur);
+            snapshot->refs[snapshot->nrefs++] = placed->cur;
+        }
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return TRUE;
+}
+
+void mem_release_title_va(mem_va_snapshot *snapshot) {
+    for (size_t i = 0; i < snapshot->nrefs; ++i)
+        ID3D12Resource_Release(snapshot->refs[i]);
+    if (snapshot->refs) HeapFree(GetProcessHeap(), 0, snapshot->refs);
+    if (snapshot->ranges) HeapFree(GetProcessHeap(), 0, snapshot->ranges);
+}
+
 /* Before every submission (d3d12_xs.c queue_execute). */
 void mem_sync_placements(void) { sync_maps("submission"); }
 

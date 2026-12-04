@@ -7,6 +7,9 @@ revision=4522cc1a8b1347f1ab1b0f7b14a23ed9444d95d1 # v3.1
 src="$root/target/vkd3d-src"
 build="$root/target/vkd3d-build"
 patch="$root/third_party/vkd3d-proton/spirv-injection.patch"
+# Xbox GDK xbox.* intrinsics + insertvalue for dxil-spirv (MIT), applied inside the pinned submodule.
+dxil_patch="$root/third_party/vkd3d-proton/dxil-spirv-xbox.patch"
+dxil_src="$src/subprojects/dxil-spirv"
 case "${1:-}" in
   '') ;;
   --stock) build="$root/target/vkd3d-build-stock" ;;
@@ -31,9 +34,11 @@ if ! git -C "$src" cat-file -e "$revision^{commit}" 2>/dev/null; then
 fi
 # The checkout belongs to this script. Reset patch changes between build modes.
 git -C "$src" checkout --detach --force "$revision"
-git -C "$src" submodule update --init --recursive --depth 1 --jobs "$(nproc)"
+git -C "$src" submodule update --init --recursive --force --depth 1 --jobs "$(nproc)"
+git -C "$dxil_src" clean -fdq
 if [[ "${1:-}" != --stock ]]; then
   git -C "$src" apply "$patch"
+  git -C "$dxil_src" apply "$dxil_patch"
 fi
 
 meson_args=(--cross-file "$src/build-win64.txt" --buildtype release

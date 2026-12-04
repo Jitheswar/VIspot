@@ -787,6 +787,7 @@ fn transfer(
     i: &Instruction,
     fetches: &mut Vec<DescFetch>,
     k: usize,
+    root_va_sgprs: u64,
     cb: &mut BTreeMap<u8, BTreeSet<i32>>,
 ) {
     let src = |n: usize| i.src.get(n).map_or(Sv::Unknown, |o| read(st, o));
@@ -1051,7 +1052,13 @@ fn transfer(
             };
             let dyn_off = i.src.get(1).map(|o| read(st, o));
             let count = i.dst.first().and_then(reg_range).map_or(0, |r| r.1);
-            let vals: Vec<Sv> = match (base_ptr(base[0], base[1]), dyn_off) {
+            let table = base_ptr(base[0], base[1]).filter(|&(user, _)| {
+                // A recorded root VA has a real high word. Explicit zero or
+                // carry still identifies the separate 32-bit table idiom.
+                !matches!(base[1], Sv::User(_))
+                    || root_va_sgprs & 1u64.checked_shl(user as u32).unwrap_or(0) == 0
+            });
+            let vals: Vec<Sv> = match (table, dyn_off) {
                 (None, _) if let Some(u) = dyn_base_ptr(base[0], base[1]) => {
                     fetches.push(DescFetch {
                         inst: k,
@@ -1302,6 +1309,16 @@ pub fn analyze(accc: &Accc, insts: &[Instruction], cfg: &Cfg) -> Report {
         lanes: BTreeMap::new(),
         v: BTreeMap::new(),
     };
+    // The traversal ABI distinguishes 64-bit root VAs from descriptor
+    // offsets while preserving the existing inference for other modules.
+    let root_va_sgprs = if insts.iter().any(|i| i.name.starts_with("image_bvh")) {
+        accc.bindings
+            .hw()
+            .filter(|b| b.user_sgpr < 64 && (b.is_root_va2() || b.is_root_vsharp()))
+            .fold(0u64, |mask, b| mask | (1 << b.user_sgpr))
+    } else {
+        0
+    };
     let ucount = accc.hw.rsrc2.user_sgpr as usize;
     for (u, v) in entry.s.iter_mut().enumerate().take(ucount) {
         v.val = Sv::User(u as u8);
@@ -1333,7 +1350,7 @@ pub fn analyze(accc: &Accc, insts: &[Instruction], cfg: &Cfg) -> Report {
             };
             let blk = &cfg.blocks[b];
             for (k, i) in insts.iter().enumerate().take(blk.last + 1).skip(blk.first) {
-                transfer(&mut st, i, &mut scratch.0, k, &mut scratch.1);
+                transfer(&mut st, i, &mut scratch.0, k, root_va_sgprs, &mut scratch.1);
             }
             st.clear_xors();
             for &(s, _) in &cfg.blocks[b].succs {
@@ -1412,7 +1429,14 @@ pub fn analyze(accc: &Accc, insts: &[Instruction], cfg: &Cfg) -> Report {
                     });
                 }
             }
-            transfer(&mut st, i, &mut report.fetches, k, &mut report.cb_reads);
+            transfer(
+                &mut st,
+                i,
+                &mut report.fetches,
+                k,
+                root_va_sgprs,
+                &mut report.cb_reads,
+            );
         }
     }
     report.uses.sort_by_key(|u| (u.inst, u.role));

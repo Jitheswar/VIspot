@@ -32,6 +32,9 @@ mod gfx;
 mod img;
 #[path = "spirv_plan.rs"]
 mod plan;
+#[path = "spirv_va_map.rs"]
+mod va_map;
+pub use va_map::uses_title_va_map;
 #[path = "spirv_vkd3d.rs"]
 mod vkd3d;
 pub use gfx::{Interp, IoKind, IoType, IoVar};
@@ -372,7 +375,11 @@ struct E<'a> {
     /// pointer-to-element type): run-time formats of `buffer_*_format_*`.
     fmt_table: Option<(Word, Word)>,
     /// Typed MUBUF helper functions (load, store), once used.
-    mb_fn: Option<(Word, Word)>,
+    mb_fn: [Option<(Word, Word)>; 2],
+    va_table: Word,
+    va_debug: Word,
+    va_fn: Option<Word>,
+    title_accesses: HashSet<usize>,
     /// Outlined guarded PSB load/store & V# range helpers (eliminates per-access
     /// CFG blocks and code-table check duplication inside `main`).
     psb_ld_fn: Option<Word>,
@@ -2243,12 +2250,12 @@ impl<'a> E<'a> {
 
     /// Function ids of the typed load / store helpers (emitted after main
     /// by `emit_mb_functions`: one body per module, a call per access).
-    fn mb_fns(&mut self) -> (Word, Word) {
-        if let Some(f) = self.mb_fn {
+    fn mb_fns(&mut self, title: bool) -> (Word, Word) {
+        if let Some(f) = self.mb_fn[title as usize] {
             return f;
         }
         let f = (self.b.id(), self.b.id());
-        self.mb_fn = Some(f);
+        self.mb_fn[title as usize] = Some(f);
         f
     }
 
@@ -2470,9 +2477,9 @@ impl<'a> E<'a> {
         Ok((ok, a0, sh, offs, total))
     }
 
-    fn mubuf_load(&mut self, m: &Mb) -> R<()> {
+    fn mubuf_load(&mut self, m: &Mb, title: bool) -> R<()> {
         let fword = self.mb_fword(m)?;
-        let (lf, _) = self.mb_fns();
+        let (lf, _) = self.mb_fns(title);
         if self.ac_off_var != 0 {
             let off = self.u(self.cur);
             self.st(self.ac_off_var, off)?;
@@ -2571,10 +2578,23 @@ impl<'a> E<'a> {
         fword: Word,
         act: Word,
         sel: Word,
+        title: bool,
     ) -> R<Word> {
         let (wid, kind) = self.mb_element(fword)?;
         let (ok, a0, sh, offs, total) =
             self.mb_place(base, off, index, stride, num, oob, act, &wid, kind)?;
+        let (a0, ok) = if title {
+            let bits = self.bin(Op::IAdd, sh, total)?;
+            let round = self.u(31);
+            let bits = self.bin(Op::IAdd, bits, round)?;
+            let mask = self.u(!31);
+            let bits = self.bin(Op::BitwiseAnd, bits, mask)?;
+            let shift = self.u(3);
+            let bytes = self.bin(Op::ShiftRightLogical, bits, shift)?;
+            self.translate_va(a0, bytes, ok)?
+        } else {
+            (a0, ok)
+        };
         let z = self.u(0);
         let span = self.bin(Op::IAdd, sh, total)?;
         // Aligned dwords 0..5, each loaded only if the element reaches it.
@@ -2652,7 +2672,7 @@ impl<'a> E<'a> {
         self.op(Op::BitFieldInsert, self.t.u32, &[old, h, o, c16])
     }
 
-    fn mubuf_store(&mut self, m: &Mb) -> R<()> {
+    fn mubuf_store(&mut self, m: &Mb, title: bool) -> R<()> {
         let fword = self.mb_fword(m)?;
         let (_, kind) = self.mb_element(fword)?;
         let z = self.u(0);
@@ -2686,7 +2706,7 @@ impl<'a> E<'a> {
                 }
             };
         }
-        let (_, sf) = self.mb_fns();
+        let (_, sf) = self.mb_fns(title);
         if self.ac_off_var != 0 {
             let off = self.u(self.cur);
             self.st(self.ac_off_var, off)?;
@@ -2716,10 +2736,23 @@ impl<'a> E<'a> {
         act: Word,
         vals: [Word; 4],
         n: Word,
+        title: bool,
     ) -> R<()> {
         let (wid, kind) = self.mb_element(fword)?;
-        let (ok, a0, sh, offs, _) =
+        let (ok, a0, sh, offs, total) =
             self.mb_place(base, off, index, stride, num, oob, act, &wid, kind)?;
+        let (a0, ok) = if title {
+            let bits = self.bin(Op::IAdd, sh, total)?;
+            let round = self.u(31);
+            let bits = self.bin(Op::IAdd, bits, round)?;
+            let mask = self.u(!31);
+            let bits = self.bin(Op::BitwiseAnd, bits, mask)?;
+            let shift = self.u(3);
+            let bytes = self.bin(Op::ShiftRightLogical, bits, shift)?;
+            self.translate_va(a0, bytes, ok)?
+        } else {
+            (a0, ok)
+        };
         let z = self.u(0);
         let mut el = [z; 4];
         let mut mk = [z; 4];
@@ -2799,7 +2832,12 @@ impl<'a> E<'a> {
 
     /// Emits the bodies of the typed load / store helpers (after main).
     fn emit_mb_functions(&mut self) -> R<()> {
-        let Some((lf, sf)) = self.mb_fn else {
+        self.emit_mb_variant(false)?;
+        self.emit_mb_variant(true)
+    }
+
+    fn emit_mb_variant(&mut self, title: bool) -> R<()> {
+        let Some((lf, sf)) = self.mb_fn[title as usize] else {
             return Ok(());
         };
         self.in_mb_helper = true;
@@ -2813,7 +2851,9 @@ impl<'a> E<'a> {
             .collect::<R<_>>()?;
         let l = self.label();
         self.block(l)?;
-        let r = self.mb_load_body(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9])?;
+        let r = self.mb_load_body(
+            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], title,
+        )?;
         self.b.ret_value(r).map_err(berr)?;
         self.b.end_function().map_err(berr)?;
         let void = self.b.type_void();
@@ -2837,6 +2877,7 @@ impl<'a> E<'a> {
             p[8],
             [p[9], p[10], p[11], p[12]],
             p[13],
+            title,
         )?;
         self.in_mb_helper = false;
         self.b.ret().map_err(berr)?;
@@ -4106,6 +4147,14 @@ impl<'a> E<'a> {
                     self.u64_of(lo, hi)?
                 };
                 let addr = self.add64(base, off)?;
+                let (addr, mapped) = if !fetch && self.title_accesses.contains(&k) {
+                    let bytes = self.u(4 * count as u32);
+                    let active = self.bool_c(true);
+                    let (addr, ok) = self.translate_va(addr, bytes, active)?;
+                    (addr, Some(ok))
+                } else {
+                    (addr, None)
+                };
                 // Compute table window (ABI 6): the fetch must end inside the
                 // window (`PC_TABLE_BYTES`, 0 = unbounded), else it reads 0.
                 // A table pointer the host did not set as expected (a heap
@@ -4131,6 +4180,8 @@ impl<'a> E<'a> {
                         let end = self.add64(rel, end)?;
                         let inside = self.bin(Op::ULessThanEqual, end, tb64)?;
                         let ok = self.bin(Op::LogicalOr, unbounded, inside)?;
+                        vals.push(self.psb_load_if(ok, a)?);
+                    } else if let Some(ok) = mapped {
                         vals.push(self.psb_load_if(ok, a)?);
                     } else if self.hybrid {
                         let zero = self.c(self.t.u64, 0);
@@ -4178,6 +4229,7 @@ impl<'a> E<'a> {
                     ok = self.bin(Op::LogicalAnd, ok, inside)?;
                 }
                 let ad = self.add64(a, o)?;
+                let (ad, ok) = self.map_if_title(k, ad, 4, ok)?;
                 vals.push(self.psb_load_if(ok, ad)?);
             }
         } else {
@@ -4607,7 +4659,8 @@ impl<'a> E<'a> {
                 "cmpswap" => Op::AtomicCompareExchange,
                 _ => return unsup(i, "FLAT atomic"),
             };
-            let r = self.if_load(act, 1, |e| {
+            let (addr, mapped) = self.map_if_title(k, addr, 4, act)?;
+            let r = self.if_load(mapped, 1, |e| {
                 let p = e.psb_atomic_ptr(addr)?;
                 let sc = e.u(spirv::Scope::Device as u32);
                 let sem = e.u(0);
@@ -4640,15 +4693,17 @@ impl<'a> E<'a> {
                 vals.push(self.rd_v(vd as u32 + d)?);
             }
             if bits == 32 {
+                let (addr, mapped) = self.map_if_title(k, addr, 4 * nd, act)?;
                 for (d, &v) in vals.iter().enumerate() {
                     let c = self.u(4 * d as u32);
                     let a = self.add64(addr, c)?;
-                    self.psb_store_if(act, a, v)?;
+                    self.psb_store_if(mapped, a, v)?;
                 }
                 return Ok(());
             }
-            return self.if_then(act, |e| {
-                let (al, sh) = sub(e, addr)?;
+            let (al, sh) = sub(self, addr)?;
+            let (al, mapped) = self.map_if_title(k, al, 4, act)?;
+            return self.if_then(mapped, |e| {
                 let m = e.u(((1u64 << bits) - 1) as u32);
                 let v = e.bin(Op::BitwiseAnd, vals[0], m)?;
                 let v = e.bin(Op::ShiftLeftLogical, v, sh)?;
@@ -4675,7 +4730,8 @@ impl<'a> E<'a> {
         };
         if let Some((bits, signed)) = small {
             let (al, sh) = sub(self, addr)?;
-            let w = self.psb_load_if(act, al)?;
+            let (al, mapped) = self.map_if_title(k, al, 4, act)?;
+            let w = self.psb_load_if(mapped, al)?;
             let wd = self.u(bits);
             let r = if signed {
                 self.op(Op::BitFieldSExtract, self.t.u32, &[w, sh, wd])?
@@ -4685,11 +4741,12 @@ impl<'a> E<'a> {
             return self.wr_v_pred(vd as u32, r, act);
         }
         let nd = (crate::isa::mem_dwords(n) as u32).min(count as u32);
+        let (addr, mapped) = self.map_if_title(k, addr, 4 * nd, act)?;
         let mut vals = Vec::with_capacity(nd as usize);
         for d in 0..nd {
             let c = self.u(4 * d);
             let a = self.add64(addr, c)?;
-            vals.push(self.psb_load_if(act, a)?);
+            vals.push(self.psb_load_if(mapped, a)?);
         }
         for (d, v) in vals.into_iter().enumerate() {
             self.wr_v_pred(vd as u32 + d as u32, v, act)?;
@@ -4924,9 +4981,9 @@ impl<'a> E<'a> {
                 mb.hact = self.bin(Op::LogicalAnd, act, inside)?;
             }
             return if store {
-                self.mubuf_store(&mb)
+                self.mubuf_store(&mb, self.title_accesses.contains(&k))
             } else {
-                self.mubuf_load(&mb)
+                self.mubuf_load(&mb, self.title_accesses.contains(&k))
             };
         }
         if atomic {
@@ -4954,8 +5011,9 @@ impl<'a> E<'a> {
             } else {
                 None
             };
+            let ad = self.add64(base, off)?;
+            let (ad, ok) = self.map_if_title(k, ad, 4, ok)?;
             let r = self.if_load(ok, 1, |e| {
-                let ad = e.add64(base, off)?;
                 let p = e.psb_atomic_ptr(ad)?;
                 let sc = e.u(spirv::Scope::Device as u32);
                 let sem = e.u(0);
@@ -4975,12 +5033,12 @@ impl<'a> E<'a> {
             let ok = self.vs_in_range(o, index, stride, num, oob)?;
             let ok = self.bin(Op::LogicalAnd, ok, act)?;
             let ok = root_ok(self, ok, o, 4)?;
+            let ad = self.add64(base, o)?;
+            let (ad, ok) = self.map_if_title(k, ad, 4, ok)?;
             if store {
                 let v = self.rd_v(vd as u32 + d)?;
-                let ad = self.add64(base, o)?;
                 self.psb_store_if(ok, ad, v)?;
             } else {
-                let ad = self.add64(base, o)?;
                 let v = self.psb_load_if(ok, ad)?;
                 self.wr_v_pred(vd as u32 + d, v, act)?;
             }
@@ -5422,7 +5480,284 @@ impl<'a> E<'a> {
         Ok((id, it))
     }
 
+    /// `image_bvh(64)_intersect_ray`: the ray/node test of [`crate::bvh`],
+    /// per lane, translating the entire node's title VA before reading it (the same
+    /// operations in the same order, unfused, so it matches the reference
+    /// bit for bit). Only active lanes whose node pointer is valid read
+    /// memory; an fp32 box node's second half is read only for type 5.
+    fn bvh(&mut self, i: &Instruction) -> R<()> {
+        if matches!(i.extra, Extra::Mimg { a16: true, .. }) {
+            return unsup(i, "BVH a16");
+        }
+        let wide = i.name == "image_bvh64_intersect_ray";
+        let (Some(&Operand::Vreg { idx: vd, .. }), Some(&Operand::Sreg { idx: rs, .. })) =
+            (i.dst.first(), i.src.last())
+        else {
+            return unsup(i, "BVH operands");
+        };
+        let mut regs = vec![];
+        for o in &i.src[..i.src.len() - 1] {
+            match *o {
+                Operand::Vreg { idx, count } => {
+                    regs.extend((0..count as u32).map(|c| idx as u32 + c))
+                }
+                _ => return unsup(i, "BVH address"),
+            }
+        }
+        if regs.len() != if wide { 12 } else { 11 } {
+            return unsup(i, "BVH address count");
+        }
+        let (f32t, u64t, boolt) = (self.t.f32, self.t.u64, self.t.bool_);
+        let act = self.active()?;
+        // Lane inputs (all read before the results are written: the result
+        // VGPRs may overlap them).
+        let mut v = vec![];
+        for r in &regs {
+            v.push(self.rd_v(*r)?);
+        }
+        let p = if wide { 2 } else { 1 };
+        let mut f = vec![];
+        for &x in &v[p..p + 10] {
+            f.push(self.bc_f(x)?);
+        }
+        let extent = f[0];
+        let (o, d, inv) = ([f[1], f[2], f[3]], [f[4], f[5], f[6]], [f[7], f[8], f[9]]);
+        let mut w = vec![];
+        for k in 0..4 {
+            w.push(self.rd_s(rs + k)?);
+        }
+        // Descriptor fields.
+        let (c8, c24, c0xff) = (self.u(8), self.u(24), self.u(0xff));
+        let blo = self.bin(Op::ShiftLeftLogical, w[0], c8)?;
+        let w1lo = self.bin(Op::BitwiseAnd, w[1], c0xff)?;
+        let bhi0 = self.bin(Op::ShiftLeftLogical, w1lo, c8)?;
+        let bhi1 = self.bin(Op::ShiftRightLogical, w[0], c24)?;
+        let bhi = self.bin(Op::BitwiseOr, bhi0, bhi1)?;
+        let base = self.u64_of(blo, bhi)?;
+        let c23 = self.u(23);
+        let g0 = self.bin(Op::ShiftRightLogical, w[1], c23)?;
+        let grow = self.bin(Op::BitwiseAnd, g0, c0xff)?;
+        let c31 = self.u(31);
+        let s0 = self.bin(Op::ShiftRightLogical, w[1], c31)?;
+        let sort = self.nz(s0)?;
+        let c3ff = self.u(0x3ff);
+        let lhi = self.bin(Op::BitwiseAnd, w[3], c3ff)?;
+        let last = self.u64_of(w[2], lhi)?;
+        let m0 = self.bin(Op::ShiftRightLogical, w[3], c24)?;
+        let one = self.u(1);
+        let m1 = self.bin(Op::BitwiseAnd, m0, one)?;
+        let mode1 = self.nz(m1)?;
+        // Node pointer: type, index, address.
+        let zero = self.u(0);
+        let hi = if wide { v[1] } else { zero };
+        let ptr = self.u64_of(v[0], hi)?;
+        let c7 = self.u(7);
+        let ty = self.bin(Op::BitwiseAnd, v[0], c7)?;
+        let s3 = self.c(u64t, 3);
+        let idx = self.op(Op::ShiftRightLogical, u64t, &[ptr, s3])?;
+        let s6 = self.c(u64t, 6);
+        let off = self.op(Op::ShiftLeftLogical, u64t, &[idx, s6])?;
+        let addr = self.op(Op::IAdd, u64t, &[base, off])?;
+        let c5 = self.u(5);
+        let ty_ok = self.bin(Op::ULessThanEqual, ty, c5)?;
+        let in_range = self.op(Op::ULessThanEqual, boolt, &[idx, last])?;
+        let valid = self.bin(Op::LogicalAnd, ty_ok, in_range)?;
+        let read = self.bin(Op::LogicalAnd, act, valid)?;
+        let is5 = self.bin(Op::IEqual, ty, c5)?;
+        let (short, long) = (self.u(64), self.u(112));
+        let bytes = self.sel(self.t.u32, is5, long, short)?;
+        let no_wrap = self.op(Op::UGreaterThanEqual, boolt, &[addr, base])?;
+        let read = self.bin(Op::LogicalAnd, read, no_wrap)?;
+        let (addr, read) = self.translate_va(addr, bytes, read)?;
+        let read_hi = self.bin(Op::LogicalAnd, read, is5)?;
+        let load = |e: &mut Self, from: u64, n: u64| -> R<Vec<Word>> {
+            let mut out = vec![];
+            for k in from..from + n {
+                let o = e.c(e.t.u64, 4 * k);
+                let a = e.op(Op::IAdd, e.t.u64, &[addr, o])?;
+                out.push(e.psb_load_raw(a)?);
+            }
+            Ok(out)
+        };
+        let mut node = self.if_load(read, 16, |e| load(e, 0, 16))?;
+        node.extend(self.if_load(read_hi, 12, |e| load(e, 16, 12))?);
+
+        // ---- box nodes (types 4, 5)
+        let fzero = self.fc(0.0);
+        let finf = self.fc(f32::INFINITY);
+        let ulp = self.fc(1.0 / 8_388_608.0);
+        let growf = self.op(Op::ConvertUToF, f32t, &[grow])?;
+        let grow_step = self.bin(Op::FMul, growf, ulp)?;
+        let grows = self.nz(grow)?;
+        let nmin = |e: &mut Self, a: Word, b: Word| e.ext(e.t.f32, GLOp::NMin, &[a, b]);
+        let nmax = |e: &mut Self, a: Word, b: Word| e.ext(e.t.f32, GLOp::NMax, &[a, b]);
+        let umax = self.u(u32::MAX);
+        let mut key = vec![];
+        let mut kid = vec![];
+        for c in 0..4usize {
+            let mut lo = [0; 3];
+            let mut hi = [0; 3];
+            for k in 0..6usize {
+                let x32 = self.bc_f(node[4 + 6 * c + k])?;
+                let h = 6 * c + k;
+                let x16 = self.h2f(node[4 + h / 2], h % 2 == 1)?;
+                let x = self.sel(f32t, is5, x32, x16)?;
+                if k < 3 { lo[k] = x } else { hi[k - 3] = x }
+            }
+            let mut near = [0; 3];
+            let mut far = [0; 3];
+            for a in 0..3 {
+                let d1 = self.bin(Op::FSub, lo[a], o[a])?;
+                let t1 = self.bin(Op::FMul, d1, inv[a])?;
+                let d2 = self.bin(Op::FSub, hi[a], o[a])?;
+                let t2 = self.bin(Op::FMul, d2, inv[a])?;
+                near[a] = nmin(self, t1, t2)?;
+                far[a] = nmax(self, t1, t2)?;
+            }
+            let n01 = nmax(self, near[0], near[1])?;
+            let n012 = nmax(self, n01, near[2])?;
+            let tmin = nmax(self, n012, fzero)?;
+            let f01 = nmin(self, far[0], far[1])?;
+            let tmax0 = nmin(self, f01, far[2])?;
+            let abs = self.ext(f32t, GLOp::FAbs, &[tmax0])?;
+            let gm = self.bin(Op::FMul, abs, grow_step)?;
+            let grown = self.bin(Op::FAdd, tmax0, gm)?;
+            let tmax1 = self.sel(f32t, grows, grown, tmax0)?;
+            let tmax = nmin(self, tmax1, extent)?;
+            let hit = self.bin(Op::FOrdLessThanEqual, tmin, tmax)?;
+            key.push(self.sel(f32t, hit, tmin, finf)?);
+            kid.push(self.sel(self.t.u32, hit, node[c], umax)?);
+        }
+        for (a, b) in crate::bvh::SORT_NET {
+            let lt = self.bin(Op::FOrdLessThan, key[b], key[a])?;
+            let sw = self.bin(Op::LogicalAnd, sort, lt)?;
+            let (ka, kb) = (key[a], key[b]);
+            key[a] = self.sel(f32t, sw, kb, ka)?;
+            key[b] = self.sel(f32t, sw, ka, kb)?;
+            let (pa, pb) = (kid[a], kid[b]);
+            kid[a] = self.sel(self.t.u32, sw, pb, pa)?;
+            kid[b] = self.sel(self.t.u32, sw, pa, pb)?;
+        }
+
+        // ---- triangle nodes (types 0-3)
+        let c3 = self.u(3);
+        let tri = self.bin(Op::BitwiseAnd, ty, c3)?;
+        let mut tri_is = vec![];
+        for t in 0..4u32 {
+            let ct = self.u(t);
+            tri_is.push(self.bin(Op::IEqual, tri, ct)?);
+        }
+        let mut vert = [[0; 3]; 3];
+        for (j, vj) in vert.iter_mut().enumerate() {
+            for (a, x) in vj.iter_mut().enumerate() {
+                let pick = |t: usize| node[3 * crate::bvh::TRI_VERTS[t][j] + a];
+                let mut w = pick(3);
+                for t in (0..3).rev() {
+                    w = self.sel(self.t.u32, tri_is[t], pick(t), w)?;
+                }
+                *x = self.bc_f(w)?;
+            }
+        }
+        let vsub = |e: &mut Self, a: [Word; 3], b: [Word; 3]| -> R<[Word; 3]> {
+            Ok([
+                e.bin(Op::FSub, a[0], b[0])?,
+                e.bin(Op::FSub, a[1], b[1])?,
+                e.bin(Op::FSub, a[2], b[2])?,
+            ])
+        };
+        let cross = |e: &mut Self, a: [Word; 3], b: [Word; 3]| -> R<[Word; 3]> {
+            let mut r = [0; 3];
+            for (k, (x, y)) in [(1, 2), (2, 0), (0, 1)].into_iter().enumerate() {
+                let m1 = e.bin(Op::FMul, a[x], b[y])?;
+                let m2 = e.bin(Op::FMul, a[y], b[x])?;
+                r[k] = e.bin(Op::FSub, m1, m2)?;
+            }
+            Ok(r)
+        };
+        let dot = |e: &mut Self, a: [Word; 3], b: [Word; 3]| -> R<Word> {
+            let m0 = e.bin(Op::FMul, a[0], b[0])?;
+            let m1 = e.bin(Op::FMul, a[1], b[1])?;
+            let m2 = e.bin(Op::FMul, a[2], b[2])?;
+            let s = e.bin(Op::FAdd, m0, m1)?;
+            e.bin(Op::FAdd, s, m2)
+        };
+        let e1 = vsub(self, vert[1], vert[0])?;
+        let e2 = vsub(self, vert[2], vert[0])?;
+        let pv = cross(self, d, e2)?;
+        let det = dot(self, e1, pv)?;
+        let sv = vsub(self, o, vert[0])?;
+        let u_num = dot(self, sv, pv)?;
+        let qv = cross(self, sv, e1)?;
+        let v_num = dot(self, d, qv)?;
+        let t_num = dot(self, e2, qv)?;
+        let w0 = self.bin(Op::FSub, det, u_num)?;
+        let w_num = self.bin(Op::FSub, w0, v_num)?;
+        let neg = self.bin(Op::FOrdLessThan, det, fzero)?;
+        let fix = |e: &mut Self, x: Word| -> R<Word> {
+            let n = e.op(Op::FNegate, e.t.f32, &[x])?;
+            e.sel(e.t.f32, neg, n, x)
+        };
+        let mut hit = self.bin(Op::FUnordNotEqual, det, fzero)?;
+        for x in [u_num, v_num, w_num, t_num] {
+            let fx = fix(self, x)?;
+            let ge = self.bin(Op::FOrdGreaterThanEqual, fx, fzero)?;
+            hit = self.bin(Op::LogicalAnd, hit, ge)?;
+        }
+        let ft = fix(self, t_num)?;
+        let fd = fix(self, det)?;
+        let lim = self.bin(Op::FMul, extent, fd)?;
+        let within = self.bin(Op::FOrdLessThanEqual, ft, lim)?;
+        let hit = self.bin(Op::LogicalAnd, hit, within)?;
+        let id = node[15];
+        let tn = self.bc_u(t_num)?;
+        let td = self.bc_u(det)?;
+        let inf_bits = self.u(crate::bvh::MISS_T);
+        let one_bits = self.u(crate::bvh::ONE);
+        let bary = [self.bc_u(w_num)?, self.bc_u(u_num)?, self.bc_u(v_num)?];
+        let c8t = self.u(8);
+        let sh_t = self.bin(Op::IMul, tri, c8t)?;
+        let mut ij = vec![];
+        for sh in [0u32, 2] {
+            let csh = self.u(sh);
+            let s = self.bin(Op::IAdd, sh_t, csh)?;
+            let b = self.bin(Op::ShiftRightLogical, id, s)?;
+            let k = self.bin(Op::BitwiseAnd, b, c3)?;
+            let mut r = zero;
+            for (n, val) in bary.iter().enumerate().rev() {
+                let cn = self.u(n as u32);
+                let is = self.bin(Op::IEqual, k, cn)?;
+                r = self.sel(self.t.u32, is, *val, r)?;
+            }
+            ij.push(r);
+        }
+        let id_t = self.bin(Op::IAdd, id, tri)?;
+        let hit_u = self.b2u(hit)?;
+        let r0 = self.sel(self.t.u32, hit, tn, inf_bits)?;
+        let r1 = self.sel(self.t.u32, hit, td, one_bits)?;
+        let i1 = self.sel(self.t.u32, hit, ij[0], zero)?;
+        let j1 = self.sel(self.t.u32, hit, ij[1], zero)?;
+        let r2 = self.sel(self.t.u32, mode1, i1, id_t)?;
+        let r3 = self.sel(self.t.u32, mode1, j1, hit_u)?;
+        let tri_res = [r0, r1, r2, r3];
+
+        // ---- result per type; unread nodes miss.
+        let c4 = self.u(4);
+        let is_box = self.bin(Op::UGreaterThanEqual, ty, c4)?;
+        let is_box = self.bin(Op::LogicalAnd, is_box, ty_ok)?;
+        let miss = [inf_bits, one_bits, zero, zero];
+        for c in 0..4usize {
+            let tv = self.sel(self.t.u32, read, tri_res[c], miss[c])?;
+            let bv = self.sel(self.t.u32, read, kid[c], umax)?;
+            let r = self.sel(self.t.u32, is_box, bv, tv)?;
+            self.wr_v_pred(vd as u32 + c as u32, r, act)?;
+        }
+        Ok(())
+    }
+
     fn mimg(&mut self, i: &Instruction, k: usize) -> R<()> {
+        if i.name.starts_with("image_bvh") {
+            return self.bvh(i);
+        }
         let Extra::Mimg {
             dmask,
             dim,
@@ -7682,6 +8017,7 @@ fn emit_impl<'a>(
     let wave64 = !hw.wave32();
     let gfx_if = fe.graphics.clone();
     let graphics = gfx_if.is_some();
+    let uses_va_map = uses_title_va_map(fe);
     let mesh = gfx_if
         .as_ref()
         .is_some_and(|g| g.stage == crate::translator::Stage::Mesh);
@@ -7797,8 +8133,7 @@ fn emit_impl<'a>(
         ptr_img_u32_texel: b.type_pointer(None, StorageClass::Image, u32t),
     };
 
-    // Push constants. Compute: { uint user[16]; uint64_t table_window; uint64_t va_map; }
-    // Graphics: { uint64_t table_window; uint64_t va_map; uint user[48]; } (abi.rs).
+    // Compute and graphics use their respective push-constant layouts in abi.rs.
     let (pc_struct, m_user, m_window) = if let Some(layout) = &vkd3d {
         vkd3d::push_block(&mut b, u32t, layout)
     } else if graphics {
@@ -7843,16 +8178,17 @@ fn emit_impl<'a>(
         let c3 = b.constant_bit32(u32t, 3);
         let arr3 = b.type_array(u32t, c3);
         b.decorate(arr3, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
-        let st = b.type_struct([arr16, u64t, u64t, u64t, u32t, u32t, arr8, arr3]);
+        let st = b.type_struct([arr16, u64t, u64t, u64t, u32t, u32t, arr8, arr3, u64t]);
         for (m, off) in [
             (0, abi::PC_USER_SGPRS),
             (1, abi::PC_TABLE_WINDOW),
-            (2, abi::PC_VA_MAP),
+            (2, abi::PC_DIAG),
             (3, abi::PC_SAMPLER_WINDOW),
             (4, abi::PC_SAMPLER_BYTES),
             (5, abi::PC_TABLE_BYTES),
             (6, abi::PC_ROOT_SIZES),
             (7, abi::PC_THREAD_LIMIT),
+            (8, abi::PC_VA_MAP),
         ] {
             b.member_decorate(st, m, Decoration::Offset, [SOp::LiteralBit32(off)]);
         }
@@ -7957,6 +8293,15 @@ fn emit_impl<'a>(
     };
 
     let fnty = b.type_function(void, []);
+    let (va_table, va_debug) = if uses_va_map {
+        let p = b.type_pointer(None, StorageClass::Private, u64t);
+        (
+            b.variable(p, None, StorageClass::Private, None),
+            b.variable(p, None, StorageClass::Private, None),
+        )
+    } else {
+        (0, 0)
+    };
     let fid = b
         .begin_function(void, None, FunctionControl::NONE, fnty)
         .map_err(berr)?;
@@ -8222,7 +8567,15 @@ fn emit_impl<'a>(
         code_pc0: fe.accc.program_start as u32,
         code_table,
         fmt_table,
-        mb_fn: None,
+        mb_fn: [None; 2],
+        va_table,
+        va_debug,
+        va_fn: None,
+        title_accesses: if uses_va_map {
+            va_map::title_accesses(fe)
+        } else {
+            HashSet::new()
+        },
         psb_ld_fn: None,
         psb_st_fn: None,
         vs_range_fn: None,
@@ -8321,6 +8674,9 @@ fn emit_impl<'a>(
         if k + reg_base < hw.rsrc2.user_sgpr as usize {
             e.st(e.s[k + reg_base], val)?;
         }
+    }
+    if uses_va_map {
+        e.va_map_init(pcv)?;
     }
     let mut diag_addr: Option<Word> = None;
     let mut thread_limit: Option<[Word; 3]> = None;
@@ -8679,6 +9035,7 @@ fn emit_impl<'a>(
     e.emit_mb_functions()?;
     e.emit_mem_helpers()?;
     e.emit_addr_check_function()?;
+    e.emit_va_lookup()?;
 
     let local = if graphics && !mesh {
         hw.threads[0] as u32
@@ -8715,6 +9072,9 @@ fn emit_impl<'a>(
     let (stage, io) = match e.gfx.take() {
         None => {
             iface.extend([lds, bi_sgid, bi_wg]);
+            if va_table != 0 {
+                iface.extend([va_table, va_debug]);
+            }
             e.b.entry_point(ExecutionModel::GLCompute, fid, "main", iface);
             e.b.execution_mode(fid, ExecutionMode::LocalSize, [local, 1, 1]);
             (ModuleStage::Compute, vec![])

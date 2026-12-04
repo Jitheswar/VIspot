@@ -24,6 +24,7 @@
 #include "pso_stream.h"
 #include "native_gfx.h"
 #include "pipeline_cache.h"
+#include "bvh_builder.h"
 
 /* Struct-returning slots: Xbox titles pass (ret, this, ...); see abi.c. */
 VS_FWDSWAP(26) VS_FWDRET8(43)
@@ -37,6 +38,34 @@ static HMODULE backend;
 static PFN_CreateDevice p_create_device;
 static PFN_Serialize p_serialize_versioned;
 static PFN_CreateDeserializer p_create_deserializer;
+
+/* Backend ABI is optional. Stock vkd3d-proton must never be asked to
+ * compile the Xbox intrinsics or execute a partial builder. */
+typedef UINT (WINAPI *PFN_BuilderAbi)(void);
+static BOOL builder_backend_ready;
+static const GUID builder_root_key = {0x3a8668a1, 0x631f, 0x495a, {0xa2, 0x63, 0x53, 0x3c, 0x45, 0xb2, 0x72, 0xe6}};
+static const GUID builder_pso_key = {0xd453baa4, 0xb4c3, 0x42ce, {0xbd, 0xdf, 0x33, 0xad, 0x75, 0x22, 0x50, 0x69}};
+static SRWLOCK builder_lock = SRWLOCK_INIT;
+static bvh_builder_batch builder_batch;
+static ID3D12Device *builder_device;
+
+static BOOL builder_requested(void) {
+    char v[4];
+    return GetEnvironmentVariableA("VISPOT_BVH_BUILDER", v, sizeof v) == 1 && v[0] == '1';
+}
+
+static BOOL builder_in_module(const void *caller) {
+    HMODULE from = NULL, builder = GetModuleHandleW(L"XboxBvhBuilder.dll");
+    return builder && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, caller, &from) && from == builder;
+}
+
+BOOL d3d12_bvh_builder_ready(void) {
+    AcquireSRWLockShared(&builder_lock);
+    BOOL ready = bvh_builder_ready(&builder_batch);
+    ReleaseSRWLockShared(&builder_lock);
+    return ready;
+}
 
 /* Loads the desktop D3D12 backend (vkd3d-proton's d3d12.dll in the prefix). */
 static int load_backend(void) {
@@ -133,6 +162,7 @@ typedef struct {
     D3D12_PRIMITIVE_TOPOLOGY topology;
     void *alloc;         /* wrapped command allocator of the open list (slot 148) */
     uint32_t ph_serial;  /* bound placeholder PSO serial (GPU crumbs' skipped records) */
+    bvh_builder_pso builder;
 } list_draw_state;
 
 /* Keep shim state after the Xbox-visible command-list body. */
@@ -147,6 +177,7 @@ static void WINAPI list_dispatch(void *, UINT, UINT, UINT);
 #define XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH_L2 105 /* d3d12_xs.h: DISPATCH + direct D3D12XBOX_DISPATCH_FLAGS */
 #define XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS 0x20u
 #define XBOX_DISPATCH_FLAG_ENABLE_ORDERED_APPEND 0x8u
+#define XBOX_DISPATCH_FLAG_W32 0x8000u
 static void WINAPI list_dispatch_mesh(void *, UINT, UINT, UINT);
 #define LIST_FLAG_UNTRANSLATED_PSO 1ull
 #define LIST_FLAG_GRAPHICS_PSO 4ull
@@ -155,7 +186,7 @@ static void WINAPI list_dispatch_mesh(void *, UINT, UINT, UINT);
 #define LIST_FLAG_RDNA2_PSO 2ull /* translated compute PSO (vkexec.c); dispatches run it */
 #define LIST_FLAG_PENDING_PSO 32ull /* bound graphics PSO still compiling on a worker */
 /* Placeholder PSO kinds (low byte of the placeholder's flags; 57/67 = native slots). */
-enum { PH_KIND_GRAPHICS = 1, PH_KIND_COMPUTE = 2, PH_KIND_COMPUTE_X = 62, PH_KIND_STREAM = 86, PH_KIND_MESH = 87 };
+enum { PH_KIND_GRAPHICS = 1, PH_KIND_COMPUTE = 2, PH_KIND_COMPUTE_X = 62, PH_KIND_BVH_BUILDER = 63, PH_KIND_STREAM = 86, PH_KIND_MESH = 87 };
 /* Work statistics by kind (d3d12_xs_stats, every 600 presents). */
 enum { ST_DRAW57, ST_DRAW57_SKIP, ST_DRAW86, ST_DRAW86_SKIP, ST_DRAW_BACKEND, ST_DRAW_PH_STREAM, ST_DRAW_PH_MESH,
        ST_DRAW_PH_OTHER, ST_DISP_RDNA2, ST_DISP_RDNA2_SKIP, ST_DISP_BACKEND, ST_DISP_PH67, ST_DISP_PH_OTHER,
@@ -204,7 +235,13 @@ static void WINAPI queue_execute(void *obj, UINT n, void *const *lists) {
         BOOL wrapped = is_xlist(lists[i]);
         unwrapped[i] = wrapped ? vs_real(lists[i]) : lists[i];
         journals[i] = wrapped ? vs_meta(lists[i])->texture_ops : NULL;
-        if (wrapped) vkx_list_submit(lists[i]); /* raw descriptor tables as they are now */
+        if (wrapped && !vkx_list_submit(lists[i])) {
+            for (UINT j = 0; j < i; j++)
+                if (is_xlist(lists[j])) vkx_list_cancel_submit(lists[j]);
+            if (unwrapped != stack) HeapFree(GetProcessHeap(), 0, unwrapped);
+            vs_log("d3d12_xs: builder submission dropped before execution: title VA map unavailable");
+            return;
+        }
     }
     D3D12_COMMAND_QUEUE_DESC desc;
     real->lpVtbl->GetDesc(real, &desc);
@@ -478,6 +515,28 @@ static HRESULT WINAPI dev_create_allocator(void *obj, int type, const GUID *iid,
 
 static const GUID gfx_root_generation_key = {0xddbb9eeb, 0x43ea, 0x46c2, {0xb3, 0xaf, 0x9a, 0x6a, 0x7b, 0xbc, 0x28, 0xf1}};
 
+static UINT builder_root_index(const void *blob, SIZE_T len) {
+    ID3D12RootSignatureDeserializer *d = NULL;
+    if (!p_create_deserializer || FAILED(p_create_deserializer(blob, len, &IID_ID3D12RootSignatureDeserializer,
+                                                              (void **)&d))) return 0;
+    const D3D12_ROOT_SIGNATURE_DESC *r = ID3D12RootSignatureDeserializer_GetRootSignatureDesc(d);
+    UINT index = 0;
+    if (r && r->NumParameters >= 2) {
+        const D3D12_ROOT_PARAMETER *p = &r->pParameters[r->NumParameters - 2];
+        const D3D12_ROOT_PARAMETER *limit = p + 1;
+        if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV && p->ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL &&
+            p->Descriptor.RegisterSpace == BVH_BUILDER_SPACE && p->Descriptor.ShaderRegister == BVH_BUILDER_REGISTER &&
+            limit->ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS &&
+            limit->ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL &&
+            limit->Constants.RegisterSpace == BVH_THREAD_LIMIT_SPACE &&
+            limit->Constants.ShaderRegister == BVH_THREAD_LIMIT_REGISTER &&
+            limit->Constants.Num32BitValues == BVH_THREAD_LIMIT_WORDS)
+            index = r->NumParameters - 1;
+    }
+    ID3D12RootSignatureDeserializer_Release(d);
+    return index;
+}
+
 /* Device slot 16: CreateRootSignature. The title derives root signatures from
  * each shader's PRIV chunk; a failure discards the whole graphics program. */
 static HRESULT WINAPI dev_create_root_signature(void *obj, UINT mask, const void *blob, SIZE_T len, const GUID *iid,
@@ -485,6 +544,8 @@ static HRESULT WINAPI dev_create_root_signature(void *obj, UINT mask, const void
     HRESULT hr = ID3D12Device_CreateRootSignature((ID3D12Device *)vs_real(obj), 0, blob, len, iid, out);
     if (SUCCEEDED(hr) && out && *out && blob && len <= UINT32_MAX) {
         ID3D12RootSignature *root = *out;
+        UINT builder_root = builder_requested() ? builder_root_index(blob, len) : 0;
+        if (builder_root) ID3D12RootSignature_SetPrivateData(root, &builder_root_key, sizeof builder_root, &builder_root);
         static volatile LONG64 next_generation;
         const uint64_t generation = InterlockedIncrement64(&next_generation);
         if (SUCCEEDED(ID3D12RootSignature_SetPrivateData(root, &pso_root_blob_key, (UINT)len, blob)))
@@ -843,10 +904,63 @@ static void *WINAPI list_allocate_from_allocator_x(void *obj, UINT size, UINT al
     return p;
 }
 
+static BOOL list_dispatch_builder(void *obj, UINT x, UINT y, UINT z, BOOL thread_counts) {
+    const bvh_builder_pso *pso = &draw_state(obj)->builder;
+    UINT index = pso->root;
+    if (!index) return FALSE;
+    if (!d3d12_bvh_builder_ready()) return TRUE;
+    if (!x || !y || !z) return TRUE;
+    uint64_t cell = vkx_builder_va_cell(obj);
+    if (!cell) {
+        AcquireSRWLockExclusive(&builder_lock);
+        builder_batch.failed = 1;
+        ReleaseSRWLockExclusive(&builder_lock);
+        vs_log("d3d12_xs: builder disabled: title VA control cell unavailable");
+        return TRUE;
+    }
+    ID3D12GraphicsCommandList *real = vs_real(obj);
+    ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(real, index - 1, cell);
+    UINT limits[3] = {0};
+    UINT groups[3] = {x, y, z};
+    if (thread_counts) {
+        for (unsigned i = 0; i < ARRAYSIZE(groups); ++i) {
+            limits[i] = groups[i];
+            groups[i] = bvh_group_count(groups[i], pso->group[i]);
+        }
+    }
+    for (unsigned i = 0; i < ARRAYSIZE(groups); ++i) {
+        if (groups[i] > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION) {
+            vs_log("d3d12_xs: builder dispatch group count out of range (%u, %u, %u)", groups[0], groups[1], groups[2]);
+            return TRUE;
+        }
+    }
+    ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(real, index, ARRAYSIZE(limits), limits, 0);
+    ID3D12GraphicsCommandList_Dispatch(real, groups[0], groups[1], groups[2]);
+    return TRUE;
+}
+
 /* Slot 80 = DispatchX(x, y, z, D3D12XBOX_DISPATCH_FLAGS). Most flags are
  * wave-launch and L1 cache hints with no Vulkan counterpart; thread-count
  * dimensions need the bound shader's group size (not supported yet). */
 static void crumb_skip(void *obj, const char *what, UINT x, UINT y, UINT z);
+/* First DispatchX in each wave mode for each builder placeholder. */
+static struct {
+    uint64_t hash;
+    uint32_t group[3];
+} builder_trace[BVH_BUILDER_CREATIONS];
+static void trace_builder_wave(void *obj, UINT flags) {
+    const list_draw_state *state = draw_state(obj);
+    if (state->native_slot != PH_KIND_BVH_BUILDER || !state->ph_serial ||
+        state->ph_serial > ARRAYSIZE(builder_trace)) return;
+    static volatile LONG seen[BVH_BUILDER_CREATIONS];
+    UINT serial = state->ph_serial - 1;
+    LONG mode = (flags & XBOX_DISPATCH_FLAG_W32) ? 1 : 2;
+    if (!(InterlockedOr(&seen[serial], mode) & mode))
+        vs_log("d3d12_xs: Xbox BVH builder DispatchX PSO %u fnv %016llx flags %#x W32 %d group %ux%ux%u",
+               serial + 1, (unsigned long long)builder_trace[serial].hash, flags, mode == 1,
+               builder_trace[serial].group[0], builder_trace[serial].group[1], builder_trace[serial].group[2]);
+}
+
 static void WINAPI list_dispatch_x(void *obj, UINT x, UINT y, UINT z, UINT flags) {
     static volatile LONG n, thread_dims, ordered;
     LONG k = InterlockedIncrement(&n);
@@ -856,6 +970,8 @@ static void WINAPI list_dispatch_x(void *obj, UINT x, UINT y, UINT z, UINT flags
         LONG t = InterlockedIncrement(&ordered);
         if (vs_should_log(t)) vs_log("d3d12_xs: DispatchX ENABLE_ORDERED_APPEND (no GDS ordering) #%ld", (long)t);
     }
+    trace_builder_wave(obj, flags);
+    if (list_dispatch_builder(obj, x, y, z, !!(flags & XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS))) return;
     if (flags & XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS) {
         /* GDKX: x/y/z are total thread counts per dimension. */
         if (!x || !y || !z) return; /* no thread: the console launches nothing */
@@ -1314,14 +1430,73 @@ static void *placeholder_pso(const char *kind, const void *code, size_t len) {
  * D3D12_COMPUTE_PIPELINE_STATE_DESC (root signature, CS bytecode ptr/len).
  * Real DXIL (BVH builder) compiles in the backend; native RDNA2 shaders get
  * a placeholder until vispot-rdna2 emits SPIR-V. */
+static HRESULT builder_create_pso(ID3D12Device *dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC *d,
+                                  UINT index, const GUID *iid, void **out) {
+    HRESULT hr = E_NOTIMPL;
+    AcquireSRWLockExclusive(&builder_lock);
+    const BOOL was_failed = builder_batch.failed;
+    if (!builder_device) {
+        builder_device = dev;
+        HMODULE core = GetModuleHandleA("d3d12core.dll");
+        PFN_BuilderAbi abi = core ? (void *)GetProcAddress(core, "VispotBvhBuilderAbi") : NULL;
+        builder_backend_ready = abi && abi() == 1;
+    }
+    bvh_builder_pso metadata = {.root = index};
+    if (dev == builder_device && !builder_batch.failed && builder_backend_ready && index &&
+        builder_dxil_group(d->CS.pShaderBytecode, d->CS.BytecodeLength, metadata.group) && builder_batch.created < BVH_BUILDER_CREATIONS) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC c = *d;
+        c.NodeMask = 0;
+        hr = ID3D12Device_CreateComputePipelineState(dev, &c, iid ? iid : &IID_ID3D12PipelineState, out);
+        if (SUCCEEDED(hr)) {
+            ID3D12PipelineState *pso = *out;
+            hr = ID3D12PipelineState_SetPrivateData(pso, &builder_pso_key, sizeof metadata, &metadata);
+            if (SUCCEEDED(hr)) {
+                bvh_builder_shader shader = {
+                    .hash = fnv1a(d->CS.pShaderBytecode, d->CS.BytecodeLength), .bytes = (uint32_t)d->CS.BytecodeLength,
+                };
+                memcpy(shader.checksum, (const uint8_t *)d->CS.pShaderBytecode + 4, sizeof shader.checksum);
+                bvh_builder_add(&builder_batch, &shader);
+                if (builder_batch.failed) hr = E_FAIL;
+            }
+            if (FAILED(hr)) { ID3D12PipelineState_Release(pso); *out = NULL; }
+        }
+    }
+    if (FAILED(hr) && dev == builder_device) bvh_builder_add(&builder_batch, NULL);
+    if (!was_failed && builder_batch.failed) {
+        vs_log("d3d12_xs: Xbox BVH builder disabled after %u/%u PSOs (hr %#lx, root %u, backend ABI %s)",
+               builder_batch.created, BVH_BUILDER_CREATIONS, (unsigned long)hr, index,
+               builder_backend_ready ? "available" : "unavailable");
+    }
+    if (bvh_builder_ready(&builder_batch)) vs_log("d3d12_xs: Xbox BVH builder ready (%u distinct PSOs)", builder_batch.unique);
+    ReleaseSRWLockExclusive(&builder_lock);
+    return hr;
+}
+
 static HRESULT WINAPI dev_create_compute_pso_x(void *obj, const D3D12_COMPUTE_PIPELINE_STATE_DESC *d, void *a,
                                                void *b, const GUID *iid, void **out) {
     if (!out || !d) return E_INVALIDARG;
     if (a || b) vs_log("d3d12_xs: CreateComputePipelineStateX extra args %p %p", a, b);
-    /* XboxBvhBuilder's SM 6.5 DXIL contains instructions dxil-spirv rejects
-     * ("Unhandled instruction"), and a later one crashes inside the backend
-     * compiler, so the backend is not attempted here (VISPOT_XPSO_BACKEND=1
-     * re-enables it for investigation). Native RDNA2 shaders need vispot-rdna2. */
+    *out = NULL;
+    UINT index = 0, bytes = sizeof index;
+    if (d->pRootSignature)
+        ID3D12RootSignature_GetPrivateData(d->pRootSignature, &builder_root_key, &bytes, &index);
+    if (index || builder_in_module(__builtin_return_address(0))) {
+        if (builder_requested() && SUCCEEDED(builder_create_pso(vs_real(obj), d, index, iid, out))) return S_OK;
+        *out = placeholder_pso("XboxBvhBuilder", d->CS.pShaderBytecode, d->CS.BytecodeLength);
+        if (*out) {
+            static volatile LONG serial;
+            LONG n = InterlockedIncrement(&serial);
+            vs_meta(*out)->flags = PH_KIND_BVH_BUILDER;
+            if (n > 0 && n <= (LONG)ARRAYSIZE(builder_trace) && d->CS.pShaderBytecode) {
+                builder_trace[n - 1].hash = fnv1a(d->CS.pShaderBytecode, d->CS.BytecodeLength);
+                uint32_t group[3];
+                if (builder_dxil_group(d->CS.pShaderBytecode, d->CS.BytecodeLength, group))
+                    memcpy(builder_trace[n - 1].group, group, sizeof group);
+                vs_meta(*out)->flags |= (uint64_t)n << 8;
+            }
+        }
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
     HRESULT hr = E_NOTIMPL;
     char v[4];
     if (GetEnvironmentVariableA("VISPOT_XPSO_BACKEND", v, sizeof v) == 1 && v[0] == '1') {
@@ -1962,6 +2137,7 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
     state->native_slot = 0;
     state->native_serial = 0;
     state->ph_serial = 0;
+    state->builder.root = 0;
     state->slot86 = NULL;
     vkx_graphics_set_pso(obj, NULL);
     /* The separate vkexec compute PSOs only run through list_dispatch. */
@@ -1995,6 +2171,17 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
                 vs_log("d3d12_xs: slot 86 placeholder #%u bound: %s", serial, stream_why[serial]);
         }
         return;
+    }
+    if (pso && builder_requested() && !is_graphics_pso(pso)) {
+        bvh_builder_pso metadata;
+        UINT bytes = sizeof metadata;
+        if (SUCCEEDED(ID3D12PipelineState_GetPrivateData((ID3D12PipelineState *)pso, &builder_pso_key, &bytes, &metadata)) &&
+            bytes == sizeof metadata && metadata.root) {
+            state->builder = metadata;
+            m->flags |= LIST_FLAG_UNTRANSLATED_PSO; /* only the dedicated dispatch path may run */
+            ID3D12GraphicsCommandList_SetPipelineState((ID3D12GraphicsCommandList *)m->real, pso);
+            return;
+        }
     }
     if (is_graphics_pso(pso) && !vs_real(pso)) {
         /* Backend compile deferred to a worker: wait for it (compiling it
@@ -2765,6 +2952,7 @@ static void WINAPI list_dispatch_mesh(void *obj, UINT x, UINT y, UINT z) {
     vkx_graphics_end(obj, vs_real(obj));
 }
 static void WINAPI list_dispatch(void *obj, UINT x, UINT y, UINT z) {
+    if (list_dispatch_builder(obj, x, y, z, FALSE)) return;
     if (vs_meta(obj)->flags & LIST_FLAG_RDNA2_PSO) {
         int rc = vkx_dispatch(obj, vs_real(obj), x, y, z);
         if (rc > 0) InterlockedIncrement(&st[ST_DISP_RDNA2]);
@@ -3329,23 +3517,64 @@ __declspec(dllexport) HRESULT D3D12ConfigureVirtualMemoryX(const uint32_t *cfg) 
  * Xbox titles OR in console-only bits (e.g. 0x03000000); strip bits unknown to
  * desktop D3D12 before forwarding. */
 #define DESKTOP_ROOT_FLAGS_MASK 0x0000ffffu
+/* GDKX D3D12XBOX_ROOT_SIGNATURE_FLAG_INTERNAL_XDXR. */
+#define XBOX_ROOT_INTERNAL_XDXR 0x03000000u
 
 __declspec(dllexport) HRESULT WINAPI D3D12SerializeVersionedRootSignature(
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc, ID3DBlob **blob, ID3DBlob **err) {
     if (!load_backend() || !p_serialize_versioned) return E_FAIL;
     if (!desc) return E_INVALIDARG;
-    uint8_t copy[0x30];
-    memcpy(copy, desc, sizeof copy);
-    uint32_t flags;
-    memcpy(&flags, copy + 0x28, 4);
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC copy = *desc;
+    const BOOL v10 = copy.Version == D3D_ROOT_SIGNATURE_VERSION_1_0;
+    if (!v10 && copy.Version != D3D_ROOT_SIGNATURE_VERSION_1_1)
+        return p_serialize_versioned(desc, (void **)blob, (void **)err);
+    uint32_t flags = v10 ? copy.Desc_1_0.Flags : copy.Desc_1_1.Flags;
+    const BOOL builder = builder_requested() && (flags & XBOX_ROOT_INTERNAL_XDXR) == XBOX_ROOT_INTERNAL_XDXR;
     if (flags & ~DESKTOP_ROOT_FLAGS_MASK) {
         static volatile LONG once;
         if (InterlockedExchange(&once, 1) == 0)
             vs_log("d3d12_xs: stripping Xbox root signature flags %#x", flags & ~DESKTOP_ROOT_FLAGS_MASK);
         flags &= DESKTOP_ROOT_FLAGS_MASK;
-        memcpy(copy + 0x28, &flags, 4);
+        if (v10) copy.Desc_1_0.Flags = flags;
+        else copy.Desc_1_1.Flags = flags;
     }
-    return p_serialize_versioned(copy, (void **)blob, (void **)err);
+    D3D12_ROOT_PARAMETER params10[64];
+    D3D12_ROOT_PARAMETER1 params11[64];
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC extended = copy;
+    if (builder && v10 && copy.Desc_1_0.NumParameters <= ARRAYSIZE(params10) - 2) {
+        UINT n = copy.Desc_1_0.NumParameters;
+        if (n) memcpy(params10, copy.Desc_1_0.pParameters, n * sizeof *params10);
+        params10[n] = (D3D12_ROOT_PARAMETER){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV,
+            .Descriptor = {BVH_BUILDER_REGISTER, BVH_BUILDER_SPACE}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL};
+        params10[n + 1] = (D3D12_ROOT_PARAMETER){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            .Constants = {BVH_THREAD_LIMIT_REGISTER, BVH_THREAD_LIMIT_SPACE, BVH_THREAD_LIMIT_WORDS},
+            .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL};
+        extended.Desc_1_0.NumParameters = n + 2;
+        extended.Desc_1_0.pParameters = params10;
+    } else if (builder && !v10 && copy.Desc_1_1.NumParameters <= ARRAYSIZE(params11) - 2) {
+        UINT n = copy.Desc_1_1.NumParameters;
+        if (n) memcpy(params11, copy.Desc_1_1.pParameters, n * sizeof *params11);
+        params11[n] = (D3D12_ROOT_PARAMETER1){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV,
+            .Descriptor = {BVH_BUILDER_REGISTER, BVH_BUILDER_SPACE, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE},
+            .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL};
+        params11[n + 1] = (D3D12_ROOT_PARAMETER1){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            .Constants = {BVH_THREAD_LIMIT_REGISTER, BVH_THREAD_LIMIT_SPACE, BVH_THREAD_LIMIT_WORDS},
+            .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL};
+        extended.Desc_1_1.NumParameters = n + 2;
+        extended.Desc_1_1.pParameters = params11;
+    }
+    if (builder) {
+        ID3DBlob *diagnostic = NULL;
+        HRESULT hr = p_serialize_versioned(&extended, (void **)blob, (void **)&diagnostic);
+        if (SUCCEEDED(hr)) {
+            if (err) *err = diagnostic;
+            else if (diagnostic) ID3D10Blob_Release(diagnostic);
+            return hr;
+        }
+        if (diagnostic) ID3D10Blob_Release(diagnostic);
+        vs_log("d3d12_xs: builder root extension rejected (%#lx), keeping original root layout", (unsigned long)hr);
+    }
+    return p_serialize_versioned(&copy, (void **)blob, (void **)err);
 }
 
 __declspec(dllexport) HRESULT WINAPI D3D12CreateRootSignatureDeserializer(const void *data, SIZE_T size,

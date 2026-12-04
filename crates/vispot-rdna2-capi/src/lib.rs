@@ -112,6 +112,7 @@ pub struct Vr2Info {
     /// Console threadgroup size (ABI 10, `Emitted::group_size`): a
     /// thread-count dispatch launches `ceil(n / group_size)` groups.
     pub group_size: [u32; 3],
+    pub uses_title_va_map: u32,
 }
 
 #[repr(C)]
@@ -182,6 +183,15 @@ fn binding_of(b: &vispot_rdna2::accc::HwBinding) -> Vr2Binding {
     }
 }
 
+/// `VISPOT_RDNA2_BVH=1`: translate compute programs with
+/// `image_bvh(64)_intersect_ray` is off by default. The traversal reads
+/// AMD-format nodes the title's builder must produce. The title VA map
+/// contains unmapped accesses, but cannot substitute for a complete BVH.
+fn bvh_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VISPOT_RDNA2_BVH").as_deref() == Ok("1"))
+}
+
 // An optional container hash list keeps the GPU probe off unrelated shaders.
 fn addr_check_enabled(container: Option<&[u8]>) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -244,6 +254,7 @@ pub fn translate_graphics(
         from_cache: 0,
         fourcc: [0; 8],
         group_size: e.group_size,
+        uses_title_va_map: 0,
     };
     Ok(Box::new(Vr2Module {
         emitted: t.emitted,
@@ -409,6 +420,20 @@ fn finish(
     cache_dir: Option<&str>,
     fourcc: [u32; 8],
 ) -> Result<Box<Vr2Module>, (i32, String)> {
+    // Before the cache: a module cached while the switch was on must not
+    // run with it off.
+    if !bvh_enabled()
+        && let Some(i) = fe.insts.iter().find(|i| i.name.starts_with("image_bvh"))
+    {
+        return Err((
+            VR2_UNSUPPORTED,
+            format!(
+                "{} at +{:#x}: BVH programs are off until the title's BVH is built \
+                 (VISPOT_RDNA2_BVH=1 translates them)",
+                i.name, i.offset
+            ),
+        ));
+    }
     let opts = EmitOptions {
         ftz32,
         addr_check: addr_check_enabled(None),
@@ -494,6 +519,7 @@ fn finish(
         from_cache,
         fourcc,
         group_size: emitted.group_size,
+        uses_title_va_map: vispot_rdna2::spirv::uses_title_va_map(&fe) as u32,
     };
     Ok(Box::new(Vr2Module {
         emitted,
@@ -962,6 +988,7 @@ pub unsafe extern "C" fn vr2_translate_vspv_hybrid(
                     from_cache: 0,
                     fourcc: [0; 8],
                     group_size: e.group_size,
+                    uses_title_va_map: 0,
                 };
                 Ok((
                     bytes,

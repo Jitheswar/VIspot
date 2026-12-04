@@ -45,8 +45,20 @@ uint64_t mem_translate_vertex_va(uint64_t va, UINT size);
 const void *mem_cpu_view(uint64_t va, size_t n); /* diagnostics: title VA -> CPU bytes, or NULL */
 void mem_sync_placements(void); /* before each submission: refresh placements over remapped memory */
 #ifdef __d3d12_h__
+/* ABI 11: sorted starts and exclusive ends. The snapshot retains
+ * the shim-owned replacement buffers whose BDAs it exposes until the submission fence. */
+typedef struct { uint64_t lo, hi, gpu; } mem_va_range;
+typedef struct {
+    uint32_t count;
+    mem_va_range *ranges;
+    size_t nrefs;
+    ID3D12Resource **refs;
+} mem_va_snapshot;
+BOOL mem_snapshot_title_va(mem_va_snapshot *snapshot);
+void mem_release_title_va(mem_va_snapshot *snapshot);
 /* Backend buffer for resource-relative use of title resource `res` (itself
  * unless re-placed over remapped pages) and its backend start shift. */
+uint64_t WINAPI VispotD3D12DeviceAddress(void *res);
 ID3D12Resource *mem_buffer_backing(void *res, uint64_t *delta, uint64_t *width);
 #include "../xg_xs/xg_xs.h"
 HRESULT xg_texture_computer(const D3D12_RESOURCE_DESC *desc, VispotXGComputer **out);
@@ -114,6 +126,7 @@ uint32_t desc_raw_texture_index(uint64_t gpu_start, ID3D12Resource *res);
 uint32_t desc_raw_view_index(uint64_t gpu_start, uint32_t id);
 int desc_rec_id(const void *p, uint32_t *id);
 int desc_shader_visible_deltas(uint64_t *out, int max);
+BOOL d3d12_bvh_builder_ready(void);
 void d3d12_xs_stats(void);
 extern volatile LONG64 d3d12_present_count;
 ID3D12Resource *mem_texture_at(uint64_t va);

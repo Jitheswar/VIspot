@@ -3,7 +3,7 @@
  * Runs native RDNA2 (ACCC/FSPX) compute shaders translated by vispot-rdna2
  * (vispot_rdna2.dll, C ABI in crates/vispot-rdna2-capi) inside vkd3d-proton
  * command lists, through vkd3d-proton's DXVK interop interfaces. Binding
- * contract: crates/vispot-rdna2/src/abi.rs (TRANSLATOR_ABI 10). Design and
+ * contract: crates/vispot-rdna2/src/abi.rs (TRANSLATOR_ABI 12). Design and
  * state interplay: analysis/rdna2-translator.md ("In-title execution").
  */
 #ifndef D3D12_XS_VKEXEC_H
@@ -116,7 +116,9 @@ void vkx_raw_trace_submit(void);
 /* ExecuteCommandLists of wrapped list `list`, after desc_sync: translates
  * the raw descriptor tables its recording reads (their contents at execute,
  * not at record). */
-void vkx_list_submit(void *list);
+BOOL vkx_list_submit(void *list);
+void vkx_list_cancel_submit(void *list);
+uint64_t vkx_builder_va_cell(void *list);
 void vkx_trace_tables(int on);
 void vkx_fp_begin(int on);
 void vkx_fp_end(uint64_t *tables, uint64_t *consts);

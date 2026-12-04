@@ -24,6 +24,7 @@
 pub mod abi;
 pub mod accc;
 pub mod access;
+pub mod bvh;
 pub mod cache;
 pub mod cfg;
 pub mod corpus;

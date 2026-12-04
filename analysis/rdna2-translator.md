@@ -1481,3 +1481,366 @@ All in-scope code changes and Rust unit + headless GPU tests are implemented on 
 1. Rebase or merge `t3/binding-coverage-2` onto current `origin/x109-title-va` (resolve any `cache.rs` `EMITTER_REVISION` / `vkexec.c` / `spirv.rs` merge deltas cleanly), re-run `cargo clippy`, `cargo test` (GPU-locked), and `shims/build.sh`.
 2. Run `tests/win/build.sh && tests/win/run.sh` to completion.
 3. Run `VISPOT_GPU_CRUMBS=1 scripts/quality-run.sh bindcov 1200 120`, compare `not translated` counts (compute + graphics/mesh) against `.cache/logs/q-e8b.log`, check `journalctl -k | grep -i Xid`, update `analysis/rdna2-translator.md`, and finalize/push.
+
+## 20. Coverage: BVH intersection and the exec-copy sampler (`t3/coverage-rt-1`, 2026-12-04)
+
+**Sampler (c8215d7).** Eight title compute programs (974803cae3b6270a, c4ea0c876960004d,
+43abd778ab7895a0, 6f76c62e0642f9fd, 154deb08a0d6915a, e3d79701c83e9d1f, c805184ed315152e,
+0e58d1cee606580d) build their `image_sample_lz` S# through `s_mov_b32 s73, exec_lo`, then
+`s84 = s73`, then an LLVM 3-XOR swap of `s[76:77]` with `s[84:85]`. `exec_lo` and `m0` are
+outside the tracked SGPRs, so the copies had no `DefId`. The swap cancels only between
+identified slots, so the sampler came out `Unknown`. Now a copy from an unidentified source
+gets an identity at the copy instruction (`resources.rs` `copied`). The regression test has a
+negative control. No `EMITTER_REVISION` bump: it changes only programs that used to fail, and
+the cache never stores failures.
+
+**BVH (0a80d24).** `image_bvh_intersect_ray` and `image_bvh64_intersect_ray` (GDKX
+`docs/features/graphics/newfeatures/raytracing/rt-hardware-design.md`) test one node, not a
+whole tree. The title traverses in its own compute code: an LDS stack and raw `global_load` /
+`s_load` reads of nodes and headers (§18 `flat.bvh_traversal`, `smem.bvh_traversal`).
+
+- **`VK_KHR_ray_query` does not fit.** A ray query traverses an opaque
+  `VkAccelerationStructureKHR`. It has no per-node entry point, and nothing can address the
+  title's AMD-format nodes as an acceleration structure. Mapping the title's per-node loop onto
+  a ray query would mean rebuilding every BLAS/TLAS ourselves from the title's geometry and
+  instance data. It would also mean replacing whole traversal programs, not one instruction,
+  and those programs read node memory directly as well. This needs a VIspot-side BVH build
+  for each title structure. Not done.
+- **Chosen: exact per-node emulation.** `src/bvh.rs` is the reference semantics:
+  - T#: base bits 39:0 in 256-byte units, box-growth ULPs bits 62:55, sort bit 63,
+    `last_node` bits 105:64, triangle return mode bit 120.
+  - Nodes: pointer bits 2:0 give the type, and the node address is base + (ptr >> 3) << 6.
+    Box nodes are fp16 (type 4) or fp32 (type 5, 112 bytes). Types 0–3 are triangles.
+  - Box test: slab test with ULP growth, then a nearest-first sorting network.
+  - Triangle test: the numerator/denominator form, mode 0 (t, denominator, id, hit) or mode 1
+    (t, denominator, I/J barycentric picks).
+  - The interpreter and emitter follow the reference op for op, unfused, and match it bit for
+    bit. Only active lanes with a valid pointer read memory; reserved types and nodes past
+    `last_node` miss without a read.
+- **Tests.**
+  - `tests/gpu_bvh.rs`: reference vs interpreter vs GPU over generated nodes. It covers five
+    T# variants, relative and absolute (title-style, base 0) pointers, wave32/64 and a partial
+    EXEC: 60 runs and 1334 lane hits, all exact on the RTX 3050. A sorting-network mutation
+    fails it.
+  - Corpus: all 64 BVH and 8 sampler records translate, and all pass
+    `spirv-val --target-env vulkan1.3` (80K–1.85M words).
+  - `title_cs_report`: CS 2619 → **2683/2689**. Left: 5 `v_add_f64` and 1 control-flow-joined
+    Unknown sampler.
+  - `vispot precompile`: 70 new compute pipelines, 0 failed. Driver compile mean is 20 s,
+    max 132 s.
+- **Off by default (`VISPOT_RDNA2_BVH=1` opts in, capi `finish`, checked before the cache).**
+  - The title's BVH is not built here. The XboxBvhBuilder dispatches are skipped
+    (`UNIMPL DispatchX USE_THREAD_DIMENSIONS`), and static BVHs stream dehydrated from
+    `core_bvh4.rpf`.
+  - On by default, the traversal programs would follow garbage node pointers through the raw,
+    unbounded loads above: the unmapped-address hang class (Xid 109, §18).
+  - VIctory's notes (victory-reference D6) add a second hazard: a partly working builder
+    corrupts title memory. Run the builder only when all of its pipelines exist.
+  - **Turn the switch on once the builder runs** (DispatchX thread dimensions plus the
+    DXIL builder PSOs, roadmap #9). Bounded node loads are a further step.
+- **What 7d5f72971c898c6e does (static reading).**
+  - It reads 2D screen inputs (`image_load` at pixel coordinates) and makes 15 `image_bvh64`
+    calls.
+  - At hits it samples bindless material textures (`image_sample_l` through a dynamic table)
+    and uses `image_gather4_lz`.
+  - Outputs are RGBA `image_store` (dmask 0xf) and half4 typed-buffer stores.
+  - So it shades hits: most likely RT reflections or GI, not a 1-channel shadow or AO mask.
+    Runtime evidence is pending.
+  - Title runs bind the BVH programs only in-world, from about 6,300 presents (q-ih5).
+- **Title check (q-gv-bvh1, 696e39b + this branch, BVH on).** Xid 109 at 79 s and about
+  1,200 presents, then the title's 30 s watchdog (`+0x23cf683`). This is before any of the 72
+  programs is bound. The integration-1 run just before it (q-int1l, 6fab823, without this
+  branch) hit the same Xid at 78 s, and crumbs there point at a `draw86`. So the run says
+  nothing about BVH in-title.
+
+## 21. XboxBvhBuilder DXIL: what translating it takes (assessment, 2026-12-04)
+
+**What the "six untranslated computes" are.**
+- Every title run logs six `UNTRANSLATED compute(+0x1f0)` lines (fnv df815fa6…, da432102…,
+  9f9a634a…, 7541d830…, 9b1af43d…, e65bae3b…). These are the power-of-two log samples (#1, 2, 4,
+  8, 16, 32) of the 53 `CreateComputePipelineStateX` calls XboxBvhBuilder makes at boot. The DLL
+  holds 52 containers; one, 5,700 B, is created twice.
+- All of them are portable DXIL: `SFI0 ISG1 OSG1 PSV0 RTS0 STAT ILDN HASH DXIL`, SM 6.5 cs,
+  `dxcxbox 2504.2509`.
+- `dev_create_compute_pso_x` never tries the backend for them (`VISPOT_XPSO_BACKEND=1` does).
+- The builder dispatches start in-world (frame 6,360 in ih4). They cannot feed draw c55a15fd
+  (int1l Xid at frame 1,554) or 7b3c6d17.
+
+**dxil-spirv, as pinned (vkd3d-proton v3.1), offline over all 52 containers.** Built natively in
+`target/dxil-spirv-build`; the containers were read in memory from the DLL into temp files and
+deleted afterwards.
+
+| Result | Count | Cause |
+|---|---|---|
+| converts, `--validate` passes | 9 | no Xbox intrinsics |
+| `Unhandled instruction` | 5 | LLVM function record 27, `INST_INSERTVAL`; the bitcode parser lacks it |
+| segfault | 38 | calls to `xbox.*` intrinsics. `gather_function_dependencies` skips only `dx.op.*` and `llvm.*`, so it recurses into the body-less `xbox.*` declaration, and `getEntryBlock()` reads an empty block list |
+
+**The Xbox DXIL extension intrinsics.** The first argument is an opcode id, like `dx.op`. Counts
+are call sites over the 47 containers that parse.
+
+| Group | Intrinsics (calls) |
+|---|---|
+| memory by raw 64-bit address | `global_load_dword/x2/x3/x4_with_cache` (785), `s_load_dword_with_cache` (32), `global_store_dwordx3_with_cache` (4), `global_atomic_add/sub` (8), `global_atomic_fmin/fmax` (102) |
+| ALU | `Med3/Min3/Max3_F32` (249), `Med3/Min3/Max3_U32` (12), `V_ALIGNBYTE_B32` (150), `BFI` (47) |
+| lanes | `V_CNDMASK_B32` with constant 64-bit lane masks (40), `LaneSwizzle.i32` (35, `ds_swizzle` bit-mode offsets 30/60/120/240/480), `Ballot64` (32), `ReadLane.i32` (5), `MakeUniform.i32/i64` (6), `GetLaneID` (3), `WaveMin_U32` (2) |
+| typed buffer | `TypedLoad.i32` (4; returns 4 values + status) |
+
+**What it takes, in order of difficulty.**
+1. **dxil-spirv parser and converter patch** (vkd3d-proton patch, Xbox-extension class allowed
+   by the architecture):
+   - skip `xbox.*` declarations in dependency gathering;
+   - parse `INST_INSERTVAL`;
+   - lower each intrinsic exactly:
+     - memory to `PhysicalStorageBuffer` access;
+     - `Med3` as NMin/NMax per RDNA `v_med3_f32`;
+     - `V_ALIGNBYTE` as `({a,b} >> 8*(s&3))`;
+     - `BFI` as `(m&a)|(~m&b)`;
+     - lane ops to subgroup shuffle, ballot and broadcast;
+     - float atomics through `VK_EXT_shader_atomic_float2` min/max, or a CAS loop.
+   - Each lowering gets a reference test, like `gpu_ops`.
+2. **Title VAs inside shaders.** These addresses come from title memory (constants and the BVH
+   itself), so they are title VAs, not Vulkan device addresses (memory-and-descriptors §1). The
+   ABI 11 implements the native side of the `va_map` contract below.
+   - Both the builder and the native traversal (§20, absolute node and BLAS pointers) need an
+     in-shader title-VA → device-address lookup, fed by the host interval map.
+   - Unmapped VAs must stay contained: the Xid 109 class.
+   - ABI 11 implements the range-table contract for native traversal. The
+     compute push constant at byte 144 gives the device address of a per-recording
+     cell. At submission, the shim points the cell at an immutable snapshot
+     of live title buffers, after refreshing xmem placements. A queue fence
+     retires the snapshot, its cell reference, and any shim-owned replacement
+     buffers it references. The title owns ordinary D3D12 resource lifetimes.
+   - Snapshot records have increasing starts and ends. Nested aliases cannot
+     cover more bytes than their enclosing ranges, so they are omitted. The
+     shader binary-searches for the first exclusive end covering the entire
+     access, then checks its start. On a miss, loads return zero, stores and
+     atomics are dropped, and BVH intersections return a miss.
+   - Root V#s supplied as four SGPRs retain their title addresses in traversal
+     programs, including when supplied via root constants. Proven device
+     addresses from two-SGPR roots and the descriptor mirror use the existing
+     paths. The snapshot covers materialized buffer ranges. Joined or opaque
+     pointer arithmetic without proven device-address provenance takes the
+     title-VA path and can miss.
+   - The builder remains gated. Its future DXIL lowering needs this protocol
+     wired into its root layout and its raw memory intrinsics. Verify all
+     builder pipelines and the resulting nodes together before testing
+     native traversal in-world.
+   - This is the shared prerequisite for any RT.
+3. **Wave64 semantics on 32-wide NVIDIA subgroups.**
+   - Most builder shaders are `numthreads(32)` (wave32, a native fit).
+   - Shaders 30–34 (`numthreads` 512/256/64) combine scan halves with `ReadLane(x, 31)` plus
+     `V_CNDMASK` mask `[0, -1]`, which selects lanes 32–63. Shader 28 uses `Ballot64` hi words.
+     All of these assume 64-lane waves. NVIDIA cannot require subgroup size 64, so these need
+     exact wave64 emulation (two subgroups through shared memory at those ops).
+   - Consistent with this, title `DispatchX` flags differ: `0x20` alone, or `0x8020` with W32.
+4. **`DispatchX USE_THREAD_DIMENSIONS` for DXIL PSOs.** 8081f8c masks tail lanes inside RDNA2
+   modules. A DXIL PSO needs the equivalent: launch `ceil(n/group)` groups and give tail lanes a
+   predicate the converter honours without breaking barriers.
+5. **Root signature.** It carries Xbox flags `0x03000000` (stripped today) and a spilled
+   user-data table with root UAVs and byte or 16-bit buffer access (victory-reference D6).
+6. **All-or-nothing.** A partly working builder corrupts title memory (D6). Enable it only when
+   every one of its pipelines translates and validates. Then enable the §20 traversal
+   (`VISPOT_RDNA2_BVH=1`) on top.
+
+**Alternative.** Replacing the builder with our own BVH build does not remove item 2. The
+title's traversal reads AMD-format nodes through raw pointers, so our build would have to emit
+the same node format at title VAs. Running the original builder shaders stays the exact route.
+
+### Builder VA-map interface (shim and DXIL converter)
+
+The shim appends a hidden compute-visible root SRV at `t0, space0x56535054`
+and three thread-limit root constants at `b0, space0x56495350` to the
+builder's desktop root signature. Existing parameter indices and
+registers retain their order. The shim preserves the spilled user-data
+buffer and its contents: embedded resource addresses stay in title space.
+The compiler resolves the hidden SRV through vkd3d-proton's shader interface
+as a raw root VA. Its Vulkan push-constant byte offset is assigned by the
+backend root layout. The native RDNA2 offset (144) applies only to that
+executor.
+
+The hidden root SRV is a BDA to a control cell. Word 0 (`u64`, offset 0)
+points to the ABI 11 submission range table. Word 1 (`u64`, offset 8)
+optionally points to the debug record described below. A zero cell or
+zero table pointer represents an empty map. Tables are immutable until the
+queue fence. The converter lowers raw memory intrinsics through
+`u64 translate_va(u64 cell_bda, u64 title_va, u32 access_bytes)`.
+Search increasing exclusive ends for the first range whose end covers
+the entire access, then check its start. Reject zero length and overflow.
+A zero result suppresses any physical load, store or atomic. Loaded titles'
+pointer values remain in title space. Access alignment is checked by the
+caller according to the actual Vulkan instruction's alignment.
+
+With VA diagnostics enabled, a failed active lookup can claim a record
+with an atomic increment at debug offset 0 (`u32 miss_count`). The caller
+that sees old count zero writes `u32 access_bytes` at offset 4 and
+`u64 title_va` at offset 8. The shim reads the record after its queue
+fence. An absent debug BDA incurs no writes. The shim requires the
+`d3d12core.dll` export `UINT WINAPI VispotBvhBuilderAbi(void)` to return 1.
+The root descriptor exposes the cell in native and DXIL modules under
+translator ABI 12. Table records retain their ABI 11 layout.
+
+The shim reads the group dimensions from compute PSV0, writes the requested
+thread limits to the hidden constants and rounds up to groups for DispatchX.
+Ordinary direct dispatches write zero limits. Indirect builder dispatch is
+still unsupported. Builder enablement remains gated on the backend export,
+wave-size correctness and validation of partial groups that use barriers.
+
+`VISPOT_BVH_BUILDER=1` requests admission. The group admits dispatches only
+after 53 successful creations covering 52 distinct DXIL blobs. A rejected
+creation disables the group. `VISPOT_BVH_VA_CHECK=1` logs the miss count and
+first address and width per completed recording with a miss.
+
+## 22. dxil-spirv Xbox patch: XboxBvhBuilder DXIL converts (`t3/coverage-rt-1`, 2026-12-04)
+
+**Patch.** `third_party/vkd3d-proton/dxil-spirv-xbox.patch`, applied to the pinned dxil-spirv
+submodule (8b48f0e0) by `scripts/build-vkd3d.sh` unless `--stock`. dxil-spirv is MIT; the new
+code (`opcodes/opcodes_xbox.{hpp,cpp}`) is ours, MIT. Upstream files change only at hook points:
+- the bitcode parser reads `INST_INSERTVAL` (`InsertValueInst`, lowered to `OpCompositeInsert`);
+- dependency gathering skips body-less `xbox.*` declarations (the 38 segfaults);
+- `xbox.*` calls go to `emit_xbox_instruction`; `llvm.copysign.f32` (HLSL `sign()`) is lowered;
+  any other value-returning `llvm.*` call now fails conversion instead of leaving an undefined id;
+- `TypedLoad` reuses the raw-buffer paths (BDA, NV raw access chain, SSBO/texel alias);
+- compute main gets the thread-limit guard below;
+- `dxil_spirv_c.h` defines `DXIL_SPV_VISPOT_XBOX_ABI 1` for the backend handshake.
+
+Every `xbox.*` call the 52 containers make is lowered exactly (opcode ids checked; an unknown
+name or id fails conversion loudly). The DLL also names non-`_with_cache` loads; no container
+calls them and they are not lowered.
+
+| Intrinsic | Lowering |
+|---|---|
+| `global_load/store_dword{,x2,x3,x4}`, `s_load_dword{,x2,x4}` | `translate_va`, then guarded per-dword physical access (`vispot_xbox_load/store[_volatile]`); GLC/SLC/DLC → `Volatile`; sign-extended immediate offset |
+| `global_atomic_add/sub` | guarded `OpAtomicIAdd/ISub`, device scope, relaxed, returns the old value |
+| `global_atomic_fmin/fmax` | guarded CAS loop on the bits: ordered compare, NaN never wins, -0 < +0, denormals exact |
+| `Min3/Max3/Med3_F32`, `_U32` | NMin/NMax chains; f32 `med3` follows the RDNA ISA NaN rule |
+| `BFI`, `V_ALIGNBYTE_B32`, `S_BCNT1_U64` | `(m&a)\|(~m&b)`, `({a,b} >> 8*(s&3))`, two `bitCount`s |
+| `V_PK_MIN/MAX_F16` | NMin/NMax per half |
+| `Ballot64`, `MBCNT64`, `V_CNDMASK_B32`, `GetLaneID` | subgroup ballot / lt-mask / lane-id (wave32; see wave64 below) |
+| `LaneSwizzle` | `ds_swizzle` bit mode and quad mode via `OpGroupNonUniformShuffle` |
+| `ReadLane`, `MakeUniform`, `WaveMin_U32` | Broadcast (constant lane) or Shuffle; BroadcastFirst; UMin reduce |
+| `TypedLoad.i32` | 8/16/32-bit u/s element load from a raw buffer + 4-value/status struct |
+
+**Raw addresses: the "Builder VA-map interface" above, exactly.** The converter asks the
+backend's remap for the hidden root SRV `t0, space 0x56535054`. When it is a BDA root
+descriptor, each raw access calls `u64 vispot_translate_va(u64 cell, u64 title_va, u32 bytes)`:
+zero cell or table → 0; zero length or wrap → 0; first record whose exclusive end covers the
+access, then its start; with a debug BDA the first miss claims the record. The caller then
+zeroes a result that is not 4-byte aligned, and the guarded helpers skip the access on 0 (loads
+read 0, stores and atomics are dropped). Without the hidden SRV the raw address is used as a
+device address: that is the offline-test mode, and the shim must only create raw-address
+pipelines with the SRV and a positive handshake.
+
+**DispatchX thread dimensions (item 4), converter side.** The shim appends three root constants
+at `b0, space 0x56495350` ("VISP") to the builder's root signature: total thread counts x, y, z,
+0 = unbounded. When the remap makes them push constants, `main` becomes a guard that calls the
+original body (`xbox_main`) only for `SV_DispatchThreadID < limit` in every limited dimension.
+The shim records `Dispatch(ceil(x/nx), ceil(y/ny), ceil(z/nz))` with the PSO's `numthreads`
+(PSV0) after `SetComputeRoot32BitConstants(param, 3, {x, y, z}, 0)`, and sets `{0, 0, 0}` for
+ordinary `Dispatch` and `ExecuteIndirect`. No backend dispatch export is needed. Caveat: in a
+partial group the early-returning invocations skip the body's `GroupMemoryBarrier`s, formally
+undefined in Vulkan. 11 of the 52 shaders have barriers (03, 09, 10, 12, 13 at 1024 threads,
+28–31 at 512, 32 at 256, 40 at 32). The guard test's barrier variant passes on the RTX 3050.
+
+**Results (offline, no title run).**
+- 52/52 convert and pass `spirv-val --target-env vulkan1.3 --scalar-block-layout` (vkd3d enables
+  scalarBlockLayout) for: SSBO SRV/UAV; SSBO + VkMM + thread limit + VA-map SRV; SSBO + NV raw
+  access chains + root descriptors; bindless + SSBO. Bindless without SSBOs fails in stock code
+  ("Raw 64-bit load-store"), as vkd3d never uses that mode for 64-bit raw access.
+- 30 of the 52 use raw-address intrinsics and get `vispot_translate_va`.
+- GPU reference tests (`crates/vispot-rdna2/tests/gpu_dxil_xbox.rs`, our HLSL compiled by the
+  GDKX dxc under wine; skipped without it):
+  - `xbox_intrinsics_reference`: 30 cases × 3 seeds against CPU references (atomics checked by
+    serialization). Float min/med/max accept the denormal-flushed result too: DXIL's default fp32
+    denormal mode is "any", and NVIDIA flushes.
+  - `xbox_thread_limit_guard`: six shapes incl. partial groups in x and y, unbounded, and the
+    barrier variant.
+  - `xbox_title_va_map`: three disjoint ranges with different deltas, straddling and gap loads,
+    stores and atomics, and the miss record (count, bytes, VA).
+- Not GPU-tested: the explicit offset/flags HLSL forms (this dxc does not expose them; the
+  title passes undef), and `TypedLoad` through SSBO/texel aliases (spirv-val only; the BDA path
+  is tested).
+
+**Wave64: 9 containers, not 6.** The lane lowering is wave32. It is exact for every 32-thread
+group whatever the dispatch's W32 flag (lanes 32–63 of a wave64 would be inactive), and for
+groups that use no wave operations. These 9 have larger groups and use wave operations, so
+without `D3D12XBOX_DISPATCH_FLAG_W32` (0x8000) their results depend on the 64-lane wave:
+
+| Container | Group | Wave operations |
+|---|---|---|
+| 01, 02 | 64 | `WaveActiveCountBits`, `WaveActiveSum`, `WavePrefixSum`: packed offsets per wave |
+| 28 | 512 | `Ballot64` (hi words) |
+| 29 | 512 | `Ballot64`, `MBCNT64`, `ReadLane`, `LaneSwizzle`, `V_CNDMASK_B32` |
+| 30, 31 | 512 | `ReadLane(x, 31)` + `V_CNDMASK` `[0, -1]` scan halves, `LaneSwizzle`, `GetLaneID` |
+| 32 | 256 | as 30 |
+| 33, 34 | 64 | as 30 |
+
+§21's "6" missed 29 and the standard `dx.op.wave*` users 01 and 02. Plan:
+1. Log the DispatchX flags per builder PSO (shim). A shader always dispatched with W32 is exact today.
+2. Make the lane lowering wave-size generic: ballot `.y` for hi words, 64-bit lane masks,
+   `ReadLane` lane `& 63`. On 32-wide subgroups this is unchanged.
+3. Hosts that can require subgroup size 64 (AMD, `VK_EXT_subgroup_size_control`): the converter
+   reports wave size 64 for these 9 and vkd3d pins it. Exact.
+4. 32-wide hosts (NVIDIA): exact wave64 emulation. Pair subgroups 2k and 2k+1 as one wave
+   (`requiredSubgroupSize` 32, full subgroups) and exchange each wave operation through
+   groupshared scratch with a group barrier. Check offline that every such call site is in
+   group-uniform control flow, and fail conversion where it is not.
+5. Until then, the shim keeps the builder disabled when any of the 9 is dispatched without W32
+   (all-or-nothing, §21 item 6).
+
+The `bvh-wave` title probe kept all builder pipelines disabled. It observed
+PSO 48 with W32 and PSOs 50 and 51 with the W32 flag clear. The PSO numbers
+reflect runtime creation order, including duplicates, and cannot be used as
+the container indices in the table. Record the PSV0 group dimensions with
+each observed mode to separate single-subgroup shaders from candidates for
+wave64 validation.
+
+## 23. Native Vulkan ray tracing feasibility on the RTX 3050
+
+**Recommendation: accelerate later.** Keep the exact builder and per-node
+emulator as the reference. A hardware path can replace proved whole traversal
+loops, while unproved loops and other consumers of console nodes need the
+software path. The evidence does not establish a drop-in replacement.
+
+- **Recovering geometry.** Intercept the builder's build, update and
+  rehydration requests. A low-level dispatch may expose only a spill pointer,
+  intermediate scratch or GPU-produced records. Resolve the spill through the
+  VA map and trace it to vertex/index formats, counts, geometry flags,
+  transforms and BLAS references. Decode packed vertices or meshlet indices
+  when necessary. Static dehydrated structures require reconstructing their
+  geometry or retaining a fallback. Build a Vulkan BLAS per resource
+  generation and a TLAS with title masks, transforms and ID remaps. Preserve
+  post-build size queries and keep referenced BLAS allocations alive through
+  every TLAS use. VIctory demonstrates that this boundary is recoverable on a
+  related build. VIspot still needs to verify its input layouts.
+  [VIctory builder report](https://git.gtahub.st/github/trustno1-coder--VIctory-NVIDIA/pulls/3706)
+  [Vulkan acceleration structures](https://docs.vulkan.org/spec/latest/chapters/accelstructures.html)
+- **Traversal equivalence.** Our corpus has 64 native BVH compute programs,
+  40 using 32-bit node pointers and 24 using 64-bit pointers. The count of
+  distinct loop algorithms after normalization is unmeasured. VIctory reported
+  50 of 64 programs completely lifted, six partly lifted, seven unlifted and
+  one untranslated in an offline cache. Ray queries supply hit distance,
+  barycentrics and IDs once geometry ordering and ID remaps match. Retain
+  alpha sampling, culling and accept/terminate rules for non-opaque candidates.
+  Hardware can visit candidates in another order and round edge hits
+  differently. Equal-distance ties, packed hit encodings and observable
+  intermediate node values require reference checks.
+  [VIctory coverage report](https://git.gtahub.st/github/trustno1-coder--VIctory-NVIDIA/pulls/3706)
+  [Vulkan ray traversal](https://docs.vulkan.org/spec/latest/chapters/raytraversal.html)
+- **RTX 3050 performance and risk.** Fixed-function intersection should save
+  GPU time in ray-heavy passes by reducing stack work and node memory reads.
+  Whole-frame gain is unmeasured on the RTX 3050. A VIctory RTX 5070 Ti test
+  reported 47.9 ms median frame time with hardware RT versus 52.7 ms with
+  software RT. That Windows result is workload-specific. On the 6 GB RTX 3050,
+  geometry decoding, synchronization, scratch and duplicate structures may
+  erase gains or exceed the memory budget. Measure matched frames, build and
+  traversal time, and peak VRAM before expanding coverage.
+  [VIctory hardware/software comparison](https://git.gtahub.st/github/trustno1-coder--VIctory-NVIDIA/pulls/4338)
+- **Darner/VIctory.** Darner's optional DXR 1.1 path replaces builder requests
+  with host BLAS/TLAS builds and lifts supported loops to inline ray queries.
+  It reports 14 ray-query shaders and exposes toggles for refit, static
+  rehydration and TLAS instance generation. Its release notes flag an
+  interior-shadow issue from candidate ordering. The GPL fork was used as a
+  read-only reference.
+  [Darner README](https://git.gtahub.st/TrustNo1/Darner)
+  [Darner release notes](https://git.gtahub.st/github/codefloe.com--TrustNo1--Darner/releases/tag/v2026.12.02.02)

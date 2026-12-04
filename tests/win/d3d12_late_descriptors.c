@@ -55,6 +55,26 @@ static const uint32_t bindings[6 + 3 * 8] = {
     0x43, 0x6c61746e, 0x64657365, 0x63736564, 0x00000031, 0, 0, 0,
 };
 
+/* VA-map variant (llvm-mc gfx1030, wave32). SMEM reads a title VA
+ * from root CBV b0, then reads the first dword through that VA. A GLOBAL x2
+ * load begins four bytes before the end and must return zero for both
+ * dwords. The BVH instruction with reserved type 7 marks this as a
+ * traversal module. Store the OR of the three loads through table UAV u0. */
+static const uint32_t va_code[] = {
+    0xf4040280, 0xfa000000, 0xbf8cc07f, 0xf4000305, 0xfa000000,
+    0xbe880304, 0xbe890380, 0xf4080104, 0xfa000000, 0xbf8cc07f,
+    0x7e020280, 0xdc3480fc, 0x020a0001, 0xbf8c3f70, 0x38040702,
+    0xd51c0002, 0x02001902, 0x7e280287, 0xf1989f01, 0x00041014,
+    0xbf8c3f70, 0xe0700000, 0x80010200, 0xbf810000,
+};
+static const uint32_t va_bindings[6 + 4 * 8] = {
+    0x403, (6 + 4 * 8) * 4 - 20, sizeof va_code / 4, 0, 0, 4u << 15 | 0x440,
+    0x41, 0x303, 0, 0, 1, 0x0404, UINT32_MAX, 0,
+    0x41, 0x102, 0, 0, 1, 0x010002, UINT32_MAX, 0,
+    0x42, 0, 0x000b0101, 0, 0, 0, UINT32_MAX, 0,
+    0x43, 0x7469746c, 0x2d76616d, 0x61702d31, 0, 0, 0, 0,
+};
+
 static ID3D12Device *dev;
 static ID3D12CommandQueue *queue;
 static ID3D12CommandAllocator *alloc, *clear_alloc;
@@ -105,7 +125,7 @@ static int wait_gpu(void) {
 
 /* Zeroes both buffers (ClearUnorderedAccessView needs a shader-visible slot,
  * so copy from a zeroed upload buffer instead). */
-static ID3D12Resource *zeros;
+static ID3D12Resource *zeros, *address_cb;
 static int clear_buffers(void) {
     ID3D12GraphicsCommandList *l = clear_list;
     CHECK(ID3D12CommandAllocator_Reset(clear_alloc));
@@ -145,6 +165,8 @@ static int run_case(const char *name, UINT64 table, void (*late)(void *), void *
     ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1, &heap);
     ID3D12GraphicsCommandList_SetComputeRootSignature(list, root);
     ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, 0, (D3D12_GPU_DESCRIPTOR_HANDLE){table});
+    if (address_cb)
+        ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(list, 1, ID3D12Resource_GetGPUVirtualAddress(address_cb));
     ID3D12GraphicsCommandList_SetPipelineState(list, pso);
     ID3D12GraphicsCommandList_Dispatch(list, 1, 1, 1);
     D3D12_RESOURCE_BARRIER b[2];
@@ -162,7 +184,23 @@ static int run_case(const char *name, UINT64 table, void (*late)(void *), void *
 static void late_create(void *slot) { uav(buf[1], *(UINT64 *)slot); }
 static void late_copy(void *dst) { memcpy(dst, (const void *)(uintptr_t)staging_cpu, 32); } /* view B's record */
 
-int main(void) {
+struct va_source {
+    ID3D12Resource *resource;
+    uint64_t *address;
+};
+
+static void late_va_source(void *arg) {
+    struct va_source *source = arg;
+    source->resource = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+    void *map = NULL;
+    if (!source->resource || FAILED(ID3D12Resource_Map(source->resource, 0, NULL, &map))) return;
+    ((uint32_t *)map)[0] = MAGIC;
+    ((uint32_t *)map)[BYTES / 4 - 1] = 0xffffffffu;
+    *source->address = ID3D12Resource_GetGPUVirtualAddress(source->resource);
+}
+
+int main(int argc, char **argv) {
+    BOOL va_test = argc > 1 && !strcmp(argv[1], "--va-map");
     vs_xbox_list = 1; /* the list under test is a d3d12_xs Xbox wrapper */
     setvbuf(stdout, NULL, _IONBF, 0);
     HMODULE x = LoadLibraryA("d3d12_xs.dll");
@@ -172,9 +210,11 @@ int main(void) {
     CHECK(create(NULL, params, &IID_ID3D12Device, (void **)&dev));
 
     D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 8, 0, 0, 0};
-    D3D12_ROOT_PARAMETER param = {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                                  .DescriptorTable = {1, &range}};
-    D3D12_ROOT_SIGNATURE_DESC rsd = {1, &param, 0, NULL, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    D3D12_ROOT_PARAMETER params_rs[] = {
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &range}},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV, .Descriptor = {0, 0}},
+    };
+    D3D12_ROOT_SIGNATURE_DESC rsd = {va_test ? 2 : 1, params_rs, 0, NULL, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ID3DBlob *blob = NULL, *err = NULL;
     CHECK(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, &err));
     CHECK(ID3D12Device_CreateRootSignature(dev, 0, ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob),
@@ -183,6 +223,12 @@ int main(void) {
     uint64_t desc[9] = {(uint64_t)(uintptr_t)root, (uint64_t)(uintptr_t)hw, sizeof hw, (uint64_t)(uintptr_t)shader_id,
                         sizeof shader_id, (uint64_t)(uintptr_t)code, sizeof code, (uint64_t)(uintptr_t)bindings,
                         sizeof bindings};
+    if (va_test) {
+        desc[5] = (uintptr_t)va_code;
+        desc[6] = sizeof va_code;
+        desc[7] = (uintptr_t)va_bindings;
+        desc[8] = sizeof va_bindings;
+    }
     CHECK(((PFN_NativePso)(*(void ***)dev)[67])(dev, desc, &IID_ID3D12PipelineState, (void **)&pso));
 
     D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 64, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
@@ -224,6 +270,24 @@ int main(void) {
 
     int fail = 0;
     uint32_t out[2];
+    if (va_test) {
+        address_cb = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        void *map = NULL;
+        if (!address_cb) FAILF("address CBV");
+        CHECK(ID3D12Resource_Map(address_cb, 0, NULL, &map));
+        struct va_source source = {NULL, map};
+        uav(buf[1], heap_cpu);
+        if (run_case("va-added-after-record", heap_gpu, late_va_source, &source, out)) return 1;
+        if (!source.resource || !*source.address || out[0] || out[1] != MAGIC)
+            FAILF("late VA snapshot did not resolve the source or contain the boundary read");
+        ID3D12Resource_Release(source.resource);
+        if (clear_buffers() || execute_and_read("va-removed", out)) return 1;
+        if (out[0] || out[1]) FAILF("resubmission used a released title VA");
+        /* Give the fence watcher time to retire and print the debug record. */
+        if (GetEnvironmentVariableA("VISPOT_BVH_VA_CHECK", NULL, 0)) Sleep(200);
+        printf("PASS d3d12 title VA map\n");
+        return 0;
+    }
 #define EXPECT(name, a, b) do { if (out[0] != (a) || out[1] != (b)) { \
     printf("FAIL %s: want A %08x B %08x\n", name, (unsigned)(a), (unsigned)(b)); fail = 1; } } while (0)
 
