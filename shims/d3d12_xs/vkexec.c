@@ -1462,7 +1462,9 @@ static void raw_table_fill(vkx_heap *h, uint64_t va, uint32_t have, uint32_t *ds
     for (uint32_t k = 0; k < have; k++) {
         uint32_t w[8], id;
         memcpy(w, src + 8 * k, sizeof w);
-        if (fp_on) {
+        if (fp_on == 3) {
+            fp_tables = fp_mix(fp_tables, w, sizeof w);
+        } else if (fp_on) {
             uint32_t fid;
             if (desc_rec_id(w, &fid)) {
                 ID3D12Resource *r = desc_view_resource(fid);
@@ -1549,6 +1551,7 @@ static void raw_table_fill(vkx_heap *h, uint64_t va, uint32_t have, uint32_t *ds
             raw_vsharp(w);
             raw_vsharp(w + 4);
         }
+        if (fp_on == 3) fp_tables = fp_mix(fp_tables, w, sizeof w);
         memcpy(dst + 8 * k, w, sizeof w);
     }
 }
@@ -4106,6 +4109,10 @@ int vkx_graphics_begin(void *list, ID3D12GraphicsCommandList *real) {
                 /* abi.rs ABI 5: a sampler table is a sampler-window offset (16 B/slot). */
                 user[reg] = sampler ? 0x80000000u | (uint32_t)(byte / SLOT * SAMPLER_SLOT) : (uint32_t)byte;
                 need_heap[sampler] = 1;
+                if (fp_on == 3) {
+                    const uint64_t table[] = {stage, param, sampler, heap->gpu_start, byte};
+                    fp_tables = fp_mix(fp_tables, table, sizeof table);
+                }
                 if (fp_on == 2 && !sampler) { /* heap table: its first views */
                     vs_log("d3d12_xs:   heap table param %u stage %u at slot %llu", param, stage,
                            (unsigned long long)(byte / SLOT));

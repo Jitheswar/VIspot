@@ -2608,7 +2608,7 @@ static int skip_draw_inner(void *obj) {
     vkx_probe_tables(!!(vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT));
     fp_draw = fp_force ? 2 : draw_fp_window(obj);
     fp_force = 0;
-    vkx_fp_begin(fp_draw == 3 ? 1 : fp_draw);
+    vkx_fp_begin(fp_draw);
     int began = !skip_work(obj) && vkx_graphics_begin(obj, vs_real(obj));
     vkx_fp_end(&fp_tables_h, &fp_consts_h);
     vkx_trace_tables(0);
