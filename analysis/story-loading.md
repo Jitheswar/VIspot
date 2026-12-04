@@ -3183,3 +3183,15 @@ The same follow-up observed two 64-thread BVH builder PSOs dispatched
 without W32 (50 and 51, flags `0x20`) and a 32-thread PSO with W32 (48,
 flags `0x8020`). Confirm shader-level wave operations for PSOs 50 and 51
 before enabling the builder on NVIDIA.
+
+### 12.37 The dark frame is already present in the title's input planes
+
+In the `abi12-picture` replay, the composed output at presents 3600 and
+4800 was 0.090% and 99.989% uniform, respectively. Plane 0 remained fully
+transparent at both samples. Plane 1 changed from 0.074% uniform to
+99.994% uniform while remaining fully opaque. Its corner RGB at 4800
+was (32, 32, 44), matching the composed output's sampled RGB.
+
+This locates the observed dark loading picture upstream of presentation
+composition. It does not establish why the title stays in loading or
+whether the absent scene is expected at that specific point.
