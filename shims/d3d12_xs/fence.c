@@ -361,7 +361,12 @@ static int gpu_wait(ID3D12CommandQueue *q, UINT i, UINT n, void *const *lists, c
     if (a->signalled < need && !pending_writes(w->va, need)) return 0;
     ID3D12Fence *f = addr_fence(a, q);
     if (!f || ngwait >= MAX_GPU_WAITS) return 0;
-    ID3D12CommandQueue_Wait(q, f, need);
+    HRESULT hr = ID3D12CommandQueue_Wait(q, f, need);
+    if (FAILED(hr)) {
+        vs_log("d3d12_xs: GPU memory wait enqueue failed: [%#llx] need %#llx, hr %#lx",
+               (unsigned long long)w->va, (unsigned long long)need, (unsigned long)hr);
+        return 0;
+    }
     gwait[ngwait++] = (gpu_waiting){a, need, GetTickCount64()};
     memwait_guard_start();
     return 1;
@@ -424,8 +429,12 @@ void memsig_after_submit(void *queue, UINT n, void *const *lists) {
             uint64_t v = l->s[k].value;
             for (UINT j = k + 1; j < l->n; j++) /* the highest value this list writes there */
                 if (l->s[j].va == a->va && l->s[j].value > v) v = l->s[j].value;
-            ID3D12CommandQueue_Signal(q, f, v);
-            a->signalled = v;
+            HRESULT hr = ID3D12CommandQueue_Signal(q, f, v);
+            if (SUCCEEDED(hr))
+                a->signalled = v;
+            else
+                vs_log("d3d12_xs: GPU memory signal enqueue failed: [%#llx] value %#llx, hr %#lx",
+                       (unsigned long long)a->va, (unsigned long long)v, (unsigned long)hr);
         }
         if (l) l->n = 0; /* a list is re-recorded after Reset */
     }
