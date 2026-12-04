@@ -67,6 +67,8 @@ def grade(name, secs):
     count = lambda p: len(re.findall(p, t))
     oom = int((open(f'{out}/nvrm_oom.txt').read().strip() if os.path.exists(f'{out}/nvrm_oom.txt') else '') or 0)
     faults, excs, killed = count(r'fault: AV'), count(r'fault: exception'), 'rc=137' in run
+    gpu_hang = 'GPU hang (NVIDIA Xid)' in t
+    frozen = os.path.exists(f'{out}/frozen.txt')
     stats = re.findall(r'stats draws: (.*)', t)
     last_stats = stats[-1] if stats else 'n/a'
     skips_ok = bool(stats) and not re.search(r'[1-9]\d* skip', last_stats)
@@ -145,7 +147,8 @@ def grade(name, secs):
     lines = [
         f'# Quality run `{name}` ({secs} s, scripts/inputs/auto.txt)', '',
         '| Area | Result | Verdict |', '|---|---|---|',
-        f'| Stability | access violations {faults}, other exceptions {excs}, killed {killed} | {v(faults == 0 and not killed)} |',
+        f'| Stability | access violations {faults}, other exceptions {excs}, killed {killed}, '
+        f'GPU hang {gpu_hang}, watchdog freeze {frozen} | {v(not (faults or excs or killed or gpu_hang or frozen))} |',
         f'| GPU memory | NVRM out-of-memory events {oom}; VRAM peak {vram} MiB of 6144 | {v(oom == 0)} |',
         f'| RAM | game RSS peak {rss} MiB | {v(0 < rss < 12000)} |',
         f'| CPU | game process keeps {"n/a" if cores is None else f"{cores:.2f}"} cores busy on average (lower is better) | info |',

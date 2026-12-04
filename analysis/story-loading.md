@@ -3139,3 +3139,16 @@ toward changing resources and submission state across draws. The
 and keeps the default vertex loop lowering. That checker records
 addresses outside tracked live ranges before the access. An in-range
 address can still refer to the wrong resource.
+
+The targeted address-check run reproduced the Xid on the same draw at
+frame 6720. The captured shader hashes matched the two configured
+containers, and no address hits or saturation warnings were logged.
+The translator packs native stages before the graphics pipeline-cache
+lookup. Its successful hybrid translation path now also prints the
+instrumented stage and container hash when address checking is selected.
+A physical range check cannot validate the identity of an in-range
+resource or detect an invalid Vulkan image-descriptor index.
+
+The quality report now fails stability on launcher-detected Xids and
+watchdog freezes. Previously this run passed stability because Wine
+logged no access violation before the launcher stopped it.

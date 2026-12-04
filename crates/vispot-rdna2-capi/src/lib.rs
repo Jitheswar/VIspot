@@ -939,6 +939,13 @@ pub unsafe extern "C" fn vr2_translate_vspv_hybrid(
                 let container = Container::parse(blob).map_err(|e| e.to_string())?;
                 let bytes = pack_vspv(&container, &t.emitted.words, &reloc)
                     .ok_or("hybrid container too large")?;
+                if ac {
+                    eprintln!(
+                        "VISPOT_ADDR_CHECK: emitted {:?} container {:016x}",
+                        t.stage,
+                        vispot_rdna2::abi::code_id(blob)
+                    );
+                }
                 t.emitted.words = vec![]; // this API returns bytecode separately
                 let bindings = graphics_bindings(&t);
                 let table_bytes = table_bytes(&t.table_extents);
