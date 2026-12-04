@@ -3227,7 +3227,20 @@ impl<'a> E<'a> {
             }
             Encoding::Mimg if self.gfx.is_some() => {
                 self.materialize_all_v()?;
-                self.mimg_gfx(i, k)
+                // Vertex samples have explicit LOD and no helper-lane derivative
+                // requirements. Honor EXEC before fetching the image and sampler:
+                // a masked waterfall lane must not touch its image descriptor.
+                if self
+                    .gfx
+                    .as_ref()
+                    .is_some_and(|g| g.stage == crate::translator::Stage::Vertex)
+                    && i.name.starts_with("image_sample")
+                {
+                    let active = self.active()?;
+                    self.if_then(active, |e| e.mimg_gfx(i, k))
+                } else {
+                    self.mimg_gfx(i, k)
+                }
             }
             Encoding::Mimg => {
                 self.materialize_all_v()?;
