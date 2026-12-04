@@ -2990,3 +2990,25 @@ defer owns these (t3/coverage-rt-1). None of them is dispatched before either ha
 1. Reproduce one failing mesh pipeline offline, e.g. `VISPOT_PSO_DUMP=7e77f4423b7b9a82`, creating it in the `gpu_mesh` harness. Find which NVIDIA limit or construct makes the driver return VK_ERROR_UNKNOWN (mesh output/shared memory, register pressure, module size), and fix it in the emitter.
 2. Analyse the dumped 7b3c6d17 / c55a15fd stages offline for unbounded loops and the buffers they read. Tie those buffers to the failed mesh producers.
 3. The 1,800 s bar run is held until 600 s passes the wall.
+
+### 12.29 The hang persists after evicting idle compute pipelines
+
+The `int1n` quality run used `9f6c294`, which evicts idle compute pipelines
+and retries graphics pipeline creation when the NVIDIA pipeline code region
+runs out of space. The run recorded zero NVIDIA out-of-memory events and still
+hit an Xid. The first unfinished work was `draw86 7b3c6d17fa0e01c0` at frame
+3292. The next compute dispatch was waiting on earlier work. The run ended
+before the 600-second acceptance check and recorded two access violations and
+136 untranslated shader events.
+
+Both dumped stages of the first unfinished draw pass
+`spirv-val --target-env vulkan1.3`. The vertex module contains three structured
+loops and 19 subgroup ballots. The fragment module contains one structured
+loop and one subgroup ballot. These counts identify where to inspect EXEC
+reconvergence and loop termination. The breadcrumb establishes draw order
+but does not identify the failing instruction.
+
+The follow-up `int1n-reconverge` quality run enables
+`VISPOT_MAX_RECONVERGE=1` for vertex and fragment translation with a distinct
+graphics cache key. Compare the first unfinished draw and Xid against
+`int1n` before drawing conclusions about reconvergence.
