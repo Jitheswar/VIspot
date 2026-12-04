@@ -264,10 +264,11 @@ void memwait_record(void *list, uint64_t va, int cmp, uint64_t ref, int size) {
 /* Values the list writes with Write32/64BitValueBottomOfPipeX (flags 0). */
 #define SIGS_PER_LIST 64
 #define MAX_SIG_ADDRS 512
-typedef struct { uint64_t va, value; } mem_sig;
+typedef struct { uint64_t va, value; unsigned size; } mem_sig;
 typedef struct { void *list; UINT n; mem_sig s[SIGS_PER_LIST]; } list_sigs;
 typedef struct {
     uint64_t va;
+    unsigned size;
     ID3D12Fence *f;      /* backend fence; its value is the highest value signalled */
     uint64_t signalled;  /* highest value signalled by the queue or the guard */
     uint64_t producer_value; /* highest value successfully queued by a producer */
@@ -287,18 +288,19 @@ static UINT sigs_recorded(void *list) {
     list_sigs *l = sig_slot(list, 0);
     return l ? l->n : 0;
 }
-static sig_addr *addr_slot(uint64_t va, int create) {
-    for (unsigned i = 0; i < nsaddr; i++) if (saddr[i].va == va) return &saddr[i];
+static sig_addr *addr_slot(uint64_t va, unsigned size, int create) {
+    for (unsigned i = 0; i < nsaddr; i++)
+        if (saddr[i].va == va && saddr[i].size == size) return &saddr[i];
     if (!create || nsaddr >= MAX_SIG_ADDRS) return NULL;
-    saddr[nsaddr] = (sig_addr){.va = va};
+    saddr[nsaddr] = (sig_addr){.va = va, .size = size};
     return &saddr[nsaddr++];
 }
 
-void memsig_record(void *list, uint64_t va, uint64_t value) {
+void memsig_record(void *list, uint64_t va, uint64_t value, unsigned size) {
     AcquireSRWLockExclusive(&waitlock);
     list_sigs *l = sig_slot(list, 1);
-    if (l && l->n < SIGS_PER_LIST) l->s[l->n++] = (mem_sig){va, value};
-    addr_slot(va, 1);
+    if (l && l->n < SIGS_PER_LIST) l->s[l->n++] = (mem_sig){va, value, size};
+    addr_slot(va, size, 1);
     ReleaseSRWLockExclusive(&waitlock);
 }
 
@@ -314,20 +316,20 @@ static ID3D12Fence *addr_fence(sig_addr *a, ID3D12CommandQueue *q) {
 
 /* A list in this batch writes a value that satisfies the wait: queue order
  * already provides it (and a GPU wait before the batch would deadlock). */
-static int batch_writes(UINT n, void *const *lists, uint64_t va, uint64_t need) {
+static int batch_writes(UINT n, void *const *lists, uint64_t va, unsigned size, uint64_t need) {
     for (UINT i = 0; i < n; i++) {
         list_sigs *l = sig_slot(lists[i], 0);
         for (UINT k = 0; l && k < l->n; k++)
-            if (l->s[k].va == va && l->s[k].value >= need) return 1;
+            if (l->s[k].va == va && l->s[k].size == size && l->s[k].value >= need) return 1;
     }
     return 0;
 }
 
 /* A recorded list not yet submitted (nor Reset) writes a value >= need to va. */
-static int pending_writes(uint64_t va, uint64_t need) {
+static int pending_writes(uint64_t va, unsigned size, uint64_t need) {
     for (unsigned i = 0; i < nlsig; i++)
         for (UINT k = 0; k < lsig[i].n; k++)
-            if (lsig[i].s[k].va == va && lsig[i].s[k].value >= need) return 1;
+            if (lsig[i].s[k].va == va && lsig[i].s[k].size == size && lsig[i].s[k].value >= need) return 1;
     return 0;
 }
 
@@ -361,11 +363,11 @@ static int gpu_wait(ID3D12CommandQueue *q, UINT i, UINT n, void *const *lists, c
         if (sigs_recorded(lists[j])) return 0;
     uint64_t ref = w->size == 8 ? w->ref : (uint32_t)w->ref;
     uint64_t need = w->cmp == 7 ? ref : ref + 1;
-    if (need < ref) return 0; /* ref + 1 overflowed */
-    sig_addr *a = addr_slot(w->va, 0);
-    if (!a || batch_writes(n, lists, w->va, need)) return 0;
+    if (need < ref || (w->size == 4 && need > UINT32_MAX)) return 0;
+    sig_addr *a = addr_slot(w->va, w->size, 0);
+    if (!a || batch_writes(n, lists, w->va, w->size, need)) return 0;
     BOOL producer_queued = a->signalled >= need;
-    if (!producer_queued && !pending_writes(w->va, need)) return 0;
+    if (!producer_queued && !pending_writes(w->va, w->size, need)) return 0;
     ID3D12Fence *f = addr_fence(a, q);
     if (!f || ngwait >= MAX_GPU_WAITS) return 0;
     HRESULT hr = ID3D12CommandQueue_Wait(q, f, need);
@@ -403,12 +405,15 @@ static DWORD WINAPI memwait_guard(void *arg) {
             if (now - g->t0 < limit) { k++; continue; }
             LONG r = InterlockedIncrement(&released);
             if (r <= 32 || vs_should_log(r)) {
-                BOOL producer_pending = pending_writes(g->a->va, g->need);
+                BOOL producer_pending = pending_writes(g->a->va, g->a->size, g->need);
+                uint64_t observed = 0;
+                BOOL readable = ReadProcessMemory(GetCurrentProcess(), (const void *)(uintptr_t)g->a->va,
+                                                  &observed, g->a->size, NULL);
                 vs_log("d3d12_xs: GPU memory wait released after %llu ms #%ld: [%#llx] need %#llx, fence %#llx, "
-                       "signalled %#llx, memory %#llx, producer at enqueue %s, latest producer %#llx, recorded write pending %d", (unsigned long long)(now - g->t0), (long)r,
+                       "signalled %#llx, memory %#llx (readable %d), producer at enqueue %s, latest producer %#llx, recorded write pending %d", (unsigned long long)(now - g->t0), (long)r,
                        (unsigned long long)g->a->va, (unsigned long long)g->need, (unsigned long long)done,
                        (unsigned long long)g->a->signalled,
-                       (unsigned long long)*(volatile uint64_t *)(uintptr_t)g->a->va,
+                       (unsigned long long)observed, readable,
                        g->producer_queued_at_start ? "queued" : "not queued",
                        (unsigned long long)g->a->producer_value, producer_pending);
             }
@@ -439,13 +444,13 @@ void memsig_after_submit(void *queue, UINT n, void *const *lists) {
     for (UINT i = 0; i < n; i++) {
         list_sigs *l = sig_slot(lists[i], 0);
         for (UINT k = 0; l && k < l->n; k++) {
-            sig_addr *a = addr_slot(l->s[k].va, 1);
+            sig_addr *a = addr_slot(l->s[k].va, l->s[k].size, 1);
             if (!a || l->s[k].value <= a->signalled) continue;
             ID3D12Fence *f = addr_fence(a, q);
             if (!f) continue;
             uint64_t v = l->s[k].value;
             for (UINT j = k + 1; j < l->n; j++) /* the highest value this list writes there */
-                if (l->s[j].va == a->va && l->s[j].value > v) v = l->s[j].value;
+                if (l->s[j].va == a->va && l->s[j].size == a->size && l->s[j].value > v) v = l->s[j].value;
             HRESULT hr = ID3D12CommandQueue_Signal(q, f, v);
             if (SUCCEEDED(hr)) {
                 a->producer_value = v;

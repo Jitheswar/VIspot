@@ -41,6 +41,7 @@
 
 typedef HRESULT(WINAPI *PFN_XboxCreate)(void *, const void *, REFIID, void **);
 /* Xbox list slots (GDKX table): 72 Write64BitValueBottomOfPipeX, 74 WaitOnMemory64X. */
+typedef void(WINAPI *PFN_Write32)(void *, uint64_t, UINT, UINT, UINT);
 typedef void(WINAPI *PFN_Write64)(void *, uint64_t, uint64_t, UINT, UINT);
 typedef void(WINAPI *PFN_Wait64)(void *, uint64_t, UINT, uint64_t, UINT);
 typedef HRESULT(WINAPI *PFN_Signal)(void *, ID3D12Fence *, UINT64);
@@ -181,6 +182,24 @@ int main(void) {
     if (!settle(gb, 1)) FAILF("guard: B = %llu", (unsigned long long)*gb);
     if (gms < 1000) FAILF("guard: consumer ran after %llu ms without its producer (expected a GPU wait)", gms);
     printf("ok   guard        unsubmitted producer: wait released after %llu ms\n", gms);
+    /* A recorded 32-bit store must not create a backend fence for a 64-bit wait.
+     * The unresolved wait takes the existing CPU fallback, not the GPU guard. */
+    ID3D12CommandAllocator *mpa, *mca;
+    ID3D12GraphicsCommandList *mp, *mc;
+    if (new_list(&mpa, &mp) || new_list(&mca, &mc)) return 1;
+    volatile uint64_t *ma = &mem[80], *mb = &mem[88];
+    ((PFN_Write32)(*(void ***)mp)[71])(mp, (uint64_t)(uintptr_t)ma, 9, 0, 0);
+    CHECK(ID3D12GraphicsCommandList_Close(mp));
+    wait64(mc, ma, 9);
+    write64(mc, mb, 1);
+    CHECK(ID3D12GraphicsCommandList_Close(mc));
+    t0 = GetTickCount64();
+    ID3D12CommandQueue_ExecuteCommandLists(q2, 1, (ID3D12CommandList **)&mc);
+    if (drain(q2, 10000)) return 1;
+    ULONGLONG mms = GetTickCount64() - t0;
+    if (mms >= 1500 || !settle(mb, 1))
+        FAILF("mixed width wait did not use the CPU fallback (%llu ms)", mms);
+    printf("ok   mixed width  unmatched writer uses CPU fallback (%llu ms)\n", mms);
     printf("PASS d3d12 memory wait: WaitOnMemory orders a list after another queue's producer\n");
     return 0;
 }

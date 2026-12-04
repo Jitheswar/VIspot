@@ -572,7 +572,7 @@ static void xl_once(const char *what, uint64_t a, uint64_t b, uint64_t c, uint64
  * markers the CPU polls. GPU-visible destinations get an ordered desktop
  * WriteBufferImmediate (MARKER_OUT); CPU-only memory is written at record time. */
 static void WINAPI list_write32_bop(void *obj, uint64_t va, UINT value, UINT flush, UINT flags) {
-    memsig_record(obj, va, value); /* a later WaitOnMemory may read it (fence.c) */
+    memsig_record(obj, va, value, 4); /* a later WaitOnMemory may read it (fence.c) */
     uint64_t gva = mem_translate_va(va);
     if (gva != va) {
         XL_ONCE("Write32BitValueBottomOfPipeX[71] (GPU)", va, value, flush, flags);
@@ -598,7 +598,7 @@ static void WINAPI list_write64_bop(void *obj, uint64_t va, uint64_t value, UINT
         vs_log("d3d12_xs: list Write64BitValueBottomOfPipeX[72] #%ld flags %u (va %#llx, value %#llx, flush %#x)", n,
                flags, (unsigned long long)va, (unsigned long long)value, flush);
     uint64_t v = value;
-    if (!(flags & 3)) memsig_record(obj, va, value); /* values, not timestamps */
+    if (!(flags & 3)) memsig_record(obj, va, value, 8); /* values, not timestamps */
     if (flags & 3) {
         LARGE_INTEGER c, f;
         QueryPerformanceCounter(&c);

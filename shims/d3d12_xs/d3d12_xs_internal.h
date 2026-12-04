@@ -130,7 +130,7 @@ void desc_log_views_of(void *res);
 /* Xbox list WaitOnMemory (fence.c). */
 void memwait_record(void *list, uint64_t va, int cmp, uint64_t ref, int size);
 void memwait_before_submit(void *backend_queue, UINT n, void *const *lists);
-void memsig_record(void *list, uint64_t va, uint64_t value);
+void memsig_record(void *list, uint64_t va, uint64_t value, unsigned size);
 void memsig_after_submit(void *backend_queue, UINT n, void *const *lists);
 /* Resources the title has presented (present.c), for target tracing. */
 int present_is_source(const void *res);
