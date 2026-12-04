@@ -154,9 +154,9 @@ def grade(name, secs):
         f'| Shaders | untranslated events {untrans}; pipeline compiles > 30 s {slow_pso} | {v(untrans == 0)} |',
         f'| Draw coverage | {last_stats[:200]} | {v(skips_ok)} |',
         f'| Textures | last {tex[-1] if tex else "n/a"} (images, uploads, bytes); BCPack failures {bcfail} | {v(bcfail == 0)} |',
-        f'| Smoothness | frame intervals: median {statistics.median(gaps) if gaps else 0:.2f} ms, '
-        f'worst {max(gaps) if gaps else 0:.2f} ms; last rate {pres[-1][1] if pres else "n/a"}/s | '
-        f'{v(bool(gaps) and statistics.median(gaps) <= 33.5)} |',
+        f'| Present cadence | sampled mean intervals: median {statistics.median(gaps) if gaps else 0:.2f} ms, '
+        f'worst {max(gaps) if gaps else 0:.2f} ms; last rate {pres[-1][1] if pres else "n/a"}/s | info |',
+        '| Gameplay smoothness | Requires frame telemetry from confirmed in-world play | UNVERIFIED |',
         f'| Picture | {picture_count}/{len(shots)} samples with visible detail; '
         f'blank/dark-uniform at {", ".join(f"{ts} s" for ts in blank_times) or "none"}; '
         f'longest blank run after first picture {blank_worst} | {v(picture_count > 0 and blank_worst < 2)} |',
