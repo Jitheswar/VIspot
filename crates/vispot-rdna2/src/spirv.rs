@@ -9253,6 +9253,74 @@ mod tests {
     }
 
     #[test]
+    fn vertex_image_sample_is_control_dependent_on_exec() {
+        use crate::translator::{GraphicsProgram, GraphicsStage, Stage, graphics_frontend};
+
+        // Build an immediate sampler and load the texture descriptor from s4,
+        // then sample a 2D texture at LOD zero.
+        let program = GraphicsProgram {
+            code: [
+                0xb028_0092u32,
+                0xbea9_03ff,
+                0x00c0_0000,
+                0xbeaa_0ba8,
+                0xbeab_0380,
+                0xbe96_0304,
+                0xbe97_0380,
+                0xf40c_030b,
+                0xfa00_0000,
+                0xbf8c_c07f,
+                0xf09c_0f08,
+                0x0143_0400,
+                0xbf81_0000,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect(),
+            user_sgprs: 12,
+            bindings: vec![],
+            hash: None,
+            interface: GraphicsStage {
+                stage: Stage::Vertex,
+                wave32: false,
+                inputs: vec![],
+                outputs: vec![],
+                vs: None,
+                ps: None,
+                mesh: None,
+                link: None,
+            },
+        };
+        let fe = graphics_frontend(&program).unwrap();
+        let (emitted, _) = emit_hybrid(&fe, EmitOptions::default()).unwrap();
+        let module = rspirv::dr::load_words(&emitted.words).unwrap();
+        let blocks = &module.functions[0].blocks;
+        let sample = blocks
+            .iter()
+            .find(|block| {
+                block
+                    .instructions
+                    .iter()
+                    .any(|inst| inst.class.opcode == Op::ImageSampleExplicitLod)
+            })
+            .unwrap();
+        let sample_label = sample.label.as_ref().unwrap().result_id.unwrap();
+        assert!(
+            blocks
+                .iter()
+                .any(|block| block.instructions.last().is_some_and(|branch| {
+                    branch.class.opcode == Op::BranchConditional
+                        && branch.operands[1] == SOp::IdRef(sample_label)
+                        && block
+                            .instructions
+                            .iter()
+                            .any(|inst| inst.class.opcode == Op::SelectionMerge)
+                }))
+        );
+        spirv_val(&emitted, "vertex-sample-exec");
+    }
+
+    #[test]
     fn image_sample_d_cl_cube_and_2d_layouts() {
         // Assembled with `llvm-mc -arch=amdgcn -mcpu=gfx1030`:
         //   immediate S# in s[40:43], T# loaded from s4 into s[12:19], then:
