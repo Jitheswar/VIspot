@@ -380,6 +380,13 @@ fn translate_graphics(
     let key = p.hash.map(|h| {
         crate::cache::ShaderCache::key(&h, opts)
             + "-gfx2"
+            // The EXEC fix only changes vertex modules. Keep the warmed
+            // compute namespace so a graphics fix does not recompile it.
+            + if p.interface.stage == Stage::Vertex {
+                "-vsexec1"
+            } else {
+                ""
+            }
             + &trip_tag
             + if crate::spirv::flat_vertex_loops(p.interface.stage) {
                 "-flatloops"

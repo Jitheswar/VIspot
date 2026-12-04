@@ -62,7 +62,7 @@ use std::path::{Path, PathBuf};
 /// 17: structured natural loops inside cases; pixel shaders end a case at a
 /// top-level selection merge (NVIDIA PS 9 miscompile, `spirv_plan`
 /// `top_level_joins`).
-pub const EMITTER_REVISION: u32 = 18;
+pub const EMITTER_REVISION: u32 = 17;
 
 pub struct ShaderCache {
     dir: PathBuf,
