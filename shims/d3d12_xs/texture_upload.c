@@ -749,6 +749,20 @@ static BOOL rz_unit_mapped(const placed_texture *t, UINT i) {
     return FALSE;
 }
 
+static BOOL bytes_are_zero(const void *data, size_t size) {
+    const BYTE *p = data;
+    uint64_t nonzero = 0;
+    while (size >= sizeof(uint64_t)) {
+        uint64_t word;
+        memcpy(&word, p, sizeof word);
+        nonzero |= word;
+        p += sizeof word;
+        size -= sizeof word;
+    }
+    while (size--) nonzero |= *p++;
+    return !nonzero;
+}
+
 /* All-zero title bytes in [va, va + size) (unmapped ranges count as zero):
  * such a unit needs no tiles, unbound tiles read as zero. Exact. */
 static uint64_t rz_zero_checks, rz_zero_bytes_read, rz_zero_skips;
@@ -765,11 +779,7 @@ static BOOL range_is_zero(uintptr_t va, uint64_t size, BOOL *mapped) {
                 SIZE_T n = hi - p < sizeof buf ? hi - p : sizeof buf;
                 if (!ReadProcessMemory(GetCurrentProcess(), (void *)p, buf, n, NULL)) return FALSE;
                 rz_zero_bytes_read += n;
-                uint64_t acc = 0;
-                SIZE_T w = n / 8;
-                for (SIZE_T k = 0; k < w; k++) acc |= buf[k];
-                for (SIZE_T k = w * 8; k < n; k++) acc |= ((const BYTE *)buf)[k];
-                if (acc) return FALSE;
+                if (!bytes_are_zero(buf, n)) return FALSE;
                 p += n;
             }
         }
@@ -1760,11 +1770,9 @@ static staging *stage_texture(placed_texture *t) {
         if (t->reserved && sub->rz_tiles && !sub->rz_packed && rz_zero_backing_on()) {
             /* Exact: a bound unit whose bytes are now all zero is released
              * (unbacked tiles read zero); nonzero again clears it. */
-            const uint64_t *w = (const uint64_t *)(snapshot + sub->offset);
-            uint64_t acc = 0;
-            for (uint64_t k = 0; k < sub->size / 8; k++) acc |= w[k];
-            for (uint64_t k = sub->size / 8 * 8; k < sub->size; k++) acc |= snapshot[sub->offset + k];
-            BOOL zero = !acc;
+            /* Both digest implementations start at zero and preserve zero.
+             * A zero digest still needs byte verification before eviction. */
+            BOOL zero = !hash && bytes_are_zero(snapshot + sub->offset, sub->size);
             if (zero != sub->rz_zero) {
                 sub->rz_zero = zero;
                 /* Zero: release it. Nonzero again: cancel a pending release. */
