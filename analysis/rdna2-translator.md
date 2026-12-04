@@ -1650,7 +1650,8 @@ the same node format at title VAs. Running the original builder shaders stays th
 ### Builder VA-map interface (shim and DXIL converter)
 
 The shim appends a hidden compute-visible root SRV at `t0, space0x56535054`
-to the builder's desktop root signature. Existing parameter indices and
+and three thread-limit root constants at `b0, space0x56495350` to the
+builder's desktop root signature. Existing parameter indices and
 registers retain their order. The shim preserves the spilled user-data
 buffer and its contents: embedded resource addresses stay in title space.
 The compiler resolves the hidden SRV through vkd3d-proton's shader interface

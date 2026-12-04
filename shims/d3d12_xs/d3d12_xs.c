@@ -521,11 +521,17 @@ static UINT builder_root_index(const void *blob, SIZE_T len) {
                                                               (void **)&d))) return 0;
     const D3D12_ROOT_SIGNATURE_DESC *r = ID3D12RootSignatureDeserializer_GetRootSignatureDesc(d);
     UINT index = 0;
-    if (r && r->NumParameters) {
-        const D3D12_ROOT_PARAMETER *p = &r->pParameters[r->NumParameters - 1];
+    if (r && r->NumParameters >= 2) {
+        const D3D12_ROOT_PARAMETER *p = &r->pParameters[r->NumParameters - 2];
+        const D3D12_ROOT_PARAMETER *limit = p + 1;
         if (p->ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV && p->ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL &&
-            p->Descriptor.RegisterSpace == BVH_BUILDER_SPACE && p->Descriptor.ShaderRegister == BVH_BUILDER_REGISTER)
-            index = r->NumParameters;
+            p->Descriptor.RegisterSpace == BVH_BUILDER_SPACE && p->Descriptor.ShaderRegister == BVH_BUILDER_REGISTER &&
+            limit->ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS &&
+            limit->ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL &&
+            limit->Constants.RegisterSpace == BVH_THREAD_LIMIT_SPACE &&
+            limit->Constants.ShaderRegister == BVH_THREAD_LIMIT_REGISTER &&
+            limit->Constants.Num32BitValues == BVH_THREAD_LIMIT_WORDS)
+            index = r->NumParameters - 1;
     }
     ID3D12RootSignatureDeserializer_Release(d);
     return index;
@@ -3493,20 +3499,26 @@ __declspec(dllexport) HRESULT WINAPI D3D12SerializeVersionedRootSignature(
     D3D12_ROOT_PARAMETER params10[64];
     D3D12_ROOT_PARAMETER1 params11[64];
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC extended = copy;
-    if (builder && v10 && copy.Desc_1_0.NumParameters < ARRAYSIZE(params10)) {
+    if (builder && v10 && copy.Desc_1_0.NumParameters <= ARRAYSIZE(params10) - 2) {
         UINT n = copy.Desc_1_0.NumParameters;
         if (n) memcpy(params10, copy.Desc_1_0.pParameters, n * sizeof *params10);
         params10[n] = (D3D12_ROOT_PARAMETER){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV,
             .Descriptor = {BVH_BUILDER_REGISTER, BVH_BUILDER_SPACE}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL};
-        extended.Desc_1_0.NumParameters = n + 1;
+        params10[n + 1] = (D3D12_ROOT_PARAMETER){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            .Constants = {BVH_THREAD_LIMIT_REGISTER, BVH_THREAD_LIMIT_SPACE, BVH_THREAD_LIMIT_WORDS},
+            .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL};
+        extended.Desc_1_0.NumParameters = n + 2;
         extended.Desc_1_0.pParameters = params10;
-    } else if (builder && !v10 && copy.Desc_1_1.NumParameters < ARRAYSIZE(params11)) {
+    } else if (builder && !v10 && copy.Desc_1_1.NumParameters <= ARRAYSIZE(params11) - 2) {
         UINT n = copy.Desc_1_1.NumParameters;
         if (n) memcpy(params11, copy.Desc_1_1.pParameters, n * sizeof *params11);
         params11[n] = (D3D12_ROOT_PARAMETER1){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV,
             .Descriptor = {BVH_BUILDER_REGISTER, BVH_BUILDER_SPACE, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE},
             .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL};
-        extended.Desc_1_1.NumParameters = n + 1;
+        params11[n + 1] = (D3D12_ROOT_PARAMETER1){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            .Constants = {BVH_THREAD_LIMIT_REGISTER, BVH_THREAD_LIMIT_SPACE, BVH_THREAD_LIMIT_WORDS},
+            .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL};
+        extended.Desc_1_1.NumParameters = n + 2;
         extended.Desc_1_1.pParameters = params11;
     }
     if (builder) {

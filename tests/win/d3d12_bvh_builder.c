@@ -52,7 +52,7 @@ static int check_root(serialize_fn serialize, D3D_ROOT_SIGNATURE_VERSION version
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *out =
         ID3D12VersionedRootSignatureDeserializer_GetUnconvertedRootSignatureDesc(d);
     CHECK(out && out->Version == version);
-    unsigned n = builder ? 2 : 1;
+    unsigned n = builder ? 3 : 1;
     if (version == D3D_ROOT_SIGNATURE_VERSION_1_0) {
         CHECK(out->Desc_1_0.Flags == 0 && out->Desc_1_0.NumParameters == n);
         const D3D12_ROOT_PARAMETER *p = out->Desc_1_0.pParameters;
@@ -61,6 +61,11 @@ static int check_root(serialize_fn serialize, D3D_ROOT_SIGNATURE_VERSION version
         if (builder) CHECK(p[1].ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV &&
                            p[1].Descriptor.RegisterSpace == BVH_BUILDER_SPACE &&
                            p[1].Descriptor.ShaderRegister == BVH_BUILDER_REGISTER);
+        if (builder) CHECK(p[2].ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS &&
+                           p[2].ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL &&
+                           p[2].Constants.RegisterSpace == BVH_THREAD_LIMIT_SPACE &&
+                           p[2].Constants.ShaderRegister == BVH_THREAD_LIMIT_REGISTER &&
+                           p[2].Constants.Num32BitValues == BVH_THREAD_LIMIT_WORDS);
     } else {
         CHECK(out->Desc_1_1.Flags == 0 && out->Desc_1_1.NumParameters == n);
         const D3D12_ROOT_PARAMETER1 *p = out->Desc_1_1.pParameters;
@@ -70,6 +75,11 @@ static int check_root(serialize_fn serialize, D3D_ROOT_SIGNATURE_VERSION version
                            p[1].Descriptor.RegisterSpace == BVH_BUILDER_SPACE &&
                            p[1].Descriptor.ShaderRegister == BVH_BUILDER_REGISTER &&
                            p[1].Descriptor.Flags == D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE);
+        if (builder) CHECK(p[2].ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS &&
+                           p[2].ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL &&
+                           p[2].Constants.RegisterSpace == BVH_THREAD_LIMIT_SPACE &&
+                           p[2].Constants.ShaderRegister == BVH_THREAD_LIMIT_REGISTER &&
+                           p[2].Constants.Num32BitValues == BVH_THREAD_LIMIT_WORDS);
     }
     ID3D12VersionedRootSignatureDeserializer_Release(d);
     ID3D10Blob_Release(blob);
