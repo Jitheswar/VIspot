@@ -123,8 +123,12 @@
 //!   `{title_lo: u64, title_hi: u64, device_base: u64}` records with increasing
 //!   starts and exclusive ends. The end can extend into the next record.
 //!   A null pointer or a request outside one range is an unmapped access.
+//! * **VA diagnostics** (ABI 12): control-cell byte 8 holds an optional
+//!   debug-record BDA. On a miss the GPU atomically increments its u32 count
+//!   at offset 0. The first invocation writes the access size (u32 at 4)
+//!   and title VA (u64 at 8). The host reads this after the queue fence.
 
-pub const TRANSLATOR_ABI: u32 = 11;
+pub const TRANSLATOR_ABI: u32 = 12;
 
 /// Device address `s_getpc_b64` reports for byte 0 of a program's code image
 /// (within the 48-bit V# base range, far from any real allocation). Loads

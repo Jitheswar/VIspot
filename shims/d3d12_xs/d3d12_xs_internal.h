@@ -125,6 +125,7 @@ uint32_t desc_raw_texture_index(uint64_t gpu_start, ID3D12Resource *res);
 uint32_t desc_raw_view_index(uint64_t gpu_start, uint32_t id);
 int desc_rec_id(const void *p, uint32_t *id);
 int desc_shader_visible_deltas(uint64_t *out, int max);
+BOOL d3d12_bvh_builder_ready(void);
 void d3d12_xs_stats(void);
 extern volatile LONG64 d3d12_present_count;
 ID3D12Resource *mem_texture_at(uint64_t va);

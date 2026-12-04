@@ -66,10 +66,15 @@ impl E<'_> {
             .map_err(berr)?;
         let zero = self.c(self.t.u64, 0);
         self.st(self.va_table, zero)?;
+        self.st(self.va_debug, zero)?;
         let present = self.op(Op::INotEqual, self.t.bool_, &[cell, zero])?;
         self.if_then(present, |e| {
             let table = e.psb_load_u64(cell)?;
-            e.st(e.va_table, table)
+            e.st(e.va_table, table)?;
+            let offset = e.u(8);
+            let addr = e.add64(cell, offset)?;
+            let debug = e.psb_load_u64(addr)?;
+            e.st(e.va_debug, debug)
         })
     }
 
@@ -204,6 +209,34 @@ impl E<'_> {
             })
         })?;
         let result = self.b.load(u64t, None, found, None, vec![]).map_err(berr)?;
+        let miss = self.op(Op::IEqual, boolt, &[result, zero64])?;
+        let debug = self
+            .b
+            .load(u64t, None, self.va_debug, None, vec![])
+            .map_err(berr)?;
+        let has_debug = self.op(Op::INotEqual, boolt, &[debug, zero64])?;
+        let log = self.bin(Op::LogicalAnd, active, miss)?;
+        let log = self.bin(Op::LogicalAnd, log, has_debug)?;
+        self.if_then(log, |e| {
+            let ptr = e.op(Op::ConvertUToPtr, e.t.ptr_psb_u32, &[debug])?;
+            let scope = e.u(spirv::Scope::Device as u32);
+            let zero = e.u(0);
+            let one = e.u(1);
+            let prev = e.op(Op::AtomicIAdd, u32t, &[ptr, scope, zero, one])?;
+            let first = e.bin(Op::IEqual, prev, zero)?;
+            e.if_then(first, |e| {
+                let lo = e.op(Op::UConvert, u32t, &[addr])?;
+                let shift = e.c(u64t, 32);
+                let hi = e.op(Op::ShiftRightLogical, u64t, &[addr, shift])?;
+                let hi = e.op(Op::UConvert, u32t, &[hi])?;
+                for (offset, value) in [(4, bytes), (8, lo), (12, hi)] {
+                    let offset = e.u(offset);
+                    let at = e.add64(debug, offset)?;
+                    e.psb_store_unchecked(at, value)?;
+                }
+                Ok(())
+            })
+        })?;
         self.b.ret_value(result).map_err(berr)?;
         self.b.end_function().map_err(berr)
     }

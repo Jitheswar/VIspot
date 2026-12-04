@@ -67,6 +67,8 @@ run d3d12_reclaim 'PASS d3d12 reclaim' env VISPOT_TEX_RECLAIM=1 VISPOT_TEX_SCAN_
 # Descriptors written after a dispatch is recorded (heap slots and raw tables) reach the GPU (story-loading 12.16).
 run d3d12_late_descriptors 'PASS d3d12 late descriptors' $R "$t/d3d12_late_descriptors.exe"
 run d3d12_title_va_map 'PASS d3d12 title VA map' env VISPOT_RDNA2_BVH=1 $R "$t/d3d12_late_descriptors.exe" --va-map
+run d3d12_bvh_builder 'PASS d3d12 BVH builder root layout and batch admission' $R "$t/d3d12_bvh_builder.exe"
+run d3d12_bvh_va_check 'BVH title VA misses' env VISPOT_RDNA2_BVH=1 VISPOT_BVH_VA_CHECK=1 $R "$t/d3d12_late_descriptors.exe" --va-map
 # ExecuteIndirect with a translated RDNA2 compute PSO dispatches the recorded group counts (story-loading 12.19).
 run d3d12_indirect_dispatch 'PASS d3d12 indirect dispatch' $R "$t/d3d12_indirect_dispatch.exe"
 # The same with GPU crumbs on and no indirect readback (run int1 faulted here).
