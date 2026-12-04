@@ -753,18 +753,23 @@ int phys_contig_run(const void *va, void **chunk_view, uint64_t *chunk_bytes, vo
     region_t *r = find_region(va, &idx);
     int ok = r && r->slot[idx] != SLOT_UNSPLIT && r->slot[idx] / CHUNK_PAGES < nchunks;
     if (ok) {
-        uint32_t pfn = r->slot[idx];
-        uint64_t lo = idx, hi = idx;
-        while (lo > 0 && r->slot[lo - 1] != SLOT_UNSPLIT && r->slot[lo] % CHUNK_PAGES &&
-               r->slot[lo - 1] == r->slot[lo] - 1)
-            lo--;
-        while (hi + 1 < r->pages && r->slot[hi + 1] != SLOT_UNSPLIT && (r->slot[hi] + 1) % CHUNK_PAGES &&
-               r->slot[hi + 1] == r->slot[hi] + 1)
-            hi++;
-        *chunk_view = chunks[pfn / CHUNK_PAGES]->view;
+        const uint32_t pfn = r->slot[idx];
+        const uint32_t chunk = pfn / CHUNK_PAGES;
+        uint32_t left = span_find(r, idx), right = left;
+        uint64_t lo = r->spans[left].start;
+        uint64_t end = lo + r->spans[right].len;
+        /* A mapped view already covers consecutive pages of one chunk.
+         * Only inspect the boundaries between views. */
+        while (left && r->spans[left - 1].view && r->slot[lo - 1] / CHUNK_PAGES == chunk &&
+               r->slot[lo - 1] + 1 == r->slot[lo])
+            lo = r->spans[--left].start;
+        while (right + 1 < r->nspans && r->spans[right + 1].view && r->slot[end] / CHUNK_PAGES == chunk &&
+               r->slot[end] == r->slot[end - 1] + 1)
+            end += r->spans[++right].len;
+        *chunk_view = chunks[chunk]->view;
         *chunk_bytes = (uint64_t)CHUNK_PAGES * PG;
         *run_va = r->base + lo * PG;
-        *run_len = (hi - lo + 1) * PG;
+        *run_len = (end - lo) * PG;
         *run_chunk_off = (uint64_t)(r->slot[lo] % CHUNK_PAGES) * PG;
     }
     ReleaseSRWLockShared(&lock);
