@@ -375,9 +375,12 @@ fn translate_graphics(
     // resource analysis.
     let fe = graphics_frontend(&p)?;
     let cache = cache_dir.and_then(|d| crate::cache::ShaderCache::open(d).ok());
+    let trip_tag = crate::spirv::gfx_trip_override(p.interface.stage)
+        .map_or_else(String::new, |limit| format!("-trip{limit}"));
     let key = p.hash.map(|h| {
         crate::cache::ShaderCache::key(&h, opts)
             + "-gfx2"
+            + &trip_tag
             + if crate::spirv::max_reconverge_gfx() && p.interface.stage != Stage::Mesh {
                 "-mr1"
             } else {

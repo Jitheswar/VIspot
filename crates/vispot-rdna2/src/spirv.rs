@@ -161,6 +161,24 @@ const MESH_TRIP_BUDGET: u64 = 1 << 38;
 /// draw b62ea1fb3b6cff9c). 2^16 blocks per invocation is far beyond any
 /// vertex or pixel shader that ends by itself.
 const GFX_TRIP_MAX: u64 = 1 << 16;
+
+/// Optional stage-specific loop bound for diagnosing a GPU timeout.
+pub(crate) fn gfx_trip_override(stage: crate::translator::Stage) -> Option<u64> {
+    use crate::translator::Stage;
+    static VS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static PS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let (slot, name) = match stage {
+        Stage::Vertex => (&VS, "VISPOT_VS_TRIP_LIMIT"),
+        Stage::Pixel => (&PS, "VISPOT_PS_TRIP_LIMIT"),
+        _ => return None,
+    };
+    *slot.get_or_init(|| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|limit| (1..GFX_TRIP_MAX).contains(limit))
+    })
+}
 /// Compute dispatch-loop bound per invocation. This driver switches GPU
 /// contexts only between workgroups, and one workgroup running past ~4.3 s
 /// while another context waits is exactly NVIDIA Xid 109 (CTX SWITCH TIMEOUT;
@@ -8487,8 +8505,8 @@ fn emit_impl<'a>(
     let mut trip_limit = 0;
     if let Some(t) = trips.filter(|_| bi_nwg == 0) {
         e.st(t, c0u)?;
-        trip_limit = e.u(if graphics {
-            GFX_TRIP_MAX
+        trip_limit = e.u(if let Some(interface) = &gfx_if {
+            gfx_trip_override(interface.stage).unwrap_or(GFX_TRIP_MAX)
         } else {
             CS_TRIP_OVERRIDE.with(|c| c.get()).unwrap_or(CS_TRIP_MAX)
         } as u32);
