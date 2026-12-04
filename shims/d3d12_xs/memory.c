@@ -511,22 +511,25 @@ static heap_ent *heap_for_va(const uint8_t *va, uint64_t size) {
         base = lo;
         len = (uint64_t)(hi - lo);
     }
-    /* A range whose import failed (e.g. VA 0x10000: a low host page, not
-     * title memory, reached through a stray vertex/buffer address) is not
-     * re-imported on every lookup: each attempt is a failing driver call plus
-     * logging. It is retried after 1024 skipped lookups, in case the title
-     * commits memory there later. */
-    static struct { uint8_t *lo, *hi; unsigned skip; } failed[64];
+    /* Suppress repeats of the failed request. A wide import can fail while
+     * a narrower resource at the same address still fits the memory budget.
+     * Include the candidate span so a newly committed range retries at once. */
+    static struct {
+        const void *address, *base;
+        uint64_t size, length;
+        unsigned skip;
+    } failed[64];
     for (unsigned i = 0; i < 64; i++)
-        if (failed[i].hi && (const uint8_t *)va >= failed[i].lo && (const uint8_t *)va < failed[i].hi) {
+        if (failed[i].address == va && failed[i].size == size &&
+            failed[i].base == base && failed[i].length == len) {
             if (failed[i].skip++ < 1024) {
                 heap_why = "host import failed before (cached)";
                 return NULL;
             }
-            failed[i].hi = NULL; /* retry once */
+            failed[i].length = 0;
+            break;
         }
     ID3D12Heap *h = open_heap(base, len);
-    uint8_t *run_lo = base, *run_hi = (uint8_t *)base + len;
     if (!h) {
         /* Retry with just the pages the request needs (smaller pin, and no
          * overlap with a neighbouring import's range). */
@@ -539,9 +542,9 @@ static heap_ent *heap_for_va(const uint8_t *va, uint64_t size) {
         if (!h) {
             static unsigned next;
             unsigned i = next++ % 64;
-            failed[i].lo = run_lo;
-            failed[i].hi = run_hi;
-            failed[i].skip = 0;
+            failed[i] = (__typeof__(failed[0])){
+                .address = va, .base = base, .size = size, .length = len,
+            };
             return NULL;
         }
         base = lo;
