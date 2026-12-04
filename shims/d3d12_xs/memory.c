@@ -283,6 +283,18 @@ static int chunk_heap_for(const uint8_t *va, uint64_t size, heap_loc *loc) {
     if (!h) {
         if (!reserve_heap_entry()) return 0;
         ID3D12Heap *heap = open_heap((uint8_t *)view + lo, hi - lo);
+        if (!heap) {
+            /* Keep the canonical backing if a tighter physical import fits.
+             * Falling back to the title VA can repin the same physical pages
+             * through a different mapping. */
+            uint64_t tight_lo = off & ~(uint64_t)(PG - 1);
+            uint64_t tight_hi = (off + size + PG - 1) & ~(uint64_t)(PG - 1);
+            if (tight_lo != lo || tight_hi != hi) {
+                lo = tight_lo;
+                hi = tight_hi;
+                heap = open_heap((uint8_t *)view + lo, hi - lo);
+            }
+        }
         if (!heap) return 0;
         h = append_heap((heap_ent){.base = (uint8_t *)view + lo, .size = hi - lo, .heap = heap, .chunk = 1});
         static volatile LONG imports;
