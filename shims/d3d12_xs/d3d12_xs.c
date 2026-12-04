@@ -177,6 +177,7 @@ static void WINAPI list_dispatch(void *, UINT, UINT, UINT);
 #define XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH_L2 105 /* d3d12_xs.h: DISPATCH + direct D3D12XBOX_DISPATCH_FLAGS */
 #define XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS 0x20u
 #define XBOX_DISPATCH_FLAG_ENABLE_ORDERED_APPEND 0x8u
+#define XBOX_DISPATCH_FLAG_W32 0x8000u
 static void WINAPI list_dispatch_mesh(void *, UINT, UINT, UINT);
 #define LIST_FLAG_UNTRANSLATED_PSO 1ull
 #define LIST_FLAG_GRAPHICS_PSO 4ull
@@ -185,7 +186,7 @@ static void WINAPI list_dispatch_mesh(void *, UINT, UINT, UINT);
 #define LIST_FLAG_RDNA2_PSO 2ull /* translated compute PSO (vkexec.c); dispatches run it */
 #define LIST_FLAG_PENDING_PSO 32ull /* bound graphics PSO still compiling on a worker */
 /* Placeholder PSO kinds (low byte of the placeholder's flags; 57/67 = native slots). */
-enum { PH_KIND_GRAPHICS = 1, PH_KIND_COMPUTE = 2, PH_KIND_COMPUTE_X = 62, PH_KIND_STREAM = 86, PH_KIND_MESH = 87 };
+enum { PH_KIND_GRAPHICS = 1, PH_KIND_COMPUTE = 2, PH_KIND_COMPUTE_X = 62, PH_KIND_BVH_BUILDER = 63, PH_KIND_STREAM = 86, PH_KIND_MESH = 87 };
 /* Work statistics by kind (d3d12_xs_stats, every 600 presents). */
 enum { ST_DRAW57, ST_DRAW57_SKIP, ST_DRAW86, ST_DRAW86_SKIP, ST_DRAW_BACKEND, ST_DRAW_PH_STREAM, ST_DRAW_PH_MESH,
        ST_DRAW_PH_OTHER, ST_DISP_RDNA2, ST_DISP_RDNA2_SKIP, ST_DISP_BACKEND, ST_DISP_PH67, ST_DISP_PH_OTHER,
@@ -942,6 +943,20 @@ static BOOL list_dispatch_builder(void *obj, UINT x, UINT y, UINT z, BOOL thread
  * wave-launch and L1 cache hints with no Vulkan counterpart; thread-count
  * dimensions need the bound shader's group size (not supported yet). */
 static void crumb_skip(void *obj, const char *what, UINT x, UINT y, UINT z);
+/* First DispatchX in each wave mode for each builder placeholder. */
+static uint64_t builder_trace_hash[BVH_BUILDER_CREATIONS];
+static void trace_builder_wave(void *obj, UINT flags) {
+    const list_draw_state *state = draw_state(obj);
+    if (state->native_slot != PH_KIND_BVH_BUILDER || !state->ph_serial ||
+        state->ph_serial > ARRAYSIZE(builder_trace_hash)) return;
+    static volatile LONG seen[BVH_BUILDER_CREATIONS];
+    UINT serial = state->ph_serial - 1;
+    LONG mode = (flags & XBOX_DISPATCH_FLAG_W32) ? 1 : 2;
+    if (!(InterlockedOr(&seen[serial], mode) & mode))
+        vs_log("d3d12_xs: Xbox BVH builder DispatchX PSO %u fnv %016llx flags %#x W32 %d",
+               serial + 1, (unsigned long long)builder_trace_hash[serial], flags, mode == 1);
+}
+
 static void WINAPI list_dispatch_x(void *obj, UINT x, UINT y, UINT z, UINT flags) {
     static volatile LONG n, thread_dims, ordered;
     LONG k = InterlockedIncrement(&n);
@@ -951,6 +966,7 @@ static void WINAPI list_dispatch_x(void *obj, UINT x, UINT y, UINT z, UINT flags
         LONG t = InterlockedIncrement(&ordered);
         if (vs_should_log(t)) vs_log("d3d12_xs: DispatchX ENABLE_ORDERED_APPEND (no GDS ordering) #%ld", (long)t);
     }
+    trace_builder_wave(obj, flags);
     if (list_dispatch_builder(obj, x, y, z, !!(flags & XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS))) return;
     if (flags & XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS) {
         /* GDKX: x/y/z are total thread counts per dimension. */
@@ -1460,7 +1476,15 @@ static HRESULT WINAPI dev_create_compute_pso_x(void *obj, const D3D12_COMPUTE_PI
     if (index || builder_in_module(__builtin_return_address(0))) {
         if (builder_requested() && SUCCEEDED(builder_create_pso(vs_real(obj), d, index, iid, out))) return S_OK;
         *out = placeholder_pso("XboxBvhBuilder", d->CS.pShaderBytecode, d->CS.BytecodeLength);
-        if (*out) vs_meta(*out)->flags = PH_KIND_COMPUTE_X;
+        if (*out) {
+            static volatile LONG serial;
+            LONG n = InterlockedIncrement(&serial);
+            vs_meta(*out)->flags = PH_KIND_BVH_BUILDER;
+            if (n > 0 && n <= (LONG)ARRAYSIZE(builder_trace_hash) && d->CS.pShaderBytecode) {
+                builder_trace_hash[n - 1] = fnv1a(d->CS.pShaderBytecode, d->CS.BytecodeLength);
+                vs_meta(*out)->flags |= (uint64_t)n << 8;
+            }
+        }
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT hr = E_NOTIMPL;
