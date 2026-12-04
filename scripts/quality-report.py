@@ -86,6 +86,18 @@ def grade(name, secs):
     vram = max((m[1] for m in mem), default=0)
     rss = max((m[2] for m in mem), default=0)
 
+    host = [m for m in mem if len(m) >= 10 and m[2] > 0]
+    if len(host) >= 2:
+        available = min(m[7] for m in host)
+        swap_peak = max(m[8] for m in host)
+        swap_growth = swap_peak - host[0][8]
+        written_pages = host[-1][9] - host[0][9]
+        swap_written = max(0, written_pages) * os.sysconf('SC_PAGE_SIZE') / (1024 * 1024)
+        host_summary = (f'minimum available {available} MiB; system swap peak {swap_peak} MiB '
+                        f'(+{swap_growth} MiB from first live sample); {swap_written:.0f} MiB swapped out')
+    else:
+        host_summary = 'insufficient host-memory samples'
+
     def slope(col):
         # Only while the run is live (shutdown releases memory) and only for runs
         # long enough to judge: the 2nd half must span at least 5 minutes.
@@ -153,6 +165,7 @@ def grade(name, secs):
         f'GPU hang {gpu_hang}, watchdog freeze {frozen} | {v(not (faults or excs or killed or gpu_hang or frozen))} |',
         f'| GPU memory | NVRM out-of-memory events {oom}; VRAM peak {vram} MiB of 6144 | {v(oom == 0)} |',
         f'| RAM | game RSS peak {rss} MiB | {v(0 < rss < 12000)} |',
+        f'| System memory pressure | {host_summary} | info |',
         f'| CPU | game process keeps {"n/a" if cores is None else f"{cores:.2f}"} cores busy on average (lower is better) | info |',
         f'| Leaks | growth over the 2nd half: VRAM {fmt(vs)}, RAM {fmt(rs)} (must stay < 5 MiB/min) | '
         f'{v(leak_ok) if leak_judged else "n/a (run too short)"} |',
