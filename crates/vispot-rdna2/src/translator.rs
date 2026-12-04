@@ -378,6 +378,11 @@ fn translate_graphics(
     let key = p.hash.map(|h| {
         crate::cache::ShaderCache::key(&h, opts)
             + "-gfx2"
+            + if crate::spirv::max_reconverge_gfx() && p.interface.stage != Stage::Mesh {
+                "-mr1"
+            } else {
+                ""
+            }
             + &link_tag
             + crate::spirv::code_table_key_tag(&fe)
     });
