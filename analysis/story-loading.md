@@ -3012,3 +3012,28 @@ The follow-up `int1n-reconverge` quality run enables
 `VISPOT_MAX_RECONVERGE=1` for vertex and fragment translation with a distinct
 graphics cache key. Compare the first unfinished draw and Xid against
 `int1n` before drawing conclusions about reconvergence.
+
+### 12.30 Reconvergence passes the previous hang window; host memory pressure remains
+
+The 600-second `int1n-reconverge` run reached 7,200 submitted presents
+without a logged Xid or access violation. It ran through the previous
+hang window, but the automated route varies across runs. This is one
+successful traversal of that window with the diagnostic enabled.
+
+The run failed the performance and fidelity checks. Median frame interval
+was 34.18 ms across the run. The final logged 120-present blocks averaged
+366 and 704 ms. There were 123 untranslated events, two skipped slot57 draws,
+and no reference screenshot matches because golden screenshots were absent.
+
+VRAM peaked at 5,574 MiB with zero NVIDIA out-of-memory events. Game RSS
+peaked at 12,346 MiB, PSS at 9,333 MiB, and proportional swap at 1,882 MiB.
+System available memory fell to 1,205 MiB. RSS counts aliased mappings,
+so use PSS, swap, and mapping-owner samples to guide reclamation.
+Late shim telemetry reported 3,191 MiB of system GPU memory, including
+2,018 MiB of host imports. These accounting views overlap and should
+not be added together.
+
+`reconverge-uma` repeats the diagnostic for 900 seconds with
+`VISPOT_SMAPS_OWNERS=1` to attribute host pressure. Keep texture and
+shader coverage in the acceptance checks. Consult the local GDKX
+heap and CPU/GPU coherency references before changing resource placement.
