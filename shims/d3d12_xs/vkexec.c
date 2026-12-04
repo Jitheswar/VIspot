@@ -3234,17 +3234,26 @@ static int lru_sweep_ex(int force, uint64_t relieve, uint64_t *freed_out) {
     if (!force && !relieve) {
         VkPhysicalDeviceMemoryBudgetPropertiesEXT budget;
         VkPhysicalDeviceMemoryProperties2 props;
-        if (!vkx_heap_budget(&budget, &props)) return 0;
-        int pressure = 0;
-        uint64_t local = 0;
-        for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; ++i) {
-            const VkDeviceSize limit = budget.heapBudget[i];
-            if (!(props.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) || !limit) continue;
-            if (budget.heapUsage[i] >= limit - limit / 8) pressure = 1;
-            if (limit > local) local = limit;
+        if (vkx_heap_budget(&budget, &props)) {
+            int pressure = 0;
+            uint64_t local = 0;
+            for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; ++i) {
+                const VkDeviceSize limit = budget.heapBudget[i];
+                if (!(props.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) || !limit)
+                    continue;
+                if (budget.heapUsage[i] >= limit - limit / 8) pressure = 1;
+                if (limit > local) local = limit;
+            }
+            if (pressure) cap = local / (uint64_t)share;
         }
-        if (!pressure) return 0;
-        cap = local / (uint64_t)share;
+        /* Driver pipeline allocations also consume host memory. Under
+         * system pressure, lower the cache cap even if VRAM has room. */
+        MEMORYSTATUSEX host = {.dwLength = sizeof host};
+        if (GlobalMemoryStatusEx(&host) && host.ullAvailPhys < host.ullTotalPhys / 8) {
+            uint64_t host_cap = host.ullTotalPhys / (uint64_t)share;
+            if (!cap || host_cap < cap) cap = host_cap;
+        }
+        if (!cap) return 0;
     }
     const LONG64 now = (LONG64)GetTickCount64();
     AcquireSRWLockShared(&lru_lock);
