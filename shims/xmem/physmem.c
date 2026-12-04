@@ -731,11 +731,13 @@ int phys_mapped_run(const void *va, void **base, uint64_t *size) {
     region_t *r = find_region(va, &idx);
     int ok = r && r->slot[idx] != SLOT_UNSPLIT;
     if (ok) {
-        uint64_t lo = idx, hi = idx;
-        while (lo > 0 && r->slot[lo - 1] != SLOT_UNSPLIT) lo--;
-        while (hi + 1 < r->pages && r->slot[hi + 1] != SLOT_UNSPLIT) hi++;
+        uint32_t left = span_find(r, idx), right = left;
+        while (left && r->spans[left - 1].view) left--;
+        while (right + 1 < r->nspans && r->spans[right + 1].view) right++;
+        const uint64_t lo = r->spans[left].start;
+        const uint64_t end = (uint64_t)r->spans[right].start + r->spans[right].len;
         *base = r->base + lo * PG;
-        *size = (hi - lo + 1) * PG;
+        *size = (end - lo) * PG;
     }
     ReleaseSRWLockShared(&lock);
     return ok;

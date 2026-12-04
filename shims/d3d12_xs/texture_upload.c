@@ -740,12 +740,24 @@ static uint64_t committed_bytes(uintptr_t va, uint64_t size) {
     }
     return n;
 }
+static BOOL range_has_backing(uintptr_t va, uint64_t size) {
+    uintptr_t end = va + size;
+    while (va < end) {
+        BOOL committed;
+        uintptr_t next = backing_span_end(va, end, &committed);
+        if (next <= va) break;
+        if (committed) return TRUE;
+        va = next;
+    }
+    return FALSE;
+}
+
 /* Title span of unit i (i is a unit: rz_tiles != 0). */
 static BOOL rz_unit_mapped(const placed_texture *t, UINT i) {
     if (t->sub[i].rz_super) return FALSE;
-    if (!t->sub[i].rz_packed) return committed_bytes(t->va + t->sub[i].offset, t->sub[i].size) != 0;
+    if (!t->sub[i].rz_packed) return range_has_backing(t->va + t->sub[i].offset, t->sub[i].size);
     for (UINT k = i; k < t->count; k++)
-        if (t->sub[k].rz_packed && committed_bytes(t->va + t->sub[k].offset, t->sub[k].size)) return TRUE;
+        if (t->sub[k].rz_packed && range_has_backing(t->va + t->sub[k].offset, t->sub[k].size)) return TRUE;
     return FALSE;
 }
 
@@ -1033,7 +1045,7 @@ static void rz_supersede_pass(void) {
                     if (k != i && !(u->rz_packed && o->sub[k].rz_packed)) continue;
                     uintptr_t ulo = o->va + o->sub[k].offset, uhi = ulo + o->sub[k].size;
                     uintptr_t x = ulo > lo ? ulo : lo, y = uhi < hi ? uhi : hi;
-                    hit = x < y && committed_bytes(x, y - x) != 0;
+                    hit = x < y && range_has_backing(x, y - x);
                     if (!u->rz_packed) break;
                 }
                 if (!hit) continue;
@@ -1606,18 +1618,17 @@ static volatile LONG rc_live;
  * reads as zero, as unbacked tiles do. Fails if a committed range cannot be
  * read. */
 static uint64_t partial_snapshots;
-static BOOL snapshot_committed(const placed_texture *t) {
-    uintptr_t a = t->va, end = t->va + t->size;
-    while (a < end) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (!VirtualQuery((void *)a, &mbi, sizeof mbi)) return FALSE;
-        uintptr_t hi = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
-        if (hi <= a) return FALSE;
-        if (hi > end) hi = end;
-        BYTE *dst = snapshot + (a - t->va);
-        if (mbi.State != MEM_COMMIT) memset(dst, 0, hi - a);
-        else if (!ReadProcessMemory(GetCurrentProcess(), (void *)a, dst, hi - a, NULL)) return FALSE;
-        a = hi;
+static BOOL snapshot_committed(uintptr_t va, BYTE *dst, uint64_t size) {
+    uintptr_t end = va + size;
+    while (va < end) {
+        BOOL committed;
+        uintptr_t hi = backing_span_end(va, end, &committed);
+        if (hi <= va) return FALSE;
+        SIZE_T bytes = hi - va;
+        if (!committed) memset(dst, 0, bytes);
+        else if (!ReadProcessMemory(GetCurrentProcess(), (void *)va, dst, bytes, NULL)) return FALSE;
+        dst += bytes;
+        va = hi;
     }
     ++partial_snapshots;
     return TRUE;
@@ -1628,12 +1639,7 @@ static BOOL snapshot_range(uintptr_t va, BYTE *dst, uint64_t size) {
         tex_reclaim_restore_range((const void *)va, size);
         if (ReadProcessMemory(GetCurrentProcess(), (void *)va, dst, size, NULL)) return TRUE;
     }
-    placed_texture tmp = {.va = va, .size = size};
-    BYTE *keep = snapshot;
-    snapshot = dst; /* snapshot_committed writes at snapshot + (a - va) */
-    BOOL ok = snapshot_committed(&tmp);
-    snapshot = keep;
-    return ok;
+    return snapshot_committed(va, dst, size);
 }
 static BOOL snapshot_texture(const placed_texture *t) {
     if (t->size > snapshot_size) {
@@ -1659,7 +1665,7 @@ static BOOL snapshot_texture(const placed_texture *t) {
          * restore them and read again. */
         if (rc_live) tex_reclaim_restore_range((const void *)t->va, t->size);
         if ((!rc_live || !ReadProcessMemory(GetCurrentProcess(), (void *)t->va, snapshot, t->size, NULL)) &&
-            !snapshot_committed(t))
+            !snapshot_committed(t->va, snapshot, t->size))
             return FALSE;
     }
     read_bytes += t->size;

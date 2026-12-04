@@ -46,6 +46,11 @@ int main(void) {
     BOOL (WINAPI *resident)(uint64_t *) = (void *)GetProcAddress(x, "VispotXMemResidentBytes");
     vispot_xmem_import_fn import = (void *)GetProcAddress(x, "VispotXMemImport");
     uint64_t (WINAPI *span)(const void *, BOOL *) = (void *)GetProcAddress(x, "VispotXMemBackingSpan");
+    BOOL (WINAPI *contig)(const void *, void **, uint64_t *, void **, uint64_t *, uint64_t *) =
+        (void *)GetProcAddress(x, "VispotXMemContigRun");
+    BOOL (WINAPI *mapped_run)(const void *, void **, uint64_t *) =
+        (void *)GetProcAddress(x, "VispotXMemMappedRun");
+    CHECK(contig && mapped_run, "import run exports");
     CHECK(va && al && fr && map && sc && access_pages && resident && import && span, "exports");
     uint64_t empty, mapped, aliased;
     CHECK(resident(&empty), "sample empty physical backing");
@@ -98,6 +103,19 @@ int main(void) {
     for (int i = 0; i < 8; i++) r[i * PG] = (char)(0x10 + i);
     CHECK(map(r + 4 * PG, 1, &extra), "remap middle page of multi-page view");
     CHECK(r[4 * PG] == 0 && r[3 * PG] == 0x13 && r[5 * PG] == 0x15, "neighbours intact after mid-view remap");
+    void *chunk, *start;
+    uint64_t chunk_size, length, offset;
+    CHECK(contig(r + 3 * PG + 1, &chunk, &chunk_size, &start, &length, &offset)
+          && start == r && length == 4 * PG, "import run stops before remapped page");
+    CHECK(contig(r + 5 * PG, &chunk, &chunk_size, &start, &length, &offset)
+          && start == r + 5 * PG && length == 3 * PG, "import run stops after remapped page");
+    CHECK(mapped_run(r + 4 * PG, &start, &length) && start == r && length == 8 * PG,
+          "mapped run joins physically disjoint views");
+    CHECK(map(r + 4 * PG, 1, &q[4]), "restore contiguous backing across views");
+    CHECK(contig(r + 4 * PG, &chunk, &chunk_size, &start, &length, &offset)
+          && start == r && length == 8 * PG, "import run joins consecutive views");
+    CHECK(!contig(r + 8 * PG, &chunk, &chunk_size, &start, &length, &offset),
+          "placeholder cannot be imported");
     /* Unmap singles, then map a fresh run over the leftover placeholders. */
     CHECK(map(r, 8, NULL), "unmap fragmented range");
     CHECK(map(r, 8, q), "remap run over leftover single placeholders");
