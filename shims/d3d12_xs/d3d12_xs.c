@@ -904,6 +904,14 @@ static void *WINAPI list_allocate_from_allocator_x(void *obj, UINT size, UINT al
     return p;
 }
 
+static BOOL disable_builder_batch(void) {
+    AcquireSRWLockExclusive(&builder_lock);
+    const BOOL first_failure = !builder_batch.failed;
+    builder_batch.failed = 1;
+    ReleaseSRWLockExclusive(&builder_lock);
+    return first_failure;
+}
+
 static BOOL list_dispatch_builder(void *obj, UINT x, UINT y, UINT z, UINT flags) {
     const bvh_builder_pso *pso = &draw_state(obj)->builder;
     UINT index = pso->root;
@@ -913,21 +921,15 @@ static BOOL list_dispatch_builder(void *obj, UINT x, UINT y, UINT z, UINT flags)
     /* The current converter implements 32-lane collectives. Without W32,
      * a larger group can require cross-subgroup exchange. */
     if (!(flags & XBOX_DISPATCH_FLAG_W32) && pso->group[0] * pso->group[1] * pso->group[2] > 32) {
-        AcquireSRWLockExclusive(&builder_lock);
-        const BOOL report = !builder_batch.failed;
-        builder_batch.failed = 1;
-        ReleaseSRWLockExclusive(&builder_lock);
-        if (report)
+        if (disable_builder_batch())
             vs_log("d3d12_xs: Xbox BVH builder disabled: unsupported wave mode for group %ux%ux%u, flags %#x",
                    pso->group[0], pso->group[1], pso->group[2], flags);
         return TRUE;
     }
     uint64_t cell = vkx_builder_va_cell(obj);
     if (!cell) {
-        AcquireSRWLockExclusive(&builder_lock);
-        builder_batch.failed = 1;
-        ReleaseSRWLockExclusive(&builder_lock);
-        vs_log("d3d12_xs: builder disabled: title VA control cell unavailable");
+        if (disable_builder_batch())
+            vs_log("d3d12_xs: builder disabled: title VA control cell unavailable");
         return TRUE;
     }
     ID3D12GraphicsCommandList *real = vs_real(obj);
@@ -3023,6 +3025,16 @@ static int execute_indirect_rdna2(void *obj, void *sig, UINT n, void *args, UINT
 }
 
 static void WINAPI list_execute_indirect(void *obj, void *sig, UINT n, void *args, UINT64 off, void *cnt, UINT64 coff) {
+    if (draw_state(obj)->builder.root) {
+        /* Generic ExecuteIndirect does not bind the hidden builder roots. */
+        if (n && disable_builder_batch())
+            vs_log("d3d12_xs: Xbox BVH builder disabled: ExecuteIndirect is unsupported");
+        if (n) {
+            InterlockedIncrement(&st[ST_IND_SKIP]);
+            crumb_skip(obj, "Xbox BVH builder ExecuteIndirect", n, 0, 0);
+        }
+        return;
+    }
     static volatile LONG submitted, skipped;
     const BOOL trace = GetEnvironmentVariableA("VISPOT_DRAW_TRACE", NULL, 0) != 0;
     if (vs_meta(obj)->flags & LIST_FLAG_RDNA2_PSO) {
