@@ -393,7 +393,13 @@ static DWORD WINAPI memwait_guard(void *arg) {
         for (unsigned k = 0; k < ngwait;) {
             gpu_waiting *g = &gwait[k];
             uint64_t done = ID3D12Fence_GetCompletedValue(g->a->f);
-            if (done >= g->need && done != UINT64_MAX) { gwait[k] = gwait[--ngwait]; continue; }
+            if (done == UINT64_MAX) {
+                static volatile LONG removed;
+                VS_LOG_ONCE_PER_POW2(removed, "d3d12_xs: GPU memory wait abandoned after device removal #%ld", removed);
+                gwait[k] = gwait[--ngwait];
+                continue;
+            }
+            if (done >= g->need) { gwait[k] = gwait[--ngwait]; continue; }
             if (now - g->t0 < limit) { k++; continue; }
             LONG r = InterlockedIncrement(&released);
             if (r <= 32 || vs_should_log(r)) {

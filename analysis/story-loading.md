@@ -3066,3 +3066,19 @@ The physical-section raw swap field is per mapping and is excluded from
 these proportional swap totals. The largest unattributed host pressure is
 anonymous memory. The stalled GPU signal still needs producer attribution
 before changing the wait path.
+
+### 12.32 A larger host reserve does not prevent the cutscene failure
+
+The `uma-host-reserve` run used a 1,957 MiB system-memory reserve, derived
+from one eighth of host physical memory. The backend declined a 16 MiB
+system-memory candidate at 1,933 MiB available. VRAM later reached 5,857 MiB
+and peak game RSS reached 12,754 MiB. The system recorded 5,321 MiB of swap
+in use at 422 s. The title still showed only the dark loading panel in the
+420 s shot and ended early after an NVIDIA Xid and the title watchdog.
+The run recorded no NVIDIA no-memory events.
+
+The first GPU wait timed out with a matching signal already queued and
+the fence and memory value still zero. Three later waits reported the
+device-removal sentinel `UINT64_MAX`. Those later records were downstream
+of device loss and do not identify the stalled producer. The guard now
+drops such waits without attempting to signal the removed device.
