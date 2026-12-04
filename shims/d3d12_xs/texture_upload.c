@@ -732,7 +732,7 @@ static BOOL rz_unit_mapped(const placed_texture *t, UINT i) {
 /* All-zero title bytes in [va, va + size) (unmapped ranges count as zero):
  * such a unit needs no tiles, unbound tiles read as zero. Exact. */
 static uint64_t rz_zero_checks, rz_zero_bytes_read, rz_zero_skips;
-static BOOL range_is_zero(uintptr_t va, uint64_t size) {
+static BOOL range_is_zero(uintptr_t va, uint64_t size, BOOL *mapped) {
     static uint64_t buf[16384]; /* 128 KiB; caller holds upload_lock */
     uintptr_t a = va, end = va + size;
     while (a < end) {
@@ -741,7 +741,8 @@ static BOOL range_is_zero(uintptr_t va, uint64_t size) {
         uintptr_t hi = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
         if (hi <= a) return FALSE;
         if (hi > end) hi = end;
-        if (mbi.State == MEM_COMMIT)
+        if (mbi.State == MEM_COMMIT) {
+            *mapped = TRUE;
             for (uintptr_t p = a; p < hi;) {
                 SIZE_T n = hi - p < sizeof buf ? hi - p : sizeof buf;
                 if (!ReadProcessMemory(GetCurrentProcess(), (void *)p, buf, n, NULL)) return FALSE;
@@ -753,6 +754,7 @@ static BOOL range_is_zero(uintptr_t va, uint64_t size) {
                 if (acc) return FALSE;
                 p += n;
             }
+        }
         a = hi;
     }
     return TRUE;
@@ -765,15 +767,24 @@ static BOOL rz_zero_backing_on(void) {
 /* A unit is backed when its title span has committed pages, no newer
  * texture occupies them, and its bytes are not all zero. */
 static BOOL rz_unit_wanted(const placed_texture *t, UINT i) {
-    if (!rz_unit_mapped(t, i)) return FALSE;
-    if (!rz_zero_backing_on()) return TRUE;
-    ++rz_zero_checks;
+    if (t->sub[i].rz_super) return FALSE;
+    if (!rz_zero_backing_on()) return rz_unit_mapped(t, i);
+    /* The zero scan already walks the mapped ranges. Avoid a second
+     * VirtualQuery walk per mip on the submission thread. */
+    BOOL mapped = FALSE;
     for (UINT k = i; k < t->count; k++) {
         if (k != i && !(t->sub[i].rz_packed && t->sub[k].rz_packed)) continue;
-        if (!range_is_zero(t->va + t->sub[k].offset, t->sub[k].size)) return TRUE;
+        if (!range_is_zero(t->va + t->sub[k].offset, t->sub[k].size, &mapped)) {
+            if (!mapped && !rz_unit_mapped(t, i)) return FALSE;
+            ++rz_zero_checks;
+            return TRUE;
+        }
         if (!t->sub[i].rz_packed) break;
     }
-    ++rz_zero_skips;
+    if (mapped) {
+        ++rz_zero_checks;
+        ++rz_zero_skips;
+    }
     return FALSE;
 }
 static void rz_mark_unit_dirty(placed_texture *t, UINT i) {

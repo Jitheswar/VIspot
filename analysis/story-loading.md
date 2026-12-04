@@ -3082,3 +3082,24 @@ the fence and memory value still zero. Three later waits reported the
 device-removal sentinel `UINT64_MAX`. Those later records were downstream
 of device loss and do not identify the stalled producer. The guard now
 drops such waits without attempting to signal the removed device.
+
+### 12.33 Breadcrumbs reproduce the draw hang after a delayed producer
+
+The `cutscene-producer` run used graphics reconvergence and GPU breadcrumbs.
+Its first nine released waits all still had matching recorded writes pending
+when their guards expired. The submit-thread stack at a later stall resolves
+to `committed_bytes → rz_unit_mapped → rz_unit_wanted → rz_bind_units`
+inside queue submission. The waits and the residency stack are evidence of
+pre-submit delay, but do not establish which thread prevented submission of
+each recorded write.
+
+The subsequent Xid again had draw `7b3c6d17fa0e01c0` first in flight, at
+frame 6505 with arguments `(4, 4029, 0)`. All earlier breadcrumb markers had
+completed. Maximal reconvergence did not prevent this recurrence. The run
+ended before 500 s, with an NVIDIA no-memory event, 13,034 MiB peak RSS, and
+the title watchdog fault. The frame timing includes the loading screen and
+does not establish gameplay performance.
+
+The residency bind path now uses one VirtualQuery walk to detect both
+committed bytes and all-zero backing. The separate mapping-only check is
+retained for non-zero-test mode and uncertain mapping results.
