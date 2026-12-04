@@ -2,17 +2,18 @@ diff --git i/libs/d3d12core/d3d12core.def w/libs/d3d12core/d3d12core.def
 index abd56d6..3ac0f6c 100644
 --- i/libs/d3d12core/d3d12core.def
 +++ w/libs/d3d12core/d3d12core.def
-@@ -2,4 +2,5 @@ LIBRARY d3d12core.dll
+@@ -2,4 +2,6 @@ LIBRARY d3d12core.dll
  
  EXPORTS
      D3D12GetInterface
 +    vkd3d_vispot_cache_marker_version
++    VispotBvhBuilderAbi
      D3D12SDKVersion DATA PRIVATE
 diff --git i/libs/d3d12core/main.c w/libs/d3d12core/main.c
 index fa299e3..a418cb3 100644
 --- i/libs/d3d12core/main.c
 +++ w/libs/d3d12core/main.c
-@@ -1353,3 +1353,9 @@ HRESULT WINAPI DLLEXPORT D3D12GetInterface(REFCLSID rcslid, REFIID iid, void **d
+@@ -1353,3 +1353,17 @@ HRESULT WINAPI DLLEXPORT D3D12GetInterface(REFCLSID rcslid, REFIID iid, void **d
  /* Just expose the latest stable AgilitySDK version.
   * This is actually exported as a UINT and not a function it seems. */
  DLLEXPORT const UINT D3D12SDKVersion = D3D12_SDK_VERSION;
@@ -21,6 +22,14 @@ index fa299e3..a418cb3 100644
 +UINT WINAPI DLLEXPORT vkd3d_vispot_cache_marker_version(void)
 +{
 +    return 1;
++}
++
++#include "../../subprojects/dxil-spirv/dxil_spirv_c.h"
++
++/* The Xbox converter reserves the VA map and dispatch-limit arguments. */
++UINT WINAPI DLLEXPORT VispotBvhBuilderAbi(void)
++{
++    return DXIL_SPV_VISPOT_XBOX_ABI;
 +}
 diff --git i/libs/vkd3d-shader/dxbc.c w/libs/vkd3d-shader/dxbc.c
 index 11ecf59..c313761 100644
