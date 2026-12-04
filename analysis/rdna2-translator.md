@@ -1788,6 +1788,13 @@ without `D3D12XBOX_DISPATCH_FLAG_W32` (0x8000) their results depend on the 64-la
 5. Until then, the shim keeps the builder disabled when any of the 9 is dispatched without W32
    (all-or-nothing, §21 item 6).
 
+The `bvh-wave` title probe kept all builder pipelines disabled. It observed
+PSO 48 with W32 and PSOs 50 and 51 with the W32 flag clear. The PSO numbers
+reflect runtime creation order, including duplicates, and cannot be used as
+the container indices in the table. Record the PSV0 group dimensions with
+each observed mode to separate single-subgroup shaders from candidates for
+wave64 validation.
+
 ## 23. Native Vulkan ray tracing feasibility on the RTX 3050
 
 **Recommendation: accelerate later.** Keep the exact builder and per-node

@@ -944,17 +944,21 @@ static BOOL list_dispatch_builder(void *obj, UINT x, UINT y, UINT z, BOOL thread
  * dimensions need the bound shader's group size (not supported yet). */
 static void crumb_skip(void *obj, const char *what, UINT x, UINT y, UINT z);
 /* First DispatchX in each wave mode for each builder placeholder. */
-static uint64_t builder_trace_hash[BVH_BUILDER_CREATIONS];
+static struct {
+    uint64_t hash;
+    uint32_t group[3];
+} builder_trace[BVH_BUILDER_CREATIONS];
 static void trace_builder_wave(void *obj, UINT flags) {
     const list_draw_state *state = draw_state(obj);
     if (state->native_slot != PH_KIND_BVH_BUILDER || !state->ph_serial ||
-        state->ph_serial > ARRAYSIZE(builder_trace_hash)) return;
+        state->ph_serial > ARRAYSIZE(builder_trace)) return;
     static volatile LONG seen[BVH_BUILDER_CREATIONS];
     UINT serial = state->ph_serial - 1;
     LONG mode = (flags & XBOX_DISPATCH_FLAG_W32) ? 1 : 2;
     if (!(InterlockedOr(&seen[serial], mode) & mode))
-        vs_log("d3d12_xs: Xbox BVH builder DispatchX PSO %u fnv %016llx flags %#x W32 %d",
-               serial + 1, (unsigned long long)builder_trace_hash[serial], flags, mode == 1);
+        vs_log("d3d12_xs: Xbox BVH builder DispatchX PSO %u fnv %016llx flags %#x W32 %d group %ux%ux%u",
+               serial + 1, (unsigned long long)builder_trace[serial].hash, flags, mode == 1,
+               builder_trace[serial].group[0], builder_trace[serial].group[1], builder_trace[serial].group[2]);
 }
 
 static void WINAPI list_dispatch_x(void *obj, UINT x, UINT y, UINT z, UINT flags) {
@@ -1483,8 +1487,11 @@ static HRESULT WINAPI dev_create_compute_pso_x(void *obj, const D3D12_COMPUTE_PI
             static volatile LONG serial;
             LONG n = InterlockedIncrement(&serial);
             vs_meta(*out)->flags = PH_KIND_BVH_BUILDER;
-            if (n > 0 && n <= (LONG)ARRAYSIZE(builder_trace_hash) && d->CS.pShaderBytecode) {
-                builder_trace_hash[n - 1] = fnv1a(d->CS.pShaderBytecode, d->CS.BytecodeLength);
+            if (n > 0 && n <= (LONG)ARRAYSIZE(builder_trace) && d->CS.pShaderBytecode) {
+                builder_trace[n - 1].hash = fnv1a(d->CS.pShaderBytecode, d->CS.BytecodeLength);
+                uint32_t group[3];
+                if (builder_dxil_group(d->CS.pShaderBytecode, d->CS.BytecodeLength, group))
+                    memcpy(builder_trace[n - 1].group, group, sizeof group);
                 vs_meta(*out)->flags |= (uint64_t)n << 8;
             }
         }
