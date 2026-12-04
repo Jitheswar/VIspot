@@ -2422,7 +2422,7 @@ static int draw_fp_window(void) {
     /* 2 = also list each draw's table views (first frame of the window). */
     return from >= 0 && p >= from && p < from + 3 ? (p == from ? 2 : 1) : 0;
 }
-static void draw_fp_log(void *obj, const char *kind, UINT count, UINT inst, UINT first, INT base) {
+static void draw_fp_log(void *obj, const char *kind, UINT count, UINT inst, UINT first, INT base, UINT first_instance) {
     if (!fp_draw) return;
     fp_draw = 0;
     list_draw_state *st = draw_state(obj);
@@ -2444,6 +2444,8 @@ static void draw_fp_log(void *obj, const char *kind, UINT count, UINT inst, UINT
     } else if (f & LIST_FLAG_GRAPHICS_PSO) {
         id = st->slot86_id;
     }
+    vs_log("d3d12_xs: fp draw arguments %s pso=%016llx count=%u instances=%u first=%u base_vertex=%d first_instance=%u",
+           kind, (unsigned long long)id, count, inst, first, base, first_instance);
     float v[6] = {0};
     uint32_t i0 = first, i1 = first + 1;
     if (strcmp(kind, "indexed") == 0) { /* first two indices through the title index buffer */
@@ -2671,7 +2673,7 @@ static void WINAPI list_draw(void *obj, UINT a, UINT b, UINT c, UINT d) {
     trace_present_draw(obj, "DrawInstanced", a, c);
     if (skip_draw(obj)) return;
     if (vs_meta(obj)->flags & LIST_FLAG_PRESENT_RT) ui_probe_before_composite(obj);
-    draw_fp_log(obj, "draw", a, b, c, 0);
+    draw_fp_log(obj, "draw", a, b, c, 0, d);
     uint32_t crumb = draw_crumb(obj, 5, a, b, 0);
     if (rectlist_draw(obj, NULL, a, c, 0, b, d)) {
         vkx_crumb_end(vs_real(obj), crumb);
@@ -2686,7 +2688,7 @@ static void WINAPI list_draw(void *obj, UINT a, UINT b, UINT c, UINT d) {
 static void WINAPI list_draw_indexed(void *obj, UINT a, UINT b, UINT c, INT d, UINT e) {
     trace_present_draw(obj, "DrawIndexedInstanced", a, (UINT)d);
     if (skip_draw(obj)) return;
-    draw_fp_log(obj, "indexed", a, b, c, d);
+    draw_fp_log(obj, "indexed", a, b, c, d, e);
     uint32_t crumb = draw_crumb(obj, 5, a, b, 1);
     if (rectlist_draw(obj, &draw_state(obj)->ib, a, c, d, b, e)) {
         vkx_crumb_end(vs_real(obj), crumb);
