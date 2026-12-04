@@ -42,8 +42,7 @@ static PFN_CreateDeserializer p_create_deserializer;
 /* Backend ABI is optional. Stock vkd3d-proton must never be asked to
  * compile the Xbox intrinsics or execute a partial builder. */
 typedef UINT (WINAPI *PFN_BuilderAbi)(void);
-typedef HRESULT (WINAPI *PFN_BuilderDispatchThreads)(ID3D12GraphicsCommandList *, UINT, UINT, UINT);
-static PFN_BuilderDispatchThreads builder_dispatch_threads;
+static BOOL builder_backend_ready;
 static const GUID builder_root_key = {0x3a8668a1, 0x631f, 0x495a, {0xa2, 0x63, 0x53, 0x3c, 0x45, 0xb2, 0x72, 0xe6}};
 static const GUID builder_pso_key = {0xd453baa4, 0xb4c3, 0x42ce, {0xbd, 0xdf, 0x33, 0xad, 0x75, 0x22, 0x50, 0x69}};
 static SRWLOCK builder_lock = SRWLOCK_INIT;
@@ -163,7 +162,7 @@ typedef struct {
     D3D12_PRIMITIVE_TOPOLOGY topology;
     void *alloc;         /* wrapped command allocator of the open list (slot 148) */
     uint32_t ph_serial;  /* bound placeholder PSO serial (GPU crumbs' skipped records) */
-    UINT builder_root;   /* hidden root parameter plus one, zero for other PSOs */
+    bvh_builder_pso builder;
 } list_draw_state;
 
 /* Keep shim state after the Xbox-visible command-list body. */
@@ -905,7 +904,8 @@ static void *WINAPI list_allocate_from_allocator_x(void *obj, UINT size, UINT al
 }
 
 static BOOL list_dispatch_builder(void *obj, UINT x, UINT y, UINT z, BOOL thread_counts) {
-    UINT index = draw_state(obj)->builder_root;
+    const bvh_builder_pso *pso = &draw_state(obj)->builder;
+    UINT index = pso->root;
     if (!index) return FALSE;
     if (!d3d12_bvh_builder_ready()) return TRUE;
     if (!x || !y || !z) return TRUE;
@@ -919,15 +919,22 @@ static BOOL list_dispatch_builder(void *obj, UINT x, UINT y, UINT z, BOOL thread
     }
     ID3D12GraphicsCommandList *real = vs_real(obj);
     ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(real, index - 1, cell);
+    UINT limits[3] = {0};
+    UINT groups[3] = {x, y, z};
     if (thread_counts) {
-        HRESULT hr = builder_dispatch_threads(real, x, y, z);
-        if (FAILED(hr)) {
-            AcquireSRWLockExclusive(&builder_lock);
-            builder_batch.failed = 1;
-            ReleaseSRWLockExclusive(&builder_lock);
-            vs_log("d3d12_xs: builder disabled after thread-count dispatch failed (%#lx)", (unsigned long)hr);
+        for (unsigned i = 0; i < ARRAYSIZE(groups); ++i) {
+            limits[i] = groups[i];
+            groups[i] = bvh_group_count(groups[i], pso->group[i]);
         }
-    } else ID3D12GraphicsCommandList_Dispatch(real, x, y, z);
+    }
+    for (unsigned i = 0; i < ARRAYSIZE(groups); ++i) {
+        if (groups[i] > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION) {
+            vs_log("d3d12_xs: builder dispatch group count out of range (%u, %u, %u)", groups[0], groups[1], groups[2]);
+            return TRUE;
+        }
+    }
+    ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(real, index, ARRAYSIZE(limits), limits, 0);
+    ID3D12GraphicsCommandList_Dispatch(real, groups[0], groups[1], groups[2]);
     return TRUE;
 }
 
@@ -1406,18 +1413,34 @@ static uint32_t builder_word(const uint8_t *p) {
     return word;
 }
 
-static BOOL builder_is_dxil(const D3D12_SHADER_BYTECODE *code) {
+static BOOL builder_dxil_group(const D3D12_SHADER_BYTECODE *code, uint32_t group[3]) {
     const uint8_t *p = code->pShaderBytecode;
     SIZE_T len = code->BytecodeLength;
     if (!p || len < 32 || len > UINT32_MAX || memcmp(p, "DXBC", 4)) return FALSE;
     const uint32_t count = builder_word(p + 28);
     if (count > (len - 32) / 4) return FALSE;
+    BOOL dxil = FALSE, psv = FALSE;
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t off = builder_word(p + 32 + 4 * i);
-        if (off <= len - 8 && !memcmp(p + off, "DXIL", 4) && builder_word(p + off + 4) <= len - off - 8)
-            return TRUE;
+        if (off > len - 8) return FALSE;
+        uint32_t size = builder_word(p + off + 4);
+        if (size > len - off - 8) return FALSE;
+        if (!memcmp(p + off, "DXIL", 4)) dxil = size != 0;
+        if (memcmp(p + off, "PSV0", 4)) continue;
+        if (psv || size < 52) return FALSE;
+        const uint8_t *info = p + off + 8;
+        /* PSVRuntimeInfo2/3 includes NumThreads at runtime-info offset 36. */
+        uint32_t info_size = builder_word(info);
+        if ((info_size != 48 && info_size != 52) || info_size > size - 4 || info[28] != 5)
+            return FALSE;
+        for (unsigned j = 0; j < 3; ++j) {
+            group[j] = builder_word(info + 40 + 4 * j);
+            if (!group[j] || group[j] > D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP) return FALSE;
+        }
+        if (group[0] * group[1] * group[2] > D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP) return FALSE;
+        psv = TRUE;
     }
-    return FALSE;
+    return dxil && psv;
 }
 
 static HRESULT builder_create_pso(ID3D12Device *dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC *d,
@@ -1429,17 +1452,17 @@ static HRESULT builder_create_pso(ID3D12Device *dev, const D3D12_COMPUTE_PIPELIN
         builder_device = dev;
         HMODULE core = GetModuleHandleA("d3d12core.dll");
         PFN_BuilderAbi abi = core ? (void *)GetProcAddress(core, "VispotBvhBuilderAbi") : NULL;
-        if (abi && abi() == 1)
-            builder_dispatch_threads = (void *)GetProcAddress(core, "VispotBvhBuilderDispatchThreads");
+        builder_backend_ready = abi && abi() == 1;
     }
-    if (dev == builder_device && !builder_batch.failed && builder_dispatch_threads && index &&
-        builder_is_dxil(&d->CS) && builder_batch.created < BVH_BUILDER_CREATIONS) {
+    bvh_builder_pso metadata = {.root = index};
+    if (dev == builder_device && !builder_batch.failed && builder_backend_ready && index &&
+        builder_dxil_group(&d->CS, metadata.group) && builder_batch.created < BVH_BUILDER_CREATIONS) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC c = *d;
         c.NodeMask = 0;
         hr = ID3D12Device_CreateComputePipelineState(dev, &c, iid ? iid : &IID_ID3D12PipelineState, out);
         if (SUCCEEDED(hr)) {
             ID3D12PipelineState *pso = *out;
-            hr = ID3D12PipelineState_SetPrivateData(pso, &builder_pso_key, sizeof index, &index);
+            hr = ID3D12PipelineState_SetPrivateData(pso, &builder_pso_key, sizeof metadata, &metadata);
             if (SUCCEEDED(hr)) {
                 bvh_builder_shader shader = {
                     .hash = fnv1a(d->CS.pShaderBytecode, d->CS.BytecodeLength), .bytes = (uint32_t)d->CS.BytecodeLength,
@@ -1455,7 +1478,7 @@ static HRESULT builder_create_pso(ID3D12Device *dev, const D3D12_COMPUTE_PIPELIN
     if (!was_failed && builder_batch.failed) {
         vs_log("d3d12_xs: Xbox BVH builder disabled after %u/%u PSOs (hr %#lx, root %u, backend ABI %s)",
                builder_batch.created, BVH_BUILDER_CREATIONS, (unsigned long)hr, index,
-               builder_dispatch_threads ? "available" : "unavailable");
+               builder_backend_ready ? "available" : "unavailable");
     }
     if (bvh_builder_ready(&builder_batch)) vs_log("d3d12_xs: Xbox BVH builder ready (%u distinct PSOs)", builder_batch.unique);
     ReleaseSRWLockExclusive(&builder_lock);
@@ -2116,7 +2139,7 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
     state->native_slot = 0;
     state->native_serial = 0;
     state->ph_serial = 0;
-    state->builder_root = 0;
+    state->builder.root = 0;
     state->slot86 = NULL;
     vkx_graphics_set_pso(obj, NULL);
     /* The separate vkexec compute PSOs only run through list_dispatch. */
@@ -2152,9 +2175,11 @@ static void WINAPI list_set_pso(void *obj, void *pso) {
         return;
     }
     if (pso && builder_requested() && !is_graphics_pso(pso)) {
-        UINT index = 0, bytes = sizeof index;
-        if (SUCCEEDED(ID3D12PipelineState_GetPrivateData((ID3D12PipelineState *)pso, &builder_pso_key, &bytes, &index)) && index) {
-            state->builder_root = index;
+        bvh_builder_pso metadata;
+        UINT bytes = sizeof metadata;
+        if (SUCCEEDED(ID3D12PipelineState_GetPrivateData((ID3D12PipelineState *)pso, &builder_pso_key, &bytes, &metadata)) &&
+            bytes == sizeof metadata && metadata.root) {
+            state->builder = metadata;
             m->flags |= LIST_FLAG_UNTRANSLATED_PSO; /* only the dedicated dispatch path may run */
             ID3D12GraphicsCommandList_SetPipelineState((ID3D12GraphicsCommandList *)m->real, pso);
             return;

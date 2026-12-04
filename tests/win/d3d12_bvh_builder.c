@@ -91,6 +91,10 @@ int main(void) {
     serialize_fn serialize = shim ? (void *)GetProcAddress(shim, "D3D12SerializeVersionedRootSignature") : NULL;
     CHECK(serialize);
     CHECK(!check_batch());
+    CHECK(bvh_group_count(0, 32) == 0);
+    CHECK(bvh_group_count(32, 32) == 1);
+    CHECK(bvh_group_count(33, 32) == 2);
+    CHECK(bvh_group_count(UINT32_MAX, 32) == UINT32_MAX / 32 + 1);
     CHECK(!check_root(serialize, D3D_ROOT_SIGNATURE_VERSION_1_0, FALSE));
     CHECK(!check_root(serialize, D3D_ROOT_SIGNATURE_VERSION_1_0, TRUE));
     CHECK(!check_root(serialize, D3D_ROOT_SIGNATURE_VERSION_1_1, TRUE));

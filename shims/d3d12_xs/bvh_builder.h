@@ -13,6 +13,15 @@
 #define BVH_BUILDER_CREATIONS 53u
 
 typedef struct {
+    uint32_t root; /* one-based index of the hidden VA SRV */
+    uint32_t group[3];
+} bvh_builder_pso;
+
+static inline uint32_t bvh_group_count(uint32_t threads, uint32_t local) {
+    return threads / local + (threads % local != 0);
+}
+
+typedef struct {
     uint64_t hash;
     uint32_t bytes;
     uint32_t checksum[4];
