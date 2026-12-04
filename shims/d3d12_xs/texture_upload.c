@@ -269,7 +269,14 @@ static void ring_free(uint64_t seq) {
 /* Waits (CPU) for the oldest submitted allocation's batch. 1 if space was freed. */
 static int ring_wait_oldest(void) {
     AcquireSRWLockExclusive(&ring_lock);
+    const size_t initial_count = ring.count;
     ring_retire_locked();
+    /* The flush may have finished before we came here. Retry the staging
+     * allocation immediately instead of deferring this texture. */
+    if (!ring.count || ring.count < initial_count) {
+        ReleaseSRWLockExclusive(&ring_lock);
+        return 1;
+    }
     ring_ent *e = ring.count ? ring_at(0) : NULL;
     ID3D12Fence *f = e && e->state == RING_SUBMITTED ? e->fence : NULL;
     const UINT64 v = f ? e->value : 0;
@@ -288,9 +295,8 @@ static int ring_wait_oldest(void) {
     if (ring.want < ring.cap_bytes) ring.want = ring.size * 2; /* grows once it drains */
     ring.wait_ms += ms;
     if (ms > ring.wait_max_ms) ring.wait_max_ms = ms;
-    const size_t before = ring.count;
     ring_retire_locked();
-    const int freed = ring.count < before;
+    const int freed = ring.count < initial_count;
     ReleaseSRWLockExclusive(&ring_lock);
     return freed;
 }
