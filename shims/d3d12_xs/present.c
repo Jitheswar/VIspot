@@ -234,21 +234,23 @@ static void probe_report(presenter *p) {
     D3D12_RANGE range = {0, (SIZE_T)p->probe_fp.Footprint.RowPitch * p->probe_rows};
     if (FAILED(ID3D12Resource_Map(p->probe, 0, &range, (void **)&data)) || !data) return;
     const UINT w = p->probe_fp.Footprint.Width, h = p->probe_rows;
-    UINT64 nonzero = 0, total = 0;
+    UINT64 nonzero = 0, uniform = 0, total = 0;
     UINT32 first = 0, centre = 0;
+    const UINT32 reference = *(const UINT32 *)data & 0x00ffffffu;
     for (UINT y = 0; y < h; y += 4) {
         const UINT32 *row = (const UINT32 *)(data + (SIZE_T)y * p->probe_fp.Footprint.RowPitch);
         for (UINT x = 0; x < w; x += 4) {
             total++;
+            uniform += (row[x] & 0x00ffffffu) == reference;
             if (row[x] & 0x00ffffffu) { nonzero++; if (!first) first = row[x]; }
         }
     }
     centre = ((const UINT32 *)(data + (SIZE_T)(h / 2) * p->probe_fp.Footprint.RowPitch))[w / 2];
     D3D12_RANGE none = {0, 0};
     ID3D12Resource_Unmap(p->probe, 0, &none);
-    vs_log("d3d12_xs: present probe #%llu %ux%u fmt=%u nonzero=%.3f%% centre=%#x first_nonzero=%#x",
+    vs_log("d3d12_xs: present probe #%llu %ux%u fmt=%u nonzero=%.3f%% uniform=%.3f%% centre=%#x first_nonzero=%#x",
            (unsigned long long)p->presents, w, h, p->probe_fp.Footprint.Format,
-           total ? 100.0 * nonzero / total : 0.0, centre, first);
+           total ? 100.0 * nonzero / total : 0.0, total ? 100.0 * uniform / total : 0.0, centre, first);
 }
 
 static void aux_report(presenter *p) {
@@ -258,15 +260,6 @@ static void aux_report(presenter *p) {
     D3D12_RANGE range = {0, (SIZE_T)p->aux_fp.Footprint.RowPitch * p->aux_rows};
     if (FAILED(ID3D12Resource_Map(p->aux_probe, 0, &range, (void **)&data)) || !data) return;
     const UINT w = p->aux_fp.Footprint.Width, h = p->aux_rows;
-    UINT64 nonzero = 0, alpha = 0, total = 0;
-    for (UINT y = 0; y < h; y += 4) {
-        const UINT32 *row = (const UINT32 *)(data + (SIZE_T)y * p->aux_fp.Footprint.RowPitch);
-        for (UINT x = 0; x < w; x += 4) {
-            total++;
-            nonzero += (row[x] & 0x00ffffffu) != 0;
-            alpha += (row[x] >> 24) != 0;
-        }
-    }
     if (p->aux_fp.Footprint.Format == DXGI_FORMAT_A8_UNORM || p->aux_fp.Footprint.Format == DXGI_FORMAT_R8_UNORM) {
         char grid[32][65];
         UINT64 nz = 0;
@@ -282,6 +275,18 @@ static void aux_report(presenter *p) {
                (unsigned long long)p->presents, (void *)p->aux, w, h, p->aux_fp.Footprint.Format,
                (unsigned long long)nz, (unsigned long long)digest);
         for (int r = 0; r < 32; r++) { grid[r][64] = 0; vs_log("d3d12_xs:   g|%s|", grid[r]); }
+        D3D12_RANGE none = {0, 0};
+        ID3D12Resource_Unmap(p->aux_probe, 0, &none);
+        return;
+    }
+    UINT64 nonzero = 0, alpha = 0, total = 0;
+    for (UINT y = 0; y < h; y += 4) {
+        const UINT32 *row = (const UINT32 *)(data + (SIZE_T)y * p->aux_fp.Footprint.RowPitch);
+        for (UINT x = 0; x < w; x += 4) {
+            total++;
+            nonzero += (row[x] & 0x00ffffffu) != 0;
+            alpha += (row[x] >> 24) != 0;
+        }
     }
     UINT32 centre = ((const UINT32 *)(data + (SIZE_T)(h / 2) * p->aux_fp.Footprint.RowPitch))[w / 2];
     D3D12_RANGE none = {0, 0};
@@ -329,6 +334,11 @@ static ID3D12Resource *va_probe_texture(void) {
     if (!GetEnvironmentVariableA("VISPOT_PROBE_VA", v, sizeof v) || sscanf(v, "%llx", &va) != 1) return NULL;
     return mem_texture_at(va);
 }
+static BOOL probe_rgba8(DXGI_FORMAT format) {
+    return format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+           format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+}
+
 static void aux_record(presenter *p) {
     ID3D12Resource *aux = va_probe_texture();
     if (!aux) aux = vkx_probe_aux;
@@ -336,9 +346,12 @@ static void aux_record(presenter *p) {
     D3D12_RESOURCE_DESC desc;
     aux->lpVtbl->GetDesc(aux, &desc);
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1) return;
+    if (!probe_rgba8(desc.Format) && desc.Format != DXGI_FORMAT_R8_UNORM && desc.Format != DXGI_FORMAT_A8_UNORM)
+        return;
     ID3D12Device *device = NULL;
     if (FAILED(ID3D12Resource_GetDevice(aux, &IID_ID3D12Device, (void **)&device))) return;
-    if (p->aux_probe && (p->aux_fp.Footprint.Width != desc.Width || p->aux_fp.Footprint.Format != desc.Format)) {
+    if (p->aux_probe && (p->aux_fp.Footprint.Width != desc.Width || p->aux_fp.Footprint.Height != desc.Height ||
+                         p->aux_fp.Footprint.Format != desc.Format)) {
         ID3D12Resource_Release(p->aux_probe);
         p->aux_probe = NULL;
     }
@@ -374,6 +387,13 @@ static void aux_record(presenter *p) {
 static void probe_record(presenter *p, ID3D12Resource *source, const D3D12_BOX *region) {
     D3D12_RESOURCE_DESC desc;
     source->lpVtbl->GetDesc(source, &desc);
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 ||
+        !probe_rgba8(desc.Format)) return;
+    if (p->probe && (p->probe_fp.Footprint.Width != desc.Width || p->probe_fp.Footprint.Height != desc.Height ||
+                     p->probe_fp.Footprint.Format != desc.Format)) {
+        ID3D12Resource_Release(p->probe);
+        p->probe = NULL;
+    }
     if (!p->probe) {
         ID3D12Device *device = NULL;
         if (FAILED(ID3D12Resource_GetDevice(source, &IID_ID3D12Device, (void **)&device))) return;
@@ -389,7 +409,6 @@ static void probe_record(presenter *p, ID3D12Resource *source, const D3D12_BOX *
         ID3D12Device_Release(device);
         if (FAILED(hr)) { vs_log("d3d12_xs: present probe buffer failed %#lx", (unsigned long)hr); return; }
     }
-    if (p->probe_fp.Footprint.Width != desc.Width || p->probe_fp.Footprint.Format != desc.Format) return;
     D3D12_TEXTURE_COPY_LOCATION dst = {p->probe, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {.PlacedFootprint = p->probe_fp}};
     D3D12_TEXTURE_COPY_LOCATION src = {source, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = 0}};
     (void)region;
