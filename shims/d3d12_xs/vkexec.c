@@ -5277,7 +5277,12 @@ static void addr_check_refresh(void) {
         ReleaseSRWLockExclusive(&ac.lock);
         return;
     }
-    size_t n = mem_snapshot_gpu_ranges(ac.scratch, AC_MAX_RANGES - 256, &g0);
+    const size_t resource_capacity = AC_MAX_RANGES - 256;
+    size_t n = mem_snapshot_gpu_ranges(ac.scratch, resource_capacity, &g0);
+    if (n == resource_capacity) {
+        static volatile LONG full;
+        VS_LOG_ONCE_PER_POW2(full, "VISPOT_ADDR_CHECK: resource range snapshot reached capacity; misses may be false positives");
+    }
     for (size_t i = 0; i < n; i++) {
         uint64_t hi = ac.scratch[i].hi;
         if (hi <= UINT64_MAX - 3) ac.scratch[i].hi = (hi + 3ull) & ~3ull;
