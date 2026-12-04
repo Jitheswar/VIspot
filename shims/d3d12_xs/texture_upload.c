@@ -915,13 +915,17 @@ static void rz_unbind(placed_texture *t) {
 }
 
 
-/* Reserved textures sorted by VA, to find those over changed title pages. */
-static placed_texture **rz_index;
+/* Texture ranges sorted by VA. The running maximum end lets an overlap
+ * query skip the entire prefix that ends before the change. */
+static struct rz_index_entry {
+    placed_texture *texture;
+    uintptr_t max_end;
+} *rz_index;
 static size_t rz_index_n, rz_index_cap;
 
-static uint64_t rz_index_max; /* largest span */
 static int rz_by_va(const void *a, const void *b) {
-    uintptr_t x = (*(placed_texture *const *)a)->va, y = (*(placed_texture *const *)b)->va;
+    uintptr_t x = ((const struct rz_index_entry *)a)->texture->va;
+    uintptr_t y = ((const struct rz_index_entry *)b)->texture->va;
     return x < y ? -1 : x > y;
 }
 static BOOL rz_index_build(void) {
@@ -929,34 +933,37 @@ static BOOL rz_index_build(void) {
     for (placed_texture *t = textures; t; t = t->next) ++n;
     if (n > rz_index_cap) {
         size_t cap = n * 2 + 1024;
-        placed_texture **next = resize(rz_index, cap * sizeof *next);
+        struct rz_index_entry *next = resize(rz_index, cap * sizeof *next);
         if (!next) return FALSE;
         rz_index = next;
         rz_index_cap = cap;
     }
     rz_index_n = 0;
-    rz_index_max = 0;
-    for (placed_texture *t = textures; t; t = t->next) {
-        rz_index[rz_index_n++] = t;
-        if (t->size > rz_index_max) rz_index_max = t->size;
-    }
+    for (placed_texture *t = textures; t; t = t->next)
+        rz_index[rz_index_n++] = (struct rz_index_entry){.texture = t};
     if (rz_index_n > 1) qsort(rz_index, rz_index_n, sizeof *rz_index, rz_by_va);
+    uintptr_t max_end = 0;
+    for (size_t i = 0; i < rz_index_n; ++i) {
+        const placed_texture *t = rz_index[i].texture;
+        const uintptr_t end = t->va + t->size;
+        if (end > max_end) max_end = end;
+        rz_index[i].max_end = max_end;
+    }
     rz_index_stale = FALSE;
     return TRUE;
 }
 static size_t rz_index_first(uintptr_t lo) {
-    uintptr_t from = lo > rz_index_max ? lo - rz_index_max : 0;
     size_t a = 0, b = rz_index_n;
-    while (a < b) { /* first entry with va >= from */
-        size_t m = (a + b) / 2;
-        if (rz_index[m]->va < from) a = m + 1; else b = m;
+    while (a < b) {
+        size_t m = a + (b - a) / 2;
+        if (rz_index[m].max_end <= lo) a = m + 1; else b = m;
     }
     return a;
 }
 static void rz_mark_range(uintptr_t lo, uint64_t len) {
     uintptr_t hi = lo + len;
-    for (size_t a = rz_index_first(lo); a < rz_index_n && rz_index[a]->va < hi; a++) {
-        placed_texture *t = rz_index[a];
+    for (size_t a = rz_index_first(lo); a < rz_index_n && rz_index[a].texture->va < hi; a++) {
+        placed_texture *t = rz_index[a].texture;
         if (t->reserved && t->va + t->size > lo) t->rz_recheck = t->rz_gone_check = TRUE;
     }
 }
@@ -1012,8 +1019,8 @@ static void rz_supersede_pass(void) {
     rz_new_list = NULL;
     for (; n; n = n->next_new) {
         uintptr_t lo = n->va, hi = n->va + n->size;
-        for (size_t a = rz_index_first(lo); a < rz_index_n && rz_index[a]->va < hi; a++) {
-            placed_texture *o = rz_index[a];
+        for (size_t a = rz_index_first(lo); a < rz_index_n && rz_index[a].texture->va < hi; a++) {
+            placed_texture *o = rz_index[a].texture;
             if (!o->reserved || o == n || o->placed_seq >= n->placed_seq || o->va + o->size <= lo || o->pinned)
                 continue;
             if (o->va == n->va && !memcmp(&o->title_desc, &n->title_desc, sizeof o->title_desc)) ++rz_super_same;
@@ -1393,8 +1400,8 @@ static void notify_write(const void *address, uint64_t size, const VispotXGCompu
      * writes can interleave with placement and would rebuild it too often. */
     const BOOL indexed = notify_from_storage && !rz_index_stale;
     size_t at = indexed ? rz_index_first(begin) : 0;
-    for (placed_texture *t = indexed ? (at < rz_index_n ? rz_index[at] : NULL) : textures;
-         t; t = indexed ? (++at < rz_index_n ? rz_index[at] : NULL) : t->next) {
+    for (placed_texture *t = indexed ? (at < rz_index_n ? rz_index[at].texture : NULL) : textures;
+         t; t = indexed ? (++at < rz_index_n ? rz_index[at].texture : NULL) : t->next) {
         if (indexed && t->va >= end) break;
         if (t->inactive || begin >= t->va + t->size || end <= t->va) continue;
         t->last_change = submissions;
