@@ -113,23 +113,25 @@ def grade(name, secs):
     leak_ok = leak_judged and vs < 5.0 and rs < 5.0
 
     shots = sorted(((int(re.findall(r'_(\d+)\.png', p)[0]), p) for p in glob.glob(f'target/q-{name}_*.png')))
-    # Black frames count only after the first picture (boot is black). A single
-    # black shot can be a fade between screens; black that persists across
-    # consecutive shots (>= 2) is a rendering failure.
-    black = black_run = black_worst = 0
-    seen_picture = False
+    # A dark, nearly uniform frame can contain a loading spinner and still
+    # show no scene. Allow one trailing sample for a transition or fade.
+    blank_times = []
+    blank_run = blank_worst = picture_count = 0
     thumbs = []
     for ts, p in shots:
         small = Image.open(p).convert('RGB').resize((320, 180))
-        px = np.asarray(small.convert('L'))
-        is_black = (px > 12).mean() < 0.002
-        if is_black and seen_picture:
-            black += 1
-            black_run += 1
-            black_worst = max(black_worst, black_run)
+        px = np.asarray(small.convert('L'), dtype=np.int16)
+        scene = px[8:-8, 8:-8]
+        background = np.median(scene)
+        is_blank = background < 48 and (np.abs(scene - background) <= 4).mean() >= 0.98
+        if is_blank:
+            blank_times.append(ts)
+            if picture_count:
+                blank_run += 1
+                blank_worst = max(blank_worst, blank_run)
         else:
-            black_run = 0
-        seen_picture |= not is_black
+            picture_count += 1
+            blank_run = 0
         thumbs.append(small)
     if thumbs:
         cols = 4
@@ -155,8 +157,11 @@ def grade(name, secs):
         f'| Smoothness | frame intervals: median {statistics.median(gaps) if gaps else 0:.2f} ms, '
         f'worst {max(gaps) if gaps else 0:.2f} ms; last rate {pres[-1][1] if pres else "n/a"}/s | '
         f'{v(bool(gaps) and statistics.median(gaps) <= 33.5)} |',
-        f'| Picture | {len(shots)} screenshots; {black} black after the first picture, longest black run {black_worst} | {v(len(shots) > 0 and black_worst < 2)} |',
-        f'| Visual parity | {matched} screenshots matched {ngold} golden screens, {regressions} regressions | {v(regressions == 0)} |',
+        f'| Picture | {picture_count}/{len(shots)} samples with visible detail; '
+        f'blank/dark-uniform at {", ".join(f"{ts} s" for ts in blank_times) or "none"}; '
+        f'longest blank run after first picture {blank_worst} | {v(picture_count > 0 and blank_worst < 2)} |',
+        f'| Visual parity | {matched} screenshots matched {ngold} golden screens, {regressions} regressions | '
+        f'{v(regressions == 0) if matched else "UNVERIFIED"} |',
         '', '## Visual parity', '', '| Shot | Closest golden screen | Tile difference | Result |', '|---|---|---|---|', *prow,
         '', f'Screens: `{out}/screens.png`; memory samples: `{out}/mem.csv`; log: `{log}`',
     ]

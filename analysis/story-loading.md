@@ -3037,3 +3037,12 @@ not be added together.
 `VISPOT_SMAPS_OWNERS=1` to attribute host pressure. Keep texture and
 shader coverage in the acceptance checks. Consult the local GDKX
 heap and CPU/GPU coherency references before changing resource placement.
+
+**Picture correction.** Manual inspection of all nine captures shows startup
+art at 180 s, black at 60 and 120 s, and only the dark loading panel and
+spinner from 240 through 540 s. The increased present count does not
+establish gameplay. The previous picture check accepted the dark panel because
+its background exceeded the black-pixel threshold. The report now treats
+nearly uniform dark frames as blank, disregards the outer screenshot border,
+and marks parity unverified when no reference matches. Replaying the saved
+captures gives one detailed sample and six consecutive blank samples after it.
