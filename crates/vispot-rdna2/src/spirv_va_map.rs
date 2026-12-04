@@ -208,3 +208,61 @@ impl E<'_> {
         self.b.end_function().map_err(berr)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{accc::HwBinding, fssm::ComputeProgram, translator::title_compute_frontend};
+
+    fn test_frontend(code: &[u8], kind: u32, dwords: u8) -> Frontend<'_> {
+        title_compute_frontend(&ComputeProgram {
+            record: 0,
+            code,
+            wave32: true,
+            user_sgprs: 4,
+            rsrc2: 4 << 1,
+            threads: [32, 1, 1],
+            bindings: vec![HwBinding {
+                kind,
+                table_dword_offset: 0,
+                register: 0,
+                dimension: 1,
+                dwords,
+                user_sgpr: 0,
+                root_param: 0,
+            }],
+        })
+        .unwrap()
+    }
+
+    // s_load_dwordx2 s[10:11], s[0:1], 0
+    // s_waitcnt lgkmcnt(0)
+    // s_load_dword s12, s[10:11], 0
+    // image_bvh_intersect_ray v[16:19], v[20:30], s[16:19]
+    // s_endpgm
+    const WORDS: [u32; 8] = [
+        0xf404_0280,
+        0xfa00_0000,
+        0xbf8c_c07f,
+        0xf400_0305,
+        0xfa00_0000,
+        0xf198_9f01,
+        0x0004_1014,
+        0xbf81_0000,
+    ];
+
+    #[test]
+    fn root_bda_and_pointer_loaded_from_it_have_different_address_spaces() {
+        let code: Vec<u8> = WORDS.into_iter().flat_map(u32::to_le_bytes).collect();
+        let fe = test_frontend(&code, 0x102, 2);
+        assert!(uses_title_va_map(&fe));
+        assert_eq!(title_accesses(&fe), HashSet::from([2]));
+    }
+
+    #[test]
+    fn four_sgpr_root_addresses_stay_in_title_space() {
+        let code: Vec<u8> = WORDS.into_iter().flat_map(u32::to_le_bytes).collect();
+        let fe = test_frontend(&code, 0x2, 4);
+        assert_eq!(title_accesses(&fe), HashSet::from([0, 2]));
+    }
+}
