@@ -631,7 +631,11 @@ fn phase_blocks(cfg: &crate::cfg::Cfg, start: usize, end: Option<usize>) -> Vec<
 /// Keep the register cache live across the blocks of a planned chain.
 const CHAIN_REGS: bool = true;
 /// Plan natural loops as structured SPIR-V loops inside a case.
-const STRUCTURED_LOOPS: bool = true;
+pub(crate) fn flat_vertex_loops(stage: crate::translator::Stage) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    stage == crate::translator::Stage::Vertex
+        && *ENABLED.get_or_init(|| std::env::var("VISPOT_VS_FLAT_LOOPS").as_deref() == Ok("1"))
+}
 
 /// Branch targets of the constructs enclosing a planned sequence.
 #[derive(Clone, Copy, Default)]
@@ -8581,7 +8585,8 @@ fn emit_impl<'a>(
                 .gfx
                 .as_ref()
                 .is_some_and(|g| g.stage == crate::translator::Stage::Pixel);
-            plan::Planner::new(&e.fe.cfg, 0, &reach, STRUCTURED_LOOPS)
+            let structured_loops = !gfx_if.as_ref().is_some_and(|g| flat_vertex_loops(g.stage));
+            plan::Planner::new(&e.fe.cfg, 0, &reach, structured_loops)
                 .top_level_joins(!pixel)
                 .cases()
         } else {

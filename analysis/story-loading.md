@@ -3121,3 +3121,11 @@ instance as well as the starting vertex or index. The saved SPIR-V
 validates, which cannot show whether an input address or EXEC mask is
 correct when the title runs. The vertex loop-limit run is a diagnostic
 and does not establish visual parity.
+
+The `cutscene-vs-loop` diagnostic reproduced the Xid on the same draw at
+frame 5499 with 376 instances. The shorter vertex bound did not prevent
+the failure. The follow-up uses the default bound and
+`VISPOT_VS_FLAT_LOOPS=1` to emit the same vertex control flow without
+nesting the native loops inside the dispatch loop. Offline translation
+of the victim vertex stage emits three SPIR-V loops by default and one
+with the diagnostic. Both variants pass Vulkan 1.3 SPIR-V validation.

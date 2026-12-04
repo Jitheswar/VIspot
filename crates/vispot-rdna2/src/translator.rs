@@ -381,6 +381,11 @@ fn translate_graphics(
         crate::cache::ShaderCache::key(&h, opts)
             + "-gfx2"
             + &trip_tag
+            + if crate::spirv::flat_vertex_loops(p.interface.stage) {
+                "-flatloops"
+            } else {
+                ""
+            }
             + if crate::spirv::max_reconverge_gfx() && p.interface.stage != Stage::Mesh {
                 "-mr1"
             } else {
