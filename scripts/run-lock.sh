@@ -61,3 +61,17 @@ vispot_run_lock() {
 		sleep 2
 	done
 }
+
+# The launcher shell keeps the lock while waiting. Its Wine subprocesses
+# must not inherit it, including when an outer flock or script took it.
+vispot_run_without_lock_fds() (
+	local lock path fd
+	lock=$(readlink -f "$1") || exit
+	shift
+	for path in /proc/"$BASHPID"/fd/*; do
+		[ "$(readlink "$path" 2>/dev/null)" = "$lock" ] || continue
+		fd=${path##*/}
+		exec {fd}>&-
+	done
+	exec "$@"
+)
