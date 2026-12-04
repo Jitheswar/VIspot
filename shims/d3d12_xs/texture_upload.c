@@ -144,6 +144,7 @@ static struct {
     ID3D12Resource *garbage; /* a replaced buffer, released outside upload_lock */
     uint64_t allocs, waits, flushes, own_buffers, grows;
     LONG64 wait_ms, wait_max_ms;
+    ULONGLONG last_full_wait;
 } ring;
 
 static ring_ent *ring_at(size_t i) { return &ring.ents[(ring.first + i) % ring.cap]; }
@@ -292,7 +293,17 @@ static int ring_wait_oldest(void) {
     const LONG64 ms = (LONG64)(GetTickCount64() - t0);
     AcquireSRWLockExclusive(&ring_lock);
     ring.waits++;
-    if (ring.want < ring.cap_bytes) ring.want = ring.size * 2; /* grows once it drains */
+    /* One burst should not permanently double the pinned upload buffer.
+     * Grow for recurring waits only when the replacement fits in host
+     * headroom alongside the old buffer. */
+    const ULONGLONG now = GetTickCount64();
+    if (ring.want < ring.cap_bytes && ring.last_full_wait && now - ring.last_full_wait <= 1000) {
+        const uint64_t want = ring.size > ring.cap_bytes / 2 ? ring.cap_bytes : ring.size * 2;
+        MEMORYSTATUSEX mem = {.dwLength = sizeof mem};
+        if (GlobalMemoryStatusEx(&mem) && mem.ullAvailPhys >= want + mem.ullTotalPhys / 16)
+            ring.want = want;
+    }
+    ring.last_full_wait = now;
     ring.wait_ms += ms;
     if (ms > ring.wait_max_ms) ring.wait_max_ms = ms;
     ring_retire_locked();
