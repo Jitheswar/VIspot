@@ -14,6 +14,7 @@ use vispot_rdna2::spirv::{EmitOptions, emit};
 
 /// Node area, after the lane blocks and the scalars.
 const NODES_AT: usize = 0x1200;
+const TITLE_INPUT: u64 = 0x10_0000_0000;
 const NODES: usize = 32;
 /// fp32 box nodes (112 bytes: even slots), fp16 box nodes, triangle nodes.
 const FP32_SLOTS: std::ops::Range<usize> = 0..16;
@@ -32,8 +33,8 @@ const BODY_COMMON: &str = "
   global_load_dwordx4 v[20:23], v100, s[0:1] offset:32
   global_load_dwordx4 v[24:27], v100, s[0:1] offset:48
   s_waitcnt vmcnt(0)
-  s_add_u32 s24, s0, 0x1200
-  s_addc_u32 s25, s1, 0
+  s_mov_b32 s24, 0x1200
+  s_mov_b32 s25, 0x10
   v_mov_b32 v32, v2
   v_mov_b32 v33, v3
   v_mov_b32 v34, v4
@@ -329,7 +330,14 @@ fn bvh_intersect_ray_three_ways() {
                         Err(e) => fails.push(format!("{tag} cpu: {e}")),
                     }
                     if let Some(g) = &gpu {
-                        match g.run(&m, &input) {
+                        let area = TITLE_INPUT + NODES_AT as u64;
+                        let end = TITLE_INPUT + input.len() as u64;
+                        let ranges = [
+                            (4, 8, 0),
+                            (area, end, NODES_AT as u64),
+                            (end + 64, end + 68, 0),
+                        ];
+                        match g.run_with_va_map(&m, &input, [1; 3], [0; 3], &ranges) {
                             Ok(b) => check("gpu", out_words(&b, ws), &mut fails),
                             Err(e) => fails.push(format!("{tag} gpu: {e}")),
                         }
@@ -342,4 +350,75 @@ fn bvh_intersect_ray_three_ways() {
     eprintln!("{runs} runs, {hits} lane hits, {} failures", fails.len());
     assert!(fails.is_empty(), "{}", fails.join("\n"));
     assert!(hits > runs, "too few hits to exercise the test: {hits}");
+}
+
+#[test]
+fn mapped_raw_accesses_cover_the_whole_span() {
+    let (Some(mc), Some(objcopy)) = (tool("llvm-mc"), tool("llvm-objcopy")) else {
+        eprintln!("SKIP: llvm-mc / llvm-objcopy not available");
+        return;
+    };
+    let code = assemble(
+        &mc,
+        &objcopy,
+        "
+  s_mov_b32 exec_lo, 1
+  s_mov_b32 s24, 0x1200
+  s_mov_b32 s25, 0x10
+  s_mov_b32 s26, -1
+  s_mov_b32 s27, 0x31016fac
+  s_load_dword s28, s[24:25], 0
+  s_waitcnt lgkmcnt(0)
+  v_mov_b32 v10, s28
+  v_mov_b32 v20, 0
+  global_load_dwordx2 v[11:12], v20, s[24:25] offset:4
+  global_load_dwordx2 v[13:14], v20, s[24:25] offset:12
+  buffer_load_ubyte v15, v20, s[24:27], 0 offen offset:1
+  v_mov_b32 v21, 7
+  image_bvh_intersect_ray v[40:43], v[21:31], s[16:19]
+  s_waitcnt vmcnt(0)
+  v_mov_b32 v22, 5
+  global_atomic_add v16, v20, v22, s[24:25] offset:8 glc
+  buffer_store_byte v22, v20, s[24:27], 0 offen offset:13
+  s_waitcnt vmcnt(0)
+  global_load_dword v17, v20, s[24:25] offset:12
+  s_waitcnt vmcnt(0)
+",
+        false,
+    );
+    let p = program(&code, false, false);
+    let fe = vispot_rdna2::translator::title_compute_frontend(&p).expect("frontend");
+    let m = emit(&fe, EmitOptions::default()).expect("emit");
+    spirv_val(&m.words).expect("spirv-val");
+    if std::env::var_os("VISPOT_OPS_CPU_ONLY").is_some() {
+        return;
+    }
+    let Some(gpu) = Gpu::new() else {
+        eprintln!("SKIP: no Vulkan device");
+        return;
+    };
+    let mut input = vec![0u8; NODES_AT + 20];
+    for (i, word) in [0x1255_ff01u32, 21, 32, 43, 99].into_iter().enumerate() {
+        let at = NODES_AT + i * 4;
+        input[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let area = TITLE_INPUT + NODES_AT as u64;
+    // The x2 load at +4 needs the later overlapping range. The load at
+    // +12 reaches outside both ranges despite another real BDA word there.
+    let ranges = [
+        (4, 8, 0),
+        (area, area + 8, NODES_AT as u64),
+        (area + 4, area + 16, NODES_AT as u64 + 4),
+        (area + 32, area + 36, NODES_AT as u64 + 16),
+    ];
+    let out = gpu
+        .run_with_va_map(&m, &input, [1; 3], [0; 3], &ranges)
+        .unwrap();
+    assert_eq!(
+        out_words(&out, 1)[0],
+        [0x1255_ff01, 21, 32, 0, 0, 0xff, 32, 0x052b]
+    );
+
+    let out = gpu.run(&m, &input).unwrap();
+    assert_eq!(out_words(&out, 1)[0], [0; 8], "null VA map");
 }

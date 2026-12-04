@@ -1601,11 +1601,31 @@ are call sites over the 47 containers that parse.
    - Each lowering gets a reference test, like `gpu_ops`.
 2. **Title VAs inside shaders.** These addresses come from title memory (constants and the BVH
    itself), so they are title VAs, not Vulkan device addresses (memory-and-descriptors §1). The
-   RDNA2 ABI only reserves a `va_map` push constant for this (abi.rs, bytes 72..80); nothing
-   implements it.
+   ABI 11 implements the native side of the `va_map` contract below.
    - Both the builder and the native traversal (§20, absolute node and BLAS pointers) need an
      in-shader title-VA → device-address lookup, fed by the host interval map.
    - Unmapped VAs must stay contained: the Xid 109 class.
+   - ABI 11 implements the range-table contract for native traversal. The
+     compute push constant at byte 144 gives the device address of a per-recording
+     cell. At submission, the shim points the cell at an immutable snapshot
+     of live title buffers, after refreshing xmem placements. A queue fence
+     retires the snapshot, its cell reference, and any shim-owned replacement
+     buffers it references. The title owns ordinary D3D12 resource lifetimes.
+   - Snapshot records have increasing starts and ends. Nested aliases cannot
+     cover more bytes than their enclosing ranges, so they are omitted. The
+     shader binary-searches for the first exclusive end covering the entire
+     access, then checks its start. On a miss, loads return zero, stores and
+     atomics are dropped, and BVH intersections return a miss.
+   - Root V#s supplied as four SGPRs retain their title addresses in traversal
+     programs, including when supplied via root constants. Proven device
+     addresses from two-SGPR roots and the descriptor mirror use the existing
+     paths. The snapshot covers materialized buffer ranges. Joined or opaque
+     pointer arithmetic without proven device-address provenance takes the
+     title-VA path and can miss.
+   - The builder remains gated. Its future DXIL lowering needs this protocol
+     wired into its root layout and its raw memory intrinsics. Verify all
+     builder pipelines and the resulting nodes together before testing
+     native traversal in-world.
    - This is the shared prerequisite for any RT.
 3. **Wave64 semantics on 32-wide NVIDIA subgroups.**
    - Most builder shaders are `numthreads(32)` (wave32, a native fit).

@@ -531,12 +531,34 @@ impl Gpu {
         groups: [u32; 3],
         thread_limit: [u32; 3],
     ) -> Result<Vec<u8>, String> {
+        self.run_with_va_map(m, input, groups, thread_limit, &[])
+    }
+
+    /// Each synthetic range maps a title VA to an offset in the input buffer.
+    pub fn run_with_va_map(
+        &self,
+        m: &Emitted,
+        input: &[u8],
+        groups: [u32; 3],
+        thread_limit: [u32; 3],
+        ranges: &[(u64, u64, u64)],
+    ) -> Result<Vec<u8>, String> {
         unsafe {
             let d = &self.dev;
             let (ib, im, ia, ip) = self.buffer(input.len());
             std::ptr::copy_nonoverlapping(input.as_ptr(), ip, input.len());
             let (ob, om, oa, op) = self.buffer(OUT_BYTES);
             std::ptr::write_bytes(op, 0, OUT_BYTES);
+            let va_map = (!ranges.is_empty()).then(|| {
+                let (b, mem, va, map) = self.buffer(16 + 24 * ranges.len());
+                let mut words = vec![va + 8, ranges.len() as u64];
+                for &(lo, hi, off) in ranges {
+                    assert!(lo < hi && off + (hi - lo) <= input.len() as u64);
+                    words.extend([lo, hi, ia + off]);
+                }
+                std::ptr::copy_nonoverlapping(words.as_ptr(), map.cast(), words.len());
+                (b, mem, va)
+            });
             let n = 16u32;
             let lb: Vec<vk::DescriptorSetLayoutBinding> = [
                 (abi::BINDING_SAMPLED, vk::DescriptorType::SAMPLED_IMAGE),
@@ -656,6 +678,10 @@ impl Gpu {
             {
                 pc[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
             }
+            if let Some((_, _, va)) = va_map {
+                let at = abi::PC_VA_MAP as usize;
+                pc[at..at + 8].copy_from_slice(&va.to_le_bytes());
+            }
             let diag = oa + DIAG_AT as u64;
             pc[abi::PC_DIAG as usize..abi::PC_DIAG as usize + 8]
                 .copy_from_slice(&diag.to_le_bytes());
@@ -700,7 +726,10 @@ impl Gpu {
             d.destroy_descriptor_pool(pool, None);
             d.destroy_descriptor_set_layout(dsl, None);
             d.destroy_descriptor_set_layout(sdsl, None);
-            for (b, mm) in [(ib, im), (ob, om)] {
+            for (b, mm) in [(ib, im), (ob, om)]
+                .into_iter()
+                .chain(va_map.map(|(b, m, _)| (b, m)))
+            {
                 d.destroy_buffer(b, None);
                 d.free_memory(mm, None);
             }
