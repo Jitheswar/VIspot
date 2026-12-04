@@ -114,7 +114,9 @@ def grade(name, secs):
     leak_judged = vs is not None and rs is not None
     leak_ok = leak_judged and vs < 5.0 and rs < 5.0
 
-    shots = sorted(((int(re.findall(r'_(\d+)\.png', p)[0]), p) for p in glob.glob(f'target/q-{name}_*.png')))
+    captured_times = {int(t) for t in re.findall(r'^shot (\d+)$', run, re.MULTILINE)}
+    shots = [(t, f'target/q-{name}_{t}.png') for t in sorted(captured_times)
+             if os.path.isfile(f'target/q-{name}_{t}.png')]
     # A dark, nearly uniform frame can contain a loading spinner and still
     # show no scene. Allow one trailing sample for a transition or fade.
     blank_times = []

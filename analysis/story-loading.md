@@ -3152,3 +3152,15 @@ resource or detect an invalid Vulkan image-descriptor index.
 The quality report now fails stability on launcher-detected Xids and
 watchdog freezes. Previously this run passed stability because Wine
 logged no access violation before the launcher stopped it.
+
+### 12.35 Smaller host imports reproduce the same draw hang
+
+The `uma-small-imports` run used 256 KiB host-import granularity and GPU
+breadcrumbs. Swap usage exceeded 8 GiB, and the 360-second frame was black.
+The same draw `7b3c6d17fa0e01c0` was first in flight at frame 5951
+with arguments `(4, 4029, 0)`, followed by an NVIDIA Xid. Three preceding
+draws with the same pipeline and dimensions completed on that list.
+The smaller granularity therefore did not resolve either the hang or the
+system memory pressure. The next rendering investigation needs to
+distinguish the failing draw's resource and descriptor state from those
+of its completed predecessors.
