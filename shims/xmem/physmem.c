@@ -707,6 +707,22 @@ void phys_stats(uint64_t *used_pages, uint64_t *total_pages, uint64_t *pending_f
     ReleaseSRWLockShared(&lock);
 }
 
+/* Forward bytes with a single mapping state in an xmem reservation.
+ * A protected mapped view is still committed. Outside xmem, use VirtualQuery. */
+uint64_t phys_backing_span(const void *va, BOOL *mapped) {
+    AcquireSRWLockShared(&lock);
+    uint64_t index, bytes = 0;
+    region_t *r = find_region(va, &index);
+    if (r) {
+        const struct span *span = &r->spans[span_find(r, index)];
+        const uint64_t end = (uint64_t)span->start + span->len;
+        bytes = end * PG - (uint64_t)((const uint8_t *)va - r->base);
+        *mapped = span->view != 0;
+    }
+    ReleaseSRWLockShared(&lock);
+    return bytes;
+}
+
 /* VIspot-internal (not an Xbox API): contiguous run of mapped 64 KiB slots
  * containing `va`, so the D3D12 layer can import whole runs as GPU heaps. */
 int phys_mapped_run(const void *va, void **base, uint64_t *size) {

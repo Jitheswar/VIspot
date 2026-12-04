@@ -704,18 +704,38 @@ static BOOL rz_index_stale = TRUE;
 static BOOL rz_unit_bound(const placed_texture *t, UINT i) {
     return t->sub[i].rz_packed ? t->sub[t->packed_owner].rz_bound : t->sub[i].rz_bound;
 }
+/* Query xmem's placeholder/view bookkeeping before asking Wine to inspect
+ * its process-wide virtual memory map. */
+static uintptr_t backing_span_end(uintptr_t va, uintptr_t end, BOOL *mapped) {
+    typedef uint64_t (WINAPI *backing_span_fn)(const void *, BOOL *);
+    static PVOID volatile cached;
+    backing_span_fn span = (void *)InterlockedCompareExchangePointer(&cached, NULL, NULL);
+    if (!span) {
+        HMODULE xmem = GetModuleHandleA("xmem.dll");
+        if (xmem) {
+            span = (void *)GetProcAddress(xmem, "VispotXMemBackingSpan");
+            if (span) InterlockedCompareExchangePointer(&cached, (void *)span, NULL);
+        }
+    }
+    uint64_t bytes = span ? span((const void *)va, mapped) : 0;
+    if (bytes) return va + (bytes < end - va ? bytes : end - va);
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((void *)va, &mbi, sizeof mbi)) return va;
+    uintptr_t hi = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    *mapped = mbi.State == MEM_COMMIT;
+    return hi < end ? hi : end;
+}
+
 /* Bytes of [va, va + size) backed by committed title pages (any protection:
  * reclaimed pages are PAGE_NOACCESS but still the texture's memory). */
 static uint64_t committed_bytes(uintptr_t va, uint64_t size) {
     uint64_t n = 0;
     uintptr_t a = va, end = va + size;
     while (a < end) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (!VirtualQuery((void *)a, &mbi, sizeof mbi)) break;
-        uintptr_t hi = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        BOOL committed;
+        uintptr_t hi = backing_span_end(a, end, &committed);
         if (hi <= a) break;
-        if (hi > end) hi = end;
-        if (mbi.State == MEM_COMMIT) n += hi - a;
+        if (committed) n += hi - a;
         a = hi;
     }
     return n;
@@ -736,12 +756,10 @@ static BOOL range_is_zero(uintptr_t va, uint64_t size, BOOL *mapped) {
     static uint64_t buf[16384]; /* 128 KiB; caller holds upload_lock */
     uintptr_t a = va, end = va + size;
     while (a < end) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (!VirtualQuery((void *)a, &mbi, sizeof mbi)) return FALSE;
-        uintptr_t hi = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        BOOL committed;
+        uintptr_t hi = backing_span_end(a, end, &committed);
         if (hi <= a) return FALSE;
-        if (hi > end) hi = end;
-        if (mbi.State == MEM_COMMIT) {
+        if (committed) {
             *mapped = TRUE;
             for (uintptr_t p = a; p < hi;) {
                 SIZE_T n = hi - p < sizeof buf ? hi - p : sizeof buf;

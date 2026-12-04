@@ -330,6 +330,10 @@ __declspec(dllexport) BOOL VispotXMemAliasPages(void *dst, const void *src, uint
     return phys_alias(dst, src, count);
 }
 
+__declspec(dllexport) uint64_t WINAPI VispotXMemBackingSpan(const void *va, BOOL *mapped) {
+    return mapped ? phys_backing_span(va, mapped) : 0;
+}
+
 /* VIspot-internal export for d3d12_xs: contiguous mapped physical run at va. */
 __declspec(dllexport) BOOL VispotXMemMappedRun(const void *va, void **base, uint64_t *size) {
     return phys_mapped_run(va, base, size);
