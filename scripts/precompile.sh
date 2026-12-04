@@ -19,19 +19,20 @@ nc=$(find "$root/.cache/pipelines/corpus/" -maxdepth 2 -name '*.cjob' 2>/dev/nul
 echo "precompile.sh: $nc compute (.cjob) + $nm mesh (.mjob) corpus records"
 # Long background work: queue behind tests and title runs.
 export VISPOT_RUN_PRIO=${VISPOT_RUN_PRIO:-2}
-# Giant compute modules compile last, in the order title runs first needed
-# them (cold compiles and dispatch waits in .cache/logs), so a partly warmed
-# store already covers the boot.
+# Prioritize observed dispatch stalls in the newest runs. Background compile
+# order is only a fallback for pipelines that never blocked a dispatch.
 first="$root/.cache/pipelines/precompile-first.txt"
 if [ -z "${VISPOT_PRECOMPILE_FIRST:-}" ]; then
-  ls -tr "$root"/.cache/logs/*.log 2>/dev/null | xargs -r grep -ohE \
+  ls -t "$root"/.cache/logs/*.log 2>/dev/null | xargs -r grep -ohE \
     'RDNA2 compute pipeline [0-9a-f]{16}: compiling|dispatch waited [0-9]+ ms for compute PSO #[0-9]+ \([0-9a-f]{16}' \
-    | grep -oE '[0-9a-f]{16}' | awk '!s[$0]++' > "$first.tmp" && mv "$first.tmp" "$first" || true
+    | awk '
+      /dispatch waited/ { print substr($NF, 2); next }
+      { compiled[++n] = substr($4, 1, 16) }
+      END { for (i = 1; i <= n; i++) print compiled[i] }
+    ' | awk 'length($0) == 16 && !seen[$0]++' > "$first.tmp" && mv "$first.tmp" "$first" || true
   [ -s "$first" ] && export VISPOT_PRECOMPILE_FIRST="Z:$first"
 fi
 # Offline, nothing else competes for host memory: one more giant compile than
 # in the title (compile admission still keeps the memory reserve).
 export VISPOT_MESH_GIANT_COMPILES="${VISPOT_MESH_GIANT_COMPILES:-3}"
-# Long background work: queue behind tests and title runs.
-export VISPOT_RUN_PRIO=${VISPOT_RUN_PRIO:-2}
 exec "$root/scripts/run.sh" --headless --timeout "${2:-14400}" -- "$exe" "${1:-0}"
