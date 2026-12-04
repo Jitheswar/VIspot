@@ -182,9 +182,23 @@ fn binding_of(b: &vispot_rdna2::accc::HwBinding) -> Vr2Binding {
     }
 }
 
-fn addr_check_enabled() -> bool {
+// An optional container hash list keeps the GPU probe off unrelated shaders.
+fn addr_check_enabled(container: Option<&[u8]>) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VISPOT_ADDR_CHECK").as_deref() == Ok("1"))
+    if !*ON.get_or_init(|| std::env::var("VISPOT_ADDR_CHECK").as_deref() == Ok("1")) {
+        return false;
+    }
+    static FILTER: std::sync::OnceLock<Option<Vec<u64>>> = std::sync::OnceLock::new();
+    match FILTER.get_or_init(|| {
+        std::env::var("VISPOT_ADDR_CHECK_GRAPHICS").ok().map(|value| {
+            value.split(',')
+                .filter_map(|item| u64::from_str_radix(item.trim(), 16).ok())
+                .collect()
+        })
+    }) {
+        None => true,
+        Some(ids) => container.is_some_and(|blob| ids.contains(&vispot_rdna2::abi::code_id(blob))),
+    }
 }
 
 /// Safe core of [`vr2_translate_graphics`].
@@ -200,7 +214,7 @@ pub fn translate_graphics(
         ftz32,
         rt_uint,
         rt_sint,
-        addr_check: addr_check_enabled(),
+        addr_check: addr_check_enabled(Some(blob)),
     };
     let t = vispot_rdna2::translator::translate_graphics_stage(
         blob,
@@ -397,7 +411,7 @@ fn finish(
 ) -> Result<Box<Vr2Module>, (i32, String)> {
     let opts = EmitOptions {
         ftz32,
-        addr_check: addr_check_enabled(),
+        addr_check: addr_check_enabled(None),
         ..Default::default()
     };
     let cache = cache_dir.and_then(|d| ShaderCache::open(d).ok());
@@ -905,7 +919,7 @@ pub unsafe extern "C" fn vr2_translate_vspv_hybrid(
     let link = (!vs.is_null()).then(|| unsafe { std::slice::from_raw_parts(vs, vs_len) });
     use std::hash::{Hash, Hasher};
     let mut fingerprint = std::hash::DefaultHasher::new();
-    let ac = addr_check_enabled();
+    let ac = addr_check_enabled(Some(blob));
     (blob, link, flags, rt_uint, rt_sint, ac).hash(&mut fingerprint);
     let key = fingerprint.finish();
     let cached = HYBRID_CACHE.lock().unwrap().entries.get(&key).cloned();
