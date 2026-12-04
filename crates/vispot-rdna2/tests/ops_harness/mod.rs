@@ -428,7 +428,14 @@ impl Gpu {
             let qci = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(qfam)
                 .queue_priorities(&prio)];
+            // 16-bit arithmetic for the DXIL (dxil-spirv) tests, where the device has it.
+            let mut q12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut qf2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q12);
+            instance.get_physical_device_features2(pdev, &mut qf2);
+            let int16 = qf2.features.shader_int16 == vk::TRUE;
+            let float16 = q12.shader_float16 == vk::TRUE;
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+                .shader_float16(float16)
                 .buffer_device_address(true)
                 .descriptor_indexing(true)
                 .runtime_descriptor_array(true)
@@ -440,6 +447,7 @@ impl Gpu {
                 .compute_full_subgroups(true);
             let core = vk::PhysicalDeviceFeatures::default()
                 .shader_int64(true)
+                .shader_int16(int16)
                 .shader_storage_image_read_without_format(true)
                 .shader_storage_image_write_without_format(true);
             let dci = vk::DeviceCreateInfo::default()
