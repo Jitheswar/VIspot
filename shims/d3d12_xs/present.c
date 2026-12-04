@@ -758,9 +758,48 @@ static void dump_texel(DXGI_FORMAT f, const BYTE *t, BYTE out[4]) {
     }
 }
 
+/* Present probing uses the same copies without writing image files. */
+static void plane_probe_report(presenter *p) {
+    for (UINT i = 0; i < 2; i++) {
+        const D3D12_SUBRESOURCE_FOOTPRINT *fp = &p->dump_fp[i].Footprint;
+        if (!probe_rgba8(fp->Format) && fp->Format != DXGI_FORMAT_R10G10B10A2_UNORM &&
+            fp->Format != DXGI_FORMAT_R10G10B10A2_TYPELESS &&
+            fp->Format != DXGI_FORMAT_R8G8B8A8_TYPELESS && fp->Format != DXGI_FORMAT_B8G8R8A8_TYPELESS) {
+            vs_log("d3d12_xs: plane probe #%llu plane %u unsupported format %u",
+                   (unsigned long long)p->presents, i, fp->Format);
+            continue;
+        }
+        BYTE *data = NULL;
+        D3D12_RANGE range = {0, (SIZE_T)fp->RowPitch * p->dump_rows[i]};
+        if (FAILED(ID3D12Resource_Map(p->dump[i], 0, &range, (void **)&data)) || !data) continue;
+        BYTE base[4];
+        dump_texel(fp->Format, data, base);
+        UINT64 total = 0, uniform = 0, alpha = 0;
+        for (UINT y = 0; y < p->dump_rows[i]; y += 16) {
+            for (UINT x = 0; x < fp->Width; x += 16) {
+                BYTE t[4];
+                dump_texel(fp->Format, data + (SIZE_T)y * fp->RowPitch + (SIZE_T)x * 4, t);
+                uniform += memcmp(t, base, 3) == 0;
+                alpha += t[3] != 0;
+                total++;
+            }
+        }
+        const D3D12_RANGE none = {0, 0};
+        ID3D12Resource_Unmap(p->dump[i], 0, &none);
+        vs_log("d3d12_xs: plane probe #%llu plane %u %ux%u fmt=%u uniform=%.3f%% alpha-nonzero=%.3f%% first-rgb=%u,%u,%u",
+               (unsigned long long)p->presents, i, fp->Width, p->dump_rows[i], fp->Format,
+               total ? 100.0 * uniform / total : 0.0, total ? 100.0 * alpha / total : 0.0,
+               base[0], base[1], base[2]);
+    }
+}
+
 static void plane_dump_write(presenter *p) {
     if (!p->dump_pending) return;
     p->dump_pending = FALSE;
+    if (!plane_dump_seconds()) {
+        plane_probe_report(p);
+        return;
+    }
     char dir[MAX_PATH], path[MAX_PATH + 96];
     DWORD n = GetEnvironmentVariableA("VKD3D_SHADER_CACHE_PATH", dir, sizeof dir);
     if (!n || n >= sizeof dir - 96 || dir[0] != '/') return;
@@ -865,12 +904,15 @@ static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12R
         const D3D12_RESOURCE_STATES source_state =
             job ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_PRESENT;
         if (job) compose_record(p, job);
+        const BOOL sample = present_probe_enabled() && (p->presents % 120 == 119 || p->presents < 3);
         if (job && plane_dump_seconds()) {
             const UINT64 now_ms = GetTickCount64();
             if (now_ms - p->dump_last_ms >= plane_dump_seconds() * 1000ull) {
                 p->dump_last_ms = now_ms;
                 plane_dump_record(p, job);
             }
+        } else if (job && sample) {
+            plane_dump_record(p, job);
         }
         D3D12_RESOURCE_BARRIER barriers[] = {
             {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -882,7 +924,7 @@ static HRESULT copy_and_present(presenter *p, ID3D12CommandQueue *queue, ID3D12R
         D3D12_TEXTURE_COPY_LOCATION dst = {target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = 0}};
         D3D12_TEXTURE_COPY_LOCATION src = {source, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = 0}};
         ID3D12GraphicsCommandList_CopyTextureRegion(p->list, &dst, 0, 0, 0, &src, region);
-        if (present_probe_enabled() && (p->presents % 120 == 119 || p->presents < 3)) {
+        if (sample) {
             probe_record(p, source, region);
             aux_record(p);
             if (p->presents % 1200 == 1199) va_probe(p->presents);
