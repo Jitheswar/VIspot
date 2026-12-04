@@ -511,9 +511,18 @@ void memwait_before_submit(void *queue, UINT n, void *const *lists) {
                            i + 1, n);
                 continue;
             }
-            ULONGLONG end = GetTickCount64() + (ULONGLONG)limit_ms;
-            while (!wait_met(&w[k]) && GetTickCount64() < end) SwitchToThread();
-            if (wait_met(&w[k])) {
+            const ULONGLONG start = GetTickCount64();
+            const ULONGLONG budget = limit_ms > 0 ? (ULONGLONG)limit_ms : 0;
+            int satisfied;
+            while (!(satisfied = wait_met(&w[k]))) {
+                const ULONGLONG elapsed = GetTickCount64() - start;
+                if (elapsed >= budget) break;
+                /* Give short waits a chance to finish, then stop spinning on
+                 * the submission thread while the producer needs CPU time. */
+                if (elapsed < 1) SwitchToThread();
+                else Sleep(1);
+            }
+            if (satisfied) {
                 VS_LOG_ONCE_PER_POW2(waited, "d3d12_xs: memory waits satisfied after waiting #%ld", waited);
             } else {
                 LONG t = InterlockedIncrement(&timeouts);
