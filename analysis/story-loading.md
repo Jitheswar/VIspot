@@ -3164,3 +3164,22 @@ The smaller granularity therefore did not resolve either the hang or the
 system memory pressure. The next rendering investigation needs to
 distinguish the failing draw's resource and descriptor state from those
 of its completed predecessors.
+
+### 12.36 The warmed replay stalls on an indirect mesh command
+
+The warmed revision-17 compute cache hit in both the SPIR-V and pipeline
+stores. The replay still had five dark or uniform captures after the
+120-second picture. NVIDIA reported Xid after frame 6711, with indirect
+pipeline `05a478c4eb87796d` first in flight. An earlier indirect command
+using the same pipeline completed on that list.
+
+The follow-up with the integrated BVH backend and builder execution off
+passed the Wine root-layout and batch-admission smoke test. At frame 6734,
+the indirect readback for that pipeline decoded ordinary mesh group counts
+such as `(2, 1, 1)`, `(36, 1, 1)`, and `(0, 1, 1)`. These successful
+readbacks do not establish the arguments of the previous failing command.
+
+The same follow-up observed two 64-thread BVH builder PSOs dispatched
+without W32 (50 and 51, flags `0x20`) and a 32-thread PSO with W32 (48,
+flags `0x8020`). Confirm shader-level wave operations for PSOs 50 and 51
+before enabling the builder on NVIDIA.
