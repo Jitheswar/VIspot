@@ -75,6 +75,12 @@ def grade(name, secs):
     untrans, slow_pso = count(r'UNTRANSLATED|not translated'), count(r'creation running for \d+ s')
     gaps = [float(x) for x in re.findall(r'present-to-present ([0-9.]+) ms', t)]
     pres = re.findall(r'PresentX submitted (\d+) DXGI presents \(([0-9.]+)/s', t)
+    stalled = re.findall(r'FIRST IN FLIGHT[^\n]* frame (\d+) RUNNING', t)
+    last_frame = int(pres[-1][0]) if pres else 0
+    stalled_frame = int(stalled[-1]) if stalled and int(stalled[-1]) >= last_frame else None
+    stable = not (faults or excs or killed or gpu_hang or frozen)
+    stability = 'FAIL' if not stable else 'UNVERIFIED' if stalled_frame is not None else 'PASS'
+    stalled_note = f', unfinished GPU work at frame {stalled_frame}' if stalled_frame is not None else ''
     tex = re.findall(r'texture images=(\d+) uploads=(\d+) subresources=\d+ bytes=(\d+)', t)
     bcfail = count(r'BCPack BC\d decode failed')
     mem = []
@@ -162,7 +168,7 @@ def grade(name, secs):
         f'# Quality run `{name}` ({secs} s, scripts/inputs/auto.txt)', '',
         '| Area | Result | Verdict |', '|---|---|---|',
         f'| Stability | access violations {faults}, other exceptions {excs}, killed {killed}, '
-        f'GPU hang {gpu_hang}, watchdog freeze {frozen} | {v(not (faults or excs or killed or gpu_hang or frozen))} |',
+        f'GPU hang {gpu_hang}, watchdog freeze {frozen}{stalled_note} | {stability} |',
         f'| GPU memory | NVRM out-of-memory events {oom}; VRAM peak {vram} MiB of 6144 | {v(oom == 0)} |',
         f'| RAM | game RSS peak {rss} MiB | {v(0 < rss < 12000)} |',
         f'| System memory pressure | {host_summary} | info |',
