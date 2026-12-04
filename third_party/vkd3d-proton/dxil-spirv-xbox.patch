@@ -212,7 +212,7 @@ index 8e4fac4b..e6d29fb1 100644
  	GetElementPtr,
  	Load,
 diff --git i/dxil_converter.cpp w/dxil_converter.cpp
-index 90f963ec..dcdcc557 100644
+index 90f963ec..13222028 100644
 --- i/dxil_converter.cpp
 +++ w/dxil_converter.cpp
 @@ -25,6 +25,7 @@
@@ -277,6 +277,33 @@ index 90f963ec..dcdcc557 100644
  
  	spirv_module.set_descriptor_qa_info(options.descriptor_qa);
  	spirv_module.set_instruction_instrumentation_info(options.instruction_instrumentation);
+@@ -9169,6 +9188,9 @@ ConvertedFunction Converter::Impl::convert_entry_point()
+ 		}
+ 
+ 		result.entry.func = spirv_module.get_entry_function();
++		if (execution_model == spv::ExecutionModelGLCompute &&
++		    !emit_xbox_thread_limit_wrapper(*this, module, pool, result.entry, result.leaf_functions))
++			return result;
+ 		result.entry.needs_stage_io_analysis =
+ 			execution_model == spv::ExecutionModelVertex ||
+ 			execution_model == spv::ExecutionModelFragment ||
+diff --git i/dxil_spirv_c.h w/dxil_spirv_c.h
+index 19daf224..0ad26980 100644
+--- i/dxil_spirv_c.h
++++ w/dxil_spirv_c.h
+@@ -40,6 +40,12 @@ extern "C" {
+ #define DXIL_SPV_DESCRIPTOR_QA_INTERFACE_VERSION 2
+ #define DXIL_SPV_INSTRUCTION_INSTRUMENTATION_INTERFACE_VERSION 2
+ 
++/* VIspot Xbox DXIL support (third_party/vkd3d-proton/dxil-spirv-xbox.patch): xbox.* intrinsics,
++ * INSERTVAL, raw addresses through the title VA map (hidden root SRV t0, space 0x56535054) and
++ * DispatchX thread counts (root constants b0, space 0x56495350). The backend reports it as its
++ * builder handshake; 0 = unpatched. */
++#define DXIL_SPV_VISPOT_XBOX_ABI 1
++
+ #if !defined(DXIL_SPV_PUBLIC_API)
+ #if defined(DXIL_SPV_EXPORT_SYMBOLS)
+ #if defined(__GNUC__)
 diff --git i/meson.build w/meson.build
 index e7e1c51f..0c5d7436 100644
 --- i/meson.build
@@ -290,10 +317,10 @@ index e7e1c51f..0c5d7436 100644
  
    # dxil-utils
 diff --git i/opcodes/converter_impl.hpp w/opcodes/converter_impl.hpp
-index b16dc421..67a40e56 100644
+index b16dc421..8193ce6e 100644
 --- i/opcodes/converter_impl.hpp
 +++ w/opcodes/converter_impl.hpp
-@@ -330,6 +330,14 @@ struct Converter::Impl
+@@ -330,6 +330,18 @@ struct Converter::Impl
  	AGSState ags;
  	NVAPIState nvapi;
  
@@ -303,6 +330,10 @@ index b16dc421..67a40e56 100644
 +		spv::Id va_to_device_fn = 0;
 +		spv::Id atomic_fmin_fn = 0;
 +		spv::Id atomic_fmax_fn = 0;
++		spv::Id atomic_iadd_fn = 0;
++		spv::Id atomic_isub_fn = 0;
++		spv::Id load_fn[2] = {};
++		spv::Id store_fn[2] = {};
 +	} xbox;
 +
  	// DXIL has no storage class concept for hit/callable/payload types.
@@ -574,10 +605,10 @@ index 927df5ee..147419c1 100644
  	else if (auto *select_inst = llvm::dyn_cast<llvm::SelectInst>(&instruction))
 diff --git i/opcodes/opcodes_xbox.cpp w/opcodes/opcodes_xbox.cpp
 new file mode 100644
-index 00000000..d5fe596c
+index 00000000..15db5f18
 --- /dev/null
 +++ w/opcodes/opcodes_xbox.cpp
-@@ -0,0 +1,886 @@
+@@ -0,0 +1,1375 @@
 +/* Copyright (c) 2026 VIspot contributors
 + *
 + * SPDX-License-Identifier: MIT
@@ -606,7 +637,8 @@ index 00000000..d5fe596c
 +// Semantics follow the GDKX "DXC Xbox intrinsics" reference and the RDNA2 ISA.
 +// Lane operations are lowered for wave32 (the subgroup is 32 lanes wide).
 +// Raw-address memory goes through vispot_title_va_to_device(), which maps a title
-+// virtual address to a Vulkan device address.
++// virtual address to a Vulkan device address through VIspot's title VA map (see
++// XboxVaMapRegister); unmapped accesses read 0 and drop writes.
 +
 +#include "opcodes_xbox.hpp"
 +#include "converter_impl.hpp"
@@ -616,6 +648,8 @@ index 00000000..d5fe596c
 +#include "dxil/dxil_buffer.hpp"
 +#include "dxil/dxil_resources.hpp"
 +#include "opcodes_dxil_builtins.hpp"
++#include "node_pool.hpp"
++#include "node.hpp"
 +#include "GLSL.std.450.h"
 +#include <string.h>
 +
@@ -737,23 +771,388 @@ index 00000000..d5fe596c
 +	return true;
 +}
 +
-+// Hook for codex's va_map: title virtual address -> Vulkan device address.
-+// Identity until the va_map translation lands; every raw-address access calls it.
++// Push-constant word of a reserved VIspot root-constant binding (space "VISP").
++// Returns 1 when it maps to 'words' push-constant words, 0 when absent, -1 on error.
++static int find_reserved_push_word(Converter::Impl &impl, uint32_t reg, unsigned words, unsigned &word)
++{
++	if (!impl.resource_mapping_iface || !impl.root_constant_id)
++		return 0;
++
++	D3DBinding d3d_binding = { Converter::Impl::get_remapping_stage(impl.execution_model),
++		                       DXIL::ResourceKind::CBuffer, UINT32_MAX, XboxThreadLimitRegisterSpace, reg, 1, 0 };
++	VulkanCBVBinding vulkan_binding = {};
++	vulkan_binding.buffer = { XboxThreadLimitRegisterSpace, reg };
++	if (!impl.resource_mapping_iface->remap_cbv(d3d_binding, vulkan_binding) || !vulkan_binding.push_constant)
++		return 0;
++
++	word = vulkan_binding.push.offset_in_words;
++	if (word + words > impl.root_constant_num_words)
++	{
++		LOGE("VIspot reserved root constants (register %u) are out of the push constant range.\n", reg);
++		return -1;
++	}
++	return 1;
++}
++
++static spv::Id push_word_pointer(Converter::Impl &impl, unsigned word, Vector<spv::Id> &chain)
++{
++	auto &b = impl.builder();
++	chain.clear();
++	if (impl.root_constant_arrayed)
++	{
++		chain.push_back(b.makeUintConstant(impl.root_descriptor_count));
++		chain.push_back(b.makeUintConstant(word));
++	}
++	else
++		chain.push_back(b.makeUintConstant(impl.root_descriptor_count + word));
++	return b.makePointer(impl.options.inline_ubo_enable ? spv::StorageClassUniform : spv::StorageClassPushConstant,
++	                     b.makeUintType(32));
++}
++
++// Builder-level load/store through a physical device address (no robustness, explicit alignment).
++static spv::Id build_psb_load(spv::Builder &b, spv::Id type, spv::Id addr, uint32_t align, uint32_t extra_mask = 0)
++{
++	spv::Id p = b.createUnaryOp(spv::OpConvertUToPtr, b.makePointer(spv::StorageClassPhysicalStorageBuffer, type), addr);
++	auto load = std::make_unique<spv::Instruction>(b.getUniqueId(), type, spv::OpLoad);
++	load->addIdOperand(p);
++	load->addImmediateOperand(extra_mask | spv::MemoryAccessAlignedMask);
++	load->addImmediateOperand(align);
++	spv::Id id = load->getResultId();
++	b.getBuildPoint()->addInstruction(std::move(load));
++	return id;
++}
++
++static void build_psb_store(spv::Builder &b, spv::Id addr, spv::Id value, uint32_t extra_mask)
++{
++	spv::Id u32_type = b.makeUintType(32);
++	spv::Id p = b.createUnaryOp(spv::OpConvertUToPtr, b.makePointer(spv::StorageClassPhysicalStorageBuffer, u32_type), addr);
++	auto store = std::make_unique<spv::Instruction>(spv::OpStore);
++	store->addIdOperand(p);
++	store->addIdOperand(value);
++	store->addImmediateOperand(extra_mask | spv::MemoryAccessAlignedMask);
++	store->addImmediateOperand(4);
++	b.getBuildPoint()->addInstruction(std::move(store));
++}
++
++static spv::Id u64_add(spv::Builder &b, spv::Id a, spv::Id c)
++{
++	return b.createBinOp(spv::OpIAdd, b.makeUintType(64), a, c);
++}
++
++// Builds a helper function whose body only runs when 'guard_param' (a u64 device address) is
++// non-null; otherwise it returns zero (or nothing). 'body' emits at the current build point
++// (it may add blocks to the function) and returns the result id.
++template <typename Body>
++static spv::Id build_guarded_function(Converter::Impl &impl, const char *name, spv::Id ret_type,
++                                      const Vector<spv::Id> &params, const Body &body)
++{
++	auto &b = impl.builder();
++	auto *current_build_point = b.getBuildPoint();
++	bool is_void = ret_type == b.makeVoidType();
++
++	spv::Block *entry = nullptr;
++	auto *func = b.makeFunctionEntry(spv::NoPrecision, ret_type, name, params, {}, &entry);
++	auto *work = new spv::Block(b.getUniqueId(), *func);
++	auto *merge = new spv::Block(b.getUniqueId(), *func);
++
++	b.setBuildPoint(entry);
++	spv::Id result_var = is_void ? 0 : b.createVariable(spv::StorageClassFunction, ret_type, "result");
++	if (result_var)
++		b.createStore(b.makeNullConstant(ret_type), result_var);
++	spv::Id mapped = b.createBinOp(spv::OpINotEqual, b.makeBoolType(), func->getParamId(0), b.makeUint64Constant(0));
++	b.createSelectionMerge(merge, 0);
++	b.createConditionalBranch(mapped, work, merge);
++
++	func->addBlock(work);
++	b.setBuildPoint(work);
++	spv::Id value = body(b, *func);
++	if (result_var)
++		b.createStore(value, result_var);
++	b.createBranch(merge);
++
++	func->addBlock(merge);
++	b.setBuildPoint(merge);
++	if (result_var)
++		b.makeReturn(false, b.createLoad(result_var));
++	else
++		b.makeReturn(false);
++
++	b.setBuildPoint(current_build_point);
++	return func->getId();
++}
++
++// VA-map control cell (analysis/rdna2-translator.md, "Builder VA-map interface"): the hidden
++// root SRV t0, space XboxVaMapRegisterSpace, mapped by the backend to a BDA root descriptor.
++// Returns the push-constant member of that root descriptor, or -1 when the root signature has none.
++static int find_va_map_root_descriptor(Converter::Impl &impl)
++{
++	if (!impl.resource_mapping_iface || !impl.root_constant_id)
++		return -1;
++	D3DBinding d3d_binding = { Converter::Impl::get_remapping_stage(impl.execution_model),
++		                       DXIL::ResourceKind::RawBuffer, UINT32_MAX, XboxVaMapRegisterSpace,
++		                       XboxVaMapRegister, 1, 16 };
++	VulkanSRVBinding vulkan_binding = { { XboxVaMapRegisterSpace, XboxVaMapRegister }, {} };
++	if (!impl.resource_mapping_iface->remap_srv(d3d_binding, vulkan_binding) ||
++	    vulkan_binding.buffer_binding.descriptor_type != VulkanDescriptorType::BufferDeviceAddress ||
++	    vulkan_binding.buffer_binding.root_constant_index >= impl.root_descriptor_count)
++		return -1;
++	return int(vulkan_binding.buffer_binding.root_constant_index);
++}
++
++// Device address of the control cell, or 0 without a map (see get_title_va_to_device_function).
++static spv::Id emit_va_map_cell(Converter::Impl &impl, int member)
++{
++	auto &b = impl.builder();
++	spv::Id u32_type = b.makeUintType(32);
++	spv::Id uvec2_type = b.makeVectorType(u32_type, 2);
++	auto *chain = impl.allocate(spv::OpAccessChain,
++	                            b.makePointer(impl.options.inline_ubo_enable ? spv::StorageClassUniform :
++	                                                                           spv::StorageClassPushConstant,
++	                                          uvec2_type));
++	chain->add_id(impl.root_constant_id);
++	chain->add_id(b.makeUintConstant(unsigned(member)));
++	impl.add(chain);
++	auto *load = impl.allocate(spv::OpLoad, uvec2_type);
++	load->add_id(chain->id);
++	impl.add(load);
++	auto *cast = impl.allocate(spv::OpBitcast, b.makeUintType(64));
++	cast->add_id(load->id);
++	impl.add(cast);
++	return cast->id;
++}
++
++// u64 vispot_translate_va(u64 cell, u64 title_va, u32 bytes): title virtual address -> Vulkan
++// device address for one whole access (translator ABI 11, same search as vispot-rdna2's
++// spirv_va_map). cell+0 is the u64 BDA of the submission's range table (u32 count, 4 bytes of
++// padding, then {u64 title_lo, u64 title_hi (exclusive), u64 device_base} with increasing starts
++// and ends); cell+8 an optional u64 BDA of a miss record. Returns 0 for a zero cell or table,
++// a zero-length or wrapping access, or an access not inside one range; callers then suppress
++// the physical access (loads read 0). On a miss with a debug record, the first miss writes
++// {u32 count (atomic), u32 bytes, u64 title_va}.
 +static spv::Id get_title_va_to_device_function(Converter::Impl &impl)
 +{
 +	if (impl.xbox.va_to_device_fn)
 +		return impl.xbox.va_to_device_fn;
 +
 +	auto &b = impl.builder();
++	spv::Id u32_type = b.makeUintType(32);
++	spv::Id u64_type = b.makeUintType(64);
++	spv::Id bool_type = b.makeBoolType();
++
 +	auto *current_build_point = b.getBuildPoint();
 +	spv::Block *entry = nullptr;
-+	spv::Id u64_type = b.makeUintType(64);
-+	auto *func = b.makeFunctionEntry(spv::NoPrecision, u64_type, "vispot_title_va_to_device", { u64_type }, {}, &entry);
-+	b.addName(func->getParamId(0), "title_va");
-+	b.makeReturn(false, func->getParamId(0));
++	auto *func = b.makeFunctionEntry(spv::NoPrecision, u64_type, "vispot_translate_va",
++	                                 { u64_type, u64_type, u32_type }, {}, &entry);
++	spv::Id cell = func->getParamId(0);
++	spv::Id va = func->getParamId(1);
++	spv::Id bytes = func->getParamId(2);
++	b.addName(cell, "cell");
++	b.addName(va, "title_va");
++	b.addName(bytes, "bytes");
++
++	spv::Id result_var = b.createVariable(spv::StorageClassFunction, u64_type, "device");
++	spv::Id lo_var = b.createVariable(spv::StorageClassFunction, u32_type, "lo");
++	spv::Id hi_var = b.createVariable(spv::StorageClassFunction, u32_type, "hi");
++	spv::Id zero64 = b.makeUint64Constant(0);
++	b.createStore(zero64, result_var);
++
++	auto *has_cell = new spv::Block(b.getUniqueId(), *func);
++	auto *has_table = new spv::Block(b.getUniqueId(), *func);
++	auto *loop_header = new spv::Block(b.getUniqueId(), *func);
++	auto *loop_body = new spv::Block(b.getUniqueId(), *func);
++	auto *loop_cont = new spv::Block(b.getUniqueId(), *func);
++	auto *loop_merge = new spv::Block(b.getUniqueId(), *func);
++	auto *found = new spv::Block(b.getUniqueId(), *func);
++	auto *found_merge = new spv::Block(b.getUniqueId(), *func);
++	auto *table_merge = new spv::Block(b.getUniqueId(), *func);
++	auto *missed = new spv::Block(b.getUniqueId(), *func);
++	auto *first_miss = new spv::Block(b.getUniqueId(), *func);
++	auto *first_miss_merge = new spv::Block(b.getUniqueId(), *func);
++	auto *missed_merge = new spv::Block(b.getUniqueId(), *func);
++	auto *cell_merge = new spv::Block(b.getUniqueId(), *func);
++
++	spv::Id end = u64_add(b, va, b.createUnaryOp(spv::OpUConvert, u64_type, bytes));
++	// A zero length or a wrap past 2^64 cannot be inside a range.
++	spv::Id cell_ok = b.createBinOp(spv::OpLogicalAnd, bool_type,
++	                                b.createBinOp(spv::OpINotEqual, bool_type, cell, zero64),
++	                                b.createBinOp(spv::OpUGreaterThan, bool_type, end, va));
++	b.createSelectionMerge(cell_merge, 0);
++	b.createConditionalBranch(cell_ok, has_cell, cell_merge);
++
++	func->addBlock(has_cell);
++	b.setBuildPoint(has_cell);
++	spv::Id table = build_psb_load(b, u64_type, cell, 8);
++	spv::Id table_ok = b.createBinOp(spv::OpINotEqual, bool_type, table, zero64);
++	b.createSelectionMerge(table_merge, 0);
++	b.createConditionalBranch(table_ok, has_table, table_merge);
++
++	// The first record whose exclusive end covers the whole access; ends increase, so it has the
++	// lowest start among all records that could contain it.
++	func->addBlock(has_table);
++	b.setBuildPoint(has_table);
++	spv::Id count = build_psb_load(b, u32_type, table, 8);
++	spv::Id records = u64_add(b, table, b.makeUint64Constant(8));
++	b.createStore(b.makeUintConstant(0), lo_var);
++	b.createStore(count, hi_var);
++	b.createBranch(loop_header);
++
++	func->addBlock(loop_header);
++	b.setBuildPoint(loop_header);
++	spv::Id lo = b.createLoad(lo_var);
++	spv::Id hi = b.createLoad(hi_var);
++	spv::Id searching = b.createBinOp(spv::OpULessThan, bool_type, lo, hi);
++	b.createLoopMerge(loop_merge, loop_cont, 0);
++	b.createConditionalBranch(searching, loop_body, loop_merge);
++
++	auto record_addr = [&](spv::Id index) {
++		spv::Id i64 = b.createUnaryOp(spv::OpUConvert, u64_type, index);
++		return u64_add(b, records, b.createBinOp(spv::OpIMul, u64_type, i64, b.makeUint64Constant(24)));
++	};
++
++	func->addBlock(loop_body);
++	b.setBuildPoint(loop_body);
++	spv::Id mid = b.createBinOp(spv::OpIAdd, u32_type, lo,
++	                            b.createBinOp(spv::OpShiftRightLogical, u32_type,
++	                                          b.createBinOp(spv::OpISub, u32_type, hi, lo), b.makeUintConstant(1)));
++	spv::Id mid_hi = build_psb_load(b, u64_type, u64_add(b, record_addr(mid), b.makeUint64Constant(8)), 8);
++	spv::Id after = b.createBinOp(spv::OpUGreaterThan, bool_type, end, mid_hi);
++	spv::Id mid1 = b.createBinOp(spv::OpIAdd, u32_type, mid, b.makeUintConstant(1));
++	b.createStore(b.createTriOp(spv::OpSelect, u32_type, after, mid1, lo), lo_var);
++	b.createStore(b.createTriOp(spv::OpSelect, u32_type, after, hi, mid), hi_var);
++	b.createBranch(loop_cont);
++
++	func->addBlock(loop_cont);
++	b.setBuildPoint(loop_cont);
++	b.createBranch(loop_header);
++
++	func->addBlock(loop_merge);
++	b.setBuildPoint(loop_merge);
++	spv::Id index = b.createLoad(lo_var);
++	spv::Id candidate = b.createBinOp(spv::OpULessThan, bool_type, index, count);
++	b.createSelectionMerge(found_merge, 0);
++	b.createConditionalBranch(candidate, found, found_merge);
++
++	func->addBlock(found);
++	b.setBuildPoint(found);
++	spv::Id rec = record_addr(index);
++	spv::Id rec_lo = build_psb_load(b, u64_type, rec, 8);
++	spv::Id rec_base = build_psb_load(b, u64_type, u64_add(b, rec, b.makeUint64Constant(16)), 8);
++	spv::Id device = u64_add(b, rec_base, b.createBinOp(spv::OpISub, u64_type, va, rec_lo));
++	spv::Id inside = b.createBinOp(spv::OpUGreaterThanEqual, bool_type, va, rec_lo);
++	b.createStore(b.createTriOp(spv::OpSelect, u64_type, inside, device, zero64), result_var);
++	b.createBranch(found_merge);
++
++	func->addBlock(found_merge);
++	b.setBuildPoint(found_merge);
++	b.createBranch(table_merge);
++
++	func->addBlock(table_merge);
++	b.setBuildPoint(table_merge);
++	// Miss diagnostics: the first miss claims the record.
++	spv::Id debug = build_psb_load(b, u64_type, u64_add(b, cell, b.makeUint64Constant(8)), 8);
++	spv::Id miss = b.createBinOp(spv::OpLogicalAnd, bool_type,
++	                             b.createBinOp(spv::OpIEqual, bool_type, b.createLoad(result_var), zero64),
++	                             b.createBinOp(spv::OpINotEqual, bool_type, debug, zero64));
++	b.createSelectionMerge(missed_merge, 0);
++	b.createConditionalBranch(miss, missed, missed_merge);
++
++	func->addBlock(missed);
++	b.setBuildPoint(missed);
++	spv::Id counter = b.createUnaryOp(spv::OpConvertUToPtr,
++	                                  b.makePointer(spv::StorageClassPhysicalStorageBuffer, u32_type), debug);
++	spv::Id old = b.createOp(spv::OpAtomicIAdd, u32_type,
++	                         { counter, b.getAtomicDeviceScopeId(), b.makeUintConstant(0), b.makeUintConstant(1) });
++	spv::Id first = b.createBinOp(spv::OpIEqual, bool_type, old, b.makeUintConstant(0));
++	b.createSelectionMerge(first_miss_merge, 0);
++	b.createConditionalBranch(first, first_miss, first_miss_merge);
++
++	func->addBlock(first_miss);
++	b.setBuildPoint(first_miss);
++	build_psb_store(b, u64_add(b, debug, b.makeUint64Constant(4)), bytes, 0);
++	build_psb_store(b, u64_add(b, debug, b.makeUint64Constant(8)), b.createUnaryOp(spv::OpUConvert, u32_type, va), 0);
++	build_psb_store(b, u64_add(b, debug, b.makeUint64Constant(12)),
++	                b.createUnaryOp(spv::OpUConvert, u32_type,
++	                                b.createBinOp(spv::OpShiftRightLogical, u64_type, va, b.makeUint64Constant(32))),
++	                0);
++	b.createBranch(first_miss_merge);
++
++	func->addBlock(first_miss_merge);
++	b.setBuildPoint(first_miss_merge);
++	b.createBranch(missed_merge);
++
++	func->addBlock(missed_merge);
++	b.setBuildPoint(missed_merge);
++	b.createBranch(cell_merge);
++
++	func->addBlock(cell_merge);
++	b.setBuildPoint(cell_merge);
++	b.makeReturn(false, b.createLoad(result_var));
++
 +	b.setBuildPoint(current_build_point);
 +	impl.xbox.va_to_device_fn = func->getId();
 +	return func->getId();
++}
++
++// Guarded raw dword access: (u64 device, u32 dword) -> u32 load; (u64 device, u32 dword, u32 value) store.
++// An unmapped (null) device address reads 0 and drops stores.
++static spv::Id get_xbox_load_function(Converter::Impl &impl, bool is_volatile)
++{
++	spv::Id &fn = impl.xbox.load_fn[is_volatile];
++	if (fn)
++		return fn;
++	auto &b = impl.builder();
++	spv::Id u32_type = b.makeUintType(32);
++	spv::Id u64_type = b.makeUintType(64);
++	fn = build_guarded_function(impl, is_volatile ? "vispot_xbox_load_volatile" : "vispot_xbox_load", u32_type,
++	                            { u64_type, u32_type }, [&](spv::Builder &bb, spv::Function &func) {
++		                            spv::Id off = bb.createBinOp(spv::OpIMul, u64_type,
++		                                                         bb.createUnaryOp(spv::OpUConvert, u64_type, func.getParamId(1)),
++		                                                         bb.makeUint64Constant(4));
++		                            return build_psb_load(bb, u32_type, u64_add(bb, func.getParamId(0), off), 4,
++		                                                  is_volatile ? spv::MemoryAccessVolatileMask : 0);
++	                            });
++	return fn;
++}
++
++static spv::Id get_xbox_store_function(Converter::Impl &impl, bool is_volatile)
++{
++	spv::Id &fn = impl.xbox.store_fn[is_volatile];
++	if (fn)
++		return fn;
++	auto &b = impl.builder();
++	spv::Id u32_type = b.makeUintType(32);
++	spv::Id u64_type = b.makeUintType(64);
++	fn = build_guarded_function(impl, is_volatile ? "vispot_xbox_store_volatile" : "vispot_xbox_store",
++	                            b.makeVoidType(), { u64_type, u32_type, u32_type },
++	                            [&](spv::Builder &bb, spv::Function &func) -> spv::Id {
++		                            spv::Id off = bb.createBinOp(spv::OpIMul, u64_type,
++		                                                         bb.createUnaryOp(spv::OpUConvert, u64_type, func.getParamId(1)),
++		                                                         bb.makeUint64Constant(4));
++		                            build_psb_store(bb, u64_add(bb, func.getParamId(0), off), func.getParamId(2),
++		                                            is_volatile ? spv::MemoryAccessVolatileMask : 0);
++		                            return 0;
++	                            });
++	return fn;
++}
++
++static spv::Id get_xbox_atomic_function(Converter::Impl &impl, spv::Op atomic_op)
++{
++	spv::Id &fn = atomic_op == spv::OpAtomicIAdd ? impl.xbox.atomic_iadd_fn : impl.xbox.atomic_isub_fn;
++	if (fn)
++		return fn;
++	auto &b = impl.builder();
++	spv::Id u32_type = b.makeUintType(32);
++	spv::Id u64_type = b.makeUintType(64);
++	fn = build_guarded_function(impl, atomic_op == spv::OpAtomicIAdd ? "vispot_xbox_atomic_iadd" : "vispot_xbox_atomic_isub",
++	                            u32_type, { u64_type, u32_type }, [&](spv::Builder &bb, spv::Function &func) {
++		                            spv::Id p = bb.createUnaryOp(spv::OpConvertUToPtr,
++		                                                         bb.makePointer(spv::StorageClassPhysicalStorageBuffer, u32_type),
++		                                                         func.getParamId(0));
++		                            return bb.createOp(atomic_op, u32_type,
++		                                               { p, bb.getAtomicDeviceScopeId(), bb.makeUintConstant(0),
++		                                                 func.getParamId(1) });
++	                            });
++	return fn;
 +}
 +
 +// Exact ordered float compare (a < b) on IEEE bit patterns: false if either is NaN, -0 == +0,
@@ -789,7 +1188,6 @@ index 00000000..d5fe596c
 +		return fn;
 +
 +	auto &b = impl.builder();
-+	auto *current_build_point = b.getBuildPoint();
 +	spv::Id u32_type = b.makeUintType(32);
 +	spv::Id u64_type = b.makeUintType(64);
 +	spv::Id bool_type = b.makeBoolType();
@@ -797,61 +1195,56 @@ index 00000000..d5fe596c
 +	spv::Id scope = b.getAtomicDeviceScopeId();
 +	spv::Id relaxed = b.makeUintConstant(0);
 +
-+	spv::Block *entry = nullptr;
-+	auto *func = b.makeFunctionEntry(spv::NoPrecision, u32_type,
-+	                                 is_max ? "vispot_xbox_atomic_fmax" : "vispot_xbox_atomic_fmin",
-+	                                 { u64_type, u32_type }, {}, &entry);
-+	spv::Id addr = func->getParamId(0);
-+	spv::Id src = func->getParamId(1);
++	fn = build_guarded_function(impl, is_max ? "vispot_xbox_atomic_fmax" : "vispot_xbox_atomic_fmin", u32_type,
++	                            { u64_type, u32_type }, [&](spv::Builder &bb, spv::Function &func) {
++		spv::Id addr = func.getParamId(0);
++		spv::Id src = func.getParamId(1);
++		auto *entry = bb.getBuildPoint();
++		auto *header = new spv::Block(bb.getUniqueId(), func);
++		auto *body = new spv::Block(bb.getUniqueId(), func);
++		auto *cont = new spv::Block(bb.getUniqueId(), func);
++		auto *merge = new spv::Block(bb.getUniqueId(), func);
 +
-+	auto *header = new spv::Block(b.getUniqueId(), *func);
-+	auto *body = new spv::Block(b.getUniqueId(), *func);
-+	auto *cont = new spv::Block(b.getUniqueId(), *func);
-+	auto *merge = new spv::Block(b.getUniqueId(), *func);
++		spv::Id ptr = bb.createUnaryOp(spv::OpConvertUToPtr, ptr_type, addr);
++		spv::Id init = bb.createOp(spv::OpAtomicLoad, u32_type, { ptr, scope, relaxed });
++		bb.createBranch(header);
 +
-+	b.setBuildPoint(entry);
-+	spv::Id ptr = b.createUnaryOp(spv::OpConvertUToPtr, ptr_type, addr);
-+	spv::Id init = b.createOp(spv::OpAtomicLoad, u32_type, { ptr, scope, relaxed });
-+	b.createBranch(header);
++		func.addBlock(header);
++		bb.setBuildPoint(header);
++		spv::Id res_id = bb.getUniqueId();
++		auto phi = std::make_unique<spv::Instruction>(bb.getUniqueId(), u32_type, spv::OpPhi);
++		spv::Id cur = phi->getResultId();
++		phi->addIdOperand(init);
++		phi->addIdOperand(entry->getId());
++		phi->addIdOperand(res_id);
++		phi->addIdOperand(cont->getId());
++		header->addInstruction(std::move(phi));
++		bb.createLoopMerge(merge, cont, 0);
++		bb.createBranch(body);
 +
-+	func->addBlock(header);
-+	b.setBuildPoint(header);
-+	spv::Id res_id = b.getUniqueId();
-+	auto phi = std::make_unique<spv::Instruction>(b.getUniqueId(), u32_type, spv::OpPhi);
-+	spv::Id cur = phi->getResultId();
-+	phi->addIdOperand(init);
-+	phi->addIdOperand(entry->getId());
-+	phi->addIdOperand(res_id);
-+	phi->addIdOperand(cont->getId());
-+	header->addInstruction(std::move(phi));
-+	b.createLoopMerge(merge, cont, 0);
-+	b.createBranch(body);
++		func.addBlock(body);
++		bb.setBuildPoint(body);
++		spv::Id take_src = is_max ? build_float_bits_less_than(bb, cur, src) : build_float_bits_less_than(bb, src, cur);
++		spv::Id desired = bb.createTriOp(spv::OpSelect, u32_type, take_src, src, cur);
++		auto cas = std::make_unique<spv::Instruction>(res_id, u32_type, spv::OpAtomicCompareExchange);
++		cas->addIdOperand(ptr);
++		cas->addIdOperand(scope);
++		cas->addIdOperand(relaxed);
++		cas->addIdOperand(relaxed);
++		cas->addIdOperand(desired);
++		cas->addIdOperand(cur);
++		body->addInstruction(std::move(cas));
++		spv::Id done = bb.createBinOp(spv::OpIEqual, bool_type, res_id, cur);
++		bb.createConditionalBranch(done, merge, cont);
 +
-+	func->addBlock(body);
-+	b.setBuildPoint(body);
-+	spv::Id take_src = is_max ? build_float_bits_less_than(b, cur, src) : build_float_bits_less_than(b, src, cur);
-+	spv::Id desired = b.createTriOp(spv::OpSelect, u32_type, take_src, src, cur);
-+	auto cas = std::make_unique<spv::Instruction>(res_id, u32_type, spv::OpAtomicCompareExchange);
-+	cas->addIdOperand(ptr);
-+	cas->addIdOperand(scope);
-+	cas->addIdOperand(relaxed);
-+	cas->addIdOperand(relaxed);
-+	cas->addIdOperand(desired);
-+	cas->addIdOperand(cur);
-+	body->addInstruction(std::move(cas));
-+	spv::Id done = b.createBinOp(spv::OpIEqual, bool_type, res_id, cur);
-+	b.createConditionalBranch(done, merge, cont);
++		func.addBlock(cont);
++		bb.setBuildPoint(cont);
++		bb.createBranch(header);
 +
-+	func->addBlock(cont);
-+	b.setBuildPoint(cont);
-+	b.createBranch(header);
-+
-+	func->addBlock(merge);
-+	b.setBuildPoint(merge);
-+	b.makeReturn(false, cur);
-+
-+	b.setBuildPoint(current_build_point);
-+	fn = func->getId();
++		func.addBlock(merge);
++		bb.setBuildPoint(merge);
++		return cur;
++	});
 +	return fn;
 +}
 +
@@ -860,10 +1253,12 @@ index 00000000..d5fe596c
 +struct XboxMemory : XboxEmitter
 +{
 +	using XboxEmitter::XboxEmitter;
-+	uint32_t access_mask = 0;
++	bool is_volatile = false;
 +
-+	// Device address of (va + sext(imm, imm_bits)), with the cache-policy bits in 'flags'.
-+	bool address(unsigned addr_index, int offset_index, unsigned imm_bits, int flags_index, spv::Id &device)
++	// Device address of the 'bytes'-byte access at (va + sext(imm, imm_bits)), with the
++	// cache-policy bits in 'flags'. 0 when the access is unmapped.
++	bool address(unsigned addr_index, int offset_index, unsigned imm_bits, int flags_index, unsigned bytes,
++	             spv::Id &device)
 +	{
 +		spv::Id va = arg(addr_index);
 +		if (offset_index >= 0)
@@ -889,41 +1284,52 @@ index 00000000..d5fe596c
 +			}
 +			// SLC=1, DLC=2, GLC=4: any of them bypasses a non-coherent cache level.
 +			if (flags & 7u)
-+				access_mask |= spv::MemoryAccessVolatileMask;
++				is_volatile = true;
 +		}
 +
-+		auto *call = impl.allocate(spv::OpFunctionCall, u64());
-+		call->add_id(get_title_va_to_device_function(impl));
-+		call->add_id(va);
-+		impl.add(call);
-+		device = call->id;
-+		return true;
-+	}
++		// Without the hidden VA-map root SRV the raw address is taken as a device address
++		// (offline tests); the host enables Xbox raw-address pipelines only with the map.
++		int member = find_va_map_root_descriptor(impl);
++		if (member < 0)
++		{
++			device = va;
++		}
++		else
++		{
++			auto *call = impl.allocate(spv::OpFunctionCall, u64());
++			call->add_id(get_title_va_to_device_function(impl));
++			call->add_id(emit_va_map_cell(impl, member));
++			call->add_id(va);
++			call->add_id(uc(bytes));
++			impl.add(call);
++			device = call->id;
++		}
 +
-+	spv::Id ptr(spv::Id device, unsigned dword)
-+	{
-+		if (dword)
-+			device = op(spv::OpIAdd, u64(), { device, b.makeUint64Constant(4ull * dword) });
-+		return op(spv::OpConvertUToPtr, b.makePointer(spv::StorageClassPhysicalStorageBuffer, u32()), { device });
++		// The dword instructions need 4-byte aligned device addresses.
++		spv::Id misaligned = op(spv::OpINotEqual, boolean(),
++		                        { op(spv::OpBitwiseAnd, u64(), { device, b.makeUint64Constant(3) }),
++		                          b.makeUint64Constant(0) });
++		device = op(spv::OpSelect, u64(), { misaligned, b.makeUint64Constant(0), device });
++		return true;
 +	}
 +
 +	spv::Id load(spv::Id device, unsigned dword)
 +	{
-+		auto *o = impl.allocate(spv::OpLoad, u32());
-+		o->add_id(ptr(device, dword));
-+		o->add_literal(access_mask | spv::MemoryAccessAlignedMask);
-+		o->add_literal(4);
++		auto *o = impl.allocate(spv::OpFunctionCall, u32());
++		o->add_id(get_xbox_load_function(impl, is_volatile));
++		o->add_id(device);
++		o->add_id(uc(dword));
 +		impl.add(o);
 +		return o->id;
 +	}
 +
 +	void store(spv::Id device, unsigned dword, spv::Id value)
 +	{
-+		auto *o = impl.allocate(spv::OpStore);
-+		o->add_id(ptr(device, dword));
++		auto *o = impl.allocate(spv::OpFunctionCall, b.makeVoidType());
++		o->add_id(get_xbox_store_function(impl, is_volatile));
++		o->add_id(device);
++		o->add_id(uc(dword));
 +		o->add_id(value);
-+		o->add_literal(access_mask | spv::MemoryAccessAlignedMask);
-+		o->add_literal(4);
 +		impl.add(o);
 +	}
 +};
@@ -940,7 +1346,7 @@ index 00000000..d5fe596c
 +{
 +	XboxMemory m(impl, inst);
 +	spv::Id device;
-+	if (!m.address(1, 2, imm_bits, 3, device))
++	if (!m.address(1, 2, imm_bits, 3, 4 * dwords, device))
 +		return false;
 +
 +	if (dwords == 1)
@@ -977,7 +1383,7 @@ index 00000000..d5fe596c
 +{
 +	XboxMemory m(impl, inst);
 +	spv::Id device;
-+	if (!m.address(1, 3, 12, 4, device))
++	if (!m.address(1, 3, 12, 4, 4 * dwords, device))
 +		return false;
 +
 +	auto *value = inst->getOperand(2);
@@ -1025,14 +1431,12 @@ index 00000000..d5fe596c
 +	// (i32 op, i64 addr, data): returning, device-scope, relaxed.
 +	XboxMemory m(impl, inst);
 +	spv::Id device;
-+	if (!m.address(1, -1, 0, -1, device))
++	if (!m.address(1, -1, 0, -1, 4, device))
 +		return false;
 +
-+	spv::Id p = m.ptr(device, 0);
-+	auto *o = impl.allocate(atomic_op, inst);
-+	o->add_id(p);
-+	o->add_id(m.b.getAtomicDeviceScopeId());
-+	o->add_id(m.uc(0));
++	auto *o = impl.allocate(spv::OpFunctionCall, inst);
++	o->add_id(get_xbox_atomic_function(impl, atomic_op));
++	o->add_id(device);
 +	o->add_id(m.arg(2));
 +	impl.add(o);
 +	return true;
@@ -1042,7 +1446,7 @@ index 00000000..d5fe596c
 +{
 +	XboxMemory m(impl, inst);
 +	spv::Id device;
-+	if (!m.address(1, -1, 0, -1, device))
++	if (!m.address(1, -1, 0, -1, 4, device))
 +		return false;
 +
 +	auto *call = impl.allocate(spv::OpFunctionCall, m.u32());
@@ -1234,6 +1638,8 @@ index 00000000..d5fe596c
 +		{ "global_store_dwordx3_with_cache", 362, 3, true, 12 },
 +		{ "global_store_dwordx4_with_cache", 363, 4, true, 12 },
 +		{ "s_load_dword_with_cache", 364, 1, false, 21 },
++		{ "s_load_dwordx2_with_cache", 365, 2, false, 21 },
++		{ "s_load_dwordx4_with_cache", 366, 4, false, 21 },
 +	};
 +
 +	for (auto &m : mem_ops)
@@ -1444,6 +1850,120 @@ index 00000000..d5fe596c
 +		analyze_xbox_typed_load(impl, inst);
 +}
 +
++bool emit_xbox_thread_limit_wrapper(Converter::Impl &impl, const llvm::Module &module, CFGNodePool &pool,
++                                    ConvertedFunction::Function &entry,
++                                    Vector<ConvertedFunction::Function> &leaves)
++{
++	if (!module.getNamedMetadata("xbox.compiler.options") || !impl.resource_mapping_iface || !impl.root_constant_id)
++		return true;
++
++	D3DBinding d3d_binding = { ShaderStage::Compute, DXIL::ResourceKind::CBuffer, UINT32_MAX,
++		                       XboxThreadLimitRegisterSpace, XboxThreadLimitRegister, 1, 0 };
++	VulkanCBVBinding vulkan_binding = {};
++	vulkan_binding.buffer = { XboxThreadLimitRegisterSpace, XboxThreadLimitRegister };
++	if (!impl.resource_mapping_iface->remap_cbv(d3d_binding, vulkan_binding) || !vulkan_binding.push_constant)
++		return true;
++
++	unsigned word = vulkan_binding.push.offset_in_words;
++	if (word + 3 > impl.root_constant_num_words)
++	{
++		LOGE("Xbox thread limit constants are out of the push constant range.\n");
++		return false;
++	}
++
++	auto &b = impl.builder();
++	spv::Block *code_entry;
++	auto *code_func = b.makeFunctionEntry(spv::NoPrecision, b.makeVoidType(), "xbox_main", {}, {}, &code_entry);
++	code_func->moveLocalDeclarationsFrom(impl.spirv_module.get_entry_function());
++	leaves.push_back({ entry.entry, code_func, entry.is_structured, false });
++
++	auto *guard = pool.create_node();
++	auto *call = pool.create_node();
++	auto *ret = pool.create_node();
++	impl.current_block = &guard->ir.operations;
++
++	spv::Id u32_type = b.makeUintType(32);
++	spv::Id bool_type = b.makeBoolType();
++	spv::Id gid_var = impl.spirv_module.get_builtin_shader_input(spv::BuiltInGlobalInvocationId);
++	auto *gid = impl.allocate(spv::OpLoad, b.makeVectorType(u32_type, 3));
++	gid->add_id(gid_var);
++	impl.add(gid);
++
++	spv::Id live = 0;
++	for (unsigned k = 0; k < 3; k++)
++	{
++		auto *chain = impl.allocate(spv::OpAccessChain,
++		                            b.makePointer(impl.options.inline_ubo_enable ? spv::StorageClassUniform :
++		                                                                           spv::StorageClassPushConstant,
++		                                          u32_type));
++		chain->add_id(impl.root_constant_id);
++		if (impl.root_constant_arrayed)
++		{
++			chain->add_id(b.makeUintConstant(impl.root_descriptor_count));
++			chain->add_id(b.makeUintConstant(word + k));
++		}
++		else
++			chain->add_id(b.makeUintConstant(impl.root_descriptor_count + word + k));
++		impl.add(chain);
++
++		auto *limit = impl.allocate(spv::OpLoad, u32_type);
++		limit->add_id(chain->id);
++		impl.add(limit);
++
++		auto *id = impl.allocate(spv::OpCompositeExtract, u32_type);
++		id->add_id(gid->id);
++		id->add_literal(k);
++		impl.add(id);
++
++		auto *unbounded = impl.allocate(spv::OpIEqual, bool_type);
++		unbounded->add_id(limit->id);
++		unbounded->add_id(b.makeUintConstant(0));
++		impl.add(unbounded);
++
++		auto *inside = impl.allocate(spv::OpULessThan, bool_type);
++		inside->add_id(id->id);
++		inside->add_id(limit->id);
++		impl.add(inside);
++
++		auto *ok = impl.allocate(spv::OpLogicalOr, bool_type);
++		ok->add_id(unbounded->id);
++		ok->add_id(inside->id);
++		impl.add(ok);
++
++		if (live)
++		{
++			auto *both = impl.allocate(spv::OpLogicalAnd, bool_type);
++			both->add_id(live);
++			both->add_id(ok->id);
++			impl.add(both);
++			live = both->id;
++		}
++		else
++			live = ok->id;
++	}
++
++	guard->ir.terminator.type = Terminator::Type::Condition;
++	guard->ir.terminator.conditional_id = live;
++	guard->ir.terminator.true_block = call;
++	guard->ir.terminator.false_block = ret;
++	guard->add_branch(call);
++	guard->add_branch(ret);
++
++	auto *call_op = impl.allocate(spv::OpFunctionCall, b.makeVoidType());
++	call_op->add_id(code_func->getId());
++	call->ir.operations.push_back(call_op);
++	call->ir.terminator.type = Terminator::Type::Branch;
++	call->ir.terminator.direct_block = ret;
++	call->add_branch(ret);
++
++	ret->ir.terminator.type = Terminator::Type::Return;
++	impl.current_block = nullptr;
++
++	entry.entry = guard;
++	entry.is_structured = false;
++	return true;
++}
++
 +bool module_uses_xbox_memory_intrinsics(const llvm::Module &module)
 +{
 +	for (auto *func : module)
@@ -1466,10 +1986,10 @@ index 00000000..d5fe596c
 +} // namespace dxil_spv
 diff --git i/opcodes/opcodes_xbox.hpp w/opcodes/opcodes_xbox.hpp
 new file mode 100644
-index 00000000..b29f170b
+index 00000000..c522b302
 --- /dev/null
 +++ w/opcodes/opcodes_xbox.hpp
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,37 @@
 +/* Copyright (c) 2026 VIspot contributors
 + *
 + * SPDX-License-Identifier: MIT
@@ -1481,6 +2001,7 @@ index 00000000..b29f170b
 +#pragma once
 +
 +#include "opcodes.hpp"
++#include "dxil_converter.hpp"
 +
 +namespace dxil_spv
 +{
@@ -1489,4 +2010,20 @@ index 00000000..b29f170b
 +bool emit_llvm_copysign_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
 +void analyze_xbox_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
 +bool module_uses_xbox_memory_intrinsics(const llvm::Module &module);
++
++// D3D12XBOX_DISPATCH_FLAG_USE_THREAD_DIMENSIONS: the host appends three root
++// constants at this register to the root signature (x, y, z thread counts,
++// 0 = unbounded). When they map to push constants, an Xbox compute shader's
++// main runs only for SV_DispatchThreadID < limit.
++static constexpr uint32_t XboxThreadLimitRegisterSpace = 0x56495350u; // "VISP"
++static constexpr uint32_t XboxThreadLimitRegister = 0;
++// Title VA map (VIspot translator ABI 11; analysis/rdna2-translator.md, "Builder VA-map
++// interface"): the host appends a hidden root SRV here whose address is the device address
++// of the VA-map control cell. Raw-address intrinsics translate title VAs through it. Without
++// it, raw addresses are taken as device addresses.
++static constexpr uint32_t XboxVaMapRegisterSpace = 0x56535054u; // "TPSV"
++static constexpr uint32_t XboxVaMapRegister = 0;
++bool emit_xbox_thread_limit_wrapper(Converter::Impl &impl, const llvm::Module &module, CFGNodePool &pool,
++                                    ConvertedFunction::Function &entry,
++                                    Vector<ConvertedFunction::Function> &leaves);
 +} // namespace dxil_spv

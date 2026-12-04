@@ -1677,3 +1677,100 @@ that sees old count zero writes `u32 access_bytes` at offset 4 and
 fence. An absent debug BDA incurs no writes. The converter should provide
 a positive backend feature handshake for builder VA lookup and thread-count
 dispatch support before the shim attempts to compile or enable the group.
+
+## 22. dxil-spirv Xbox patch: XboxBvhBuilder DXIL converts (`t3/coverage-rt-1`, 2026-12-04)
+
+**Patch.** `third_party/vkd3d-proton/dxil-spirv-xbox.patch`, applied to the pinned dxil-spirv
+submodule (8b48f0e0) by `scripts/build-vkd3d.sh` unless `--stock`. dxil-spirv is MIT; the new
+code (`opcodes/opcodes_xbox.{hpp,cpp}`) is ours, MIT. Upstream files change only at hook points:
+- the bitcode parser reads `INST_INSERTVAL` (`InsertValueInst`, lowered to `OpCompositeInsert`);
+- dependency gathering skips body-less `xbox.*` declarations (the 38 segfaults);
+- `xbox.*` calls go to `emit_xbox_instruction`; `llvm.copysign.f32` (HLSL `sign()`) is lowered;
+  any other value-returning `llvm.*` call now fails conversion instead of leaving an undefined id;
+- `TypedLoad` reuses the raw-buffer paths (BDA, NV raw access chain, SSBO/texel alias);
+- compute main gets the thread-limit guard below;
+- `dxil_spirv_c.h` defines `DXIL_SPV_VISPOT_XBOX_ABI 1` for the backend handshake.
+
+Every `xbox.*` call the 52 containers make is lowered exactly (opcode ids checked; an unknown
+name or id fails conversion loudly). The DLL also names non-`_with_cache` loads; no container
+calls them and they are not lowered.
+
+| Intrinsic | Lowering |
+|---|---|
+| `global_load/store_dword{,x2,x3,x4}`, `s_load_dword{,x2,x4}` | `translate_va`, then guarded per-dword physical access (`vispot_xbox_load/store[_volatile]`); GLC/SLC/DLC → `Volatile`; sign-extended immediate offset |
+| `global_atomic_add/sub` | guarded `OpAtomicIAdd/ISub`, device scope, relaxed, returns the old value |
+| `global_atomic_fmin/fmax` | guarded CAS loop on the bits: ordered compare, NaN never wins, -0 < +0, denormals exact |
+| `Min3/Max3/Med3_F32`, `_U32` | NMin/NMax chains; f32 `med3` follows the RDNA ISA NaN rule |
+| `BFI`, `V_ALIGNBYTE_B32`, `S_BCNT1_U64` | `(m&a)\|(~m&b)`, `({a,b} >> 8*(s&3))`, two `bitCount`s |
+| `V_PK_MIN/MAX_F16` | NMin/NMax per half |
+| `Ballot64`, `MBCNT64`, `V_CNDMASK_B32`, `GetLaneID` | subgroup ballot / lt-mask / lane-id (wave32; see wave64 below) |
+| `LaneSwizzle` | `ds_swizzle` bit mode and quad mode via `OpGroupNonUniformShuffle` |
+| `ReadLane`, `MakeUniform`, `WaveMin_U32` | Broadcast (constant lane) or Shuffle; BroadcastFirst; UMin reduce |
+| `TypedLoad.i32` | 8/16/32-bit u/s element load from a raw buffer + 4-value/status struct |
+
+**Raw addresses: the "Builder VA-map interface" above, exactly.** The converter asks the
+backend's remap for the hidden root SRV `t0, space 0x56535054`. When it is a BDA root
+descriptor, each raw access calls `u64 vispot_translate_va(u64 cell, u64 title_va, u32 bytes)`:
+zero cell or table → 0; zero length or wrap → 0; first record whose exclusive end covers the
+access, then its start; with a debug BDA the first miss claims the record. The caller then
+zeroes a result that is not 4-byte aligned, and the guarded helpers skip the access on 0 (loads
+read 0, stores and atomics are dropped). Without the hidden SRV the raw address is used as a
+device address: that is the offline-test mode, and the shim must only create raw-address
+pipelines with the SRV and a positive handshake.
+
+**DispatchX thread dimensions (item 4), converter side.** The shim appends three root constants
+at `b0, space 0x56495350` ("VISP") to the builder's root signature: total thread counts x, y, z,
+0 = unbounded. When the remap makes them push constants, `main` becomes a guard that calls the
+original body (`xbox_main`) only for `SV_DispatchThreadID < limit` in every limited dimension.
+The shim records `Dispatch(ceil(x/nx), ceil(y/ny), ceil(z/nz))` with the PSO's `numthreads`
+(PSV0) after `SetComputeRoot32BitConstants(param, 3, {x, y, z}, 0)`, and sets `{0, 0, 0}` for
+ordinary `Dispatch` and `ExecuteIndirect`. No backend dispatch export is needed. Caveat: in a
+partial group the early-returning invocations skip the body's `GroupMemoryBarrier`s, formally
+undefined in Vulkan. 11 of the 52 shaders have barriers (03, 09, 10, 12, 13 at 1024 threads,
+28–31 at 512, 32 at 256, 40 at 32). The guard test's barrier variant passes on the RTX 3050.
+
+**Results (offline, no title run).**
+- 52/52 convert and pass `spirv-val --target-env vulkan1.3 --scalar-block-layout` (vkd3d enables
+  scalarBlockLayout) for: SSBO SRV/UAV; SSBO + VkMM + thread limit + VA-map SRV; SSBO + NV raw
+  access chains + root descriptors; bindless + SSBO. Bindless without SSBOs fails in stock code
+  ("Raw 64-bit load-store"), as vkd3d never uses that mode for 64-bit raw access.
+- 30 of the 52 use raw-address intrinsics and get `vispot_translate_va`.
+- GPU reference tests (`crates/vispot-rdna2/tests/gpu_dxil_xbox.rs`, our HLSL compiled by the
+  GDKX dxc under wine; skipped without it):
+  - `xbox_intrinsics_reference`: 30 cases × 3 seeds against CPU references (atomics checked by
+    serialization). Float min/med/max accept the denormal-flushed result too: DXIL's default fp32
+    denormal mode is "any", and NVIDIA flushes.
+  - `xbox_thread_limit_guard`: six shapes incl. partial groups in x and y, unbounded, and the
+    barrier variant.
+  - `xbox_title_va_map`: three disjoint ranges with different deltas, straddling and gap loads,
+    stores and atomics, and the miss record (count, bytes, VA).
+- Not GPU-tested: the explicit offset/flags HLSL forms (this dxc does not expose them; the
+  title passes undef), and `TypedLoad` through SSBO/texel aliases (spirv-val only; the BDA path
+  is tested).
+
+**Wave64: 9 containers, not 6.** The lane lowering is wave32. It is exact for every 32-thread
+group whatever the dispatch's W32 flag (lanes 32–63 of a wave64 would be inactive), and for
+groups that use no wave operations. These 9 have larger groups and use wave operations, so
+without `D3D12XBOX_DISPATCH_FLAG_W32` (0x8000) their results depend on the 64-lane wave:
+
+| Container | Group | Wave operations |
+|---|---|---|
+| 01, 02 | 64 | `WaveActiveCountBits`, `WaveActiveSum`, `WavePrefixSum`: packed offsets per wave |
+| 28 | 512 | `Ballot64` (hi words) |
+| 29 | 512 | `Ballot64`, `MBCNT64`, `ReadLane`, `LaneSwizzle`, `V_CNDMASK_B32` |
+| 30, 31 | 512 | `ReadLane(x, 31)` + `V_CNDMASK` `[0, -1]` scan halves, `LaneSwizzle`, `GetLaneID` |
+| 32 | 256 | as 30 |
+| 33, 34 | 64 | as 30 |
+
+§21's "6" missed 29 and the standard `dx.op.wave*` users 01 and 02. Plan:
+1. Log the DispatchX flags per builder PSO (shim). A shader always dispatched with W32 is exact today.
+2. Make the lane lowering wave-size generic: ballot `.y` for hi words, 64-bit lane masks,
+   `ReadLane` lane `& 63`. On 32-wide subgroups this is unchanged.
+3. Hosts that can require subgroup size 64 (AMD, `VK_EXT_subgroup_size_control`): the converter
+   reports wave size 64 for these 9 and vkd3d pins it. Exact.
+4. 32-wide hosts (NVIDIA): exact wave64 emulation. Pair subgroups 2k and 2k+1 as one wave
+   (`requiredSubgroupSize` 32, full subgroups) and exchange each wave operation through
+   groupshared scratch with a group barrier. Check offline that every such call site is in
+   group-uniform control flow, and fail conversion where it is not.
+5. Until then, the shim keeps the builder disabled when any of the 9 is dispatched without W32
+   (all-or-nothing, §21 item 6).

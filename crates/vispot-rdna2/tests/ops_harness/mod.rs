@@ -543,6 +543,24 @@ impl Gpu {
         thread_limit: [u32; 3],
         ranges: &[(u64, u64, u64)],
     ) -> Result<Vec<u8>, String> {
+        self.run_with_va_map_at(m, input, groups, thread_limit, ranges, abi::PC_VA_MAP, None)
+    }
+
+    /// As [`Gpu::run_with_va_map`], with the control-cell BDA pushed at byte
+    /// `cell_at` (the DXIL converter's root-descriptor slot). The cell is
+    /// `{u64 table, u64 debug}`; `debug` is the output buffer at byte offset
+    /// `miss_record`, or 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_va_map_at(
+        &self,
+        m: &Emitted,
+        input: &[u8],
+        groups: [u32; 3],
+        thread_limit: [u32; 3],
+        ranges: &[(u64, u64, u64)],
+        cell_at: u32,
+        miss_record: Option<u64>,
+    ) -> Result<Vec<u8>, String> {
         unsafe {
             let d = &self.dev;
             let (ib, im, ia, ip) = self.buffer(input.len());
@@ -550,8 +568,9 @@ impl Gpu {
             let (ob, om, oa, op) = self.buffer(OUT_BYTES);
             std::ptr::write_bytes(op, 0, OUT_BYTES);
             let va_map = (!ranges.is_empty()).then(|| {
-                let (b, mem, va, map) = self.buffer(16 + 24 * ranges.len());
-                let mut words = vec![va + 8, ranges.len() as u64];
+                let (b, mem, va, map) = self.buffer(24 + 24 * ranges.len());
+                let debug = miss_record.map_or(0, |off| oa + off);
+                let mut words = vec![va + 16, debug, ranges.len() as u64];
                 for &(lo, hi, off) in ranges {
                     assert!(lo < hi && off + (hi - lo) <= input.len() as u64);
                     words.extend([lo, hi, ia + off]);
@@ -679,7 +698,7 @@ impl Gpu {
                 pc[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
             }
             if let Some((_, _, va)) = va_map {
-                let at = abi::PC_VA_MAP as usize;
+                let at = cell_at as usize;
                 pc[at..at + 8].copy_from_slice(&va.to_le_bytes());
             }
             let diag = oa + DIAG_AT as u64;
