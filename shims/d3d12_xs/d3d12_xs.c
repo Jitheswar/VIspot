@@ -867,11 +867,14 @@ static void WINAPI list_dispatch_x(void *obj, UINT x, UINT y, UINT z, UINT flags
             if (rc <= 0) crumb_skip(obj, NULL, x, y, z);
             return;
         }
-        /* Backend (desktop) PSOs have no group size or tail masking here. */
+        /* An untranslated (failed) PSO's work is skipped like any other
+         * dispatch of it; backend (desktop) PSOs have no group size or tail
+         * masking here. */
+        const BOOL failed = (vs_meta(obj)->flags & LIST_FLAG_UNTRANSLATED_PSO) != 0;
         LONG t = InterlockedIncrement(&thread_dims);
         if (vs_should_log(t))
-            vs_log("d3d12_xs: UNIMPL DispatchX USE_THREAD_DIMENSIONS on a non-RDNA2 PSO (%u, %u, %u) skipped #%ld", x,
-                   y, z, (long)t);
+            vs_log("d3d12_xs: %sDispatchX USE_THREAD_DIMENSIONS on %s PSO (%u, %u, %u) skipped #%ld",
+                   failed ? "" : "UNIMPL ", failed ? "an untranslated (placeholder)" : "a backend", x, y, z, (long)t);
         crumb_skip(obj, "DispatchX USE_THREAD_DIMENSIONS (backend PSO)", x, y, z);
         return;
     }

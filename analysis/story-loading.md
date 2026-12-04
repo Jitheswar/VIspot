@@ -2938,3 +2938,55 @@ This draw hang is the known one from hm4, ac1 and indpeek3: a consumer of GPU-pr
 **Next: stop skipping producers.**
 - `USE_THREAD_DIMENSIONS`: GDKX defines the counts as total threads. The hardware launches `ceil(n / group)` groups with the tail lanes of the last group off. This needs a per-dispatch thread limit in the shader's initial EXEC. The compute push-constant block is full at 128 bytes, so it is a translator ABI change that changes every compute key.
 - Deferred graphics and mesh PSOs: wait for the compile, as compute dispatches and ExecuteIndirect already do (12.20), instead of skipping.
+
+### 12.28 No skipped producers left on the hot path; the wall persists, and 266 mesh pipelines fail to create on NVIDIA (2026-12-04, 446c39f, 8081f8c, 6e0ed8b)
+
+**Wait instead of skip (446c39f).** Binding a slot-86 graphics or mesh PSO whose deferred compile is still running now waits for it:
+- the title watchdog is held during the wait;
+- a still-queued job is compiled on the waiting thread, and a running one gets urgent memory admission;
+- the wait is bounded by `VISPOT_GFX_PSO_WAIT_MS` (default 300 s) and logged every 10 s.
+
+Only a failed compile, or one past the bound, skips its work. Each failure is logged once with its shader id and reason (`FAILED deferred graphics PSO <id> (#n): <reason>`). Test: `tests/win/d3d12_pending_pso` (wait and draw, failure skip, timeout then a later draw).
+
+**USE_THREAD_DIMENSIONS (8081f8c, translator ABI 10).**
+- GDKX: the counts are total threads per dimension. The console launches `ceil(n / group)` groups, and the last group per dimension is partial.
+- No existing per-dispatch source can carry `n`. Push-constant bytes 0–128 are all assigned, and the dispatch arguments only carry the group count. So `thread_limit[3]` was added at byte 128 (`PC_SIZE` 144; 0 = unbounded).
+- Every compute program clears from EXEC at entry the lanes whose global thread id reaches the limit. A wave with no live lane starts exited.
+- `vr2_info.group_size` gives the host the console group size.
+- Tests: `gpu_ops thread_count_dispatch_masks_tail_lanes` runs 16 GPU checks (1D 128/100/1, 2D 10x3/16x8/1x1, a 256-thread barrier with n = 3; wave32 and wave64). `d3d12_indirect_dispatch threads-*` runs exactly 64, 100, 1, 210 and 0 lanes.
+- Re-warm (`vispot-precompile-abi10`, priority 2): 3,455/3,455 records, 2,567 compiled, 0 failed, in 7,046 s. The unit's exit status 137 comes after `PASS`: it is the NVIDIA atexit teardown SIGKILL described in `tests/win/run.sh`, so harmless.
+- The mesh store keys do not include the translator ABI, so the mesh store stayed warm.
+
+**defer's sample_lz fix (c8215d7 → 6e0ed8b).** It applied cleanly with BVH still gated off. Corpus untranslated compute records went from 72 to 64; the 8 fixed records compiled in an incremental precompile.
+
+**The "six" failing compute PSOs of int1l were 53.** Rejections were logged only at power-of-two counts and without a hash. 0355422 now logs every rejection with its code id. In int1m, 116 distinct compute PSOs fail translation, all ray tracing:
+- 52 XboxBvhBuilder SM 6.5 DXIL shaders (`not ACCC`; deliberately not compiled by the backend, 12.x): `00d3d10e805b2aa0` `01c017fea60ce4c1` `02eaed46a92d4c93` `0a0e9b56c528015a` `1329417e3ffb67ce` `1556f2d381834b9c` `1e3c95fd4232f377` `20c629c82e9687b4` `244fbfb4d63958bf` `24de2aef6c31d55e` `290043819c198954` `3060859160085ade` `3bda8b7a22dff406` `40891c36f2e1e8aa` `44d832b4bdbd5ef8` `49491fe19cf20422` `4e7a3ffdba738043` `6d0877bf70275285` `70d85c69144c5c32` `72ab71eec7405f08` `73ffa0b705ae2cc0` `7e11ebce8a5bb02c` `7ea2c3e9d61f8e42` `7f9c365126fd037c` `80f65d1925a2df48` `83225f64b531e807` `850d9c5aa8d3f0ad` `864189f459afc838` `8e5e632ac6ce4fd9` `999c5fa5f4f5d83c` `9c5779bf28531062` `9e3107c7a215e9e9` `a4a2142d0bc8a5e2` `ab39445dd0120e52` `acc137a4b417750e` `b0cc510013efcee9` `b6043104de672057` `be262edda389c646` `c4d9c4a0c4839d0a` `c6e71d52e4eaaea7` `ca71137d2e45e851` `ca84495ab7f03835` `d08f2df50d8e93bb` `d189625719ff0ddd` `d22f746890686a68` `dd51cdeedc76d3a7` `df7efd69ef9e6a32` `e7dfe3c0cd5384dd` `eafc13efb37e13ec` `ef0d378acaeb428e` `f7b2f1886df21ee6` `fa8828838850c8e0` 
+- 64 native shaders using `image_bvh_intersect_ray` (40) or `image_bvh64_intersect_ray` (24): `0346a0cf1cbdbef1` `036ffb52e94a977c` `03e44dc12cc701d2` `0601c744560497a8` `07f3a0675fce1acf` `0bd83b49e6815e78` `1002d8bf1bb486cf` `116fd3757db0d910` `1bbe8a0bbb7d963b` `1ea21521e1ae83cd` `1ed263dbcfbe31e0` `3031904c6d23b36c` `3098984b771c86a4` `341dcfba08b8a74e` `37d7657609de2197` `3c3315fa2636d223` `3e8b069125371bff` `4406e9ede84641f9` `46c0209c7da1ae06` `48ff08ee9ed13778` `4b6bf6db06efc497` `601c3a8ff530bf6c` `643e06ec9426f6a5` `6a94c830510065cb` `6c1996493d6cb08e` `7d5f72971c898c6e` `85b46a61fb1128f3` `8be820a52219c0ee` `8c26f0e64e219152` `8e84400316af0d81` `93f7fd52d01d8821` `9957abae06fb2dd4` `9e48105df4d63d3a` `a1eb82d6ff3916c7` `a2de6f151494acd5` `a384712f6dd4c5cb` `a776e92b4ef54fb5` `abb28afb8b25df0b` `abe9cedffb12e3ba` `ad1af6d01a8bfbcc` `b1d86ee713438863` `b7a45e485a5ec0bb` `bc593601d6560788` `bd58d003919ef15b` `c34df874c0689ad6` `c672733d43b824f4` `c94a2d1937670257` `ce7892c0c49f98c0` `d02dc6758ed54b24` `d0bb8cb2880ced15` `dbee5ba445bc6137` `dda52782576f7d6b` `dfb25cc7fdbdc232` `e05a48ffc0105edb` `e44d924bb3680c90` `e9ee2562adc8691c` `eb7bde3d60fa0bc1` `efd137c8056c2482` `f151e30c38952abb` `f54b0bce31dfbd4c` `f65edd46480a4c83` `f95abcc73d027284` `f98ee4534ec1c14f` `fdf69d58bbff812d` 
+
+defer owns these (t3/coverage-rt-1). None of them is dispatched before either hang below. "placeholder other" dispatches are 0 in int1l and int1m. The only work recorded on them is thread-count `DispatchX` of the BVH builder on its placeholder PSOs (≥ 512 in int1m), which is skipped as failed-PSO work.
+
+**c55a15fd (int1l) is not explained by skipped producers.** int1l skipped nothing before frame 1,554:
+- skip counters all 0;
+- no thread-count dispatch;
+- no compiling-PSO skip;
+- no memory wait released by the guard.
+
+`draw86 c55a15fddb341335 (30, 1, 1)` is a plain VS/PS draw that times out by itself (Xid 109, CTX SWITCH TIMEOUT).
+
+**int1m (600 s, all of the above, `VISPOT_PSO_DUMP=c55a15fd,7b3c6d17`).**
+- Stability PASS: no access violations, VRAM peak 5,619 MiB, RSS 11.7 GiB.
+- Every counted draw and dispatch ran: slot57 104,490/0 skip, slot86 26,882/0, rdna2 7,218/0, compiling-PSO skips 0.
+- Hung at frame 6,448 on `draw86 7b3c6d17fa0e01c0 (4, 357, 0)`, a VS/PS draw (mesh 0) dumped on its first creation shortly before. Then Xid 109.
+- This is the int1k signature, now with no skipped thread-count or compiling-PSO work.
+- The native stages of both hanging PSOs are in `.cache/pso-dump/` (not in git): c55a15fd VS 1,380 B / PS 1,744 B; 7b3c6d17 VS 7,480 B / PS 3,940 B.
+
+**New: 266 mesh pipelines fail to create on NVIDIA in every run.**
+- `d3d12_pipeline_state_create_pipeline_variant: Failed to create Vulkan graphics pipeline, vr -13` (VK_ERROR_UNKNOWN), returned to us as E_OUTOFMEMORY.
+- 323 deferred mesh jobs failed in int1m (266 distinct ids). int1h/j/k had 357–477 failures, hidden by power-of-two logging until 446c39f.
+- Their MS sizes are 124 KB–1.1 MB of translated SPIR-V, and they fail fast, not after a long compile.
+- These are the remaining skipped producers on the hot path. Their draws (and anything that consumes their output) are skipped. They are the next suspect for 7b3c6d17's input.
+
+**Next.**
+1. Reproduce one failing mesh pipeline offline, e.g. `VISPOT_PSO_DUMP=7e77f4423b7b9a82`, creating it in the `gpu_mesh` harness. Find which NVIDIA limit or construct makes the driver return VK_ERROR_UNKNOWN (mesh output/shared memory, register pressure, module size), and fix it in the emitter.
+2. Analyse the dumped 7b3c6d17 / c55a15fd stages offline for unbounded loops and the buffers they read. Tie those buffers to the failed mesh producers.
+3. The 1,800 s bar run is held until 600 s passes the wall.
