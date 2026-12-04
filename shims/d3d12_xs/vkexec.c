@@ -36,7 +36,7 @@
 #define MAX_BINDINGS_CAP 65536u
 
 /* ---- vispot_rdna2.dll C ABI (crates/vispot-rdna2-capi) ------------------ */
-#define VR2_ABI 10u
+#define VR2_ABI 11u
 /* abi.rs ABI 6: compute table-window size at PC_TABLE_BYTES (pc[23]) and the
  * bindless resource-heap SGPR reported as VR2_BIND_RESOURCE_HEAP.
  * abi.rs ABI 4: push constants, compute sampler heap (set 2), sampler window.
@@ -45,7 +45,8 @@
  * ABI 9: 2-dword root descriptor backing sizes at PC_ROOT_SIZES (pc[24..32]).
  * ABI 10: thread-count dispatch limits at PC_THREAD_LIMIT (pc[32..35], 0 =
  * unbounded); vr2_info.group_size is the console group size. */
-#define PC_BYTES 144u
+#define PC_BYTES 152u
+#define PC_VA_MAP_WORD 36u
 #define PC_THREAD_LIMIT_WORD 32u
 #define PC_WORDS (PC_BYTES / 4)
 #define SAMPLER_SLOT 16u
@@ -60,6 +61,7 @@ typedef struct {
     uint32_t local_size[3], subgroup_size, wave_size, lanes_per_invocation, lds_bytes, user_sgprs, nbindings,
         nsamplers, from_cache, fourcc[8];
     uint32_t group_size[3]; /* ABI 10 */
+    uint32_t uses_title_va_map; /* ABI 11 */
 } vr2_info;
 typedef struct {
     uint32_t kind, user_sgpr, root_param, reg, table_byte_offset, dimension;
@@ -200,11 +202,19 @@ static vkx_heap *heap_for(uint64_t gpu) {
 
 /* ---- per-list root state (open-addressing map keyed by list object) ----- */
 typedef struct vpso vpso;
+typedef struct va_submission {
+    ID3D12Resource *cell, *table;
+    mem_va_snapshot snapshot;
+    struct va_submission *next;
+} va_submission;
 typedef struct {
     void *list;
     vpso *pso;
     vpso **recorded_psos;
     size_t nrecorded_psos, recorded_pso_cap;
+    ID3D12Resource *va_cell;
+    uint64_t *va_cell_map;
+    va_submission *va_pending; /* prepared immediately before queue submission */
     uint64_t table[MAX_ROOT], cbv[MAX_ROOT], cbv_title[MAX_ROOT];
     ID3D12RootSignature *gfx_root;
     gfx_hybrid gfx;
@@ -537,6 +547,11 @@ void vkx_init(void *real_device) {
            (void *)g.vk, p.properties.deviceName, g.subgroup_size, g.subgroup_ctl, g.full_subgroups, g.ftz32, uab,
            bda, g.max_images, g.max_bindings, g.max_static_samplers, g.max_sampler_heap, g.inc, g.pipeline_cache_control);
     if (!uab || !bda || !g.max_images) { vs_log("d3d12_xs: RDNA2 executor: required device features not enabled"); return; }
+    if (p.properties.limits.maxPushConstantsSize < PC_BYTES) {
+        vs_log("d3d12_xs: RDNA2 executor: device supports %u push constant bytes; ABI %u needs %u",
+               p.properties.limits.maxPushConstantsSize, VR2_ABI, PC_BYTES);
+        return;
+    }
     if (!load_vr2()) { vs_log("d3d12_xs: RDNA2 executor: vispot_rdna2.dll unusable"); return; }
     cache_dir_init();
 
@@ -3551,6 +3566,62 @@ void vkx_list_set_pso(void *list, void *pso) {
     if (next) cs_prioritize(next);
 }
 
+/* One coherent upload cell per recording. The GPU reads it at execution
+ * time, so a closed command list can see ranges created after recording.
+ * D3D12 requires previous executions of that recording to have completed
+ * before resubmission. Reset gets a fresh cell even when work is in flight. */
+static ID3D12Resource *va_upload(uint64_t bytes, void **map) {
+    D3D12_HEAP_PROPERTIES hp = {.Type = D3D12_HEAP_TYPE_UPLOAD, .CreationNodeMask = 1, .VisibleNodeMask = 1};
+    D3D12_RESOURCE_DESC rd = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes, .Height = 1,
+                             .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc.Count = 1,
+                             .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    ID3D12Resource *res = NULL;
+    if (FAILED(ID3D12Device_CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+              D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void **)&res))) return NULL;
+    const D3D12_RANGE no_read = {0, 0};
+    if (FAILED(ID3D12Resource_Map(res, 0, &no_read, map))) {
+        ID3D12Resource_Release(res);
+        return NULL;
+    }
+    return res;
+}
+
+static void va_submission_free(va_submission *va) {
+    if (va->table) ID3D12Resource_Release(va->table);
+    if (va->cell) ID3D12Resource_Release(va->cell);
+    mem_release_title_va(&va->snapshot);
+    HeapFree(GetProcessHeap(), 0, va);
+}
+
+static void va_prepare(lstate *s) {
+    if (!s->va_cell || s->va_pending) return;
+    *s->va_cell_map = 0;
+    va_submission *va = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *va);
+    if (va && mem_snapshot_title_va(&va->snapshot)) {
+        const uint64_t bytes = va->snapshot.count * sizeof(mem_va_range);
+        uint32_t *map;
+        va->table = va_upload(8 + bytes, (void **)&map);
+        if (va->table) {
+            map[0] = va->snapshot.count;
+            map[1] = 0;
+            if (bytes) memcpy(map + 2, va->snapshot.ranges, (size_t)bytes);
+            if (va->snapshot.ranges) HeapFree(GetProcessHeap(), 0, va->snapshot.ranges);
+            va->snapshot.ranges = NULL;
+            const uint64_t addr = VispotD3D12DeviceAddress(va->table);
+            if (addr) {
+                va->cell = s->va_cell;
+                ID3D12Resource_AddRef(va->cell);
+                s->va_pending = va;
+                *s->va_cell_map = addr;
+                return;
+            }
+        }
+    }
+    if (va) va_submission_free(va);
+    static volatile LONG failures;
+    VS_LOG_ONCE_PER_POW2(failures, "d3d12_xs: failed to publish title VA snapshot; raw accesses will miss");
+}
+
 void vkx_list_clear_pipelines(void *list, BOOL release) {
     lstate *s = list_state(list, 0);
     if (!s) return;
@@ -3561,6 +3632,11 @@ void vkx_list_clear_pipelines(void *list, BOOL release) {
         pso_put(s->recorded_psos[i]);
     }
     s->nrecorded_psos = 0;
+    if (s->va_cell) {
+        ID3D12Resource_Release(s->va_cell);
+        s->va_cell = NULL;
+        s->va_cell_map = NULL;
+    }
     if (release && s->recorded_psos) {
         HeapFree(GetProcessHeap(), 0, s->recorded_psos);
         s->recorded_psos = NULL;
@@ -3598,6 +3674,7 @@ typedef struct pso_submission {
     ID3D12Fence *fence;
     uint64_t value;
     size_t count;
+    va_submission *va_tables;
     vpso *psos[];
 } pso_submission;
 
@@ -3626,9 +3703,19 @@ void vkx_track_submission(void *queue, UINT count, void *const *lists) {
     if (!n) return;
     pso_submission *batch = HeapAlloc(GetProcessHeap(), 0, sizeof *batch + n * sizeof *batch->psos);
     size_t used = 0;
+    if (batch) batch->va_tables = NULL;
     for (UINT i = 0; i < count; i++) {
         lstate *s = list_state(lists[i], 0);
         if (!s) continue;
+        if (s->va_pending) {
+            /* As with untracked PSOs, retain buffers on tracking failure:
+             * the GPU may already be reading their device addresses. */
+            if (batch) {
+                s->va_pending->next = batch->va_tables;
+                batch->va_tables = s->va_pending;
+            }
+            s->va_pending = NULL;
+        }
         for (size_t j = 0; j < s->nrecorded_psos; j++) {
             vpso *p = s->recorded_psos[j];
             if (batch) {
@@ -3704,6 +3791,11 @@ void vkx_reap_pipelines(void) {
         for (size_t i = 0; i < batch->count; i++) {
             use_put(batch->psos[i]);
             pso_put(batch->psos[i]);
+        }
+        while (batch->va_tables) {
+            va_submission *va = batch->va_tables;
+            batch->va_tables = va->next;
+            va_submission_free(va);
         }
         ID3D12Fence_Release(batch->fence);
         HeapFree(GetProcessHeap(), 0, batch);
@@ -4390,7 +4482,7 @@ static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsig
         if (b->kind == VR2_BIND_ROOT_VSHARP) {
             /* Root descriptor whose raw V# the shader reads from 4 user SGPRs
              * (abi.rs raw_vsharp; the size is bounded by mem_backing_bytes). */
-            uint64_t va = s->cbv[b->root_param];
+            uint64_t va = p->info.uses_title_va_map ? s->cbv_title[b->root_param] : s->cbv[b->root_param];
             if (!va || (va >> 48)) return skip("root descriptor not set", p, b->root_param);
             pc[b->user_sgpr] = (uint32_t)va;
             pc[b->user_sgpr + 1] = (uint32_t)(va >> 32) & 0xffff;
@@ -4540,6 +4632,19 @@ static int dispatch_common(void *list, void *real, unsigned x, unsigned y, unsig
         vkx_crumb_indirect(real, crumb, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ind->stride, ind->args, ind->offset, 0,
                            0, ind->count, ind->count_offset, 0, 0);
     crumb_diag_pc(crumb, pc);
+    if (p->info.uses_title_va_map) {
+        if (!s->va_cell) {
+            s->va_cell = va_upload(sizeof(uint64_t), (void **)&s->va_cell_map);
+            if (s->va_cell) *s->va_cell_map = 0;
+        }
+        const uint64_t va = s->va_cell ? VispotD3D12DeviceAddress(s->va_cell) : 0;
+        if (!va) {
+            vkx_crumb_end(real, crumb);
+            return skip("cannot allocate title VA control cell", p, 0);
+        }
+        pc[PC_VA_MAP_WORD] = (uint32_t)va;
+        pc[PC_VA_MAP_WORD + 1] = (uint32_t)(va >> 32);
+    }
     VkCommandBuffer cb = VK_NULL_HANDLE;
     if (FAILED(IOP(PFN_IopBegin, IOP_BEGIN_CB)(g.interop, (ID3D12CommandList *)real, &cb)) || !cb) {
         vkx_crumb_end(real, crumb);
@@ -4633,6 +4738,7 @@ static struct {
 } rs = {.lk = SRWLOCK_INIT};
 void vkx_list_submit(void *list) {
     lstate *s = list_state(list, 0);
+    if (s) va_prepare(s);
     if (!s || (!s->npend && !s->nprobes)) {
         addr_check_refresh();
         return;
@@ -5112,8 +5218,6 @@ static int indirect_peek_range(ID3D12Resource *res, uint64_t off, uint64_t delta
     }
     return off <= *width && bytes <= *width - off;
 }
-
-uint64_t WINAPI VispotD3D12DeviceAddress(void *res);
 
 void vkx_crumb_indirect(void *real, uint32_t crumb, UINT type, UINT stride,
                        ID3D12Resource *args, uint64_t off, uint64_t delta, uint64_t width,

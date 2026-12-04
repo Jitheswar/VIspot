@@ -124,6 +124,8 @@ pub enum AccessClass {
     FlatVaddrTablePtrMissed,
     /// FLAT/GLOBAL using `saddr` or `vaddr64` built from a 64-bit root VA (`User(u), User(u+1)`).
     FlatRootVa,
+    /// FLAT/GLOBAL through a 4-SGPR root V# or root constants.
+    FlatRootVsharp,
     /// FLAT/GLOBAL inside an inline raytracing BVH traversal shader (`image_bvh_intersect_ray`).
     FlatBvhTraversal,
     /// FLAT/GLOBAL using a 64-bit pointer loaded from memory.
@@ -178,6 +180,7 @@ impl fmt::Display for AccessClass {
             Self::FlatSaddrTablePtr => write!(f, "flat.saddr_table_ptr"),
             Self::FlatVaddrTablePtrMissed => write!(f, "flat.vaddr_table_ptr_missed"),
             Self::FlatRootVa => write!(f, "flat.root_va"),
+            Self::FlatRootVsharp => write!(f, "flat.root_vsharp"),
             Self::FlatBvhTraversal => write!(f, "flat.bvh_traversal"),
             Self::FlatLoadedPtr(s) => write!(f, "flat.loaded_ptr({s})"),
             Self::FlatOther => write!(f, "flat.other"),
@@ -213,6 +216,8 @@ pub struct DeviceAccess {
     pub op: &'static str,
     pub kind: AccessKind,
     pub status: BoundStatus,
+    /// Both base words of a V# came from the host's translated mirror.
+    pub mirrored_buffer_base: bool,
     /// Short provenance description (address / V# words) for reporting.
     pub detail: String,
 }
@@ -1274,7 +1279,7 @@ fn classify_smem_load(
 }
 
 fn classify_flat(
-    _fe: &Frontend,
+    fe: &Frontend,
     k: usize,
     i: &Instruction,
     kind: AccessKind,
@@ -1311,8 +1316,13 @@ fn classify_flat(
         };
         return (BoundStatus::Unbounded(cls), detail);
     }
-    if is_root_va_pair(lo, hi).is_some() {
-        return (BoundStatus::Unbounded(AccessClass::FlatRootVa), detail);
+    if let Some((u, _)) = is_root_va_pair(lo, hi) {
+        if has_root_vsharp(&fe.accc, u) {
+            return (BoundStatus::Unbounded(AccessClass::FlatRootVsharp), detail);
+        }
+        if has_root_cbv(&fe.accc, u) || has_root_srv_uav2(&fe.accc, u) {
+            return (BoundStatus::Unbounded(AccessClass::FlatRootVa), detail);
+        }
     }
     if let Some(src) = loaded_pair_source(lo, hi) {
         return (
@@ -1329,6 +1339,55 @@ fn classify_flat(
     (BoundStatus::Unbounded(AccessClass::FlatOther), detail)
 }
 
+fn buffer_words(i: &Instruction, st: &State) -> [Prov; 4] {
+    let base_op = match i.enc {
+        Encoding::Smem => i.src.first().copied(),
+        _ => i.src.get(i.src.len().wrapping_sub(2)).copied(),
+    };
+    match base_op {
+        Some(Operand::Sreg { idx, .. }) => [
+            st.rd_s(idx),
+            st.rd_s(idx + 1),
+            st.rd_s(idx + 2),
+            st.rd_s(idx + 3),
+        ],
+        _ => [Prov::Unknown; 4],
+    }
+}
+
+fn mirrored_buffer_base(i: &Instruction, st: &State) -> bool {
+    let [lo, hi, ..] = buffer_words(i, st);
+    match (lo, hi) {
+        (
+            Prov::Desc {
+                user: u0,
+                byte: b0,
+                word: w0,
+                patch: p0,
+                ..
+            },
+            Prov::Desc {
+                user: u1,
+                byte: b1,
+                word: w1,
+                patch: p1,
+                ..
+            },
+        ) if u0 == u1
+            && p0.is_empty()
+            && !p1.has(PatchMask::LOW_0_15)
+            && !p1.has(PatchMask::OTHER) =>
+        {
+            match (b0, b1) {
+                (Some(b0), Some(b1)) => b0 % 16 == 0 && b0.checked_add(4) == Some(b1),
+                (None, None) => w0 == Some(0) && w1 == Some(1),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 fn classify_buffer(
     fe: &Frontend,
     k: usize,
@@ -1337,19 +1396,7 @@ fn classify_buffer(
     st: &State,
     uses_map: &BTreeMap<usize, Origin>,
 ) -> (BoundStatus, String) {
-    let base_op = match i.enc {
-        Encoding::Smem => i.src.first().copied(),
-        _ => i.src.get(i.src.len().wrapping_sub(2)).copied(),
-    };
-    let [w0, w1, w2, w3] = match base_op {
-        Some(Operand::Sreg { idx, .. }) => [
-            st.rd_s(idx),
-            st.rd_s(idx + 1),
-            st.rd_s(idx + 2),
-            st.rd_s(idx + 3),
-        ],
-        _ => [Prov::Unknown; 4],
-    };
+    let [w0, w1, w2, w3] = buffer_words(i, st);
     let detail = format!("v#=({w0}, {w1}, {w2}, {w3})");
     if !kind.is_write() && is_code_pair(w0, w1) {
         return (BoundStatus::Bounded(BoundReason::CodeImage), detail);
@@ -1611,6 +1658,7 @@ pub fn unbounded_accesses(fe: &Frontend) -> AccessReport {
                     op: i.name,
                     kind,
                     status,
+                    mirrored_buffer_base: kind.is_buffer() && mirrored_buffer_base(i, &st),
                     detail,
                 });
             }
@@ -1659,6 +1707,8 @@ mod tests {
         let fe = frontend_from_accc(accc).unwrap();
         let rep = unbounded_accesses(&fe);
         assert_eq!(rep.accesses.len(), 3);
+        assert!(!rep.accesses[0].mirrored_buffer_base);
+        assert!(rep.accesses[2].mirrored_buffer_base);
         assert_eq!(
             rep.accesses[0].status,
             BoundStatus::Unbounded(AccessClass::VsharpRootUnbound)

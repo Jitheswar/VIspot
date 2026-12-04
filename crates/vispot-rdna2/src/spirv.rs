@@ -32,6 +32,9 @@ mod gfx;
 mod img;
 #[path = "spirv_plan.rs"]
 mod plan;
+#[path = "spirv_va_map.rs"]
+mod va_map;
+pub use va_map::uses_title_va_map;
 #[path = "spirv_vkd3d.rs"]
 mod vkd3d;
 pub use gfx::{Interp, IoKind, IoType, IoVar};
@@ -343,7 +346,10 @@ struct E<'a> {
     /// pointer-to-element type): run-time formats of `buffer_*_format_*`.
     fmt_table: Option<(Word, Word)>,
     /// Typed MUBUF helper functions (load, store), once used.
-    mb_fn: Option<(Word, Word)>,
+    mb_fn: [Option<(Word, Word)>; 2],
+    va_table: Word,
+    va_fn: Option<Word>,
+    title_accesses: HashSet<usize>,
     /// Outlined guarded PSB load/store & V# range helpers (eliminates per-access
     /// CFG blocks and code-table check duplication inside `main`).
     psb_ld_fn: Option<Word>,
@@ -2210,12 +2216,12 @@ impl<'a> E<'a> {
 
     /// Function ids of the typed load / store helpers (emitted after main
     /// by `emit_mb_functions`: one body per module, a call per access).
-    fn mb_fns(&mut self) -> (Word, Word) {
-        if let Some(f) = self.mb_fn {
+    fn mb_fns(&mut self, title: bool) -> (Word, Word) {
+        if let Some(f) = self.mb_fn[title as usize] {
             return f;
         }
         let f = (self.b.id(), self.b.id());
-        self.mb_fn = Some(f);
+        self.mb_fn[title as usize] = Some(f);
         f
     }
 
@@ -2437,9 +2443,9 @@ impl<'a> E<'a> {
         Ok((ok, a0, sh, offs, total))
     }
 
-    fn mubuf_load(&mut self, m: &Mb) -> R<()> {
+    fn mubuf_load(&mut self, m: &Mb, title: bool) -> R<()> {
         let fword = self.mb_fword(m)?;
-        let (lf, _) = self.mb_fns();
+        let (lf, _) = self.mb_fns(title);
         if self.ac_off_var != 0 {
             let off = self.u(self.cur);
             self.st(self.ac_off_var, off)?;
@@ -2538,10 +2544,23 @@ impl<'a> E<'a> {
         fword: Word,
         act: Word,
         sel: Word,
+        title: bool,
     ) -> R<Word> {
         let (wid, kind) = self.mb_element(fword)?;
         let (ok, a0, sh, offs, total) =
             self.mb_place(base, off, index, stride, num, oob, act, &wid, kind)?;
+        let (a0, ok) = if title {
+            let bits = self.bin(Op::IAdd, sh, total)?;
+            let round = self.u(31);
+            let bits = self.bin(Op::IAdd, bits, round)?;
+            let mask = self.u(!31);
+            let bits = self.bin(Op::BitwiseAnd, bits, mask)?;
+            let shift = self.u(3);
+            let bytes = self.bin(Op::ShiftRightLogical, bits, shift)?;
+            self.translate_va(a0, bytes, ok)?
+        } else {
+            (a0, ok)
+        };
         let z = self.u(0);
         let span = self.bin(Op::IAdd, sh, total)?;
         // Aligned dwords 0..5, each loaded only if the element reaches it.
@@ -2619,7 +2638,7 @@ impl<'a> E<'a> {
         self.op(Op::BitFieldInsert, self.t.u32, &[old, h, o, c16])
     }
 
-    fn mubuf_store(&mut self, m: &Mb) -> R<()> {
+    fn mubuf_store(&mut self, m: &Mb, title: bool) -> R<()> {
         let fword = self.mb_fword(m)?;
         let (_, kind) = self.mb_element(fword)?;
         let z = self.u(0);
@@ -2653,7 +2672,7 @@ impl<'a> E<'a> {
                 }
             };
         }
-        let (_, sf) = self.mb_fns();
+        let (_, sf) = self.mb_fns(title);
         if self.ac_off_var != 0 {
             let off = self.u(self.cur);
             self.st(self.ac_off_var, off)?;
@@ -2683,10 +2702,23 @@ impl<'a> E<'a> {
         act: Word,
         vals: [Word; 4],
         n: Word,
+        title: bool,
     ) -> R<()> {
         let (wid, kind) = self.mb_element(fword)?;
-        let (ok, a0, sh, offs, _) =
+        let (ok, a0, sh, offs, total) =
             self.mb_place(base, off, index, stride, num, oob, act, &wid, kind)?;
+        let (a0, ok) = if title {
+            let bits = self.bin(Op::IAdd, sh, total)?;
+            let round = self.u(31);
+            let bits = self.bin(Op::IAdd, bits, round)?;
+            let mask = self.u(!31);
+            let bits = self.bin(Op::BitwiseAnd, bits, mask)?;
+            let shift = self.u(3);
+            let bytes = self.bin(Op::ShiftRightLogical, bits, shift)?;
+            self.translate_va(a0, bytes, ok)?
+        } else {
+            (a0, ok)
+        };
         let z = self.u(0);
         let mut el = [z; 4];
         let mut mk = [z; 4];
@@ -2766,7 +2798,12 @@ impl<'a> E<'a> {
 
     /// Emits the bodies of the typed load / store helpers (after main).
     fn emit_mb_functions(&mut self) -> R<()> {
-        let Some((lf, sf)) = self.mb_fn else {
+        self.emit_mb_variant(false)?;
+        self.emit_mb_variant(true)
+    }
+
+    fn emit_mb_variant(&mut self, title: bool) -> R<()> {
+        let Some((lf, sf)) = self.mb_fn[title as usize] else {
             return Ok(());
         };
         self.in_mb_helper = true;
@@ -2780,7 +2817,9 @@ impl<'a> E<'a> {
             .collect::<R<_>>()?;
         let l = self.label();
         self.block(l)?;
-        let r = self.mb_load_body(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9])?;
+        let r = self.mb_load_body(
+            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], title,
+        )?;
         self.b.ret_value(r).map_err(berr)?;
         self.b.end_function().map_err(berr)?;
         let void = self.b.type_void();
@@ -2804,6 +2843,7 @@ impl<'a> E<'a> {
             p[8],
             [p[9], p[10], p[11], p[12]],
             p[13],
+            title,
         )?;
         self.in_mb_helper = false;
         self.b.ret().map_err(berr)?;
@@ -4060,6 +4100,14 @@ impl<'a> E<'a> {
                     self.u64_of(lo, hi)?
                 };
                 let addr = self.add64(base, off)?;
+                let (addr, mapped) = if !fetch && self.title_accesses.contains(&k) {
+                    let bytes = self.u(4 * count as u32);
+                    let active = self.bool_c(true);
+                    let (addr, ok) = self.translate_va(addr, bytes, active)?;
+                    (addr, Some(ok))
+                } else {
+                    (addr, None)
+                };
                 // Compute table window (ABI 6): the fetch must end inside the
                 // window (`PC_TABLE_BYTES`, 0 = unbounded), else it reads 0.
                 // A table pointer the host did not set as expected (a heap
@@ -4085,6 +4133,8 @@ impl<'a> E<'a> {
                         let end = self.add64(rel, end)?;
                         let inside = self.bin(Op::ULessThanEqual, end, tb64)?;
                         let ok = self.bin(Op::LogicalOr, unbounded, inside)?;
+                        vals.push(self.psb_load_if(ok, a)?);
+                    } else if let Some(ok) = mapped {
                         vals.push(self.psb_load_if(ok, a)?);
                     } else if self.hybrid {
                         let zero = self.c(self.t.u64, 0);
@@ -4132,6 +4182,7 @@ impl<'a> E<'a> {
                     ok = self.bin(Op::LogicalAnd, ok, inside)?;
                 }
                 let ad = self.add64(a, o)?;
+                let (ad, ok) = self.map_if_title(k, ad, 4, ok)?;
                 vals.push(self.psb_load_if(ok, ad)?);
             }
         } else {
@@ -4561,7 +4612,8 @@ impl<'a> E<'a> {
                 "cmpswap" => Op::AtomicCompareExchange,
                 _ => return unsup(i, "FLAT atomic"),
             };
-            let r = self.if_load(act, 1, |e| {
+            let (addr, mapped) = self.map_if_title(k, addr, 4, act)?;
+            let r = self.if_load(mapped, 1, |e| {
                 let p = e.psb_atomic_ptr(addr)?;
                 let sc = e.u(spirv::Scope::Device as u32);
                 let sem = e.u(0);
@@ -4594,15 +4646,17 @@ impl<'a> E<'a> {
                 vals.push(self.rd_v(vd as u32 + d)?);
             }
             if bits == 32 {
+                let (addr, mapped) = self.map_if_title(k, addr, 4 * nd, act)?;
                 for (d, &v) in vals.iter().enumerate() {
                     let c = self.u(4 * d as u32);
                     let a = self.add64(addr, c)?;
-                    self.psb_store_if(act, a, v)?;
+                    self.psb_store_if(mapped, a, v)?;
                 }
                 return Ok(());
             }
-            return self.if_then(act, |e| {
-                let (al, sh) = sub(e, addr)?;
+            let (al, sh) = sub(self, addr)?;
+            let (al, mapped) = self.map_if_title(k, al, 4, act)?;
+            return self.if_then(mapped, |e| {
                 let m = e.u(((1u64 << bits) - 1) as u32);
                 let v = e.bin(Op::BitwiseAnd, vals[0], m)?;
                 let v = e.bin(Op::ShiftLeftLogical, v, sh)?;
@@ -4629,7 +4683,8 @@ impl<'a> E<'a> {
         };
         if let Some((bits, signed)) = small {
             let (al, sh) = sub(self, addr)?;
-            let w = self.psb_load_if(act, al)?;
+            let (al, mapped) = self.map_if_title(k, al, 4, act)?;
+            let w = self.psb_load_if(mapped, al)?;
             let wd = self.u(bits);
             let r = if signed {
                 self.op(Op::BitFieldSExtract, self.t.u32, &[w, sh, wd])?
@@ -4639,11 +4694,12 @@ impl<'a> E<'a> {
             return self.wr_v_pred(vd as u32, r, act);
         }
         let nd = (crate::isa::mem_dwords(n) as u32).min(count as u32);
+        let (addr, mapped) = self.map_if_title(k, addr, 4 * nd, act)?;
         let mut vals = Vec::with_capacity(nd as usize);
         for d in 0..nd {
             let c = self.u(4 * d);
             let a = self.add64(addr, c)?;
-            vals.push(self.psb_load_if(act, a)?);
+            vals.push(self.psb_load_if(mapped, a)?);
         }
         for (d, v) in vals.into_iter().enumerate() {
             self.wr_v_pred(vd as u32 + d as u32, v, act)?;
@@ -4878,9 +4934,9 @@ impl<'a> E<'a> {
                 mb.hact = self.bin(Op::LogicalAnd, act, inside)?;
             }
             return if store {
-                self.mubuf_store(&mb)
+                self.mubuf_store(&mb, self.title_accesses.contains(&k))
             } else {
-                self.mubuf_load(&mb)
+                self.mubuf_load(&mb, self.title_accesses.contains(&k))
             };
         }
         if atomic {
@@ -4908,8 +4964,9 @@ impl<'a> E<'a> {
             } else {
                 None
             };
+            let ad = self.add64(base, off)?;
+            let (ad, ok) = self.map_if_title(k, ad, 4, ok)?;
             let r = self.if_load(ok, 1, |e| {
-                let ad = e.add64(base, off)?;
                 let p = e.psb_atomic_ptr(ad)?;
                 let sc = e.u(spirv::Scope::Device as u32);
                 let sem = e.u(0);
@@ -4929,12 +4986,12 @@ impl<'a> E<'a> {
             let ok = self.vs_in_range(o, index, stride, num, oob)?;
             let ok = self.bin(Op::LogicalAnd, ok, act)?;
             let ok = root_ok(self, ok, o, 4)?;
+            let ad = self.add64(base, o)?;
+            let (ad, ok) = self.map_if_title(k, ad, 4, ok)?;
             if store {
                 let v = self.rd_v(vd as u32 + d)?;
-                let ad = self.add64(base, o)?;
                 self.psb_store_if(ok, ad, v)?;
             } else {
-                let ad = self.add64(base, o)?;
                 let v = self.psb_load_if(ok, ad)?;
                 self.wr_v_pred(vd as u32 + d, v, act)?;
             }
@@ -5377,7 +5434,7 @@ impl<'a> E<'a> {
     }
 
     /// `image_bvh(64)_intersect_ray`: the ray/node test of [`crate::bvh`],
-    /// per lane, with the node read through its device address (the same
+    /// per lane, translating the entire node's title VA before reading it (the same
     /// operations in the same order, unfused, so it matches the reference
     /// bit for bit). Only active lanes whose node pointer is valid read
     /// memory; an fp32 box node's second half is read only for type 5.
@@ -5460,6 +5517,11 @@ impl<'a> E<'a> {
         let valid = self.bin(Op::LogicalAnd, ty_ok, in_range)?;
         let read = self.bin(Op::LogicalAnd, act, valid)?;
         let is5 = self.bin(Op::IEqual, ty, c5)?;
+        let (short, long) = (self.u(64), self.u(112));
+        let bytes = self.sel(self.t.u32, is5, long, short)?;
+        let no_wrap = self.op(Op::UGreaterThanEqual, boolt, &[addr, base])?;
+        let read = self.bin(Op::LogicalAnd, read, no_wrap)?;
+        let (addr, read) = self.translate_va(addr, bytes, read)?;
         let read_hi = self.bin(Op::LogicalAnd, read, is5)?;
         let load = |e: &mut Self, from: u64, n: u64| -> R<Vec<Word>> {
             let mut out = vec![];
@@ -5637,8 +5699,8 @@ impl<'a> E<'a> {
         let is_box = self.bin(Op::LogicalAnd, is_box, ty_ok)?;
         let miss = [inf_bits, one_bits, zero, zero];
         for c in 0..4usize {
-            let tv = self.sel(self.t.u32, valid, tri_res[c], miss[c])?;
-            let bv = self.sel(self.t.u32, valid, kid[c], umax)?;
+            let tv = self.sel(self.t.u32, read, tri_res[c], miss[c])?;
+            let bv = self.sel(self.t.u32, read, kid[c], umax)?;
             let r = self.sel(self.t.u32, is_box, bv, tv)?;
             self.wr_v_pred(vd as u32 + c as u32, r, act)?;
         }
@@ -7908,6 +7970,7 @@ fn emit_impl<'a>(
     let wave64 = !hw.wave32();
     let gfx_if = fe.graphics.clone();
     let graphics = gfx_if.is_some();
+    let uses_va_map = uses_title_va_map(fe);
     let mesh = gfx_if
         .as_ref()
         .is_some_and(|g| g.stage == crate::translator::Stage::Mesh);
@@ -8023,8 +8086,7 @@ fn emit_impl<'a>(
         ptr_img_u32_texel: b.type_pointer(None, StorageClass::Image, u32t),
     };
 
-    // Push constants. Compute: { uint user[16]; uint64_t table_window; uint64_t va_map; }
-    // Graphics: { uint64_t table_window; uint64_t va_map; uint user[48]; } (abi.rs).
+    // Compute and graphics use their respective push-constant layouts in abi.rs.
     let (pc_struct, m_user, m_window) = if let Some(layout) = &vkd3d {
         vkd3d::push_block(&mut b, u32t, layout)
     } else if graphics {
@@ -8069,16 +8131,17 @@ fn emit_impl<'a>(
         let c3 = b.constant_bit32(u32t, 3);
         let arr3 = b.type_array(u32t, c3);
         b.decorate(arr3, Decoration::ArrayStride, [SOp::LiteralBit32(4)]);
-        let st = b.type_struct([arr16, u64t, u64t, u64t, u32t, u32t, arr8, arr3]);
+        let st = b.type_struct([arr16, u64t, u64t, u64t, u32t, u32t, arr8, arr3, u64t]);
         for (m, off) in [
             (0, abi::PC_USER_SGPRS),
             (1, abi::PC_TABLE_WINDOW),
-            (2, abi::PC_VA_MAP),
+            (2, abi::PC_DIAG),
             (3, abi::PC_SAMPLER_WINDOW),
             (4, abi::PC_SAMPLER_BYTES),
             (5, abi::PC_TABLE_BYTES),
             (6, abi::PC_ROOT_SIZES),
             (7, abi::PC_THREAD_LIMIT),
+            (8, abi::PC_VA_MAP),
         ] {
             b.member_decorate(st, m, Decoration::Offset, [SOp::LiteralBit32(off)]);
         }
@@ -8183,6 +8246,12 @@ fn emit_impl<'a>(
     };
 
     let fnty = b.type_function(void, []);
+    let va_table = if uses_va_map {
+        let p = b.type_pointer(None, StorageClass::Private, u64t);
+        b.variable(p, None, StorageClass::Private, None)
+    } else {
+        0
+    };
     let fid = b
         .begin_function(void, None, FunctionControl::NONE, fnty)
         .map_err(berr)?;
@@ -8448,7 +8517,14 @@ fn emit_impl<'a>(
         code_pc0: fe.accc.program_start as u32,
         code_table,
         fmt_table,
-        mb_fn: None,
+        mb_fn: [None; 2],
+        va_table,
+        va_fn: None,
+        title_accesses: if uses_va_map {
+            va_map::title_accesses(fe)
+        } else {
+            HashSet::new()
+        },
         psb_ld_fn: None,
         psb_st_fn: None,
         vs_range_fn: None,
@@ -8547,6 +8623,9 @@ fn emit_impl<'a>(
         if k + reg_base < hw.rsrc2.user_sgpr as usize {
             e.st(e.s[k + reg_base], val)?;
         }
+    }
+    if uses_va_map {
+        e.va_map_init(pcv)?;
     }
     let mut diag_addr: Option<Word> = None;
     let mut thread_limit: Option<[Word; 3]> = None;
@@ -8904,6 +8983,7 @@ fn emit_impl<'a>(
     e.emit_mb_functions()?;
     e.emit_mem_helpers()?;
     e.emit_addr_check_function()?;
+    e.emit_va_lookup()?;
 
     let local = if graphics && !mesh {
         hw.threads[0] as u32
@@ -8940,6 +9020,9 @@ fn emit_impl<'a>(
     let (stage, io) = match e.gfx.take() {
         None => {
             iface.extend([lds, bi_sgid, bi_wg]);
+            if va_table != 0 {
+                iface.push(va_table);
+            }
             e.b.entry_point(ExecutionModel::GLCompute, fid, "main", iface);
             e.b.execution_mode(fid, ExecutionMode::LocalSize, [local, 1, 1]);
             (ModuleStage::Compute, vec![])

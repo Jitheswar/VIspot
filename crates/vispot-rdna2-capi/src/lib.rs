@@ -112,6 +112,7 @@ pub struct Vr2Info {
     /// Console threadgroup size (ABI 10, `Emitted::group_size`): a
     /// thread-count dispatch launches `ceil(n / group_size)` groups.
     pub group_size: [u32; 3],
+    pub uses_title_va_map: u32,
 }
 
 #[repr(C)]
@@ -183,13 +184,9 @@ fn binding_of(b: &vispot_rdna2::accc::HwBinding) -> Vr2Binding {
 }
 
 /// `VISPOT_RDNA2_BVH=1`: translate compute programs with
-/// `image_bvh(64)_intersect_ray` (off by default). The translation is exact
-/// (`vispot_rdna2::bvh`, `tests/gpu_bvh.rs`), but the title's traversal
-/// programs follow node pointers through raw, unbounded loads, and the
-/// title's BVH is not built yet (the XboxBvhBuilder dispatches are skipped:
-/// `DispatchX USE_THREAD_DIMENSIONS`), so on by default they would chase
-/// garbage pointers: the unmapped-address GPU hang class (Xid 109,
-/// analysis/rdna2-translator.md §18, §20). Enable once the builder runs.
+/// `image_bvh(64)_intersect_ray` is off by default. The traversal reads
+/// AMD-format nodes the title's builder must produce. The title VA map
+/// contains unmapped accesses, but cannot substitute for a complete BVH.
 fn bvh_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VISPOT_RDNA2_BVH").as_deref() == Ok("1"))
@@ -243,6 +240,7 @@ pub fn translate_graphics(
         from_cache: 0,
         fourcc: [0; 8],
         group_size: e.group_size,
+        uses_title_va_map: 0,
     };
     Ok(Box::new(Vr2Module {
         emitted: t.emitted,
@@ -507,6 +505,7 @@ fn finish(
         from_cache,
         fourcc,
         group_size: emitted.group_size,
+        uses_title_va_map: vispot_rdna2::spirv::uses_title_va_map(&fe) as u32,
     };
     Ok(Box::new(Vr2Module {
         emitted,
@@ -968,6 +967,7 @@ pub unsafe extern "C" fn vr2_translate_vspv_hybrid(
                     from_cache: 0,
                     fourcc: [0; 8],
                     group_size: e.group_size,
+                    uses_title_va_map: 0,
                 };
                 Ok((
                     bytes,
