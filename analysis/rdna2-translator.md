@@ -1552,3 +1552,77 @@ whole tree. The title traverses in its own compute code: an LDS stack and raw `g
   programs is bound. The integration-1 run just before it (q-int1l, 6fab823, without this
   branch) hit the same Xid at 78 s, and crumbs there point at a `draw86`. So the run says
   nothing about BVH in-title.
+
+## 21. XboxBvhBuilder DXIL: what translating it takes (assessment, 2026-12-04)
+
+**What the "six untranslated computes" are.**
+- Every title run logs six `UNTRANSLATED compute(+0x1f0)` lines (fnv df815fa6…, da432102…,
+  9f9a634a…, 7541d830…, 9b1af43d…, e65bae3b…). These are the power-of-two log samples (#1, 2, 4,
+  8, 16, 32) of the 53 `CreateComputePipelineStateX` calls XboxBvhBuilder makes at boot. The DLL
+  holds 52 containers; one, 5,700 B, is created twice.
+- All of them are portable DXIL: `SFI0 ISG1 OSG1 PSV0 RTS0 STAT ILDN HASH DXIL`, SM 6.5 cs,
+  `dxcxbox 2504.2509`.
+- `dev_create_compute_pso_x` never tries the backend for them (`VISPOT_XPSO_BACKEND=1` does).
+- The builder dispatches start in-world (frame 6,360 in ih4). They cannot feed draw c55a15fd
+  (int1l Xid at frame 1,554) or 7b3c6d17.
+
+**dxil-spirv, as pinned (vkd3d-proton v3.1), offline over all 52 containers.** Built natively in
+`target/dxil-spirv-build`; the containers were read in memory from the DLL into temp files and
+deleted afterwards.
+
+| Result | Count | Cause |
+|---|---|---|
+| converts, `--validate` passes | 9 | no Xbox intrinsics |
+| `Unhandled instruction` | 5 | LLVM function record 27, `INST_INSERTVAL`; the bitcode parser lacks it |
+| segfault | 38 | calls to `xbox.*` intrinsics. `gather_function_dependencies` skips only `dx.op.*` and `llvm.*`, so it recurses into the body-less `xbox.*` declaration, and `getEntryBlock()` reads an empty block list |
+
+**The Xbox DXIL extension intrinsics.** The first argument is an opcode id, like `dx.op`. Counts
+are call sites over the 47 containers that parse.
+
+| Group | Intrinsics (calls) |
+|---|---|
+| memory by raw 64-bit address | `global_load_dword/x2/x3/x4_with_cache` (785), `s_load_dword_with_cache` (32), `global_store_dwordx3_with_cache` (4), `global_atomic_add/sub` (8), `global_atomic_fmin/fmax` (102) |
+| ALU | `Med3/Min3/Max3_F32` (249), `Med3/Min3/Max3_U32` (12), `V_ALIGNBYTE_B32` (150), `BFI` (47) |
+| lanes | `V_CNDMASK_B32` with constant 64-bit lane masks (40), `LaneSwizzle.i32` (35, `ds_swizzle` bit-mode offsets 30/60/120/240/480), `Ballot64` (32), `ReadLane.i32` (5), `MakeUniform.i32/i64` (6), `GetLaneID` (3), `WaveMin_U32` (2) |
+| typed buffer | `TypedLoad.i32` (4; returns 4 values + status) |
+
+**What it takes, in order of difficulty.**
+1. **dxil-spirv parser and converter patch** (vkd3d-proton patch, Xbox-extension class allowed
+   by the architecture):
+   - skip `xbox.*` declarations in dependency gathering;
+   - parse `INST_INSERTVAL`;
+   - lower each intrinsic exactly:
+     - memory to `PhysicalStorageBuffer` access;
+     - `Med3` as NMin/NMax per RDNA `v_med3_f32`;
+     - `V_ALIGNBYTE` as `({a,b} >> 8*(s&3))`;
+     - `BFI` as `(m&a)|(~m&b)`;
+     - lane ops to subgroup shuffle, ballot and broadcast;
+     - float atomics through `VK_EXT_shader_atomic_float2` min/max, or a CAS loop.
+   - Each lowering gets a reference test, like `gpu_ops`.
+2. **Title VAs inside shaders.** These addresses come from title memory (constants and the BVH
+   itself), so they are title VAs, not Vulkan device addresses (memory-and-descriptors §1). The
+   RDNA2 ABI only reserves a `va_map` push constant for this (abi.rs, bytes 72..80); nothing
+   implements it.
+   - Both the builder and the native traversal (§20, absolute node and BLAS pointers) need an
+     in-shader title-VA → device-address lookup, fed by the host interval map.
+   - Unmapped VAs must stay contained: the Xid 109 class.
+   - This is the shared prerequisite for any RT.
+3. **Wave64 semantics on 32-wide NVIDIA subgroups.**
+   - Most builder shaders are `numthreads(32)` (wave32, a native fit).
+   - Shaders 30–34 (`numthreads` 512/256/64) combine scan halves with `ReadLane(x, 31)` plus
+     `V_CNDMASK` mask `[0, -1]`, which selects lanes 32–63. Shader 28 uses `Ballot64` hi words.
+     All of these assume 64-lane waves. NVIDIA cannot require subgroup size 64, so these need
+     exact wave64 emulation (two subgroups through shared memory at those ops).
+   - Consistent with this, title `DispatchX` flags differ: `0x20` alone, or `0x8020` with W32.
+4. **`DispatchX USE_THREAD_DIMENSIONS` for DXIL PSOs.** 8081f8c masks tail lanes inside RDNA2
+   modules. A DXIL PSO needs the equivalent: launch `ceil(n/group)` groups and give tail lanes a
+   predicate the converter honours without breaking barriers.
+5. **Root signature.** It carries Xbox flags `0x03000000` (stripped today) and a spilled
+   user-data table with root UAVs and byte or 16-bit buffer access (victory-reference D6).
+6. **All-or-nothing.** A partly working builder corrupts title memory (D6). Enable it only when
+   every one of its pipelines translates and validates. Then enable the §20 traversal
+   (`VISPOT_RDNA2_BVH=1`) on top.
+
+**Alternative.** Replacing the builder with our own BVH build does not remove item 2. The
+title's traversal reads AMD-format nodes through raw pointers, so our build would have to emit
+the same node format at title VAs. Running the original builder shaders stays the exact route.
