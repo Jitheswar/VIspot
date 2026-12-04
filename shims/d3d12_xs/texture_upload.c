@@ -924,36 +924,40 @@ static int rz_by_va(const void *a, const void *b) {
     uintptr_t x = (*(placed_texture *const *)a)->va, y = (*(placed_texture *const *)b)->va;
     return x < y ? -1 : x > y;
 }
-static void rz_index_build(void) {
+static BOOL rz_index_build(void) {
     size_t n = 0;
-    for (placed_texture *t = textures; t; t = t->next) n += t->reserved;
+    for (placed_texture *t = textures; t; t = t->next) ++n;
     if (n > rz_index_cap) {
         size_t cap = n * 2 + 1024;
         placed_texture **next = resize(rz_index, cap * sizeof *next);
-        if (!next) return;
+        if (!next) return FALSE;
         rz_index = next;
         rz_index_cap = cap;
     }
     rz_index_n = 0;
     rz_index_max = 0;
-    for (placed_texture *t = textures; t; t = t->next)
-        if (t->reserved) {
-            rz_index[rz_index_n++] = t;
-            if (t->size > rz_index_max) rz_index_max = t->size;
-        }
-    qsort(rz_index, rz_index_n, sizeof *rz_index, rz_by_va);
+    for (placed_texture *t = textures; t; t = t->next) {
+        rz_index[rz_index_n++] = t;
+        if (t->size > rz_index_max) rz_index_max = t->size;
+    }
+    if (rz_index_n > 1) qsort(rz_index, rz_index_n, sizeof *rz_index, rz_by_va);
     rz_index_stale = FALSE;
+    return TRUE;
 }
-static void rz_mark_range(uintptr_t lo, uint64_t len) {
-    uintptr_t from = lo > rz_index_max ? lo - rz_index_max : 0, hi = lo + len;
+static size_t rz_index_first(uintptr_t lo) {
+    uintptr_t from = lo > rz_index_max ? lo - rz_index_max : 0;
     size_t a = 0, b = rz_index_n;
     while (a < b) { /* first entry with va >= from */
         size_t m = (a + b) / 2;
         if (rz_index[m]->va < from) a = m + 1; else b = m;
     }
-    for (; a < rz_index_n && rz_index[a]->va < hi; a++) {
+    return a;
+}
+static void rz_mark_range(uintptr_t lo, uint64_t len) {
+    uintptr_t hi = lo + len;
+    for (size_t a = rz_index_first(lo); a < rz_index_n && rz_index[a]->va < hi; a++) {
         placed_texture *t = rz_index[a];
-        if (t->va + t->size > lo) t->rz_recheck = t->rz_gone_check = TRUE;
+        if (t->reserved && t->va + t->size > lo) t->rz_recheck = t->rz_gone_check = TRUE;
     }
 }
 typedef SIZE_T (WINAPI *xm_changes_fn)(uint64_t *, uintptr_t *, uint64_t *, SIZE_T);
@@ -974,10 +978,10 @@ static void rz_drain_changes(void) {
     for (int rounds = 0; rounds < 64; rounds++) {
         SIZE_T n = changes(&rz_changes_seen, va, len, 512);
         if (!n) break;
-        if (rz_index_stale) rz_index_build();
-        if (n == (SIZE_T)-1) {
+        if (n == (SIZE_T)-1 || (rz_index_stale && !rz_index_build())) {
             ++rz_change_overflows;
-            for (size_t i = 0; i < rz_index_n; i++) rz_index[i]->rz_recheck = rz_index[i]->rz_gone_check = TRUE;
+            for (placed_texture *t = textures; t; t = t->next)
+                if (t->reserved) t->rz_recheck = t->rz_gone_check = TRUE;
             break;
         }
         rz_change_ranges += n;
@@ -1003,20 +1007,15 @@ static placed_texture *rz_new_list;
 static uint64_t rz_place_seq, rz_super_units, rz_super_tiles, rz_super_same;
 static void rz_supersede_pass(void) {
     if (!rz_new_list) return;
-    if (rz_index_stale) rz_index_build();
+    if (rz_index_stale && !rz_index_build()) return;
     placed_texture *n = rz_new_list;
     rz_new_list = NULL;
     for (; n; n = n->next_new) {
         uintptr_t lo = n->va, hi = n->va + n->size;
-        uintptr_t from = lo > rz_index_max ? lo - rz_index_max : 0;
-        size_t a = 0, b = rz_index_n;
-        while (a < b) {
-            size_t m = (a + b) / 2;
-            if (rz_index[m]->va < from) a = m + 1; else b = m;
-        }
-        for (; a < rz_index_n && rz_index[a]->va < hi; a++) {
+        for (size_t a = rz_index_first(lo); a < rz_index_n && rz_index[a]->va < hi; a++) {
             placed_texture *o = rz_index[a];
-            if (o == n || o->placed_seq >= n->placed_seq || o->va + o->size <= lo || o->pinned) continue;
+            if (!o->reserved || o == n || o->placed_seq >= n->placed_seq || o->va + o->size <= lo || o->pinned)
+                continue;
             if (o->va == n->va && !memcmp(&o->title_desc, &n->title_desc, sizeof o->title_desc)) ++rz_super_same;
             for (UINT i = 0; i < o->count; i++) {
                 texture_subresource *u = &o->sub[i];
@@ -1319,7 +1318,7 @@ BOOL tex_register(ID3D12Device *dev, ID3D12Resource *res, uint64_t va, const D3D
     t->initial = t->scan_unwatched;
     t->next = textures;
     textures = t;
-    if (t->reserved) rz_index_stale = TRUE;
+    rz_index_stale = TRUE;
     t->placed_seq = ++rz_place_seq;
     t->title_desc = *desc;
     if (tex_residency_on() && rz_supersede_on() && !t->gpu_target) {
@@ -1349,6 +1348,7 @@ BOOL tex_release_placement(ID3D12Resource *res, ULONG refs, BOOL staging) {
         return t->inactive;
     }
     *link = t->next;
+    rz_index_stale = TRUE;
     InterlockedIncrement64(&released_textures);
     for (placed_texture **nl = &rz_new_list; *nl; nl = &(*nl)->next_new)
         if (*nl == t) { *nl = t->next_new; break; }
@@ -1361,7 +1361,6 @@ BOOL tex_release_placement(ID3D12Resource *res, ULONG refs, BOOL staging) {
          * nothing that ran before can still use them. */
         for (UINT i = 0; i < t->count; i++) /* (a pending unbind holds a reference: never pending here) */
             if (t->sub[i].rz_bound) rz_free_run(t->sub[i].rz_pool, t->sub[i].rz_first, t->sub[i].rz_tiles);
-        rz_index_stale = TRUE;
     }
     watch_region *watch = t->watch;
     if (watch && !--watch->refs) {
@@ -1390,7 +1389,13 @@ static void notify_write(const void *address, uint64_t size, const VispotXGCompu
     uintptr_t begin = (uintptr_t)address;
     if (!size || size > UINTPTR_MAX - begin) return;
     uintptr_t end = begin + size;
-    for (placed_texture *t = textures; t; t = t->next) {
+    /* XCRDAPI completions arrive in batches that share this index. Direct
+     * writes can interleave with placement and would rebuild it too often. */
+    const BOOL indexed = notify_from_storage && !rz_index_stale;
+    size_t at = indexed ? rz_index_first(begin) : 0;
+    for (placed_texture *t = indexed ? (at < rz_index_n ? rz_index[at] : NULL) : textures;
+         t; t = indexed ? (++at < rz_index_n ? rz_index[at] : NULL) : t->next) {
+        if (indexed && t->va >= end) break;
         if (t->inactive || begin >= t->va + t->size || end <= t->va) continue;
         t->last_change = submissions;
         if (notify_from_storage) t->storage_since_upload = TRUE;
@@ -1462,6 +1467,7 @@ static void io_drain(void) {
     }
     ReleaseSRWLockExclusive(&io_lock);
     if (!v) return;
+    if (n && rz_index_stale) rz_index_build();
     notify_from_storage = TRUE;
     for (size_t i = 0; i < n; i++) notify_write((const void *)v[i].address, v[i].size, NULL, 0);
     notify_from_storage = FALSE;
