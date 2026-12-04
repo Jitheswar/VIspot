@@ -50,7 +50,7 @@ typedef struct dheap {
     uint64_t shadow_cpu, shadow_gpu;
     uint32_t shadow_n;
     raw_entry *raw_map; /* heap-local slots, protected by raw_lk */
-    uint32_t raw_used;
+    uint32_t raw_first, raw_next, raw_used;
     uint32_t *slot_view; /* view id currently in shadow slot (0 = none) */
     uint32_t *slot_ser;  /* residency serial of the reserved texture that slot references (0 = none) */
     void *wrapper;
@@ -244,6 +244,11 @@ HRESULT desc_create_heap(const D3D12_DESCRIPTOR_HEAP_DESC *desc, void **out) {
                    desc->Type, desc->NumDescriptors, max);
             sd.NumDescriptors = max;
         }
+        if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && sd.NumDescriptors) {
+            h->raw_first = sd.NumDescriptors < max - DESC_RAW_SLOTS ? sd.NumDescriptors : max - DESC_RAW_SLOTS;
+            h->raw_next = h->raw_first;
+            sd.NumDescriptors = h->raw_first + DESC_RAW_SLOTS;
+        }
     } else {
         sd.NumDescriptors = 1; /* CPU-only: views live in staging; shadow unused */
         sd.Flags = 0;
@@ -350,7 +355,7 @@ static uint32_t raw_slot(uint64_t gpu_start, uint64_t key, ID3D12Resource *res, 
         if (heaps[i]->shadow_gpu == gpu_start && heaps[i]->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) h = heaps[i];
     uint64_t src = id ? staging_handle(id) : 0;
     ReleaseSRWLockShared(&lock);
-    if (!h || !key || h->shadow_n <= DESC_RAW_SLOTS || (id && !src)) return UINT32_MAX;
+    if (!h || !key || !h->raw_first || (id && !src)) return UINT32_MAX;
     uint32_t k = (uint32_t)((key >> 3) * 0x9e3779b97f4a7c15ull >> 40) % (DESC_RAW_SLOTS * 2), out = UINT32_MAX;
     AcquireSRWLockExclusive(&raw_lk);
     if (!h->raw_map)
@@ -363,22 +368,25 @@ static uint32_t raw_slot(uint64_t gpu_start, uint64_t key, ID3D12Resource *res, 
     for (uint32_t n = 0; n < DESC_RAW_SLOTS * 2; n++, k = (k + 1) % (DESC_RAW_SLOTS * 2)) {
         if (map[k].key == key) { out = map[k].index; break; }
         if (map[k].key) continue;
-        if (h->raw_used >= DESC_RAW_SLOTS) break;
-        uint32_t index = h->shadow_n - DESC_RAW_SLOTS + h->raw_used++;
+        /* At the desktop limit the reserve can overlap the title's
+         * requested range. Never replace a title descriptor already there. */
+        AcquireSRWLockExclusive(&lock);
+        while (h->raw_next < h->shadow_n && h->slot_view[h->raw_next]) h->raw_next++;
+        if (h->raw_next == h->shadow_n) {
+            ReleaseSRWLockExclusive(&lock);
+            break;
+        }
+        uint32_t index = h->raw_next++;
+        h->raw_used++;
         D3D12_CPU_DESCRIPTOR_HANDLE dst = {(SIZE_T)(h->shadow_cpu + (uint64_t)index * inc[h->desc.Type])};
         if (id) ID3D12Device_CopyDescriptorsSimple(dev, 1, dst, (D3D12_CPU_DESCRIPTOR_HANDLE){(SIZE_T)src},
                                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         else ID3D12Device_CreateShaderResourceView(dev, res, NULL, dst);
-        /* Raw-table slots are never reassigned: the texture stays reachable. */
-        if (tex_residency_on()) {
-            AcquireSRWLockShared(&lock);
-            void *r = id ? (id < id_res_cap ? id_res[id] : NULL) : res;
-            ReleaseSRWLockShared(&lock);
-            if (r) tex_slot_ref(r);
-        }
-        AcquireSRWLockExclusive(&lock);
-        h->slot_view[index] = UINT32_MAX; /* not a title view */
+        h->slot_view[index] = UINT32_MAX;
+        void *r = id ? (id < id_res_cap ? id_res[id] : NULL) : res;
         ReleaseSRWLockExclusive(&lock);
+        /* Raw-table slots are never reassigned: the texture stays reachable. */
+        if (r && tex_residency_on()) tex_slot_ref(r);
         map[k].key = key;
         map[k].index = out = index;
         static volatile LONG logged;
