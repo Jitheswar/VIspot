@@ -348,6 +348,7 @@ struct E<'a> {
     /// Typed MUBUF helper functions (load, store), once used.
     mb_fn: [Option<(Word, Word)>; 2],
     va_table: Word,
+    va_debug: Word,
     va_fn: Option<Word>,
     title_accesses: HashSet<usize>,
     /// Outlined guarded PSB load/store & V# range helpers (eliminates per-access
@@ -8246,11 +8247,14 @@ fn emit_impl<'a>(
     };
 
     let fnty = b.type_function(void, []);
-    let va_table = if uses_va_map {
+    let (va_table, va_debug) = if uses_va_map {
         let p = b.type_pointer(None, StorageClass::Private, u64t);
-        b.variable(p, None, StorageClass::Private, None)
+        (
+            b.variable(p, None, StorageClass::Private, None),
+            b.variable(p, None, StorageClass::Private, None),
+        )
     } else {
-        0
+        (0, 0)
     };
     let fid = b
         .begin_function(void, None, FunctionControl::NONE, fnty)
@@ -8519,6 +8523,7 @@ fn emit_impl<'a>(
         fmt_table,
         mb_fn: [None; 2],
         va_table,
+        va_debug,
         va_fn: None,
         title_accesses: if uses_va_map {
             va_map::title_accesses(fe)
@@ -9021,7 +9026,7 @@ fn emit_impl<'a>(
         None => {
             iface.extend([lds, bi_sgid, bi_wg]);
             if va_table != 0 {
-                iface.push(va_table);
+                iface.extend([va_table, va_debug]);
             }
             e.b.entry_point(ExecutionModel::GLCompute, fid, "main", iface);
             e.b.execution_mode(fid, ExecutionMode::LocalSize, [local, 1, 1]);

@@ -542,8 +542,8 @@ impl Gpu {
             let (ob, om, oa, op) = self.buffer(OUT_BYTES);
             std::ptr::write_bytes(op, 0, OUT_BYTES);
             let va_map = (!ranges.is_empty()).then(|| {
-                let (b, mem, va, map) = self.buffer(16 + 24 * ranges.len());
-                let mut words = vec![va + 8, ranges.len() as u64];
+                let (b, mem, va, map) = self.buffer(24 + 24 * ranges.len());
+                let mut words = vec![va + 16, 0, ranges.len() as u64];
                 for &(lo, hi, off) in ranges {
                     assert!(lo < hi && off + (hi - lo) <= input.len() as u64);
                     words.extend([lo, hi, ia + off]);

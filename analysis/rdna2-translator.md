@@ -1674,6 +1674,15 @@ With VA diagnostics enabled, a failed active lookup can claim a record
 with an atomic increment at debug offset 0 (`u32 miss_count`). The caller
 that sees old count zero writes `u32 access_bytes` at offset 4 and
 `u64 title_va` at offset 8. The shim reads the record after its queue
-fence. An absent debug BDA incurs no writes. The converter should provide
-a positive backend feature handshake for builder VA lookup and thread-count
-dispatch support before the shim attempts to compile or enable the group.
+fence. An absent debug BDA incurs no writes. The shim requires both
+`d3d12core.dll` exports: `UINT WINAPI VispotBvhBuilderAbi(void)` returning 1
+and `HRESULT WINAPI VispotBvhBuilderDispatchThreads(ID3D12GraphicsCommandList *real,
+UINT x, UINT y, UINT z)`. The latter records a dispatch in total-thread
+dimensions with tail masking. The root descriptor exposes the cell in native
+and DXIL modules under translator ABI 12. The table records keep their ABI 11
+layout.
+
+`VISPOT_BVH_BUILDER=1` opts in. The group admits dispatches only after 53
+successful creations covering 52 distinct DXIL blobs. A rejected creation
+disables the group. `VISPOT_BVH_VA_CHECK=1` logs the miss count and first
+address/width per completed recording with a miss, for both paths.

@@ -283,6 +283,8 @@ int main(int argc, char **argv) {
         ID3D12Resource_Release(source.resource);
         if (clear_buffers() || execute_and_read("va-removed", out)) return 1;
         if (out[0] || out[1]) FAILF("resubmission used a released title VA");
+        /* Give the fence watcher time to retire and print the debug record. */
+        if (GetEnvironmentVariableA("VISPOT_BVH_VA_CHECK", NULL, 0)) Sleep(200);
         printf("PASS d3d12 title VA map\n");
         return 0;
     }

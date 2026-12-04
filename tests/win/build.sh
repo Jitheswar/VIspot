@@ -38,6 +38,7 @@ cc="${VISPOT_MINGW_CC:-x86_64-w64-mingw32-gcc}"
   -o "$out/d3d12_partial_residency.exe" "$root/tests/win/d3d12_partial_residency.c" -ldxguid
 "$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" \
   -o "$out/d3d12_reclaim.exe" "$root/tests/win/d3d12_reclaim.c" -ldxguid
+"$cc" -O2 -Wall -Wextra -Werror -o "$out/d3d12_bvh_builder.exe" "$root/tests/win/d3d12_bvh_builder.c" -ld3d12 -ldxguid
 "$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" \
   -o "$out/d3d12_late_descriptors.exe" "$root/tests/win/d3d12_late_descriptors.c" -ld3d12 -ldxguid
 "$cc" -O2 -Wall -Wextra -Werror -I"$root/shims/include" \
