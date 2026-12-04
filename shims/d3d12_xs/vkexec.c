@@ -4958,7 +4958,8 @@ static struct {
     ID3D12Resource *ind_res;
     volatile uint32_t *ind_map;
     indirect_peek_meta *ind_meta;
-    uint64_t ind_id; /* optional PSO id filter */
+    uint64_t ind_ids[8]; /* optional PSO id filter */
+    unsigned ind_id_count;
 
     volatile LONG next;
     /* abi.rs PC_DIAG: one 512-byte loop diagnostic record per compute
@@ -5236,9 +5237,18 @@ static void crumbs_init(void) {
         cr.diag_va = ID3D12Resource_GetGPUVirtualAddress(cr.diag_res);
     }
     if (peek) {
-        char id[17];
-        DWORD len = GetEnvironmentVariableA("VISPOT_INDIRECT_PEEK_ID", id, sizeof id);
-        if (len && len < sizeof id) cr.ind_id = strtoull(id, NULL, 16);
+        char ids[ARRAYSIZE(cr.ind_ids) * 17 + 1];
+        DWORD len = GetEnvironmentVariableA("VISPOT_INDIRECT_PEEK_ID", ids, sizeof ids);
+        if (len && len < sizeof ids) {
+            char *next = ids;
+            while (*next && cr.ind_id_count < ARRAYSIZE(cr.ind_ids)) {
+                char *end;
+                uint64_t id = strtoull(next, &end, 16);
+                if (end == next || (*end && *end != ',')) break;
+                cr.ind_ids[cr.ind_id_count++] = id;
+                next = *end ? end + 1 : end;
+            }
+        }
         rd.Width = CRUMB_N * IND_PEEK_WORDS * sizeof(uint32_t);
         cr.ind_meta = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CRUMB_N * sizeof *cr.ind_meta);
         void *ind_map = NULL;
@@ -5247,8 +5257,8 @@ static void crumbs_init(void) {
                       D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&cr.ind_res)) &&
             SUCCEEDED(ID3D12Resource_Map(cr.ind_res, 0, NULL, &ind_map)))
             cr.ind_map = ind_map;
-        vs_log("d3d12_xs: indirect GPU readback %s (PSO filter %#llx)", cr.ind_map ? "on" : "unavailable",
-               (unsigned long long)cr.ind_id);
+        vs_log("d3d12_xs: indirect GPU readback %s (%u PSO filters)", cr.ind_map ? "on" : "unavailable",
+               cr.ind_id_count);
     }
     HANDLE t = CreateThread(NULL, 0, crumb_watch, NULL, 0, NULL);
     if (t) CloseHandle(t);
@@ -5341,7 +5351,11 @@ void vkx_crumb_indirect(void *real, uint32_t crumb, UINT type, UINT stride,
     /* The readback exists only with VISPOT_INDIRECT_PEEK=1; crumbs alone
      * reach here from RDNA2 ExecuteIndirect dispatches (run int1). */
     if (!cr.ind_res || !cr.ind_map || !cr.ind_meta) return;
-    if (cr.ind_id && cr.meta[k].id != cr.ind_id) return;
+    if (cr.ind_id_count) {
+        unsigned i = 0;
+        while (i < cr.ind_id_count && cr.meta[k].id != cr.ind_ids[i]) i++;
+        if (i == cr.ind_id_count) return;
+    }
     UINT bytes;
     switch (type) {
     case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: bytes = sizeof(D3D12_DRAW_ARGUMENTS); break;
