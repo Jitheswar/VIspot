@@ -28,6 +28,9 @@ export WINEPREFIX="$c/wineprefix"
 # queue here, bounded by VISPOT_RUN_LOCK_WAIT seconds (default 1200).
 . "$root/scripts/run-lock.sh"
 vispot_run_lock 9 "$c/run/run.lock" "${VISPOT_RUN_LOCK_WAIT:-1200}" || { echo "run.sh: another title run holds the lock" >&2; exit 75; }
+run_without_lock_fds() {
+  vispot_run_without_lock_fds "$c/run/run.lock" "$@"
+}
 # A wineserver left over from the previous run (it lingers after exit) keeps
 # that run's desktop process. After a --headless run (WAYLAND_DISPLAY unset)
 # that desktop has no display driver, and the title's CreateWindowExA fails
@@ -35,8 +38,8 @@ vispot_run_lock 9 "$c/run/run.lock" "${VISPOT_RUN_LOCK_WAIT:-1200}" || { echo "r
 # 0x145EB24BF. Every run therefore starts a fresh server (bounded wait).
 # VISPOT_KEEP_WINESERVER=1 skips this (diagnostics only).
 if [ "${VISPOT_KEEP_WINESERVER:-0}" != 1 ]; then
-  wineserver -k 9>&- >/dev/null 2>&1 || true
-  timeout 30 wineserver -w 9>&- >/dev/null 2>&1 || true
+  run_without_lock_fds wineserver -k >/dev/null 2>&1 || true
+  run_without_lock_fds timeout 30 wineserver -w >/dev/null 2>&1 || true
 fi
 # Shim DLLs are symlinked into the private prefix's system32 (Wine only
 # consults WINEDLLPATH for names that already exist there).
@@ -45,9 +48,9 @@ sys32="$WINEPREFIX/drive_c/windows/system32"
 # mounts read-only (a symlink inside the private prefix; nothing is copied).
 prefix_version=2
 if [ "$(cat "$WINEPREFIX/.vispot-init" 2>/dev/null)" != "$prefix_version" ]; then
-  [ -d "$sys32" ] || WINEDEBUG=-all wineboot -i >/dev/null 2>&1 9>&-
+  [ -d "$sys32" ] || WINEDEBUG=-all run_without_lock_fds wineboot -i >/dev/null 2>&1
   # Crashes print a text backtrace instead of opening winedbg's dialog.
-  WINEDEBUG=-all wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1 9>&-
+  WINEDEBUG=-all run_without_lock_fds wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1
   echo "$prefix_version" > "$WINEPREFIX/.vispot-init"
 fi
 # Console profile: the title's device-type probe (and our XSystemGetDeviceType)
@@ -64,10 +67,10 @@ current_mode="$(VISPOT_OEM_KEY='[Software\\Microsoft\\Windows NT\\CurrentVersion
   index($0, ENVIRON["VISPOT_OEM_KEY"]) == 1 { s = 1; next } /^\[/ { s = 0 }
   s && /^"ConsoleMode"=dword:/ { sub(/^"ConsoleMode"=dword:/, ""); print; exit }' "$WINEPREFIX/system.reg" 2>/dev/null)"
 if [ "$current_mode" != "$console_mode" ]; then
-  WINEDEBUG=-all wine reg add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM' /v ConsoleMode /t REG_DWORD /d "0x$console_mode" /f >/dev/null 2>&1 9>&-
+  WINEDEBUG=-all run_without_lock_fds wine reg add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM' /v ConsoleMode /t REG_DWORD /d "0x$console_mode" /f >/dev/null 2>&1
   # Flush the registry to system.reg now, so the next run's check sees it.
-  timeout 30 wineserver -k 9>&- >/dev/null 2>&1 || true
-  timeout 30 wineserver -w 9>&- >/dev/null 2>&1 || true
+  run_without_lock_fds timeout 30 wineserver -k >/dev/null 2>&1 || true
+  run_without_lock_fds timeout 30 wineserver -w >/dev/null 2>&1 || true
   echo "run.sh: console profile ${VISPOT_CONSOLE:-s} (ConsoleMode 0x$console_mode)" >&2
 fi
 ln -sfn "$game" "$WINEPREFIX/dosdevices/g:"
@@ -224,4 +227,4 @@ if [ -n "${VISPOT_MALLOC_MMAP_THRESHOLD:-}" ]; then
 fi
 cmd+=(--chdir "$c/run" wine "$@")
 if [ "$timeout_s" != 0 ]; then cmd=(timeout -k 5 "$timeout_s" "${cmd[@]}"); fi
-"${cmd[@]}" 9>&-
+run_without_lock_fds "${cmd[@]}"

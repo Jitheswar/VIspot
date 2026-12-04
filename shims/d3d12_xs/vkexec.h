@@ -66,6 +66,9 @@ void vkx_list_clear_pipelines(void *list, BOOL release);
 void vkx_track_submission(void *queue, UINT count, void *const *lists);
 void vkx_release_queue(void *queue);
 void vkx_reap_pipelines(void);
+/* Frees driver pipeline resources after an out-of-memory pipeline creation
+ * (evicts idle compute pipelines); returns the bytes freed. */
+uint64_t vkx_pipeline_relieve(uint64_t bytes);
 
 typedef struct {
     uint64_t live, retained;

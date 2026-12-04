@@ -1972,20 +1972,25 @@ const char *vkx_last_reject(void) { return last_reject; }
 uint32_t vkx_pso_serial(void *o) { return vkx_is_pso(o) ? ((const vpso *)(uintptr_t)vs_meta(o)->flags)->serial : 0; }
 uint64_t vkx_pso_code_id(void *o) { return vkx_is_pso(o) ? ((const vpso *)(uintptr_t)vs_meta(o)->flags)->code_id : 0; }
 
-/* Rejections other than "not ACCC" (e.g. real DXIL) are always logged. */
-static void *reject(const char *why, size_t len, const vr2_info *info, int common) {
+/* Rejections are logged with the shader's code id (FNV-1a of the code
+ * bytes, 0 = unknown): every one that names its shader (each is created
+ * once), and "not ACCC" ones without an id once per power of two. */
+static void *reject_id(const char *why, size_t len, const vr2_info *info, int common, uint64_t id) {
     snprintf(last_reject, sizeof last_reject, "%s", why);
     LONG k = InterlockedIncrement(&n_placeholder);
     static volatile LONG seen;
-    if (!common || vs_should_log(InterlockedIncrement(&seen)) || k <= 8) {
+    if (!common || id || vs_should_log(InterlockedIncrement(&seen)) || k <= 8) {
         char cc[48] = "";
         if (info)
             for (int i = 0, o = 0; i < 8 && info->fourcc[i] && o < 40; i++)
                 o += snprintf(cc + o, sizeof cc - o, "%.4s,", (const char *)&info->fourcc[i]);
-        vs_log("d3d12_xs: RDNA2 compute PSO not translated (cs %zu B%s%s): %s [placeholders %ld, translated %ld]", len,
-               cc[0] ? ", chunks " : "", cc, why, k, (long)n_translated);
+        vs_log("d3d12_xs: RDNA2 compute PSO %016llx not translated (cs %zu B%s%s): %s [placeholders %ld, translated "
+               "%ld]", (unsigned long long)id, len, cc[0] ? ", chunks " : "", cc, why, k, (long)n_translated);
     }
     return NULL;
+}
+static void *reject(const char *why, size_t len, const vr2_info *info, int common) {
+    return reject_id(why, len, info, common, 0);
 }
 
 /* Static sampler from an immediate S# (RDNA2 SQ_IMG_SAMP words), shared
@@ -2602,11 +2607,11 @@ static void cs_job_run(cs_job *j, int on_waiter) {
         snprintf(err, sizeof err, "%s%s: %s", j->is_parts ? "native: " : "",
                  rc == VR2_NOT_ACCC ? "not ACCC" : rc == VR2_PARSE_ERROR ? "parse error" : "unsupported",
                  vr2.last_error());
-        reject(err, j->code_len, NULL, rc == VR2_NOT_ACCC);
+        reject_id(err, j->code_len, NULL, rc == VR2_NOT_ACCC, j->code_id);
     } else {
         ok = compile_module(m, j->code_len, origin, j->code_id, on_waiter, &j->priority, 0, &res, err, &create_ms, &giant, NULL);
         if (!ok) {
-            reject(err, j->code_len, &res.info, 0);
+            reject_id(err, j->code_len, &res.info, 0, j->code_id);
             if (res.pipe) g.vkDestroyPipeline(g.vk, res.pipe, NULL);
             if (res.sampler_pool) g.vkDestroyDescriptorPool(g.vk, res.sampler_pool, NULL);
             if (res.layout && res.layout != g.layout && res.layout != g.layout_sh)
@@ -2890,7 +2895,7 @@ static void *submit_compute_pso(int is_parts, uint8_t *buf, size_t hw_len, size_
             snprintf(why, sizeof why, "%s%s: %s", is_parts ? "native: " : "",
                      rc == VR2_NOT_ACCC ? "not ACCC" : rc == VR2_PARSE_ERROR ? "parse error" : "unsupported",
                      vr2.last_error());
-            return reject(why, code_len, NULL, rc == VR2_NOT_ACCC);
+            return reject_id(why, code_len, NULL, rc == VR2_NOT_ACCC, code_id);
         }
         vpso *p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *p);
         if (!p) { vr2.free(m); return reject("out of memory", code_len, NULL, 0); }
@@ -2902,7 +2907,7 @@ static void *submit_compute_pso(int is_parts, uint8_t *buf, size_t hw_len, size_
         if (!compile_module(m, code_len, origin, code_id, 1, &priority, 0, p, err, NULL, NULL, NULL)) {
             vr2_info info = p->info;
             destroy_pso(p);
-            return reject(err, code_len, &info, 0);
+            return reject_id(err, code_len, &info, 0, code_id);
         }
         p->state = CS_STATE_READY;
         void *o = wrap_vpso(p);
@@ -2992,7 +2997,7 @@ void *vkx_create_compute_pso(const void *code, size_t len) {
         snprintf(why, sizeof why, "%s: %s",
                  rc == VR2_NOT_ACCC ? "not ACCC" : rc == VR2_PARSE_ERROR ? "parse error" : "unsupported",
                  vr2.last_error());
-        return reject(why, len, NULL, rc == VR2_NOT_ACCC);
+        return reject_id(why, len, NULL, rc == VR2_NOT_ACCC, code_fnv(code, len));
     }
     uint8_t *copy = HeapAlloc(GetProcessHeap(), 0, len);
     if (!copy) return reject("out of memory", len, NULL, 0);
@@ -3226,8 +3231,13 @@ static int pso_try_hold(vpso *p) {
 }
 
 /* One sweep. force: ignore pressure and idleness, evict every unused
- * pipeline (tests). Returns the number evicted. */
-static int lru_sweep(int force) {
+ * pipeline (tests). relieve > 0: ignore heap pressure, evict unused
+ * pipelines idle for 1 s or more, oldest first, until about relieve bytes
+ * are freed (a pipeline creation failed for lack of driver resources).
+ * Returns the number evicted; *freed_out (optional) gets the bytes. */
+static int lru_sweep_ex(int force, uint64_t relieve, uint64_t *freed_out);
+static int lru_sweep(int force) { return lru_sweep_ex(force, 0, NULL); }
+static int lru_sweep_ex(int force, uint64_t relieve, uint64_t *freed_out) {
     static LONG64 share = 0, idle_ms = 0;
     if (!share) {
         char v[16];
@@ -3237,7 +3247,8 @@ static int lru_sweep(int force) {
         idle_ms = n && n < sizeof v ? atoi(v) : 5000;
     }
     uint64_t cap = 0;
-    if (!force) {
+    if (freed_out) *freed_out = 0;
+    if (!force && !relieve) {
         VkPhysicalDeviceMemoryBudgetPropertiesEXT budget;
         VkPhysicalDeviceMemoryProperties2 props;
         if (!vkx_heap_budget(&budget, &props)) return 0;
@@ -3264,7 +3275,7 @@ static int lru_sweep(int force) {
     for (vpso *o = lru_head; o; o = o->lru_next) {
         if (!o->pipe) continue;
         resident += lru_bytes(o);
-        if (n == cap_n || o->uses || (!force && now - o->last_use < idle_ms)) continue;
+        if (n == cap_n || o->uses || (!force && now - o->last_use < (relieve ? 1000 : idle_ms))) continue;
         if (!pso_try_hold(o)) continue;
         c[n++] = (lru_cand){o, o->last_use, lru_bytes(o)};
     }
@@ -3274,7 +3285,7 @@ static int lru_sweep(int force) {
     uint64_t freed = 0;
     for (size_t i = 0; i < n; i++) {
         vpso *o = c[i].o;
-        if (resident - freed > cap) {
+        if (relieve ? freed < relieve : resident - freed > cap) {
             char path[MAX_PATH + 64];
             lru_cjob_path(o->dkey64, path, sizeof path);
             AcquireSRWLockExclusive(&o->pipe_lock);
@@ -3289,11 +3300,12 @@ static int lru_sweep(int force) {
         pso_put(o);
     }
     HeapFree(GetProcessHeap(), 0, c);
+    if (freed_out) *freed_out = freed;
     if (evicted) {
         InterlockedAdd64(&lru_evicted, evicted);
         InterlockedAdd64(&lru_evicted_bytes, (LONG64)freed);
         static volatile LONG64 last_log;
-        if (force || now - last_log >= 10000) {
+        if (force || relieve || now - last_log >= 10000) {
             InterlockedExchange64(&last_log, now);
             const LONG64 r = lru_restored;
             vs_log("d3d12_xs: pipeline LRU: evicted %d (%.1f MiB), resident %.1f MiB, cap %.1f MiB; totals evicted %lld "
@@ -3314,6 +3326,34 @@ static DWORD WINAPI lru_sweeper(void *arg) {
         lru_sweep(0);
     }
     return 0;
+}
+
+/* A pipeline creation failed with an out-of-memory result while device
+ * memory was within budget: NVIDIA keeps every live pipeline's code in a
+ * bounded per-device region and refuses new code once it is full (kernel:
+ * "NVRM: ... vaddr < (baseVirtAddr + virtSize) @ dma.c:159"; story-loading
+ * 12.29). Evicts idle compute pipelines (re-created from the store on their
+ * next dispatch) until about `bytes` are freed. One caller at a time; a
+ * caller that waited for another one's sweep returns that sweep's result.
+ * Returns the bytes freed (0: nothing left to evict). */
+uint64_t vkx_pipeline_relieve(uint64_t bytes) {
+    static SRWLOCK relieve_lock = SRWLOCK_INIT;
+    static volatile LONG64 last_done, last_freed;
+    if (!lru_enabled()) return 0;
+    const LONG64 asked = (LONG64)GetTickCount64();
+    AcquireSRWLockExclusive(&relieve_lock);
+    uint64_t freed = 0;
+    if (last_done >= asked) freed = (uint64_t)last_freed; /* someone just freed room */
+    else {
+        vkx_reap_pipelines();
+        const int n = lru_sweep_ex(0, bytes, &freed);
+        last_freed = (LONG64)freed;
+        last_done = (LONG64)GetTickCount64();
+        vs_log("d3d12_xs: pipeline creation out of driver resources: evicted %d idle compute pipelines (%.1f MiB, "
+               "asked %.0f MiB)", n, freed / 1048576.0, bytes / 1048576.0);
+    }
+    ReleaseSRWLockExclusive(&relieve_lock);
+    return freed;
 }
 
 /* Test hook: one forced sweep (every unused pipeline). Returns the number evicted. */

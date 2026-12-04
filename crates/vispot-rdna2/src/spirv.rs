@@ -56,6 +56,17 @@ pub struct EmitOptions {
     pub addr_check: bool,
 }
 
+/// Diagnostic A/B switch (`VISPOT_MAX_RECONVERGE=1`, off by default):
+/// vertex and pixel modules declare `MaximallyReconvergesKHR`
+/// (SPV_KHR_maximal_reconvergence), so invocations that diverged on a
+/// per-lane branch are reconverged before the next subgroup operation, as
+/// the emulated EXEC mask (ballot-based) assumes. Mesh and compute modules
+/// are unchanged. Part of the graphics translation-cache key.
+pub fn max_reconverge_gfx() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VISPOT_MAX_RECONVERGE").as_deref() == Ok("1"))
+}
+
 impl Default for EmitOptions {
     fn default() -> Self {
         EmitOptions {
@@ -9066,6 +9077,10 @@ fn emit_impl<'a>(
                     e.b.capability(Capability::CullDistance);
                 }
                 e.b.entry_point(ExecutionModel::Vertex, fid, "main", iface);
+                if max_reconverge_gfx() {
+                    e.b.extension("SPV_KHR_maximal_reconvergence");
+                    e.b.execution_mode(fid, ExecutionMode::MaximallyReconvergesKHR, []);
+                }
                 (ModuleStage::Vertex, g.io)
             } else {
                 if g.uses_demote {
@@ -9073,6 +9088,10 @@ fn emit_impl<'a>(
                 }
                 e.b.entry_point(ExecutionModel::Fragment, fid, "main", iface);
                 e.b.execution_mode(fid, ExecutionMode::OriginUpperLeft, []);
+                if max_reconverge_gfx() {
+                    e.b.extension("SPV_KHR_maximal_reconvergence");
+                    e.b.execution_mode(fid, ExecutionMode::MaximallyReconvergesKHR, []);
+                }
                 if g.depth.is_some() {
                     e.b.execution_mode(fid, ExecutionMode::DepthReplacing, []);
                 }

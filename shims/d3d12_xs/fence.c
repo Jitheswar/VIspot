@@ -269,7 +269,8 @@ typedef struct { void *list; UINT n; mem_sig s[SIGS_PER_LIST]; } list_sigs;
 typedef struct {
     uint64_t va;
     ID3D12Fence *f;      /* backend fence; its value is the highest value signalled */
-    uint64_t signalled;  /* highest value a Signal was queued for */
+    uint64_t signalled;  /* highest value signalled by the queue or the guard */
+    uint64_t producer_value; /* highest value successfully queued by a producer */
 } sig_addr;
 static list_sigs lsig[MAX_LISTS];
 static unsigned nlsig;
@@ -333,7 +334,12 @@ static int pending_writes(uint64_t va, uint64_t need) {
 /* Outstanding GPU waits, released from the CPU if their value never comes
  * (memwait_guard). */
 #define MAX_GPU_WAITS 256
-typedef struct { sig_addr *a; uint64_t need; ULONGLONG t0; } gpu_waiting;
+typedef struct {
+    sig_addr *a;
+    uint64_t need;
+    ULONGLONG t0;
+    BOOL producer_queued_at_start;
+} gpu_waiting;
 static gpu_waiting gwait[MAX_GPU_WAITS];
 static unsigned ngwait;
 static void memwait_guard_start(void);
@@ -358,11 +364,17 @@ static int gpu_wait(ID3D12CommandQueue *q, UINT i, UINT n, void *const *lists, c
     if (need < ref) return 0; /* ref + 1 overflowed */
     sig_addr *a = addr_slot(w->va, 0);
     if (!a || batch_writes(n, lists, w->va, need)) return 0;
-    if (a->signalled < need && !pending_writes(w->va, need)) return 0;
+    BOOL producer_queued = a->signalled >= need;
+    if (!producer_queued && !pending_writes(w->va, need)) return 0;
     ID3D12Fence *f = addr_fence(a, q);
     if (!f || ngwait >= MAX_GPU_WAITS) return 0;
-    ID3D12CommandQueue_Wait(q, f, need);
-    gwait[ngwait++] = (gpu_waiting){a, need, GetTickCount64()};
+    HRESULT hr = ID3D12CommandQueue_Wait(q, f, need);
+    if (FAILED(hr)) {
+        vs_log("d3d12_xs: GPU memory wait enqueue failed: [%#llx] need %#llx, hr %#lx",
+               (unsigned long long)w->va, (unsigned long long)need, (unsigned long)hr);
+        return 0;
+    }
+    gwait[ngwait++] = (gpu_waiting){a, need, GetTickCount64(), a->producer_value >= need};
     memwait_guard_start();
     return 1;
 }
@@ -381,15 +393,25 @@ static DWORD WINAPI memwait_guard(void *arg) {
         for (unsigned k = 0; k < ngwait;) {
             gpu_waiting *g = &gwait[k];
             uint64_t done = ID3D12Fence_GetCompletedValue(g->a->f);
-            if (done >= g->need && done != UINT64_MAX) { gwait[k] = gwait[--ngwait]; continue; }
+            if (done == UINT64_MAX) {
+                static volatile LONG removed;
+                VS_LOG_ONCE_PER_POW2(removed, "d3d12_xs: GPU memory wait abandoned after device removal #%ld", removed);
+                gwait[k] = gwait[--ngwait];
+                continue;
+            }
+            if (done >= g->need) { gwait[k] = gwait[--ngwait]; continue; }
             if (now - g->t0 < limit) { k++; continue; }
             LONG r = InterlockedIncrement(&released);
-            if (r <= 32 || vs_should_log(r))
+            if (r <= 32 || vs_should_log(r)) {
+                BOOL producer_pending = pending_writes(g->a->va, g->need);
                 vs_log("d3d12_xs: GPU memory wait released after %llu ms #%ld: [%#llx] need %#llx, fence %#llx, "
-                       "signalled %#llx, memory %#llx", (unsigned long long)(now - g->t0), (long)r,
+                       "signalled %#llx, memory %#llx, producer at enqueue %s, latest producer %#llx, recorded write pending %d", (unsigned long long)(now - g->t0), (long)r,
                        (unsigned long long)g->a->va, (unsigned long long)g->need, (unsigned long long)done,
                        (unsigned long long)g->a->signalled,
-                       (unsigned long long)*(volatile uint64_t *)(uintptr_t)g->a->va);
+                       (unsigned long long)*(volatile uint64_t *)(uintptr_t)g->a->va,
+                       g->producer_queued_at_start ? "queued" : "not queued",
+                       (unsigned long long)g->a->producer_value, producer_pending);
+            }
             if (g->need > g->a->signalled) g->a->signalled = g->need; /* no lower GPU signal rewinds it */
             ID3D12Fence_Signal(g->a->f, g->need);
             gwait[k] = gwait[--ngwait];
@@ -424,8 +446,13 @@ void memsig_after_submit(void *queue, UINT n, void *const *lists) {
             uint64_t v = l->s[k].value;
             for (UINT j = k + 1; j < l->n; j++) /* the highest value this list writes there */
                 if (l->s[j].va == a->va && l->s[j].value > v) v = l->s[j].value;
-            ID3D12CommandQueue_Signal(q, f, v);
-            a->signalled = v;
+            HRESULT hr = ID3D12CommandQueue_Signal(q, f, v);
+            if (SUCCEEDED(hr)) {
+                a->producer_value = v;
+                a->signalled = v;
+            } else
+                vs_log("d3d12_xs: GPU memory signal enqueue failed: [%#llx] value %#llx, hr %#lx",
+                       (unsigned long long)a->va, (unsigned long long)v, (unsigned long)hr);
         }
         if (l) l->n = 0; /* a list is re-recorded after Reset */
     }
