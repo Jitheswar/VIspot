@@ -3129,3 +3129,13 @@ the failure. The follow-up uses the default bound and
 nesting the native loops inside the dispatch loop. Offline translation
 of the victim vertex stage emits three SPIR-V loops by default and one
 with the diagnostic. Both variants pass Vulkan 1.3 SPIR-V validation.
+
+The flat-loop run still hit the same Xid, at frame 6630 with 4,029
+instances. The same pipeline and draw dimensions completed earlier on
+the same list. Two fence timeouts preceded the hang with matching
+recorded writes still unsubmitted. This points the next experiment
+toward changing resources and submission state across draws. The
+`cutscene-addresses` run enables the existing physical-address checker
+and keeps the default vertex loop lowering. That checker records
+addresses outside tracked live ranges before the access. An in-range
+address can still refer to the wrong resource.
