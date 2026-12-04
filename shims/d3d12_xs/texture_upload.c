@@ -1725,12 +1725,13 @@ static BOOL inspect_subresource(const placed_texture *t, const texture_subresour
  * as zero: a Bink chroma plane read as 0 instead of 128 turned the intro green
  * (R and B lost, G + 135). */
 static BOOL rz_unbound_written(const placed_texture *t) {
+    const watch_region *watch = t->watch && t->watch->valid ? t->watch : NULL;
+    if (watch ? !watch->count : !(t->scan_unwatched && scan_due(t))) return FALSE;
+
     for (UINT i = 0; i < t->count; i++) {
         const texture_subresource *sub = &t->sub[i];
         if ((!sub->rz_tiles && !sub->rz_packed) || rz_unit_bound(t, i)) continue;
-        if (t->watch && t->watch->valid ? watch_hit(t->watch, t->va + sub->offset, sub->size)
-                                        : t->scan_unwatched && scan_due(t))
-            return TRUE;
+        if (!watch || watch_hit(watch, t->va + sub->offset, sub->size)) return TRUE;
     }
     return FALSE;
 }
