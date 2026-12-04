@@ -39,6 +39,7 @@ uint64_t mem_backing_bytes(uint64_t va);
 /* Snapshot of all live mapped GPU buffer ranges [lo, hi) for VISPOT_ADDR_CHECK=1. */
 typedef struct { uint64_t lo, hi; } mem_gpu_range;
 uint64_t mem_ranges_generation(void);
+uint64_t mem_texture_generation(void);
 size_t mem_snapshot_gpu_ranges(mem_gpu_range *out, size_t cap, uint64_t *gen_out);
 uint64_t mem_translate_vertex_va(uint64_t va, UINT size);
 const void *mem_cpu_view(uint64_t va, size_t n); /* diagnostics: title VA -> CPU bytes, or NULL */

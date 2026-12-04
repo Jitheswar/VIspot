@@ -1442,7 +1442,8 @@ static void trace_view(uint32_t k, uint32_t id, const vview *v) {
  * `dst` (graphics ABI). Runs at record and again when the list is executed
  * if the table's bytes changed in between (vkx_list_submit): D3D12 reads a
  * descriptor table when the GPU executes (story-loading.md 12.16). */
-static void raw_table_fill(vkx_heap *h, uint64_t va, uint32_t have, uint32_t *dst) {
+static BOOL raw_table_fill(vkx_heap *h, uint64_t va, uint32_t have, uint32_t *dst) {
+    BOOL uses_placements = FALSE;
     const uint32_t *src = (const uint32_t *)(uintptr_t)va;
     const uint32_t slots = have;
     static volatile LONG images, missing, dumped;
@@ -1513,6 +1514,7 @@ static void raw_table_fill(vkx_heap *h, uint64_t va, uint32_t have, uint32_t *ds
             gfx_slot_of_view(index == UINT32_MAX ? NULL : v, index, w);
             if (v && v->image && index != UINT32_MAX) InterlockedIncrement(&images);
         } else if (w[3] >> 28 >= 8) { /* T#: TYPE 8..15 (1D..2D-MSAA array) */
+            uses_placements = TRUE;
             uint64_t tva = ((uint64_t)(w[1] & 0xff) << 32 | w[0]) << 8;
             ID3D12Resource *res = mem_texture_at(tva);
             uint32_t index = res ? desc_raw_texture_index(h->gpu_start, res) : UINT32_MAX;
@@ -1554,6 +1556,7 @@ static void raw_table_fill(vkx_heap *h, uint64_t va, uint32_t have, uint32_t *ds
         if (fp_on == 3) fp_tables = fp_mix(fp_tables, w, sizeof w);
         memcpy(dst + 8 * k, w, sizeof w);
     }
+    return uses_placements;
 }
 
 static uint64_t materialize_gfx(vkx_heap *h) {
@@ -1670,7 +1673,9 @@ typedef struct raw_pend {
     uint64_t cpu;      /* title CPU address of the table (resolved at record) */
     uint64_t dst;      /* byte offset of the copy in h->gfx_map (gfx) or h->map */
     uint64_t hash;     /* the bytes last translated */
+    uint64_t texture_gen;
     uint32_t have, gfx;
+    BOOL uses_placements;
 } raw_pend;
 static uint64_t raw_hash(uint64_t va, uint32_t have) {
     const uint64_t *p = (const uint64_t *)(uintptr_t)va;
@@ -1678,7 +1683,7 @@ static uint64_t raw_hash(uint64_t va, uint32_t have) {
     for (size_t i = 0; i < (size_t)have * (SLOT / 8); i++) x = (x ^ p[i]) * 0x100000001b3ull;
     return x;
 }
-static int pend_push(lstate *s, vkx_heap *h, uint64_t cpu, uint64_t dst, uint32_t have, uint32_t gfx) {
+static int pend_push(lstate *s, vkx_heap *h, uint64_t cpu, uint64_t dst, uint32_t have, uint32_t gfx, BOOL uses_placements, uint64_t texture_gen) {
     if (!s) return 0;
     if (s->npend == s->pend_cap) {
         uint32_t cap = s->pend_cap ? s->pend_cap * 2 : 64;
@@ -1688,7 +1693,7 @@ static int pend_push(lstate *s, vkx_heap *h, uint64_t cpu, uint64_t dst, uint32_
         s->pend = p;
         s->pend_cap = cap;
     }
-    s->pend[s->npend++] = (raw_pend){h, cpu, dst, raw_hash(cpu, have), have, gfx};
+    s->pend[s->npend++] = (raw_pend){h, cpu, dst, raw_hash(cpu, have), texture_gen, have, gfx, uses_placements};
     return 1;
 }
 /* Graphics raw table at title VA `va` (`slots` slots, those readable; the
@@ -1702,8 +1707,9 @@ static uint64_t raw_table(lstate *s, vkx_heap *h, uint64_t va, uint32_t slots) {
     uint64_t offset = reserve_graphics_data(h, slots);
     uint32_t *dst = h->gfx_map + offset / sizeof *dst;
     memset(dst + 8 * have, 0, (size_t)(slots - have) * SLOT);
-    raw_table_fill(h, va, have, dst);
-    pend_push(s, h, va, offset, have, 1);
+    const uint64_t texture_gen = mem_texture_generation();
+    BOOL uses_placements = raw_table_fill(h, va, have, dst);
+    pend_push(s, h, va, offset, have, 1, uses_placements, texture_gen);
     return offset;
 }
 /* Compute raw table (see raw_table). Returns the mirror byte offset or UINT64_MAX. */
@@ -1718,7 +1724,7 @@ static uint64_t cs_raw_table(lstate *s, vkx_heap *h, uint64_t va, uint32_t slots
     uint32_t *dst = (uint32_t *)(h->map + offset);
     memset(dst + 8 * have, 0, (size_t)(slots - have) * SLOT);
     cs_raw_fill(h, va, have, dst);
-    pend_push(s, h, va, offset, have, 0);
+    pend_push(s, h, va, offset, have, 0, FALSE, 0);
     return offset;
 }
 /* Compute sampler heap (abi.rs ABI 4): a 16 B/slot window whose dword 0 is
@@ -4708,13 +4714,16 @@ void vkx_list_submit(void *list) {
         uint64_t hash = raw_hash(e->cpu, have);
         slots += have;
         gfx_tables += e->gfx;
-        if (hash == e->hash) continue;
+        const uint64_t texture_gen = e->gfx ? mem_texture_generation() : 0;
+        /* A T# can keep the same bytes while a new image takes over its VA. */
+        if (hash == e->hash && (!e->uses_placements || e->texture_gen == texture_gen)) continue;
         changed++;
         gfx_changed += e->gfx;
         e->hash = hash;
         if (e->gfx) {
             uint32_t *dst = e->h->gfx_map + e->dst / sizeof *dst;
-            raw_table_fill(e->h, e->cpu, have, dst);
+            e->uses_placements = raw_table_fill(e->h, e->cpu, have, dst);
+            e->texture_gen = texture_gen;
             memset(dst + 8 * have, 0, (size_t)(e->have - have) * SLOT);
         } else {
             uint32_t *dst = (uint32_t *)(e->h->map + e->dst);

@@ -600,7 +600,7 @@ static uint32_t *physical_pages(uint64_t va, uint64_t size, uint32_t *npages) {
     return pf;
 }
 
-static volatile LONG64 ranges_gen;
+static volatile LONG64 ranges_gen, texture_gen;
 
 /* Caller holds lock. */
 static int add_range_kind(uint64_t va, uint64_t size, uint64_t gpu, ID3D12Resource *res, int buffer, int kind,
@@ -614,6 +614,7 @@ static int add_range_kind(uint64_t va, uint64_t size, uint64_t gpu, ID3D12Resour
                             .npages = np, .kind = (uint8_t)kind, .writable = (uint8_t)writable};
     nranges++;
     update_buffer_ends(i);
+    if (kind == RK_TEXTURE) InterlockedIncrement64(&texture_gen);
     InterlockedIncrement64(&ranges_gen);
     return 1;
 }
@@ -627,9 +628,11 @@ static void drop_range(unsigned j) {
         if (gpu_ref) gpu_ref(ranges[j].pfns, ranges[j].npages, -1);
         HeapFree(GetProcessHeap(), 0, ranges[j].pfns);
     }
+    const BOOL texture = ranges[j].kind == RK_TEXTURE;
     --nranges;
     memmove(ranges + j, ranges + j + 1, (nranges - j) * sizeof(*ranges));
     update_buffer_ends(j);
+    if (texture) InterlockedIncrement64(&texture_gen);
     InterlockedIncrement64(&ranges_gen);
 }
 
@@ -670,6 +673,10 @@ static void cbuf_remove(uint64_t lo, uint64_t hi) {
         }
     }
     ReleaseSRWLockExclusive(&cbuf_lock);
+}
+
+uint64_t mem_texture_generation(void) {
+    return (uint64_t)InterlockedAdd64(&texture_gen, 0);
 }
 
 uint64_t mem_ranges_generation(void) {
