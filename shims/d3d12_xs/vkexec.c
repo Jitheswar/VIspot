@@ -3087,10 +3087,9 @@ typedef struct {
 static void cs_precompile_progress(cs_precompile_ctx *c, const char *what) {
     char st[256];
     pstore_cs_stats(st, sizeof st);
-    const LONG total = c->n_cjob + (c->order ? c->n_giants : 0); /* giants are counted in both passes */
     vs_log("vispot precompile (compute): %s %ld/%ld in %.0f s: %ld already stored, "
            "%ld compiled (%.0f ms mean), %ld failed, %ld untranslated | %s",
-           what, (long)c->done, (long)total,
+           what, (long)c->done, (long)c->n_cjob,
            (GetTickCount64() - c->t0) / 1000.0, (long)c->present, (long)c->compiled,
            c->compiled ? (double)c->compile_ms / c->compiled : 0.0, (long)c->failed, (long)c->untranslated, st);
 }
