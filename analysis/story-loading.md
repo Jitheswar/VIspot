@@ -3046,3 +3046,23 @@ its background exceeded the black-pixel threshold. The report now treats
 nearly uniform dark frames as blank, disregards the outer screenshot border,
 and marks parity unverified when no reference matches. Replaying the saved
 captures gives one detailed sample and six consecutive blank samples after it.
+
+### 12.31 Longer reconvergence run reaches the cutscene card and hits the title watchdog
+
+The `reconverge-uma` run was budgeted for 900 s and exited early. The 420 s
+capture shows the cutscene title card after the spinner. No capture shows
+the world. The run logged no NVIDIA Xid or out-of-memory event, but the title
+watchdog wrote to NULL at `game+0x23cf683`. Before that failure, two GPU
+memory waits timed out after about 2 s. The requested value was one ahead of
+both the completed value and the latest observed signal. These records do
+not distinguish an unsubmitted signal from a producer delayed by host
+pressure. The earlier Xid signature did not recur.
+
+At 456 s, xmem physical sections accounted for 2,470 MiB PSS, anonymous
+unattributed mappings for 1,997 MiB PSS and 2,662 MiB proportional swap, and
+NVIDIA device mappings for 695 MiB PSS. The native brk heap accounted for
+345 MiB PSS and 499 MiB proportional swap. The run peaked at 13,030 MiB RSS.
+The physical-section raw swap field is per mapping and is excluded from
+these proportional swap totals. The largest unattributed host pressure is
+anonymous memory. The stalled GPU signal still needs producer attribution
+before changing the wait path.
