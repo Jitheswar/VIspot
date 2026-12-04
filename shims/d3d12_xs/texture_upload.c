@@ -1697,11 +1697,10 @@ static uint64_t scan_every_limit(void) {
     }
     return (uint64_t)lim;
 }
-static BOOL inspect_subresource(const placed_texture *t, const texture_subresource *sub) {
-    if (t->size <= scan_every_limit()) return TRUE;
-    if (scan_all() && t->scan_unwatched && scan_due(t)) return TRUE;
-    return t->initial || sub->dirty || (t->watch && t->watch->valid ?
-           watch_hit(t->watch, t->va + sub->offset, sub->size) : (t->scan_unwatched && scan_due(t)));
+static BOOL inspect_subresource(const placed_texture *t, const texture_subresource *sub,
+                                BOOL scan_texture, BOOL has_watch) {
+    return scan_texture || sub->dirty ||
+           (has_watch && watch_hit(t->watch, t->va + sub->offset, sub->size));
 }
 
 /* An unbound unit of t may have been written since the last submission: a
@@ -1744,19 +1743,22 @@ static uint64_t linear_digest(const struct upload_subresource *job, const BYTE *
 }
 
 static staging *stage_texture(placed_texture *t) {
+    const BOOL has_watch = t->watch && t->watch->valid;
+    const BOOL scan_texture = t->initial || t->size <= scan_every_limit() ||
+                              (t->scan_unwatched && (!has_watch || scan_all()) && scan_due(t));
     UINT first = 0;
     /* Unbound units are refreshed when they acquire backing. Do not read a
      * title texture just because one of those units was selected for a scan. */
     while (first < t->count &&
-           ((t->reserved && !rz_unit_bound(t, first)) || !inspect_subresource(t, &t->sub[first])))
+           ((t->reserved && !rz_unit_bound(t, first)) || !inspect_subresource(t, &t->sub[first], scan_texture, has_watch)))
         ++first;
     if (first == t->count) return NULL;
     if (storage_overlaps(t) || !snapshot_texture(t)) {
         /* A placement can precede the title committing its backing pages.
          * Preserve explicit writes or consumed watch hits for retry. */
-        for (UINT i = first; i < t->count; ++i)
-            if (t->watch && t->watch->valid && watch_hit(t->watch, t->va + t->sub[i].offset, t->sub[i].size))
-                t->sub[i].dirty = TRUE;
+        if (has_watch)
+            for (UINT i = first; i < t->count; ++i)
+                if (watch_hit(t->watch, t->va + t->sub[i].offset, t->sub[i].size)) t->sub[i].dirty = TRUE;
         return NULL;
     }
     staging *stage = NULL;
@@ -1765,7 +1767,7 @@ static staging *stage_texture(placed_texture *t) {
     for (UINT i = first; i < t->count; ++i) {
         texture_subresource *sub = &t->sub[i];
         if (t->reserved && !rz_unit_bound(t, i)) continue; /* uploaded in full when bound */
-        if (!inspect_subresource(t, sub)) continue;
+        if (!inspect_subresource(t, sub, scan_texture, has_watch)) continue;
         uint64_t hash = digest(snapshot + sub->offset, sub->size);
         if (t->reserved && sub->rz_tiles && !sub->rz_packed && rz_zero_backing_on()) {
             /* Exact: a bound unit whose bytes are now all zero is released
