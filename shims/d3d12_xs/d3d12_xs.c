@@ -1407,42 +1407,6 @@ static void *placeholder_pso(const char *kind, const void *code, size_t len) {
  * D3D12_COMPUTE_PIPELINE_STATE_DESC (root signature, CS bytecode ptr/len).
  * Real DXIL (BVH builder) compiles in the backend; native RDNA2 shaders get
  * a placeholder until vispot-rdna2 emits SPIR-V. */
-static uint32_t builder_word(const uint8_t *p) {
-    uint32_t word;
-    memcpy(&word, p, sizeof word);
-    return word;
-}
-
-static BOOL builder_dxil_group(const D3D12_SHADER_BYTECODE *code, uint32_t group[3]) {
-    const uint8_t *p = code->pShaderBytecode;
-    SIZE_T len = code->BytecodeLength;
-    if (!p || len < 32 || len > UINT32_MAX || memcmp(p, "DXBC", 4)) return FALSE;
-    const uint32_t count = builder_word(p + 28);
-    if (count > (len - 32) / 4) return FALSE;
-    BOOL dxil = FALSE, psv = FALSE;
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t off = builder_word(p + 32 + 4 * i);
-        if (off > len - 8) return FALSE;
-        uint32_t size = builder_word(p + off + 4);
-        if (size > len - off - 8) return FALSE;
-        if (!memcmp(p + off, "DXIL", 4)) dxil = size != 0;
-        if (memcmp(p + off, "PSV0", 4)) continue;
-        if (psv || size < 52) return FALSE;
-        const uint8_t *info = p + off + 8;
-        /* PSVRuntimeInfo2/3 includes NumThreads at runtime-info offset 36. */
-        uint32_t info_size = builder_word(info);
-        if ((info_size != 48 && info_size != 52) || info_size > size - 4 || info[28] != 5)
-            return FALSE;
-        for (unsigned j = 0; j < 3; ++j) {
-            group[j] = builder_word(info + 40 + 4 * j);
-            if (!group[j] || group[j] > D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP) return FALSE;
-        }
-        if (group[0] * group[1] * group[2] > D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP) return FALSE;
-        psv = TRUE;
-    }
-    return dxil && psv;
-}
-
 static HRESULT builder_create_pso(ID3D12Device *dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC *d,
                                   UINT index, const GUID *iid, void **out) {
     HRESULT hr = E_NOTIMPL;
@@ -1456,7 +1420,7 @@ static HRESULT builder_create_pso(ID3D12Device *dev, const D3D12_COMPUTE_PIPELIN
     }
     bvh_builder_pso metadata = {.root = index};
     if (dev == builder_device && !builder_batch.failed && builder_backend_ready && index &&
-        builder_dxil_group(&d->CS, metadata.group) && builder_batch.created < BVH_BUILDER_CREATIONS) {
+        builder_dxil_group(d->CS.pShaderBytecode, d->CS.BytecodeLength, metadata.group) && builder_batch.created < BVH_BUILDER_CREATIONS) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC c = *d;
         c.NodeMask = 0;
         hr = ID3D12Device_CreateComputePipelineState(dev, &c, iid ? iid : &IID_ID3D12PipelineState, out);

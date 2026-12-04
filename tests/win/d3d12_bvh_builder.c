@@ -9,6 +9,31 @@
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 typedef HRESULT (WINAPI *serialize_fn)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *, ID3DBlob **, ID3DBlob **);
 
+static int check_dxil_group(void) {
+    uint32_t dxil[] = {
+        0x43425844, 0, 0, 0, 0, 1, 112, 2, 40, 52,
+        0x4c495844, 4, 1,
+        0x30565350, 52,
+        48, 0, 0, 0, 0, 0, 0, 5, 0, 0, 8, 4, 1,
+    };
+    uint32_t group[3];
+    CHECK(sizeof dxil == dxil[6]);
+    CHECK(builder_dxil_group(dxil, sizeof dxil, group));
+    CHECK(group[0] == 8 && group[1] == 4 && group[2] == 1);
+    CHECK(!builder_dxil_group(dxil, sizeof dxil - 1, group));
+    dxil[22] = 0; /* Pixel stage. */
+    CHECK(!builder_dxil_group(dxil, sizeof dxil, group));
+    dxil[22] = 5;
+    dxil[25] = 0; /* No X dimension. */
+    CHECK(!builder_dxil_group(dxil, sizeof dxil, group));
+    dxil[25] = 1024;
+    CHECK(!builder_dxil_group(dxil, sizeof dxil, group)); /* product > 1024 */
+    dxil[25] = 8;
+    dxil[9] = 0; /* Chunk offset points into the header. */
+    CHECK(!builder_dxil_group(dxil, sizeof dxil, group));
+    return 0;
+}
+
 static int check_batch(void) {
     bvh_builder_batch batch = {0};
     bvh_builder_shader s = {.bytes = 100};
@@ -91,6 +116,7 @@ int main(void) {
     serialize_fn serialize = shim ? (void *)GetProcAddress(shim, "D3D12SerializeVersionedRootSignature") : NULL;
     CHECK(serialize);
     CHECK(!check_batch());
+    CHECK(!check_dxil_group());
     CHECK(bvh_group_count(0, 32) == 0);
     CHECK(bvh_group_count(32, 32) == 1);
     CHECK(bvh_group_count(33, 32) == 2);
