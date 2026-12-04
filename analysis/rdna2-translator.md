@@ -1686,3 +1686,53 @@ layout.
 successful creations covering 52 distinct DXIL blobs. A rejected creation
 disables the group. `VISPOT_BVH_VA_CHECK=1` logs the miss count and first
 address/width per completed recording with a miss, for both paths.
+
+## 22. Native Vulkan ray tracing feasibility on the RTX 3050
+
+**Recommendation: accelerate later.** Keep the exact builder and per-node
+emulator as the reference. A hardware path can replace proved whole traversal
+loops, while unproved loops and other consumers of console nodes need the
+software path. The evidence does not establish a drop-in replacement.
+
+- **Recovering geometry.** Intercept the builder's build, update and
+  rehydration requests. A low-level dispatch may expose only a spill pointer,
+  intermediate scratch or GPU-produced records. Resolve the spill through the
+  VA map and trace it to vertex/index formats, counts, geometry flags,
+  transforms and BLAS references. Decode packed vertices or meshlet indices
+  when necessary. Static dehydrated structures require reconstructing their
+  geometry or retaining a fallback. Build a Vulkan BLAS per resource
+  generation and a TLAS with title masks, transforms and ID remaps. Preserve
+  post-build size queries and keep referenced BLAS allocations alive through
+  every TLAS use. VIctory demonstrates that this boundary is recoverable on a
+  related build. VIspot still needs to verify its input layouts.
+  [VIctory builder report](https://git.gtahub.st/github/trustno1-coder--VIctory-NVIDIA/pulls/3706)
+  [Vulkan acceleration structures](https://docs.vulkan.org/spec/latest/chapters/accelstructures.html)
+- **Traversal equivalence.** Our corpus has 64 native BVH compute programs,
+  40 using 32-bit node pointers and 24 using 64-bit pointers. The count of
+  distinct loop algorithms after normalization is unmeasured. VIctory reported
+  50 of 64 programs completely lifted, six partly lifted, seven unlifted and
+  one untranslated in an offline cache. Ray queries supply hit distance,
+  barycentrics and IDs once geometry ordering and ID remaps match. Retain
+  alpha sampling, culling and accept/terminate rules for non-opaque candidates.
+  Hardware can visit candidates in another order and round edge hits
+  differently. Equal-distance ties, packed hit encodings and observable
+  intermediate node values require reference checks.
+  [VIctory coverage report](https://git.gtahub.st/github/trustno1-coder--VIctory-NVIDIA/pulls/3706)
+  [Vulkan ray traversal](https://docs.vulkan.org/spec/latest/chapters/raytraversal.html)
+- **RTX 3050 performance and risk.** Fixed-function intersection should save
+  GPU time in ray-heavy passes by reducing stack work and node memory reads.
+  Whole-frame gain is unmeasured on the RTX 3050. A VIctory RTX 5070 Ti test
+  reported 47.9 ms median frame time with hardware RT versus 52.7 ms with
+  software RT. That Windows result is workload-specific. On the 6 GB RTX 3050,
+  geometry decoding, synchronization, scratch and duplicate structures may
+  erase gains or exceed the memory budget. Measure matched frames, build and
+  traversal time, and peak VRAM before expanding coverage.
+  [VIctory hardware/software comparison](https://git.gtahub.st/github/trustno1-coder--VIctory-NVIDIA/pulls/4338)
+- **Darner/VIctory.** Darner's optional DXR 1.1 path replaces builder requests
+  with host BLAS/TLAS builds and lifts supported loops to inline ray queries.
+  It reports 14 ray-query shaders and exposes toggles for refit, static
+  rehydration and TLAS instance generation. Its release notes flag an
+  interior-shadow issue from candidate ordering. The GPL fork was used as a
+  read-only reference.
+  [Darner README](https://git.gtahub.st/TrustNo1/Darner)
+  [Darner release notes](https://git.gtahub.st/github/codefloe.com--TrustNo1--Darner/releases/tag/v2026.12.02.02)
