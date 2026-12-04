@@ -2,16 +2,21 @@
 //! d3d12_xs `VISPOT_PSO_DUMP` into `.cache/pso-dump/`) and writes its hybrid
 //! SPIR-V next to it (`<input>.spv`). Small samples only; never commit output.
 //!
-//! `cargo run --release -p vispot-rdna2 --example stage_dump -- <stage.bin> [vs.bin]`
+//! `cargo run --release -p vispot-rdna2 --example stage_dump -- [--no-spv] <stage.bin> [vs.bin]`
 
 use vispot_rdna2::dxbc::Container;
 use vispot_rdna2::spirv::EmitOptions;
 use vispot_rdna2::translator::{GraphicsProgram, graphics_frontend, translate_graphics_hybrid};
 
 fn main() {
-    let a: Vec<String> = std::env::args().collect();
-    let blob = std::fs::read(&a[1]).expect("read stage");
-    let vs = a.get(2).map(|p| std::fs::read(p).expect("read vs"));
+    let mut args = std::env::args().skip(1).peekable();
+    let report_only = args.peek().is_some_and(|arg| arg == "--no-spv");
+    if report_only {
+        args.next();
+    }
+    let path = args.next().expect("expected a graphics stage path");
+    let blob = std::fs::read(&path).expect("read stage");
+    let vs = args.next().map(|p| std::fs::read(p).expect("read vs"));
     let c = Container::parse(&blob).expect("container");
     let p = GraphicsProgram::from_container(&c).expect("program");
     println!(
@@ -49,9 +54,12 @@ fn main() {
         f = (f ^ b as u64).wrapping_mul(0x0100_0000_01b3);
     }
     println!("blob fnv1a64 {f:016x}");
+    if report_only {
+        return;
+    }
     match translate_graphics_hybrid(&blob, vs.as_deref(), EmitOptions::default()) {
         Ok((t, _)) => {
-            let out = format!("{}.spv", a[1]);
+            let out = format!("{path}.spv");
             let bytes: Vec<u8> = t
                 .emitted
                 .words

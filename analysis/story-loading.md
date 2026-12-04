@@ -3103,3 +3103,21 @@ does not establish gameplay performance.
 The residency bind path now uses one VirtualQuery walk to detect both
 committed bytes and all-zero backing. The separate mapping-only check is
 retained for non-zero-test mode and uncertain mapping results.
+
+### 12.34 The recurring vertex shader has two descriptor waterfall loops
+
+Small local stage dumps for draw `7b3c6d17fa0e01c0` show wave64 metadata
+on both stages. The fragment shader has one machine block. The vertex
+shader has 17 blocks and two self-looping descriptor waterfalls. Each
+selects the first active lane, narrows EXEC to lanes with the same key,
+reads an eight-DWORD descriptor, then removes that lane set before taking
+the back edge. Each successful iteration must consume at least one lane.
+A loop reaching thousands of iterations would therefore indicate a
+translation or execution error for these two loops.
+
+The current vertex emitter uses `InstanceIndex - BaseInstance` for its
+instance VGPR. The draw fingerprints now report the original first
+instance as well as the starting vertex or index. The saved SPIR-V
+validates, which cannot show whether an input address or EXEC mask is
+correct when the title runs. The vertex loop-limit run is a diagnostic
+and does not establish visual parity.
